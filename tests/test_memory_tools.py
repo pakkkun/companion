@@ -71,6 +71,26 @@ def test_facts_are_channel_safe(db: sqlite3.Connection):
     assert all("12345" not in fragment.text for fragment in found)
 
 
+def test_absence_counts_all_channels(db: sqlite3.Connection):
+    """Он пишет в панели — значит, он не «отсутствует» и в беседе Discord.
+
+    Иначе она верит, что его нет рядом, хотя человек только что писал.
+    """
+    from datetime import datetime, timedelta
+
+    old = (datetime.now() - timedelta(hours=3)).isoformat(timespec="seconds")
+    store.save_message(db, channel="discord", chat_id="100", role="user", text="давно")
+    db.execute("UPDATE messages SET ts = ? WHERE channel = 'discord'", (old,))
+    store.save_message(db, channel="web", chat_id="local", role="user", text="я тут")
+
+    dialogue = Dialogue(load_config(REPO_ROOT), db, _ToolObsessedRouter())
+    assert dialogue._absence_seconds("discord", "100") < 120
+
+    state = EmotionState(label="спокойно")
+    bundle = dialogue.build_context("discord", "100", state, "привет")
+    assert bundle.absence == ""
+
+
 # --- инструменты -----------------------------------------------------------
 
 

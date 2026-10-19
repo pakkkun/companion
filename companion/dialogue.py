@@ -23,6 +23,7 @@ from . import empathy
 from .autonomy.activities import describe_activity, recent_notes
 from .config import AppConfig
 from .core.bus import DialogueStream
+from .core.clock import seconds_since
 from .core.persona import Persona, load_persona
 from .core.prompt_builder import (
     ContextBundle,
@@ -49,7 +50,7 @@ from .memory.extract import FactExtractor
 from .memory.retrieve import retrieve
 from .memory.store import (
     add_fact,
-    last_activity_ts,
+    last_user_ts,
     list_activities,
     recent_messages,
     record_activity,
@@ -104,14 +105,17 @@ class Dialogue:
         return "; ".join(bits)[:300]
 
     def _absence_seconds(self, channel: str, chat_id: str) -> float:
-        last = last_activity_ts(self.conn, channel, chat_id)
+        """Как давно он молчал.
+
+        Считаем по всем каналам сразу: он один и тот же человек, и если он
+        сейчас пишет в панели, то в беседе Discord он не «отсутствует» — иначе
+        она верит, что его давно нет, хотя он рядом.
+        """
+        last = last_user_ts(self.conn)
         if not last:
             return 0.0
-        try:
-            then = datetime.fromisoformat(str(last))
-        except ValueError:
-            return 0.0
-        return max(0.0, (datetime.now() - then).total_seconds())
+        elapsed = seconds_since(last)
+        return elapsed or 0.0
 
     def build_context(
         self,

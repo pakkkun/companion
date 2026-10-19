@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..db.db import record_message
@@ -252,11 +252,13 @@ def recent_messages(
     return list(reversed(rows))
 
 
-def last_activity_ts(conn: sqlite3.Connection, channel: str, chat_id: str) -> str | None:
-    row = conn.execute(
-        "SELECT MAX(ts) AS ts FROM messages WHERE channel = ? AND chat_id = ? AND role = 'user'",
-        (channel, chat_id),
-    ).fetchone()
+def last_user_ts(conn: sqlite3.Connection) -> str | None:
+    """Когда он говорил в последний раз — в любом канале.
+
+    Он один и тот же человек: если он сейчас пишет в панели, то он не
+    «отсутствует», даже если в конкретной беседе давно не появлялся.
+    """
+    row = conn.execute("SELECT MAX(ts) AS ts FROM messages WHERE role = 'user'").fetchone()
     return row["ts"] if row and row["ts"] else None
 
 
@@ -312,4 +314,7 @@ def message_meta(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def within_days(days: int) -> str:
-    return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    """Метка отсечения для SQL: база хранит время в UTC, и отсечка должна быть той же."""
+    from ..core.clock import db_ts
+
+    return db_ts(datetime.now(UTC) - timedelta(days=days))

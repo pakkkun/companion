@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+from ..core.clock import local_stamp, seconds_since
 from .store import MemoryFragment, not_probe_sql
 
 _STOP = {
@@ -83,7 +84,7 @@ def search_messages(
 
 def score_fragment(row: dict[str, Any], now: datetime | None = None) -> float:
     """Итоговый вес: релевантность (rank) + важность + свежесть."""
-    now = now or datetime.now()
+    now = now or datetime.now(UTC)
     rank = abs(float(row.get("rank", 0.0) or 0.0))
     relevance = 1.0 / (1.0 + rank / 10.0)
 
@@ -96,11 +97,9 @@ def score_fragment(row: dict[str, Any], now: datetime | None = None) -> float:
         except (ValueError, TypeError):
             importance = 0.3
 
-    try:
-        ts = datetime.fromisoformat(str(row.get("ts", "")))
-        age_hours = max(0.0, (now - ts).total_seconds() / 3600.0)
-    except ValueError:
-        age_hours = 72.0
+    # Метка из базы — в UTC; если её не разобрать, считаем фрагмент старым.
+    age_seconds = seconds_since(row.get("ts", ""), now)
+    age_hours = 72.0 if age_seconds is None else age_seconds / 3600.0
     recency = 1.0 / (1.0 + age_hours / 48.0)
 
     return round(0.45 * relevance + 0.25 * importance + 0.30 * recency, 4)
@@ -151,7 +150,8 @@ def recent_activities(conn: sqlite3.Connection, limit: int = 3) -> list[dict[str
 def _activity_fragment(row: dict[str, Any]) -> MemoryFragment:
     from ..autonomy.activities import describe_activity
 
-    stamp = str(row.get("ts") or "")[5:16].replace("-", ".")
+    # В базе время в UTC, а человек думает в местном: показываем как есть.
+    stamp = local_stamp(row.get("ts"))
     return MemoryFragment(
         kind="activity",
         # Итог не обрезаем заранее: починка старых repr-строк идёт при разборе,

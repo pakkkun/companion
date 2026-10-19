@@ -153,7 +153,16 @@ def describe_absence(seconds: float | None) -> str:
     if hours < 0.2:
         return ""
     if hours < 1:
-        return f"{int(hours * 60)} минут"
+        return f"{_plural(int(hours * 60), 'минута', 'минуты', 'минут')}"
     if hours < 24:
-        return f"{int(hours)} часов"
-    return f"{int(hours // 24)} дней"
+        return _plural(int(hours), "час", "часа", "часов")
+    return _plural(int(hours // 24), "день", "дня", "дней")
+
+
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    """Число с правильным окончанием: 1 час, 2 часа, 5 часов."""
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} {one}"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return f"{count} {few}"
+    return f"{count} {many}"

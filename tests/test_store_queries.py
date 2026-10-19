@@ -45,6 +45,28 @@ def test_recent_messages_are_chronological(db: sqlite3.Connection):
     assert [row["text"] for row in rows] == ["первое", "второе"]
 
 
+def test_last_user_ts_sees_all_channels(db: sqlite3.Connection):
+    """Он один и тот же человек: его голос слышен в любом канале."""
+    store.save_message(db, channel="discord", chat_id="100", role="user", text="в дискорде")
+    store.save_message(db, channel="web", chat_id="local", role="user", text="в панели")
+    assert store.last_user_ts(db) is not None
+
+    rows = db.execute(
+        "SELECT MAX(ts) AS ts FROM messages WHERE role = 'user'"
+    ).fetchone()
+    assert store.last_user_ts(db) == rows["ts"]
+
+
+def test_last_user_ts_ignores_her_voice(db: sqlite3.Connection):
+    """Её собственные реплики не выдают его присутствие."""
+    store.save_message(db, channel="web", chat_id="local", role="user", text="я тут")
+    store.save_message(db, channel="web", chat_id="local", role="her", text="я тоже тут")
+    first = db.execute(
+        "SELECT MAX(ts) AS ts FROM messages WHERE role = 'user'"
+    ).fetchone()["ts"]
+    assert store.last_user_ts(db) == first
+
+
 def test_probe_messages_are_hidden_but_kept(db: sqlite3.Connection):
     """Выдумка помечается: её не видно ни в чате, ни в памяти — но она в базе."""
     from companion.memory.retrieve import retrieve

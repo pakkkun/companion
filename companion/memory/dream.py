@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from ..core.clock import db_ts
 
 log = logging.getLogger(__name__)
 
@@ -136,8 +138,8 @@ class Dreamer:
 
     def _prune_old(self) -> None:
         """Старое забывается, но не выбрасывается молча."""
-        cutoff = (datetime.now() - timedelta(days=int(self.config.memory.keep_recent_days))).strftime(
-            "%Y-%m-%d %H:%M:%S"
+        cutoff = db_ts(
+            datetime.now(UTC) - timedelta(days=int(self.config.memory.keep_recent_days))
         )
         self.conn.execute(
             "UPDATE facts SET importance = 0.05 WHERE ts < ? AND pinned = 0 AND importance > 0.05",
