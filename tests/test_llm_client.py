@@ -46,10 +46,28 @@ def test_spec_safety_flags():
 
 
 def test_router_skips_non_zero_retention_for_personal_channels():
+    """Личные каналы не должны попадать на модели без zero-retention, пока
+    пользователь не включил явный переключатель privacy.allow_non_zero_retention."""
     cfg = load_config(REPO_ROOT)
     chain = Router(cfg).chain("dialog", personal=True)
     assert all(spec.is_personal_safe for spec in chain)
     assert chain[0].alias == "space-bunny"
+
+
+def test_privacy_switch_releases_free_providers():
+    """С переключателем в личные каналы допускаются Gemini/Groq — но только явно."""
+    import copy
+
+    cfg = load_config(REPO_ROOT)
+    models = copy.deepcopy(cfg.models)
+    models.setdefault("privacy", {})["allow_non_zero_retention"] = True
+
+    from companion.config import AppConfig
+
+    loose = AppConfig(**{**cfg.__dict__, "models": models})
+    aliases = [s.alias for s in Router(loose).chain("dialog", personal=True)]
+    assert "space-bunny" in aliases
+    assert any(a in aliases for a in ("gemini-flash", "groq-fast"))
 
 
 def test_router_chain_includes_fallbacks():
@@ -59,10 +77,30 @@ def test_router_chain_includes_fallbacks():
 
 
 def test_router_skips_failed_probe():
-    cfg = load_config(REPO_ROOT)
+    """Провалившаяся проба выкидывает модель из ротации."""
     from companion.llm.router import ProbeResult
 
-    router = Router(cfg, probes={"space-bunny": ProbeResult(ok=False)})
+    cfg = load_config(REPO_ROOT)
+    router = Router(
+        cfg, probes={"space-bunny": ProbeResult(ok=False, details={"model_id": "space-bunny-free"})}
+    )
     chain = router.chain("dialog", personal=True)
     assert "space-bunny" not in [s.alias for s in chain]
     assert chain  # остальные модели остались
+
+
+def test_stale_probe_is_ignored():
+    """Проба, сделанная до смены транспорта, не должна влиять на ротацию."""
+    from companion.llm.router import ProbeResult
+
+    cfg = load_config(REPO_ROOT)
+    router = Router(
+        cfg,
+        probes={
+            "space-bunny": ProbeResult(
+                ok=False, details={"model_id": "space-bunny-free", "transport": "http"}
+            )
+        },
+    )
+    aliases = [s.alias for s in router.chain("dialog", personal=True)]
+    assert "space-bunny" in aliases

@@ -85,20 +85,50 @@ class Router:
 
     # --- Спецификации моделей -------------------------------------------------
 
+    @property
+    def _personal_requires_zero_retention(self) -> bool:
+        """Личные каналы идут только к моделям с zero-retention, если пользователь
+        не разрешил иное переключателем в models.yaml (privacy.allow_non_zero_retention)."""
+        if not self.config.llm.privacy_require_zero_retention:
+            return False
+        privacy_cfg = self.config.models.get("privacy") or {}
+        return not bool(privacy_cfg.get("allow_non_zero_retention", False))
+
     def spec_for(self, alias: str) -> ModelSpec:
+        """Модель вместе со своим провайдером: адрес, ключ, транспорт, приватность."""
         model = self.config.model_alias(alias)
         providers = self.config.models.get("providers") or {}
-        base_url = providers.get("opencode", {}).get(
-            "base_url", "https://opencode.ai/inference/openai/v1"
+        provider_name = str(model.get("provider", "opencode_console"))
+        provider = providers.get(provider_name) or {}
+
+        base_url = str(
+            model.get("base_url")
+            or provider.get("base_url")
+            or "https://opencode.ai/inference/openai/v1"
         )
         return ModelSpec(
             alias=alias,
             id=str(model["id"]),
-            protocol=str(model.get("protocol", "openai_chat")),
-            privacy=str(model.get("privacy", "standard")),
+            protocol=str(model.get("protocol", provider.get("protocol", "openai_chat"))),
+            privacy=str(model.get("privacy", provider.get("privacy", "standard"))),
             base_url=base_url,
             caps=dict(model.get("caps") or {}),
+            transport=str(model.get("transport", provider.get("transport", "http"))),
+            api_key_env=model.get("api_key_env") or provider.get("api_key_env"),
         )
+
+    def _probe_is_current(self, probe: ProbeResult, spec: ModelSpec) -> bool:
+        """Вердикт пробы действителен, только если сделан для той же модели и пути.
+
+        Пустые details не считаем устаревшими: неопознанный вердикт трактуем
+        осторожно (fail-closed) — иначе провалившаяся модель осталась бы в ротации.
+        """
+        details = probe.details or {}
+        if details.get("model_id") and details["model_id"] != spec.id:
+            return False
+        if details.get("transport") and details["transport"] != spec.transport:
+            return False
+        return True
 
     def chain(
         self, role: str, *, personal: bool = True, skip_unprobed: bool = True
@@ -116,12 +146,12 @@ class Router:
             except KeyError:
                 log.warning("Роль %s: модель '%s' не описана в models.yaml", role, alias)
                 continue
-            if personal and self.config.llm.privacy_require_zero_retention:
+            if personal and self._personal_requires_zero_retention:
                 if not model_spec.is_personal_safe:
                     log.info("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
                     continue
             probe = self.probes.get(alias)
-            if skip_unprobed and probe is not None and not probe.ok:
+            if probe is not None and not probe.ok and self._probe_is_current(probe, model_spec):
                 log.info("Роль %s: пропускаю '%s' — не прошла пробу", role, alias)
                 continue
             out.append(model_spec)
@@ -159,7 +189,7 @@ class Router:
         for index, spec in enumerate(chain):
             role_spec = self.config.role_models()[role]
             timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
-            client = build_client(spec, _api_key(self.config), timeout_ms)
+            client = build_client(spec, _api_key(spec), timeout_ms)
             try:
                 agen = client.stream_chat(messages, role_spec.get("params") | (params or {}))
                 first = await asyncio.wait_for(anext(agen), timeout=FIRST_CHUNK_TIMEOUT_S)
@@ -203,7 +233,7 @@ class Router:
 
         last_error: Exception | None = None
         for spec in chain:
-            client = build_client(spec, _api_key(self.config), timeout_ms)
+            client = build_client(spec, _api_key(spec), timeout_ms)
             try:
                 text = await client.complete(messages, role_spec.get("params") | (params or {}))
             except (LLMError, OSError) as exc:
@@ -233,7 +263,7 @@ class Router:
             if spec.protocol == "systemone":
                 # Jev не генерирует JSON по инструкции — его вызывают напрямую (см. probe/appraisal)
                 continue
-            client = build_client(spec, _api_key(self.config), timeout_ms)
+            client = build_client(spec, _api_key(spec), timeout_ms)
             try:
                 data = await client.structured(
                     messages, schema, role_spec.get("params") | (params or {}), retries=retries
@@ -272,12 +302,17 @@ class Router:
         )
 
 
-def _api_key(config: AppConfig) -> str:
+def _api_key(spec: ModelSpec) -> str:
+    """Ключ берётся у провайдера модели. У транспорта opencode_cli ключа нет:
+    запрос уходит через локальный сервер OpenCode, где сессия уже авторизована."""
     import os
 
-    key = os.environ.get("OPENCODE_API_KEY", "")
+    if spec.transport == "opencode_cli":
+        return ""
+    env_name = spec.api_key_env or "OPENCODE_API_KEY"
+    key = os.environ.get(env_name, "")
     if not key:
-        raise LLMAuthError("OPENCODE_API_KEY не задан. Скопируй .env.example в .env и впиши ключ.")
+        raise LLMAuthError(f"{env_name} не задан. Скопируй .env.example в .env и впиши ключ.")
     return key
 
 

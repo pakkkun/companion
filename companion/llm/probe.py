@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from ..config import AppConfig
-from .client import LLMAuthError, LLMBadOutput, LLMError, build_client
+from .client import LLMAuthError, LLMBadOutput, LLMError, ModelSpec, build_client
 from .router import Router
 
 log = logging.getLogger(__name__)
@@ -127,9 +127,16 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
     spec = router.spec_for(alias)
     probe_cfg = config.models.get("probe") or {}
     timeout_ms = 20000
-    client = build_client(spec, _key(), timeout_ms)
+    # У транспорта opencode_cli своего ключа нет: запрос идёт через локальный сервер OpenCode
+    key = "" if spec.transport == "opencode_cli" else _key(spec)
+    client = build_client(spec, key, timeout_ms)
 
-    details: dict[str, Any] = {"model_id": spec.id, "protocol": spec.protocol}
+    details: dict[str, Any] = {
+        "model_id": spec.id,
+        "protocol": spec.protocol,
+        "transport": spec.transport,
+        "provider": model.get("provider") if (model := router.config.model_alias(alias)) else None,
+    }
 
     if spec.protocol == "systemone":
         details["systemone"] = await _check_systemone(client)
@@ -160,12 +167,13 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
     return details
 
 
-def _key() -> str:
+def _key(spec: ModelSpec | None = None) -> str:
     import os
 
-    key = os.environ.get("OPENCODE_API_KEY", "")
+    env_name = (spec.api_key_env if spec else None) or "OPENCODE_API_KEY"
+    key = os.environ.get(env_name, "")
     if not key:
-        raise LLMAuthError("OPENCODE_API_KEY не задан: скопируй .env.example в .env")
+        raise LLMAuthError(f"{env_name} не задан: скопируй .env.example в .env")
     return key
 
 

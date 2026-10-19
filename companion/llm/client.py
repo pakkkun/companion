@@ -11,6 +11,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -38,7 +39,7 @@ class LLMBadOutput(LLMError):
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Модель с её протоколом, приватностью и заявленными возможностями."""
+    """Модель с её протоколом, транспортом, приватностью и заявленными возможностями."""
 
     alias: str
     id: str
@@ -46,6 +47,8 @@ class ModelSpec:
     privacy: str
     base_url: str
     caps: dict[str, Any] = field(default_factory=dict)
+    transport: str = "http"
+    api_key_env: str | None = None
 
     @property
     def supports_stream(self) -> bool:
@@ -81,6 +84,23 @@ class BaseClient:
             raise LLMUnavailable(f"Модель недоступна ({resp.status_code})")
         if resp.status_code >= 400:
             raise LLMError(f"Ошибка модели ({resp.status_code}): {resp.text[:200]}")
+
+    async def complete(
+        self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
+    ) -> str:
+        raise NotImplementedError
+
+    async def structured(
+        self,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        params: dict[str, Any] | None = None,
+        retries: int = 1,
+    ) -> dict[str, Any]:
+        """Базовая реализация: ответ -> JSON -> проверка схемы. Транспорты без
+        отдельного structured-режима используют её как есть."""
+        raw = await self.complete(messages, params)
+        return validate_json(raw, schema)
 
 
 class OpenAICompatClient(BaseClient):
@@ -229,8 +249,136 @@ def validate_json(raw: str, schema: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+class OpenCodeCliClient(BaseClient):
+    """Транспорт через локальный сервер OpenCode (CLI).
+
+    Нужен потому, что бесплатный пул Console напрямую по API недоступен:
+    провайдер отвечает 403 "free tier can only be used from within OpenCode".
+    Через сам OpenCode те же модели работают бесплатно, поэтому это запасной путь,
+    когда лимиты прямых провайдеров исчерпаны.
+
+    Особенность: запрос уходит агенту OpenCode, поэтому история диалога живёт в его сессии.
+    Долговременная память при этом остаётся у нас — она подаётся в текст запроса.
+    """
+
+    def __init__(self, spec: ModelSpec, api_key: str = "", timeout_ms: int = 120000) -> None:
+        super().__init__(spec, api_key, timeout_ms)
+        self._cli = _find_opencode_cli()
+        self._sessions: dict[str, str] = {}
+        self._model_set: dict[str, str] = {}
+
+    # --- работа с CLI ---------------------------------------------------------
+
+    def _api(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        import json
+        import subprocess
+
+        cmd = [str(self._cli), "api", method, path]
+        if body is not None:
+            cmd += ["--data", json.dumps(body, ensure_ascii=False)]
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0:
+            raise LLMError(f"OpenCode CLI вернул ошибку: {out[:200]}")
+        out = out.strip()
+        if not out:
+            # Некоторые эндпоинты (например, смена модели) отвечают пустым телом
+            return None
+        try:
+            payload = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"Не разобрал ответ OpenCode: {out[:200]}") from exc
+        return payload.get("data", payload)
+
+    def _session_for(self, conversation: str) -> str:
+        if conversation not in self._sessions:
+            data = self._api("post", "/api/session", {"title": f"companion:{conversation}"})
+            self._sessions[conversation] = data["id"]
+        sid = self._sessions[conversation]
+        if self._model_set.get(sid) != self.spec.id:
+            self._api(
+                "post",
+                f"/api/session/{sid}/model",
+                {"model": {"providerID": "opencode", "id": self.spec.id}},
+            )
+            self._model_set[sid] = self.spec.id
+        return sid
+
+    @staticmethod
+    def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
+        for message in reversed(messages):
+            if message.get("role") == "assistant":
+                content = message.get("content")
+                if isinstance(content, str):
+                    return content
+        return ""
+
+    # --- интерфейс клиента ----------------------------------------------------
+
+    async def complete(
+        self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
+    ) -> str:
+        import asyncio
+
+        conversation = (params or {}).get("conversation", "default")
+        prompt = messages[-1]["content"] if messages else ""
+
+        def run() -> str:
+            sid = self._session_for(conversation)
+            self._api("post", f"/api/session/{sid}/prompt", {"text": prompt})
+            self._api("post", f"/api/experimental/session/{sid}/wait", {})
+            context = self._api("get", f"/api/session/{sid}/context")
+            for message in reversed(context):
+                if message.get("type") == "assistant":
+                    parts = message.get("content") or []
+                    text = "".join(p.get("text", "") for p in parts if p.get("type") == "text")
+                    if text.strip():
+                        return text
+            raise LLMError("OpenCode вернул сессию без ответа ассистента")
+
+        return await asyncio.to_thread(run)
+
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
+    ) -> AsyncIterator[str]:
+        """Поток собирается опросом сессии: OpenCode отдаёт сообщение целиком."""
+        import asyncio
+
+        text = await self.complete(messages, params)
+        # Режем на куски, чтобы канал получал текст постепенно, а не одним блоком
+        step = 24
+        for index in range(0, len(text), step):
+            yield text[index : index + step]
+            await asyncio.sleep(0.04)
+
+
+def _find_opencode_cli() -> Path:
+    """Ищем CLI: сперва переменная окружения, потом комплект десктоп-приложения, потом PATH."""
+    import os
+    import shutil
+
+    env_path = os.environ.get("COMPANION_OPENCODE_CLI")
+    if env_path and Path(env_path).exists():
+        return Path(env_path)
+
+    appdata = Path(os.environ.get("APPDATA", "")) / "ai.opencode.desktop" / "cli"
+    if appdata.exists():
+        candidates = sorted(appdata.glob("*/opencode-cli.exe"), reverse=True)
+        if candidates:
+            return candidates[0]
+
+    found = shutil.which("opencode")
+    if found:
+        return Path(found)
+    raise LLMError("Не найден opencode CLI (COMPANION_OPENCODE_CLI не задан)")
+
+
 def build_client(spec: ModelSpec, api_key: str, timeout_ms: int = 25000) -> BaseClient:
-    """Фабрика по протоколу — единственное место, где живёт знание о разных API."""
+    """Фабрика по транспорту — единственное место, где живёт знание о разных путях к модели."""
+    if spec.transport == "opencode_cli":
+        return OpenCodeCliClient(spec, timeout_ms=timeout_ms)
     if spec.protocol == "systemone":
         return SystemOneClient(spec, api_key, timeout_ms)
     return OpenAICompatClient(spec, api_key, timeout_ms)

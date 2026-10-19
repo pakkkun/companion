@@ -1,53 +1,89 @@
 version: 1
 
-# Требования к модели для роли. Роутер сверяет их с каталогом и с результатами проб.
-privacy_default: zero_retention
-
+# ---------------------------------------------------------------------------
+# Провайдеры
+# ---------------------------------------------------------------------------
+# Важно про бесплатные модели OpenCode Console: напрямую по API они недоступны
+# (403 FreeTierError: "free tier can only be used from within OpenCode").
+# Поэтому есть два разных пути к ним:
+#   opencode_console — прямой API, но там только платные модели;
+#   opencode_cli     — через локальный сервер OpenCode, где бесплатный пул работает.
 providers:
-  opencode:
+  opencode_console:
+    transport: http
     protocol: openai_chat
     base_url: https://opencode.ai/inference/openai/v1
     api_key_env: OPENCODE_API_KEY
+    privacy: standard
 
-models:
-  # --- Бесплатные, zero-retention: только для личных каналов ---
-  space-bunny:
-    id: space-bunny-free
+  opencode_cli:
+    transport: opencode_cli
     protocol: openai_chat
     privacy: zero_retention
-    caps: { context: 1048576, input: 524288, output: 524288, vision: true, tools: true }
+
+  gemini:
+    transport: http
+    protocol: openai_chat
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    api_key_env: GEMINI_API_KEY
+    privacy: free_tier          # на free tier данные могут улучшать продукты Google
+
+  groq:
+    transport: http
+    protocol: openai_chat
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    privacy: free_tier
+
+  openrouter:
+    transport: http
+    protocol: openai_chat
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    privacy: free_tier
+
+models:
+  # --- Бесплатные через OpenCode (zero-retention) ----------------------------
+  space-bunny:
+    id: space-bunny-free
+    provider: opencode_cli
+    privacy: zero_retention
+    caps: { context: 1048576, output: 524288, vision: true, tools: true }
   glm-5.3-flash:
     id: glm-5.3-flash-free
-    protocol: openai_chat
+    provider: opencode_cli
     privacy: zero_retention
     caps: { context: 200000, output: 32000, vision: true, tools: true }
   deepseek-v4.1-flash:
     id: deepseek-v4.1-flash-free
-    protocol: openai_chat
+    provider: opencode_cli
     privacy: zero_retention
     caps: { context: 200000, output: 32000, vision: true, tools: true }
   longcat-2.5:
     id: longcat-2.5-preview-free
-    protocol: openai_chat
+    provider: opencode_cli
     privacy: zero_retention
     caps: { context: 1000000, output: 131072, vision: true, tools: true }
 
-  # --- Бесплатный структурный оценщик: не генератор текста, а «аппарат эмоций» ---
-  jev:
-    id: jev-1.13-free
-    protocol: systemone
-    privacy: zero_retention
+  # --- Прямые бесплатные провайдеры -----------------------------------------
+  # Имена моделей у бесплатных тарифов меняются: проба сама отсеет нерабочие.
+  gemini-flash:
+    id: gemini-2.5-flash
+    provider: gemini
+    caps: { context: 1000000, output: 8192, vision: true, tools: true }
+  groq-fast:
+    id: llama-3.3-70b-versatile
+    provider: groq
+    caps: { context: 131072, output: 32768, vision: false, tools: true }
+  openrouter-free:
+    id: deepseek/deepseek-chat-v3-0324:free
+    provider: openrouter
+    caps: { context: 163840, output: 8192, vision: false, tools: true }
 
-  # --- Для не-личных задач (скриншоты): провайдер прямо просит не слать личные данные ---
-  nemotron-vl:
-    id: nemotron-3.5-super-vl-free
-    protocol: openai_chat
-    privacy: trial_no_personal_data
-    caps: { context: 1048576, output: 131072, vision: true, tools: true }
-
-  # --- Платный «режим качества», по желанию ---
+  # --- Платное (по желанию) ---------------------------------------------------
   haiku:
     id: claude-haiku-5-5
+    provider: opencode_console
     protocol: anthropic_messages
     privacy: standard
     cost_hint: { in: 0.10, out: 0.50 }
@@ -55,38 +91,38 @@ models:
 roles:
   dialog:
     primary: space-bunny
-    fallbacks: [glm-5.3-flash, deepseek-v4.1-flash, longcat-2.5]
+    fallbacks: [gemini-flash, groq-fast, glm-5.3-flash, deepseek-v4.1-flash]
     requires: [stream, tool_call]
     params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 400 }
     timeout_ms: 25000
     retries: 1
 
   appraisal:
-    primary: jev
+    primary: gemini-flash
     fallbacks: [space-bunny]
     requires: [structured]
-    params: { temperature: 0.2, schema: emotion_v1 }
-    timeout_ms: 6000
+    params: { temperature: 0.2 }
+    timeout_ms: 8000
     retries: 2
 
   autonomy:
-    primary: space-bunny
-    fallbacks: [glm-5.3-flash]
+    primary: groq-fast
+    fallbacks: [gemini-flash, space-bunny]
     requires: [structured]
-    params: { temperature: 0.6, schema: decision_v1 }
+    params: { temperature: 0.6 }
     timeout_ms: 8000
     retries: 1
 
   summary:
     primary: longcat-2.5
-    fallbacks: [space-bunny]
+    fallbacks: [gemini-flash, space-bunny]
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
     timeout_ms: 60000
     retries: 1
 
   vision:
-    primary: nemotron-vl
+    primary: gemini-flash
     fallbacks: [space-bunny]
     requires: [vision]
     params: { temperature: 0.3 }
@@ -96,7 +132,7 @@ roles:
   quality:
     primary: haiku
     fallbacks: [space-bunny]
-    allow_cost: true          # используется только по явному флагу «подумай получше»
+    allow_cost: true
 
 budgets:
   per_hour:
@@ -109,9 +145,13 @@ budgets:
 
 privacy:
   personal_channels: [telegram, discord, web]
+  # Главный переключатель приватности.
+  # false  = в личных каналах работают только zero-retention модели (OpenCode free).
+  # true   = разрешаем Gemini/Groq/OpenRouter в личных каналах; их free tier
+  #          может использовать диалог для улучшения моделей.
   allow_non_zero_retention: false
 
-# Результаты проб возможностей пишутся в kv (model_probe:<alias>), здесь — ожидаемые пороги
+# Пороги проб (результаты пишутся в БД, здесь — ожидания)
 probe:
   min_json_valid_ratio: 0.8
   min_tool_plan_valid: 0.66

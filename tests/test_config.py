@@ -38,16 +38,20 @@ def test_every_role_alias_exists_in_models():
             assert model["id"], f"{role}/{alias}: пустой id"
 
 
-def test_personal_channels_require_zero_retention_models():
-    """Личные каналы не должны попадать на модели без zero-retention."""
+def test_privacy_switch_defaults_to_strict():
+    """По умолчанию личные каналы идут только к zero-retention моделям.
+
+    В цепочках ролей при этом могут стоять Gemini/Groq: их отсекает роутер
+    во время работы, а не конфиг. Так каскад остаётся готовым к включению.
+    """
     cfg = load_config(REPO_ROOT)
-    if not cfg.llm.privacy_require_zero_retention:
-        return
-    for role in ("dialog", "appraisal", "autonomy", "summary"):
-        spec = cfg.role_models()[role]
-        for alias in [spec["primary"], *(spec.get("fallbacks") or [])]:
-            model = cfg.model_alias(alias)
-            assert model.get("privacy") == "zero_retention", f"{role}/{alias} не zero_retention"
+    privacy = cfg.models["privacy"]
+    assert privacy["allow_non_zero_retention"] is False
+    assert set(privacy["personal_channels"]) >= {"telegram", "discord", "web"}
+    # opencode_cli-транспорт — источник бесплатных zero-retention моделей
+    providers = cfg.models["providers"]
+    assert providers["opencode_cli"]["transport"] == "opencode_cli"
+    assert providers["opencode_cli"]["privacy"] == "zero_retention"
 
 
 def test_filesystem_sandbox_is_closed_by_default():
