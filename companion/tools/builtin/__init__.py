@@ -202,7 +202,9 @@ NEWS_FEEDS = {
     "habr": "https://habr.com/ru/rss/news/?fl=ru",
 }
 BOOKS_API = "https://openlibrary.org/search.json"
-USER_AGENT = "companion/0.1 (локальный ИИ-компаньон)"
+# Заголовки HTTP обязаны быть ASCII: кириллица в User-Agent роняет запрос целиком,
+# и лента выглядит «сломанной», хотя сеть в порядке.
+USER_AGENT = "companion/0.1 (local ai companion)"
 
 
 def _register_web(registry: Registry) -> None:

@@ -49,6 +49,8 @@ class ModelSpec:
     caps: dict[str, Any] = field(default_factory=dict)
     transport: str = "http"
     api_key_env: str | None = None
+    api_key_default: str | None = None
+    params: dict[str, Any] = field(default_factory=dict)
 
     @property
     def supports_stream(self) -> bool:
@@ -168,6 +170,18 @@ class OpenAICompatClient(BaseClient):
         self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
     ) -> str:
         params = params or {}
+        content, thinking = await self._chat(messages, params)
+        if content.strip() or not thinking:
+            return content
+        # Весь ответ ушёл на размышления, а сама реплика не поместилась.
+        # У reasoning-моделей это обычное дело: даём больше места и повторяем один раз.
+        content, _ = await self._chat(messages, {**params, "max_tokens": _more_tokens(params)})
+        return content
+
+    async def _chat(
+        self, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> tuple[str, int]:
+        """Один запрос без потока: (текст ответа, длина размышлений)."""
         url = f"{self.spec.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.post(
@@ -178,7 +192,8 @@ class OpenAICompatClient(BaseClient):
             choices = data.get("choices") or []
             if not choices:
                 raise LLMBadOutput("Пустой ответ модели")
-            return (choices[0].get("message") or {}).get("content") or ""
+            message = choices[0].get("message") or {}
+            return message.get("content") or "", len(message.get("reasoning_content") or "")
 
     async def structured(
         self,
@@ -192,6 +207,12 @@ class OpenAICompatClient(BaseClient):
         params = dict(params or {})
         params.pop("response_format", None)
         return await super().structured(messages, schema, params, retries=retries)
+
+
+def _more_tokens(params: dict[str, Any]) -> int:
+    """Во сколько раз расширить ответ, если его съели размышления модели."""
+    current = int(params.get("max_tokens") or params.get("max_output_tokens") or 800)
+    return min(current * 3, 64_000)
 
 
 class SystemOneClient(BaseClient):

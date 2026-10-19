@@ -118,6 +118,8 @@ class Router:
             caps=dict(model.get("caps") or {}),
             transport=str(model.get("transport", provider.get("transport", "http"))),
             api_key_env=model.get("api_key_env") or provider.get("api_key_env"),
+            api_key_default=model.get("api_key_default") or provider.get("api_key_default"),
+            params=dict(model.get("params") or {}),
         )
 
     def _probe_is_current(self, probe: ProbeResult, spec: ModelSpec) -> bool:
@@ -188,23 +190,21 @@ class Router:
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
         last_error: Exception | None = None
+        failed: list[ModelSpec] = []
 
         for index, spec in enumerate(chain):
             role_spec = self.config.role_models()[role]
             timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
             client = build_client(spec, _api_key(spec), timeout_ms)
-            first_timeout = (
-                CLI_FIRST_CHUNK_TIMEOUT_S
-                if spec.transport == "opencode_cli"
-                else FIRST_CHUNK_TIMEOUT_S
-            )
+            first_timeout = _first_chunk_timeout(spec, role_spec)
             try:
-                agen = client.stream_chat(messages, role_spec.get("params") | (params or {}))
+                agen = client.stream_chat(messages, _params(spec, role_spec, params))
                 first = await asyncio.wait_for(anext(agen), timeout=first_timeout)
                 if not first:
                     raise LLMError("Модель вернула пустой первый чанк")
             except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
                 last_error = exc
+                failed.append(spec)
                 log.warning(
                     "Роль %s: модель %s не подошла (%s)%s",
                     role,
@@ -224,7 +224,9 @@ class Router:
                 await agen.aclose()
             return
 
-        raise LLMUnavailable(f"Ни одна модель роли '{role}' не ответила: {last_error}")
+        raise LLMUnavailable(
+            f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
+        )
 
     async def complete(
         self,
@@ -240,17 +242,21 @@ class Router:
         timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
 
         last_error: Exception | None = None
+        failed: list[ModelSpec] = []
         for spec in chain:
             client = build_client(spec, _api_key(spec), timeout_ms)
             try:
-                text = await client.complete(messages, role_spec.get("params") | (params or {}))
+                text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:
                 last_error = exc
+                failed.append(spec)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
             return text
-        raise LLMUnavailable(f"Ни одна модель роли '{role}' не ответила: {last_error}")
+        raise LLMUnavailable(
+            f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
+        )
 
     async def structured(
         self,
@@ -268,6 +274,7 @@ class Router:
         retries = int(role_spec.get("retries", 1))
 
         last_error: Exception | None = None
+        failed: list[ModelSpec] = []
         for spec in chain:
             if spec.protocol == "systemone":
                 # Jev не генерирует JSON по инструкции — его вызывают напрямую (см. probe/appraisal)
@@ -275,15 +282,19 @@ class Router:
             client = build_client(spec, _api_key(spec), timeout_ms)
             try:
                 data = await client.structured(
-                    messages, schema, role_spec.get("params") | (params or {}), retries=retries
+                    messages, schema, _params(spec, role_spec, params), retries=retries
                 )
             except (LLMError, OSError) as exc:
                 last_error = exc
+                failed.append(spec)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
             return data
-        raise LLMUnavailable(f"Ни одна модель роли '{role}' не вернула валидный JSON: {last_error}")
+        raise LLMUnavailable(
+            f"Ни одна модель роли '{role}' не вернула валидный JSON: "
+            f"{last_error}{_failure_hint(failed)}"
+        )
 
     # --- Пробы ----------------------------------------------------------------
 
@@ -312,15 +323,48 @@ class Router:
         )
 
 
+def _failure_hint(failed: list[ModelSpec]) -> str:
+    """Подсказка по неудачным попыткам.
+
+    Молчащий локальный прокси — самая частая поломка: без подсказки в логе
+    остаётся «All connection attempts failed», и кажется, что сломано всё сразу.
+    """
+    if any(spec.base_url.startswith(("http://127.0.0.1", "http://localhost")) for spec in failed):
+        return " Локальный прокси не отвечает — проверь, запущен ли zen-proxy."
+    return ""
+
+
+def _params(spec: ModelSpec, role_spec: dict[str, Any], params: dict[str, Any] | None) -> dict:
+    """Параметры вызова: умолчания модели -> умолчания роли -> разовые параметры.
+
+    Именно в этом порядке: роль может переопределить модель (например, снять
+    reasoning_effort для суммаризации), а разовый вызов — всё остальное.
+    """
+    return dict(spec.params) | dict(role_spec.get("params") or {}) | dict(params or {})
+
+
+def _first_chunk_timeout(spec: ModelSpec, role_spec: dict[str, Any]) -> float:
+    """Сколько ждём первого куска текста.
+
+    Через CLI это отдельный процесс и сессия OpenCode, через прокси — модель,
+    которая сначала думает. Роль может задать своё число.
+    """
+    override = role_spec.get("first_chunk_timeout_ms")
+    if override:
+        return int(override) / 1000
+    return CLI_FIRST_CHUNK_TIMEOUT_S if spec.transport == "opencode_cli" else FIRST_CHUNK_TIMEOUT_S
+
+
 def _api_key(spec: ModelSpec) -> str:
     """Ключ берётся у провайдера модели. У транспорта opencode_cli ключа нет:
-    запрос уходит через локальный сервер OpenCode, где сессия уже авторизована."""
+    запрос уходит через локальный сервер OpenCode, где сессия уже авторизована.
+    У локального zen-proxy ключ тоже не нужен — у него есть значение по умолчанию."""
     import os
 
     if spec.transport == "opencode_cli":
         return ""
     env_name = spec.api_key_env or "OPENCODE_API_KEY"
-    key = os.environ.get(env_name, "")
+    key = os.environ.get(env_name, "") or spec.api_key_default or ""
     if not key:
         raise LLMAuthError(f"{env_name} не задан. Скопируй .env.example в .env и впиши ключ.")
     return key

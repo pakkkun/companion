@@ -3,12 +3,23 @@ version: 1
 # ---------------------------------------------------------------------------
 # Провайдеры
 # ---------------------------------------------------------------------------
-# Важно про бесплатные модели OpenCode Console: напрямую по API они недоступны
+# Важно про бесплатные модели OpenCode: напрямую по API они недоступны
 # (403 FreeTierError: "free tier can only be used from within OpenCode").
-# Поэтому есть два разных пути к ним:
+# Поэтому к бесплатному пулу три разных пути:
 #   opencode_console — прямой API, но там только платные модели;
-#   opencode_cli     — через локальный сервер OpenCode, где бесплатный пул работает.
+#   opencode_cli     — через локальный сервер OpenCode, где бесплатный пул работает;
+#   zen_proxy        — прямой HTTP к локальному zen-proxy (127.0.0.1:8787),
+#                      который сам ходит на opencode.ai/inference. Быстрее CLI,
+#                      потому что не нужно ждать сессию OpenCode.
+# Квота у этих путей общая с upstream: если она исчерпана, страдают все три.
 providers:
+  zen_proxy:
+    transport: http
+    protocol: openai_chat
+    base_url: http://127.0.0.1:8787/v1
+    api_key_env: ZEN_PROXY_KEY
+    api_key_default: public       # локальный прокси ключа не требует
+    privacy: zero_retention       # тот же апстрим opencode.ai/inference, что и у CLI-пути
   opencode_console:
     transport: http
     protocol: openai_chat
@@ -43,7 +54,34 @@ providers:
     privacy: free_tier
 
 models:
-  # --- Бесплатные через OpenCode (zero-retention) ----------------------------
+  # --- Бесплатные через локальный zen-proxy (zero-retention) -----------------
+  # Порядок неслучаен: beam и space-bunny отвечают быстрее всех (2–4 с),
+  # deepseek и mimo точнее в JSON, но думают дольше (4–7 с).
+  zen-bunny:
+    id: space-bunny-free
+    provider: zen_proxy
+    privacy: zero_retention
+    params: { reasoning_effort: minimal }   # меньше размышлений — меньше пауза перед ответом
+    caps: { context: 1048576, output: 524288, vision: true, tools: true }
+  zen-beam:
+    id: beam-free
+    provider: zen_proxy
+    privacy: zero_retention
+    params: { reasoning_effort: minimal }
+    caps: { context: 200000, output: 32000, vision: true, tools: true }
+  zen-deepseek:
+    id: deepseek-v4.1-flash-free
+    provider: zen_proxy
+    privacy: zero_retention
+    params: { reasoning_effort: minimal }
+    caps: { context: 200000, output: 32000, vision: true, tools: true }
+  zen-mimo:
+    id: mimo-v2.6-flash-free
+    provider: zen_proxy
+    privacy: zero_retention
+    caps: { context: 200000, output: 32000, vision: true, tools: true }
+
+  # --- Бесплатные через OpenCode CLI (zero-retention) ------------------------
   space-bunny:
     id: space-bunny-free
     provider: opencode_cli
@@ -90,35 +128,39 @@ models:
 
 roles:
   dialog:
-    primary: space-bunny
-    fallbacks: [gemini-flash, groq-fast, glm-5.3-flash, deepseek-v4.1-flash]
+    primary: zen-bunny
+    fallbacks: [zen-beam, zen-deepseek, space-bunny, gemini-flash, groq-fast, glm-5.3-flash]
     requires: [stream, tool_call]
     params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 400 }
-    timeout_ms: 25000
+    # Бесплатный апстрим иногда уходит в медную полосу: 35–45 с на ответ.
+    # Таймауты держим с запасом, иначе каскад свалится на следующую модель.
+    timeout_ms: 90000
+    first_chunk_timeout_ms: 90000
     retries: 1
 
   appraisal:
-    primary: gemini-flash
-    fallbacks: [space-bunny]
+    primary: zen-deepseek
+    fallbacks: [zen-bunny, gemini-flash, space-bunny]
     requires: [structured]
     params: { temperature: 0.2 }
-    timeout_ms: 8000
+    timeout_ms: 90000
     retries: 2
 
   autonomy:
-    primary: groq-fast
-    fallbacks: [gemini-flash, space-bunny]
+    primary: zen-bunny
+    fallbacks: [zen-deepseek, zen-mimo, groq-fast, gemini-flash, space-bunny]
     requires: [structured]
     params: { temperature: 0.6 }
-    timeout_ms: 8000
+    timeout_ms: 90000
     retries: 1
 
   summary:
-    primary: longcat-2.5
-    fallbacks: [gemini-flash, space-bunny]
+    primary: zen-beam
+    fallbacks: [zen-deepseek, space-bunny, gemini-flash]
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
-    timeout_ms: 60000
+    timeout_ms: 90000
+    first_chunk_timeout_ms: 90000
     retries: 1
 
   vision:

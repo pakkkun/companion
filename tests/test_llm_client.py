@@ -51,7 +51,7 @@ def test_router_skips_non_zero_retention_for_personal_channels():
     cfg = load_config(REPO_ROOT)
     chain = Router(cfg).chain("dialog", personal=True)
     assert all(spec.is_personal_safe for spec in chain)
-    assert chain[0].alias == "space-bunny"
+    assert chain[0].alias == "zen-bunny"
 
 
 def test_privacy_switch_releases_free_providers():
