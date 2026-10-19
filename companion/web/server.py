@@ -290,10 +290,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         snapshot = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
         woke = lifecycle.on_user_return(float(snapshot.get("idle_seconds") or 0.0))
         may_write, write_reason = initiator.may_write(lifecycle.state.phase)
+        dialogue: Dialogue = state["dialogue"]
+        mood = dialogue.emotions.load(state["conn"])
         return {
             "state": lifecycle.state.as_dict(),
             "last_action": autonomy.last_action,
             "last_plan": autonomy.last_plan,
+            "mood": mood.label,
             "budget_left": autonomy.budget_left(),
             "enabled": cfg.autonomy.enabled,
             "quiet_hours": list(cfg.autonomy.quiet_hours),

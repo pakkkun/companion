@@ -124,6 +124,56 @@ async def test_people_line_reads_as_sentence():
 # --- его состояние ------------------------------------------------------------
 
 
+class Judge:
+    """Оценщик-заглушка: ответ модели о его состоянии."""
+
+    def __init__(self, his_emotion: str = "", his_intensity: float = 0.0) -> None:
+        self.his_emotion = his_emotion
+        self.his_intensity = his_intensity
+
+    async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+        return {
+            "event": "признание",
+            "significance": 0.6,
+            "emotion": "тревога",
+            "intensity_hint": 0.5,
+            "valence": -0.4,
+            "arousal": 0.2,
+            "dominance": -0.2,
+            "reason": "он открылся",
+            "his_emotion": self.his_emotion,
+            "his_intensity": self.his_intensity,
+        }
+
+
+@pytest.mark.asyncio()
+async def test_model_label_without_intensity_gets_a_real_scale():
+    """Метку назвали, силу — нет: оцениваем сами, иначе в промпт уйдёт «чуть-чуть»."""
+    from companion.emotions.appraisal import Appraiser
+
+    appraisal = await Appraiser(Judge("грусть")).evaluate("мне сегодня очень тяжело")
+    assert appraisal.his_label == "грусть"
+    assert appraisal.his_intensity >= 0.5
+
+
+@pytest.mark.asyncio()
+async def test_model_intensity_is_kept_when_given():
+    from companion.emotions.appraisal import Appraiser
+
+    appraisal = await Appraiser(Judge("грусть", 0.8)).evaluate("мне сегодня очень тяжело")
+    assert appraisal.his_label == "грусть"
+    assert appraisal.his_intensity == 0.8
+
+
+@pytest.mark.asyncio()
+async def test_heuristic_reads_him_when_the_model_is_silent():
+    from companion.emotions.appraisal import Appraiser
+
+    appraisal = await Appraiser(Judge()).evaluate("мне сегодня очень тяжело")
+    assert appraisal.his_label == "грусть"
+    assert appraisal.his_intensity > 0
+
+
 def test_his_state_is_read_from_words():
     label, strength = detect_his_state("мне сегодня очень тяжело")
     assert label == "грусть"

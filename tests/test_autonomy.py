@@ -243,6 +243,23 @@ async def test_model_failure_falls_back_to_random_activity(db, cfg):
 # --- честность «чем занялась» ---------------------------------------------------
 
 
+def test_journal_lines_read_like_her_day():
+    """Журнал читает и она, и панель: «source: tass» там лишнее."""
+    from companion.autonomy.activities import describe_activity, summarize_result
+
+    text = summarize_result({"source": "tass", "items": ["Роспотребнадзор призвал", "Алгоритм"]})
+    assert text.startswith("источник: tass")
+    assert "source" not in text
+    assert describe_activity("web.read_news", text).startswith("читала новости")
+
+    game = summarize_result(
+        {"ok": True, "game": "tic_tac_toe", "board": "X O .", "moves": 3, "result": "win"}
+    )
+    assert "выиграла" in game
+    assert "tic_tac_toe" not in game
+    assert "board" not in game
+
+
 async def test_last_action_is_a_real_activity(db, cfg):
     """«Чем занялась» — это факт из журнала, а не план модели."""
     loop = make_loop(db, cfg, FakeRouter())

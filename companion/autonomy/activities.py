@@ -48,16 +48,31 @@ def summarize_result(value: Any, limit: int = 160) -> str:
     def brief(item: Any, size: int = 40) -> str:
         return " ".join(str(item).split())[:size]
 
+    def one(key: str, val: Any) -> str:
+        if key in _RESULT_SKIP:
+            return ""
+        label = _RESULT_KEYS.get(key, key)
+        if isinstance(val, dict):
+            val = summarize_result(val, limit=120)
+        elif isinstance(val, list) and val:
+            val = ", ".join(brief(v) for v in val[:2])
+        elif isinstance(val, str):
+            val = brief(val)
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            val = str(val)
+        else:
+            return ""
+        if not val:
+            return ""
+        if key == "game":
+            val = _GAME_NAMES.get(val, val)
+        if key == "result":
+            val = RESULT_WORDS.get(val, val)
+        return f"{label}: {val}" if label else val
+
     if isinstance(value, dict):
-        bits: list[str] = []
-        for key, val in value.items():
-            if isinstance(val, list) and val:
-                bits.append(f"{key}: {', '.join(brief(v) for v in val[:2])}")
-            elif isinstance(val, str) and val:
-                bits.append(f"{key}: {brief(val)}")
-            elif isinstance(val, (int, float, bool)):
-                bits.append(f"{key}: {val}")
-        text = "; ".join(bits)
+        bits = [one(key, val) for key, val in value.items()]
+        text = "; ".join(bit for bit in bits if bit)
     elif isinstance(value, list):
         text = ", ".join(brief(v) for v in value[:3])
     else:
@@ -144,6 +159,7 @@ ACTIVITY_WORDS = {
     "sleep": "спала и собрала день",
     "facts": "запомнила",
     "memory": "запомнила",
+    "empathy": "читала людей",
 }
 
 RESULT_WORDS = {
@@ -151,6 +167,52 @@ RESULT_WORDS = {
     "lose": "проиграла",
     "draw": "ничья",
     "abort": "бросила партию",
+}
+
+# Как называются ключи результата в её дневнике. Технические имена («source»,
+# «items») читаются как выгрузка, а не как её день.
+_RESULT_KEYS: dict[str, str] = {
+    "source": "источник",
+    "items": "",
+    "titles": "",
+    "books": "книги",
+    "query": "запрос",
+    "game": "",
+    "result": "",
+    "project": "",
+    "thought": "мысль",
+    "note": "заметка",
+    "text": "текст",
+    "saved": "",
+    "title": "проект",
+    "goal": "цель",
+}
+
+# Эти ключи в журнале только мешают.
+_RESULT_SKIP = frozenset(
+    {
+        "ok",
+        "board",
+        "score",
+        "moves",
+        "file",
+        "notes",
+        "last_progress_ts",
+        "created_at",
+        "status",
+        "id",
+        "fact_id",
+        "people",
+        "dominant",
+        "summary",
+    }
+)
+
+# Названия игр — по-человечески.
+_GAME_NAMES = {
+    "tic_tac_toe": "крестики-нолики",
+    "coin_flip": "монетка",
+    "dice": "кубик",
 }
 
 

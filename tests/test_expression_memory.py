@@ -71,7 +71,7 @@ def test_journal_entries_read_like_a_day_not_a_dump():
     from companion.autonomy.activities import describe_activity, summarize_result
 
     assert summarize_result({"source": "tass", "items": ["В области", "Погиб"]}) == (
-        "source: tass; items: В области, Погиб"
+        "источник: tass; В области, Погиб"
     )
     assert summarize_result("проиграла 12 ходов") == "проиграла 12 ходов"
     assert len(summarize_result("а" * 400, limit=30)) == 31  # с многоточием

@@ -221,7 +221,7 @@ async function refreshLife() {
     ? kvTable({
         когда: localTime(act.ts, true),
         чем: act.detail || act.action || "—",
-        настроение: act.mood || "—",
+        настроение: data.mood || act.mood || "—",
       })
     : '<span class="pill">ещё ничего не делала</span>';
   // План — отдельно и честно: «собиралась» — это не «делала».

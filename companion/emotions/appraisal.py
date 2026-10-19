@@ -142,6 +142,11 @@ class Appraiser:
             his_intensity = max(0.0, min(1.0, _num(data.get("his_intensity"), 0.0)))
             if not his_label:
                 his_label, his_intensity = detect_his_state(user_text)
+            elif his_intensity < 0.15:
+                # Метку назвала, а силу — нет: оцениваем сами, иначе в промпт
+                # уйдёт «чуть-чуть грустно» вместо «ему тяжело».
+                guess_label, guess_intensity = detect_his_state(user_text)
+                his_intensity = guess_intensity if guess_label == his_label else 0.4
             return Appraisal(
                 deltas=deltas,
                 label=label,
