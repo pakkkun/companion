@@ -11,7 +11,7 @@ import sqlite3
 from datetime import datetime
 from typing import Any
 
-from .store import MemoryFragment
+from .store import MemoryFragment, not_probe_sql
 
 _STOP = {
     "и",
@@ -62,12 +62,12 @@ def search_messages(
     if not terms or not _fts_available(conn):
         return []
     match = " OR ".join(terms)
-    sql = """
+    sql = f"""
         SELECT m.id, m.ts, m.role, m.text, m.emotion, m.meta,
                bm25(messages_fts) AS rank
         FROM messages_fts
         JOIN messages m ON m.id = messages_fts.rowid
-        WHERE messages_fts MATCH ?
+        WHERE messages_fts MATCH ? AND {not_probe_sql("m")}
     """
     params: list[Any] = [match]
     if days:

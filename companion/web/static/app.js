@@ -56,7 +56,7 @@ let historyLoaded = false;
 async function loadHistory() {
   if (historyLoaded) return;
   const data = await api.get("/api/chat/history?limit=60");
-  (data.messages || []).forEach((m) => addMessage(m.role, m.text, (m.ts || "").slice(5, 16)));
+  (data.messages || []).forEach((m) => addMessage(m.role, m.text, localTime(m.ts, true)));
   historyLoaded = true;
 }
 

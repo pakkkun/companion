@@ -43,3 +43,23 @@ def test_recent_messages_are_chronological(db: sqlite3.Connection):
     store.save_message(db, channel="web", chat_id="local", role="her", text="второе")
     rows = store.recent_messages(db, "web", "local", limit=10)
     assert [row["text"] for row in rows] == ["первое", "второе"]
+
+
+def test_probe_messages_are_hidden_but_kept(db: sqlite3.Connection):
+    """Выдумка помечается: её не видно ни в чате, ни в памяти — но она в базе."""
+    from companion.memory.retrieve import retrieve
+
+    first = store.save_message(
+        db, channel="web", chat_id="local", role="user", text="меня повысили, я счастлив"
+    )
+    store.save_message(db, channel="web", chat_id="local", role="her", text="поздравляю")
+
+    assert store.mark_probe(db, [first]) == 1
+
+    visible = store.recent_messages(db, "web", "local", limit=10)
+    assert [row["text"] for row in visible] == ["поздравляю"]
+    kept = db.execute("SELECT COUNT(*) AS c FROM messages WHERE id = ?", (first,)).fetchone()
+    assert kept["c"] == 1, "реплика остаётся в базе"
+
+    found = retrieve(db, "повысили счастлив", limit=5)
+    assert not any("меня повысили" in fragment.text for fragment in found)

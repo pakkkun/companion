@@ -44,6 +44,17 @@ _SIGNAL_WORDS = (
 )
 
 
+# Реплики тестовых прогонов помечаются, а не удаляются: они остаются в базе,
+# но не попадают ни в чат, ни в её память. Пометить можно и потом снять пометку.
+PROBE_META_KEY = "probe"
+
+# Условие SQL, отсекающее помеченные реплики от чтения.
+def not_probe_sql(prefix: str = "") -> str:
+    """Фильтр «не помечено как тестовое». С префиксом — если другая таблица."""
+    col = f"{prefix}.meta" if prefix else "meta"
+    return f"({col} IS NULL OR json_valid({col}) = 0 OR json_extract({col}, '$.probe') IS NOT 1)"
+
+
 def estimate_importance(text: str, role: str) -> float:
     """Грубая оценка важности реплики: длина + сигнальные слова + вопросы о человеке."""
     lowered = text.lower()
@@ -113,6 +124,28 @@ def save_message(
     )
 
 
+def mark_probe(conn: sqlite3.Connection, ids: list[int]) -> int:
+    """Пометить реплики как тестовые. Ничего не удаляется — они просто не видны."""
+    marked = 0
+    for row_id in ids:
+        row = conn.execute("SELECT meta FROM messages WHERE id = ?", (row_id,)).fetchone()
+        if row is None:
+            continue
+        try:
+            meta = json.loads(row["meta"] or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        meta[PROBE_META_KEY] = True
+        conn.execute(
+            "UPDATE messages SET meta = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), row_id),
+        )
+        marked += 1
+    return marked
+
+
 def add_fact(
     conn: sqlite3.Connection,
     text: str,
@@ -177,10 +210,10 @@ def recent_messages(
     conn: sqlite3.Connection, channel: str, chat_id: str, limit: int = 20
 ) -> list[sqlite3.Row]:
     rows = conn.execute(
-        """
+        f"""
         SELECT id, ts, role, text, emotion, mood_intensity, meta
         FROM messages
-        WHERE channel = ? AND chat_id = ?
+        WHERE channel = ? AND chat_id = ? AND {not_probe_sql()}
         ORDER BY id DESC LIMIT ?
         """,
         (channel, chat_id, limit),
