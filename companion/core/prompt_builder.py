@@ -37,11 +37,14 @@ class ContextBundle:
     tools: str = ""
     his: str = ""
     preferences: str = ""
+    place: str = ""
 
     def as_text(self) -> str:
         now = self.now
         lines = [f"Время: {now:%H:%M}, {WEEKDAYS[now.weekday()]}"]
         lines.append(f"Канал: {self.channel}")
+        if self.place:
+            lines.append(self.place)
         lines.append(f"Ты сейчас: {self.emotion.describe()}")
         if self.absence:
             lines.append(f"Он не появлялся: {self.absence}")

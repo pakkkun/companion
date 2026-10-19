@@ -85,6 +85,9 @@ class Dialogue:
         self.sessions = SessionRegistry(conn)
         self.registry = None  # заполняется в setup_tools
         self.gateway: ToolGateway | None = None
+        # Каналы могут рассказать, что с ними: «Discord пока не даёт писать».
+        # Подменяется каналом, если он есть.
+        self.channel_note: Any = None
 
     # --- контекст ------------------------------------------------------------
 
@@ -134,6 +137,12 @@ class Dialogue:
             )
         ]
         absence_seconds = self._absence_seconds(channel, chat_id)
+        note = ""
+        if self.channel_note is not None:
+            try:
+                note = str(self.channel_note(channel, chat_id) or "")
+            except Exception as exc:  # noqa: BLE001 - канал не должен ломать диалог
+                log.debug("диалог: не получилось узнать состояние канала: %s", exc)
         return ContextBundle(
             channel=channel,
             now=datetime.now(),
@@ -150,6 +159,7 @@ class Dialogue:
             tools=self.tool_catalog(),
             his=his,
             preferences=prefs,
+            place=note,
         )
 
     async def _maybe_play_move(self, chat_id: str, user_text: str) -> tuple[str, bool]:

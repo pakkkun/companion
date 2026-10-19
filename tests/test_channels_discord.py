@@ -372,6 +372,45 @@ async def test_without_token_nothing_goes_to_api():
     assert api.sent == []
 
 
+class NotDeliveredBrowser(FakeBrowser):
+    """Окно, в котором Discord показал сообщение, но не отправил его."""
+
+    async def send(self, channel_id: str, chunks: list[str]) -> dict:
+        from companion.channels.discord_browser import DiscordMessageNotDelivered
+
+        raise DiscordMessageNotDelivered("Discord не доставил сообщение: аккаунт ограничен")
+
+
+@pytest.mark.asyncio()
+async def test_not_delivered_waits_and_does_not_lie(db):
+    """Сообщение показано, но не ушло: она ждёт долго и не врёт про доставку."""
+    browser = NotDeliveredBrowser()
+    bot = make_bot(
+        DialogueWithMemory(db, [("done", {"text": "Я здесь"})]),
+        browser=browser,
+    )
+    bot.token = ""
+    store.save_message(db, channel="discord", chat_id="discord:42", role="her", text="Я здесь")
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    rows = store.recent_messages(db, "discord", "discord:42", limit=5)
+    meta = json.loads(rows[-1]["meta"] or "{}")
+    assert meta.get("delivery") == "failed"
+    assert bot.status()["restricted"] is True
+    # Пока аккаунт ограничен, она не стучится снова.
+    assert await bot._send("42", "ещё раз") is False
+    assert browser.sent == []
+
+
+def test_channel_note_tells_her_about_restriction():
+    """Она знает, что её канал ограничен: иначе удивляется, что реплики пропали."""
+    bot = make_bot()
+    assert bot.channel_note("discord", "discord:42") == ""
+    bot._restricted_until = time.time() + 3600
+    note = bot.channel_note("discord", "discord:42")
+    assert "не даёт" in note
+    assert bot.channel_note("web", "local") == ""
+
+
 # --- приём сообщений ----------------------------------------------------------
 
 

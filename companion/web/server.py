@@ -187,6 +187,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             # И её инициативная реплика должна реально уйти в Discord, а не остаться
             # в памяти: «написала первой» — это когда реплику увидели.
             autonomy.deliver = discord_bot.deliver
+            # Она должна знать, что с её каналом: «Discord пока не даёт писать».
+            dialogue.channel_note = discord_bot.channel_note
         state["discord"] = discord_bot
         try:
             yield

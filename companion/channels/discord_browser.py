@@ -125,6 +125,16 @@ _PAGE_PROBES = {
         "() => { try { return document.cookie.split(';').map(c => c.split('=')[0].trim())"
         ".join(','); } catch (e) { return 'err: ' + e.message; } }"
     ),
+    "last_messages": (
+        "() => Array.from(document.querySelectorAll("
+        "'[data-list-item-id^=\"chat-messages___chat-messages-\"]')).slice(-3).map((el) => {"
+        "const c = el.querySelector('[id^=\"message-content-\"]');"
+        "return {id: el.getAttribute('data-list-item-id'),"
+        " cls: el.className,"
+        " ccls: c ? c.className : '',"
+        " color: c ? getComputedStyle(c).color : '',"
+        " text: (c ? c.innerText : '').slice(0, 60)};})"
+    ),
 }
 
 # Куда искать установленный Chrome, если путь не задан в конфиге.
@@ -143,6 +153,10 @@ class DiscordBrowserError(RuntimeError):
 
 class DiscordBrowserCaptcha(DiscordBrowserError):
     """Discord показал проверку — её должен решить человек в окне."""
+
+
+class DiscordMessageNotDelivered(DiscordBrowserError):
+    """Discord показал сообщение, но не доставил его: аккаунт ограничен."""
 
 
 def find_chrome() -> str:
@@ -418,10 +432,17 @@ class DiscordBrowser:
             # «напечатали», — подстановка текста в поле для него пустая.
             await page.keyboard.type(chunk, delay=8)
             await page.keyboard.press("Enter")
-            if not await self._wait_for_message(chunk):
+            list_id = await self._wait_for_message(chunk)
+            if not list_id:
                 if await self._captcha_visible():
                     raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера")
                 raise DiscordBrowserError("сообщение не появилось в беседе")
+            if await self._message_failed(list_id):
+                # Discord показал сообщение, но отправить не смог: аккаунт
+                # ограничен. Правду говорить — «доставлено» здесь неправда.
+                raise DiscordMessageNotDelivered(
+                    "Discord не доставил сообщение: аккаунт ограничен"
+                )
 
         last = page.locator(MESSAGE_ITEM).last
         list_id = str(await last.get_attribute("data-list-item-id") or "")
@@ -429,15 +450,15 @@ class DiscordBrowser:
         message_id = list_id.rsplit("-", 1)[-1] if list_id else ""
         return {"id": message_id, "chunks": list(chunks)}
 
-    async def _wait_for_message(self, chunk: str, timeout_ms: int = 20000) -> bool:
+    async def _wait_for_message(self, chunk: str, timeout_ms: int = 20000) -> str:
         """Ждёт, пока отправленное сообщение появится в списке беседы.
 
         Проверяем не число элементов (список виртуализирован и может не
-        вырасти), а сам текст последнего сообщения.
+        вырасти), а сам текст последнего сообщения. Возвращает id элемента.
         """
         page = self._page
         if page is None:
-            return False
+            return ""
         needle = " ".join(chunk.split())[:60]
         try:
             await page.wait_for_function(
@@ -452,8 +473,53 @@ class DiscordBrowser:
                 timeout=timeout_ms,
             )
         except Exception:  # noqa: BLE001 - просто не дождались
+            return ""
+        try:
+            return str(
+                await page.evaluate(
+                    """(text) => {
+                        const items = document.querySelectorAll(
+                            '[data-list-item-id^="chat-messages___chat-messages-"]');
+                        for (const el of items) {
+                            const body = el.querySelector('[id^="message-content-"]') || el;
+                            if ((body.innerText || '').replace(/\\s+/g, ' ').includes(text)) {
+                                return el.getAttribute('data-list-item-id') || '';
+                            }
+                        }
+                        return '';
+                    }""",
+                    needle,
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def _message_failed(self, list_id: str, wait_ms: int = 2000) -> bool:
+        """Не доставил ли Discord сообщение: он красит такие красным (isFailed).
+
+        Пока сообщение только нарисовано, ответа от сервера ещё нет — поэтому
+        ждём и смотрим, не пометил ли его Discord.
+        """
+        page = self._page
+        if page is None or not list_id:
             return False
-        return True
+        try:
+            await page.wait_for_timeout(wait_ms)
+            return bool(
+                await page.evaluate(
+                    """(id) => {
+                        const el = document.querySelector('[data-list-item-id="' + id + '"]');
+                        if (!el) return false;
+                        const body = el.querySelector('[id^="message-content-"]');
+                        return !!(body && body.className.includes('isFailed'));
+                    }""",
+                    list_id,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не получилось проверить доставку: %s", exc)
+            return False
 
     async def _captcha_visible(self) -> bool:
         """Показана ли проверка: капча живёт в отдельном фрейме."""
@@ -515,5 +581,6 @@ __all__ = [
     "DiscordBrowser",
     "DiscordBrowserCaptcha",
     "DiscordBrowserError",
+    "DiscordMessageNotDelivered",
     "find_chrome",
 ]

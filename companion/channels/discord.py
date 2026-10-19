@@ -28,7 +28,12 @@ from .discord_api import (
     DiscordGateway,
     DiscordPrivateMessagesRestricted,
 )
-from .discord_browser import DiscordBrowser, DiscordBrowserCaptcha, DiscordBrowserError
+from .discord_browser import (
+    DiscordBrowser,
+    DiscordBrowserCaptcha,
+    DiscordBrowserError,
+    DiscordMessageNotDelivered,
+)
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +44,9 @@ RECENT_CHAT_SECONDS = 3 * 3600
 # Discord закрыл аккаунту отправку: долбить нельзя, частые попытки только держат
 # блокировку. Ждём полчаса и пробуем снова.
 RESTRICTED_COOLDOWN_SECONDS = 30 * 60
+# Аккаунт помечен как спам: Discord показывает сообщение, но не отправляет его.
+# Тут ждать долго — несколько часов, попытки только хуже.
+NOT_DELIVERED_COOLDOWN_SECONDS = 6 * 3600
 # Где шёл разговор: переживает перезапуск, иначе после него панель забывает беседу.
 LAST_CHAT_KEY = "discord:last_chat"
 
@@ -458,6 +466,13 @@ class DiscordCompanion:
             log.error("Discord: %s — реши её в открытом окне", exc)
             self._mark_not_delivered(chat_id, "требуется подтверждение в окне браузера")
             return ""
+        except DiscordMessageNotDelivered as exc:
+            # Аккаунт ограничен: сообщение показано, но не отправлено. Ждём
+            # долго и не стучимся — частые попытки Discord считает за спам.
+            log.error("Discord: %s", exc)
+            self._restricted_until = time.time() + NOT_DELIVERED_COOLDOWN_SECONDS
+            self._mark_not_delivered(chat_id, "Discord ограничил аккаунт, ждёт")
+            return ""
         except DiscordBrowserError as exc:
             log.error("Discord: окно браузера не справилось: %s", exc)
             self._mark_not_delivered(chat_id, f"окно браузера: {exc}")
@@ -489,6 +504,22 @@ class DiscordCompanion:
         if not self._last_chat:
             return ""
         return self.chat_id(self._last_chat[0])
+
+    def channel_note(self, channel: str, chat_id: str) -> str:
+        """Что она знает о своём канале прямо сейчас.
+
+        Если Discord не даёт писать — она должна об этом знать, а не
+        удивляться, что её реплики пропадают.
+        """
+        if channel != CHANNEL_NAME:
+            return ""
+        if self._restricted_until > time.time():
+            hours = int((self._restricted_until - time.time()) // 3600) + 1
+            return (
+                "Твой Discord пока не даёт тебе писать: аккаунт ограничен, "
+                f"жди ещё около {hours} ч и не стучись туда."
+            )
+        return ""
 
     def status(self) -> dict[str, Any]:
         """Состояние канала для панели: куда она пишет и не заблокирован ли Discord."""
