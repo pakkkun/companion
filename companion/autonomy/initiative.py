@@ -14,7 +14,7 @@ import json
 import logging
 import sqlite3
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from ..memory.store import record_activity, save_message
@@ -84,7 +84,10 @@ class Initiator:
 
         activity = self._last_activity()
         if activity and self._activity_is_worth_mentioning(activity):
-            return f"она закончила: {activity['target']}"
+            from .activities import ACTIVITY_WORDS
+
+            verb = ACTIVITY_WORDS.get(str(activity.get("target") or ""), str(activity.get("target")))
+            return f"она только что {verb}"
 
         if silent_hours >= float(self.config.autonomy.write_first_absence_hours):
             if self._recent_user_return():
@@ -117,9 +120,16 @@ class Initiator:
         return dict(row) if row else None
 
     def _activity_is_worth_mentioning(self, activity: dict[str, Any]) -> bool:
-        """Скучную рутину она пересказывать не станет."""
+        """Скучную рутину она пересказывать не станет. И вчерашнее — тоже."""
         target = str(activity.get("target") or "")
-        return target in {"games.play", "projects.progress", "web.find_books", "web.read_news"}
+        if target not in {"games.play", "projects.progress", "web.find_books", "web.read_news"}:
+            return False
+        try:
+            when = datetime.strptime(str(activity.get("ts") or ""), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return False
+        now_utc = datetime.now(UTC).replace(tzinfo=None)
+        return (now_utc - when).total_seconds() <= 8 * 3600
 
     # --- текст ---------------------------------------------------------------
 

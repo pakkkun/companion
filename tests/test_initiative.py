@@ -81,7 +81,19 @@ def test_recent_activity_is_a_reason(db, cfg):
     add_activity(db)
     ok, reason = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value)
     assert ok is True
-    assert "games.play" in reason
+    assert "играла" in reason  # по-человечески, а не «games.play»
+
+
+def test_yesterdays_activity_is_not_a_reason(db, cfg):
+    """Вчерашнюю партию пересказывать нечего: повод должен быть свежим."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=0.2)
+    db.execute(
+        "INSERT INTO activities(ts, kind, target, result) "
+        "VALUES (datetime('now', '-1 day'), 'self', 'games.play', 'ничья')"
+    )
+    ok, reason = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value)
+    assert ok is False
+    assert reason == "нет настоящего повода"
 
 
 def test_boring_activity_is_not_a_reason(db, cfg):
