@@ -1,0 +1,203 @@
+"""Проверки памяти, инструментов и разбора вызовов."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from companion.config import load_config
+from companion.core.persona import load_persona, persona_summary
+from companion.db.db import connect, init_db
+from companion.dialogue import Dialogue
+from companion.emotions.core import EmotionState
+from companion.emotions.expression import anti_repeat, compute_delay, limit_length
+from companion.memory import store
+from companion.memory.retrieve import retrieve
+from companion.tools.builtin import register_all
+from companion.tools.gateway import ToolGateway
+from companion.tools.registry import Registry, Tool, validate_args
+
+REPO_ROOT = load_config().root
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "t.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+# --- память ----------------------------------------------------------------
+
+
+def test_save_and_retrieve_recent(db: sqlite3.Connection):
+    store.save_message(
+        db, channel="web", chat_id="local", role="user", text="я люблю крестики-нолики"
+    )
+    store.save_message(db, channel="web", chat_id="local", role="her", text="я тоже")
+    rows = store.recent_messages(db, "web", "local", limit=10)
+    assert len(rows) == 2
+    assert rows[-1]["role"] == "her"
+
+
+def test_fts_search_finds_message(db: sqlite3.Connection):
+    store.save_message(db, channel="web", chat_id="local", role="user", text="завтра иду в шахматы")
+    found = retrieve(db, "шахматы", limit=5)
+    assert any("шахматы" in fragment.text for fragment in found)
+
+
+def test_pinned_facts_always_present(db: sqlite3.Connection):
+    store.add_fact(db, "его зовут Саша", subject="user", pinned=True)
+    found = retrieve(db, "что он любит", limit=5)
+    assert any("Саша" in fragment.text for fragment in found)
+
+
+def test_importance_is_higher_for_significant(db: sqlite3.Connection):
+    low = store.estimate_importance("ок", "user")
+    high = store.estimate_importance("я боюсь темноты, помни это всегда", "user")
+    assert high > low
+
+
+def test_facts_are_channel_safe(db: sqlite3.Connection):
+    """Личные переписки не подмешиваются в другие каналы."""
+    store.save_message(db, channel="telegram", chat_id="42", role="user", text="мой пароль 12345")
+    found = retrieve(db, "пароль", limit=5, channel="web", chat_id="local")
+    assert all("12345" not in fragment.text for fragment in found)
+
+
+# --- инструменты -----------------------------------------------------------
+
+
+def make_gateway(conn: sqlite3.Connection) -> ToolGateway:
+    cfg = load_config(REPO_ROOT)
+    registry = register_all(Registry())
+    return ToolGateway(registry, cfg.tool_policy, conn)
+
+
+async def test_builtin_tool_runs(db: sqlite3.Connection):
+    gateway = make_gateway(db)
+    result = await gateway.execute("clock.now", {})
+    assert result.ok is True
+    assert "time" in result.value
+
+
+async def test_remember_and_recall(db: sqlite3.Connection):
+    gateway = make_gateway(db)
+    await gateway.execute("memory.remember", {"text": "он любит тишину по утрам"}, channel="web")
+    result = await gateway.execute("memory.recall", {"query": "тишина"}, channel="web")
+    assert result.ok is True
+    assert any("тишину" in item["text"] for item in result.value)
+
+
+async def test_destructive_tool_requires_approval(db: sqlite3.Connection):
+    gateway = make_gateway(db)
+    registry = gateway.registry
+    registry.register(
+        Tool(
+            name="fs.delete",
+            description="удалить файл",
+            schema={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+            handler=lambda **_: None,
+            policy="destructive",
+        )
+    )
+    result = await gateway.execute(
+        "fs.delete", {"path": "C:/Windows/System32/x.dll"}, channel="web"
+    )
+    assert result.ok is False
+    assert result.needs_approval is True or "запрещён" in result.reason
+
+
+async def test_empty_sandbox_blocks_file_access(db: sqlite3.Connection):
+    gateway = make_gateway(db)
+    allowed, reason = gateway.check_path("C:/Users/zer0puck/notes.txt")
+    assert allowed is False
+    assert reason
+
+
+def test_validate_args_reports_missing():
+    tool = Tool(
+        name="x",
+        description="",
+        schema={"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+        handler=None,
+    )
+    assert "обязательных" in validate_args(tool, {})
+    assert validate_args(tool, {"a": "ok"}) == ""
+
+
+def test_tool_audit_is_empty_before_any_call(db: sqlite3.Connection):
+    """Проверяем, что аудит не пишется сам собой: только реальные вызовы."""
+    rows = db.execute("SELECT COUNT(*) AS c FROM tool_audit").fetchone()
+    assert rows["c"] == 0
+
+
+# --- разбор вызовов --------------------------------------------------------
+
+
+def test_parse_tool_call_from_json():
+    call = Dialogue.parse_tool_call('{"tool": "clock.now", "args": {}}')
+    assert call == ("clock.now", {})
+
+
+def test_parse_tool_call_ignores_plain_text():
+    assert Dialogue.parse_tool_call("просто ответ, без json") is None
+    assert Dialogue.parse_tool_call('{"не": "инструмент"}') is None
+
+
+# --- выражение -------------------------------------------------------------
+
+
+def test_delay_grows_with_input():
+    cfg = load_config(REPO_ROOT)
+    state = EmotionState(label="спокойно", arousal=0.0)
+    short = compute_delay(state, "привет", cfg.latency)
+    long = compute_delay(state, "очень длинное сообщение " * 40, cfg.latency)
+    assert long > short
+
+
+def test_grudge_answers_slower():
+    cfg = load_config(REPO_ROOT)
+    fast = compute_delay(EmotionState(label="радость", arousal=0.5), "ок", cfg.latency)
+    slow = compute_delay(EmotionState(label="обида", arousal=0.1), "ок", cfg.latency)
+    assert slow > fast
+
+
+def test_anti_repeat_trims_overused_tail():
+    recent = ["ну ладно, я поняла"] * 8
+    cleaned = anti_repeat("ну ладно, я поняла", recent)
+    assert len(cleaned) < len("ну ладно, я поняла")
+
+
+def test_limit_length_caps_sentences():
+    text = "раз. два. три. четыре. пять. шесть. семь."
+    assert len(limit_length(text, EmotionState(label="раздражение"))) < len(text)
+
+
+# --- личность --------------------------------------------------------------
+
+
+def test_persona_loads_from_files():
+    cfg = load_config(REPO_ROOT)
+    persona = load_persona(cfg)
+    assert persona.instructions  # инструкции прочитались
+    assert persona.examples  # банк реплик не пуст
+    summary = persona_summary(persona)
+    assert summary["character_filled"] is False  # характер ещё заготовка
+
+
+def test_examples_block_is_rendered():
+    cfg = load_config(REPO_ROOT)
+    block = load_persona(cfg).examples_block(limit=3)
+    assert "Примеры" in block
+    assert block.count("—") == 3
+
+
+_ = json  # используется в тестах памяти выше

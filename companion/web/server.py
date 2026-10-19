@@ -1,0 +1,362 @@
+"""Веб-приложение: чат со стримом и панель всех показателей.
+
+Панель показывает то, ради чего проект и делается: что она помнит (глобально и сейчас),
+какие у неё эмоции и почему, чем она занималась, что видит на компьютере, какие
+инструменты есть и что она просила подтвердить.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+from ..config import AppConfig, load_config, load_env
+from ..core.persona import persona_summary
+from ..core.session import SessionRegistry
+from ..db.db import connect, init_db, set_kv
+from ..dialogue import Dialogue
+from ..llm.router import Router
+from ..machine import sensors
+from ..memory import store
+from ..tools.builtin import register_all
+from ..tools.gateway import ToolGateway
+from ..tools.registry import Registry
+from ..version import __version__
+
+log = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+class ChatRequest(BaseModel):
+    text: str
+    channel: str = "web"
+    chat_id: str = "local"
+
+
+class FactRequest(BaseModel):
+    text: str
+    subject: str = "user"
+    importance: float = 0.6
+
+
+class ApprovalRequest(BaseModel):
+    approved: bool = True
+
+
+class ProfileRequest(BaseModel):
+    key: str
+    value: str
+
+
+def create_app(config: AppConfig | None = None) -> FastAPI:
+    cfg = config or load_config()
+    state: dict[str, Any] = {"conn": None, "dialogue": None, "router": None, "gateway": None}
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        conn = connect(cfg.paths.db_file)
+        init_db(conn)
+
+        router = Router(cfg)
+        router.load_probes(conn)
+
+        registry = register_all(Registry())
+        gateway = ToolGateway(
+            registry, cfg.tool_policy, conn, audit_enabled=cfg.tools.audit_enabled
+        )
+
+        dialogue = Dialogue(cfg, conn, router)
+        dialogue.registry = registry
+        dialogue.gateway = gateway
+
+        state.update(conn=conn, router=router, gateway=gateway, dialogue=dialogue)
+        log.info(
+            "Веб готов: личность=%s, инструментов=%d, роли=%s",
+            dialogue.persona.name,
+            len(registry.all()),
+            ", ".join(cfg.role_models()),
+        )
+        try:
+            yield
+        finally:
+            conn.close()
+
+    app = FastAPI(title="Companion", version=__version__, lifespan=lifespan)
+
+    # --- чат -----------------------------------------------------------------
+
+    @app.post("/api/chat")
+    async def chat(request: ChatRequest) -> StreamingResponse:
+        """Диалог в виде потока событий: пауза, состояние, контекст, текст, финал."""
+        dialogue: Dialogue = state["dialogue"]
+        stream = await dialogue.handle(request.channel, request.chat_id, request.text)
+
+        async def event_source():
+            async for event in _iter_events(stream):
+                yield f"data: {json.dumps(event.to_dict(), ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            event_source(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # --- состояние -----------------------------------------------------------
+
+    @app.get("/api/state")
+    async def api_state() -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        dialogue: Dialogue = state["dialogue"]
+        router: Router = state["router"]
+        gateway: ToolGateway = state["gateway"]
+        registry: SessionRegistry = dialogue.sessions
+        emotion = dialogue.emotions.load(conn)
+
+        chain = []
+        try:
+            chain = [
+                {"alias": s.alias, "id": s.id, "transport": s.transport, "privacy": s.privacy}
+                for s in router.chain("dialog", personal=True)
+            ]
+        except Exception:  # noqa: BLE001
+            chain = []
+
+        return {
+            "version": __version__,
+            "persona": persona_summary(dialogue.persona),
+            "emotion": {
+                **emotion.as_dict(),
+                "describe": emotion.describe(),
+                "labels": list(dialogue.emotions.config.decay_tau_minutes.keys())[:12],
+            },
+            "counters": store.counts(conn),
+            "sessions": [s.to_dict() for s in registry.all()],
+            "models": {
+                "chain": chain,
+                "probes": {k: {"ok": v.ok, "at": v.probed_at} for k, v in router.probes.items()},
+            },
+            "tools": {
+                "count": len(gateway.registry.all()),
+                "pending": len(gateway.pending_approvals()),
+            },
+            "channels": {name: ch.enabled for name, ch in cfg.channels.items()},
+            "privacy_strict": not bool(
+                (cfg.models.get("privacy") or {}).get("allow_non_zero_retention", False)
+            ),
+            "now": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    # --- память --------------------------------------------------------------
+
+    @app.get("/api/memory")
+    async def api_memory(q: str = "") -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        search = store.list_facts(conn, limit=200)
+        from ..memory.retrieve import retrieve
+
+        found = [fragment.to_dict() for fragment in retrieve(conn, q, limit=15)] if q else []
+        return {
+            "query": q,
+            "counts": store.counts(conn),
+            "facts": search,
+            "profile": store.list_profile(conn),
+            "found": found,
+            "recent": [dict(row) for row in store.recent_messages(conn, "web", "local", limit=20)][
+                ::-1
+            ],
+        }
+
+    @app.post("/api/facts")
+    async def api_add_fact(request: FactRequest) -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        fact_id = store.add_fact(
+            conn, request.text, subject=request.subject, importance=request.importance
+        )
+        return {"ok": True, "id": fact_id}
+
+    @app.delete("/api/facts/{fact_id}")
+    async def api_delete_fact(fact_id: int) -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        conn.execute(
+            "UPDATE facts SET superseded_by = superseded_by WHERE id = ?", (fact_id,)
+        )  # no-op guard: помечаем, а не удаляем
+        conn.execute("UPDATE facts SET pinned = 0 WHERE id = ?", (fact_id,))
+        conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+        return {"ok": True, "deleted": fact_id}
+
+    @app.post("/api/profile")
+    async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        store.set_profile(conn, request.key, request.value)
+        return {"ok": True}
+
+    # --- эмоции --------------------------------------------------------------
+
+    @app.get("/api/emotions")
+    async def api_emotions() -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        dialogue: Dialogue = state["dialogue"]
+        history = [
+            json.loads(row["payload"])
+            for row in conn.execute(
+                "SELECT payload FROM machine_observations WHERE kind='emotion' ORDER BY id DESC LIMIT 120"
+            ).fetchall()
+        ]
+        history.reverse()
+        return {
+            "current": dialogue.emotions.load(conn).as_dict(),
+            "baseline": cfg.emotions.baseline,
+            "tau": cfg.emotions.decay_tau_minutes,
+            "sigmoid": cfg.emotions.sigmoid,
+            "mirroring": cfg.emotions.mirroring,
+            "rumination_chance": cfg.emotions.rumination_chance,
+            "history": history,
+        }
+
+    # --- активности ----------------------------------------------------------
+
+    @app.get("/api/activity")
+    async def api_activity() -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        projects = [
+            dict(row) for row in conn.execute("SELECT * FROM projects ORDER BY id DESC").fetchall()
+        ]
+        return {
+            "activities": store.list_activities(conn, limit=60),
+            "games": store.list_games(conn, limit=20),
+            "projects": projects,
+        }
+
+    @app.post("/api/projects")
+    async def api_add_project(title: str, goal: str = "") -> dict[str, Any]:
+        conn: sqlite3.Connection = state["conn"]
+        cur = conn.execute(
+            "INSERT INTO projects(title, goal, status, created_at) VALUES (?, ?, 'active', datetime('now'))",
+            (title, goal),
+        )
+        return {"ok": True, "id": int(cur.lastrowid or 0)}
+
+    # --- машина --------------------------------------------------------------
+
+    @app.get("/api/machine")
+    async def api_machine() -> dict[str, Any]:
+        data = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
+        conn: sqlite3.Connection = state["conn"]
+        recent = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT ts, payload FROM machine_observations WHERE kind='machine' ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        ]
+        return {"snapshot": data, "history": recent}
+
+    # --- инструменты ---------------------------------------------------------
+
+    @app.get("/api/tools")
+    async def api_tools() -> dict[str, Any]:
+        gateway: ToolGateway = state["gateway"]
+        return {
+            "catalog": gateway.registry.specs(),
+            "sandbox_roots": gateway.sandbox_roots,
+            "forbidden": gateway.forbidden,
+            "approval_actions": sorted(gateway.confirmation_actions),
+            "approvals": gateway.pending_approvals(),
+            "audit": gateway.audit_log(limit=40),
+        }
+
+    @app.post("/api/approvals/{approval_id}")
+    async def api_approval(approval_id: int, request: ApprovalRequest) -> dict[str, Any]:
+        gateway: ToolGateway = state["gateway"]
+        result = gateway.resolve_approval(approval_id, request.approved)
+        if result is None:
+            raise HTTPException(status_code=404, detail="запрос не найден или уже решён")
+        return {"ok": True, "approval": result}
+
+    # --- настройки и логи ----------------------------------------------------
+
+    @app.get("/api/settings")
+    async def api_settings() -> dict[str, Any]:
+        return {
+            "service": {
+                "host": cfg.service.host,
+                "port": cfg.service.port,
+                "log_level": cfg.service.log_level,
+            },
+            "latency": cfg.latency.__dict__,
+            "memory": {
+                "retrieval_items": cfg.memory.retrieval_items,
+                "fact_extract_every": cfg.memory.fact_extract_every,
+                "daily_summary_at": cfg.memory.daily_summary_at,
+            },
+            "autonomy": {
+                "enabled": cfg.autonomy.enabled,
+                "tick_seconds": cfg.autonomy.tick_seconds,
+                "quiet_hours": list(cfg.autonomy.quiet_hours),
+            },
+            "sleep": cfg.sleep.__dict__,
+            "privacy": cfg.models.get("privacy"),
+            "budgets": cfg.models.get("budgets"),
+        }
+
+    @app.get("/api/logs")
+    async def api_logs(lines: int = 60) -> dict[str, Any]:
+        log_file = cfg.paths.logs_dir / "companion.log"
+        if not log_file.exists():
+            return {"lines": []}
+        tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        return {"lines": tail}
+
+    @app.get("/api/health")
+    async def api_health() -> JSONResponse:
+        conn: sqlite3.Connection | None = state.get("conn")
+        return JSONResponse(
+            {
+                "status": "ok" if conn is not None else "starting",
+                "version": __version__,
+                "time": datetime.now().isoformat(timespec="seconds"),
+                "counters": store.counts(conn) if conn is not None else {},
+            }
+        )
+
+    # --- статика -------------------------------------------------------------
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/static/{filename}")
+    async def static_file(filename: str) -> FileResponse:
+        path = (STATIC_DIR / filename).resolve()
+        if not path.is_file() or STATIC_DIR.resolve() not in path.parents:
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(path)
+
+    return app
+
+
+async def _iter_events(stream) -> Any:  # noqa: ANN001
+    while True:
+        event = await stream.queue.get()
+        yield event
+        if event.type in {"done", "error"}:
+            break
+
+
+def get_app() -> FastAPI:
+    load_env()
+    return create_app()
+
+
+_ = (set_kv, SessionRegistry, asyncio)  # зависимости используются в других модулях

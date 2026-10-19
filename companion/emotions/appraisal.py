@@ -1,0 +1,165 @@
+"""Оценка события: что произошло и что это значит для неё.
+
+Отдельный маленький вызов модели со строгой JSON-схемой. Если модель недоступна или
+вернула мусор — берётся эвристика, чтобы диалог не вставал.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from .core import EMOTIONS, heuristic_deltas
+
+log = logging.getLogger(__name__)
+
+APPRAISAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "event": {
+            "type": "string",
+            "description": "тип события: приветствие, комплимент, критика, шутка, просьба, признание, конфликт, обычное",
+        },
+        "significance": {"type": "number", "description": "насколько это важно для неё, 0..1"},
+        "emotion": {"type": "string", "description": f"одна из меток: {', '.join(EMOTIONS)}"},
+        "intensity_hint": {"type": "number", "description": "сила эмоции 0..1"},
+        "valence": {"type": "number", "description": "-1..1, pleasant or not"},
+        "arousal": {"type": "number", "description": "-1..1, calm or excited"},
+        "dominance": {"type": "number", "description": "-1..1, feeling in control"},
+        "reason": {"type": "string", "description": "повод своими словами, по-русски"},
+    },
+    "required": [
+        "event",
+        "significance",
+        "emotion",
+        "intensity_hint",
+        "valence",
+        "arousal",
+        "dominance",
+        "reason",
+    ],
+}
+
+_AROUSAL_WORDS = ("!", "?", "wow", "ого", "бля", "круто", "ура")
+_LATENCY_HINTS = ("думаю", "секунду", "щас")
+
+
+@dataclass
+class Appraisal:
+    deltas: tuple[float, float, float]
+    label: str
+    significance: float
+    reason: str
+    source: str  # model | heuristic
+    user_arousal: float = 0.0
+    user_valence: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "deltas": list(self.deltas),
+            "label": self.label,
+            "significance": self.significance,
+            "reason": self.reason,
+            "source": self.source,
+        }
+
+
+def _user_signal(text: str) -> tuple[float, float]:
+    """Грубая оценка тона собеседника: нужна для заражения состояния."""
+    arousal = 0.0
+    if text.count("!") >= 2 or text.isupper():
+        arousal += 0.4
+    if any(word in text.lower() for word in _AROUSAL_WORDS):
+        arousal += 0.3
+    if len(text) > 400:
+        arousal += 0.2
+    if any(word in text.lower() for word in _LATENCY_HINTS):
+        arousal -= 0.2
+    valence = 0.0
+    if ")" in text or "🙂" in text:
+        valence += 0.2
+    if ":(" in text or "😞" in text:
+        valence -= 0.2
+    return max(-1.0, min(1.0, arousal)), max(-1.0, min(1.0, valence))
+
+
+class Appraiser:
+    """Оценивает реплику пользователя. Модель — основной путь, эвристика — запасной."""
+
+    def __init__(self, router) -> None:  # noqa: ANN001 - Router
+        self.router = router
+
+    async def evaluate(
+        self, user_text: str, *, context: str = "", state_hint: str = ""
+    ) -> Appraisal:
+        user_arousal, user_valence = _user_signal(user_text)
+        prompt = (
+            "Оцени реплику собеседника с точки зрения ИИ-компаньона, которая с ним общается.\n"
+            f"Контекст: {context or 'обычный разговор'}\n"
+            f"Состояние компаньона сейчас: {state_hint or 'спокойно'}\n"
+            f"Реплика: {user_text}"
+        )
+        try:
+            data = await self.router.structured(
+                "appraisal",
+                [
+                    {
+                        "role": "system",
+                        "content": "Ты оцениваешь события для ИИ-компаньона. Отвечай по-русски.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                APPRAISAL_SCHEMA,
+            )
+            label = str(data.get("emotion", "спокойно"))
+            if label not in EMOTIONS:
+                label = "спокойно"
+            deltas = (
+                _num(data.get("valence")),
+                _num(data.get("arousal")),
+                _num(data.get("dominance")),
+            )
+            significance = max(0.0, min(1.0, _num(data.get("significance"), 0.3)))
+            reason = str(data.get("reason", ""))[:160]
+            return Appraisal(
+                deltas=deltas,
+                label=label,
+                significance=significance,
+                reason=reason,
+                source="model",
+                user_arousal=user_arousal,
+                user_valence=user_valence,
+            )
+        except Exception as exc:  # noqa: BLE001 - диалог не должен падать из-за оценки
+            log.info("Оценка через модель не удалась (%s), беру эвристику", type(exc).__name__)
+            deltas, label, significance, reason = heuristic_deltas(user_text)
+            return Appraisal(
+                deltas=deltas,
+                label=label,
+                significance=significance,
+                reason=reason,
+                source="heuristic",
+                user_arousal=user_arousal,
+                user_valence=user_valence,
+            )
+
+
+def _num(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+_PUNCT = re.compile(r"[^\w\sёЁ-Яа-я]", re.UNICODE)
+
+
+def estimate_user_arousal(text: str) -> float:
+    """Отдельная мелкая эвристика — используется панелью и латентностью."""
+    return _user_signal(text)[0]
+
+
+def strip_noise(text: str) -> str:
+    return _PUNCT.sub(" ", text).strip()

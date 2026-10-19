@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Companion</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<header>
+  <h1>Companion</h1>
+  <div class="meta">
+    <span id="who">—</span>
+    <span id="model">—</span>
+    <span id="privacy" class="badge">—</span>
+  </div>
+</header>
+
+<nav>
+  <button class="tab active" data-tab="chat">Чат</button>
+  <button class="tab" data-tab="memory">Память</button>
+  <button class="tab" data-tab="emotions">Эмоции</button>
+  <button class="tab" data-tab="activity">Активности</button>
+  <button class="tab" data-tab="machine">Машина</button>
+  <button class="tab" data-tab="tools">Инструменты</button>
+  <button class="tab" data-tab="settings">Настройки</button>
+</nav>
+
+<main>
+  <!-- ЧАТ -->
+  <section id="tab-chat" class="panel active">
+    <div class="chat-wrap">
+      <div id="messages" class="messages"></div>
+      <div id="thinking" class="thinking hidden"><span class="dots">печатает</span></div>
+      <form id="chat-form" class="composer">
+        <textarea id="chat-input" rows="2" placeholder="напиши ей…" autocomplete="off"></textarea>
+        <button type="submit">→</button>
+      </form>
+    </div>
+    <aside class="side">
+      <h3>Она сейчас</h3>
+      <div id="now-state" class="card"></div>
+      <h3>Промпт этого хода</h3>
+      <pre id="now-context" class="card small"></pre>
+      <h3>Счётчики</h3>
+      <div id="counters" class="card small"></div>
+    </aside>
+  </section>
+
+  <!-- ПАМЯТЬ -->
+  <section id="tab-memory" class="panel">
+    <div class="row">
+      <input id="memory-query" placeholder="поиск по памяти: что она помнит про…" />
+      <button id="memory-search">Найти</button>
+      <button id="memory-all">Показать всё</button>
+    </div>
+    <div class="grid">
+      <div>
+        <h3>Что помнит (глобальная память)</h3>
+        <div id="facts" class="card"></div>
+      </div>
+      <div>
+        <h3>Результат поиска</h3>
+        <div id="found" class="card"></div>
+      </div>
+      <div>
+        <h3>Профиль</h3>
+        <div id="profile" class="card small"></div>
+        <h3>Недавний диалог</h3>
+        <div id="recent" class="card small scroll"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ЭМОЦИИ -->
+  <section id="tab-emotions" class="panel">
+    <div class="grid">
+      <div>
+        <h3>Текущее состояние</h3>
+        <div id="emotion-now" class="card"></div>
+        <h3>Параметры</h3>
+        <div id="emotion-params" class="card small"></div>
+      </div>
+      <div>
+        <h3>История (интенсивность)</h3>
+        <canvas id="emotion-chart" width="600" height="220"></canvas>
+        <div id="emotion-history" class="card small scroll"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- АКТИВНОСТИ -->
+  <section id="tab-activity" class="panel">
+    <div class="grid">
+      <div>
+        <h3>Чем занималась</h3>
+        <div id="activities" class="card scroll"></div>
+      </div>
+      <div>
+        <h3>Игры</h3>
+        <div id="games" class="card scroll"></div>
+        <h3>Её проекты</h3>
+        <div id="projects" class="card scroll"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- МАШИНА -->
+  <section id="tab-machine" class="panel">
+    <div class="grid">
+      <div>
+        <h3>Что она видит</h3>
+        <div id="machine-now" class="card"></div>
+      </div>
+      <div>
+        <h3>История наблюдений</h3>
+        <div id="machine-history" class="card scroll"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ИНСТРУМЕНТЫ -->
+  <section id="tab-tools" class="panel">
+    <div class="grid">
+      <div>
+        <h3>Каталог</h3>
+        <div id="tools-catalog" class="card small scroll"></div>
+        <h3>Политика</h3>
+        <div id="tools-policy" class="card small"></div>
+      </div>
+      <div>
+        <h3>Ждут подтверждения</h3>
+        <div id="approvals" class="card"></div>
+        <h3>Журнал действий</h3>
+        <div id="audit" class="card small scroll"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- НАСТРОЙКИ -->
+  <section id="tab-settings" class="panel">
+    <div class="grid">
+      <div><h3>Сервис и латентность</h3><div id="settings-service" class="card small"></div></div>
+      <div><h3>Память и автономия</h3><div id="settings-memory" class="card small"></div></div>
+      <div><h3>Приватность и бюджеты</h3><div id="settings-privacy" class="card small"></div></div>
+      <div><h3>Логи</h3><div id="logs" class="card small scroll"></div></div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

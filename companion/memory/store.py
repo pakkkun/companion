@@ -1,0 +1,251 @@
+"""Память: запись и чтение.
+
+Три слоя, как в плане:
+  L0 — окно диалога (последние реплики),
+  L1 — эпизодическая (все обмены в SQLite),
+  L2 — семантическая (факты о человеке и об отношениях).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from ..db.db import record_message
+
+# Слова, которые делают реплику важной для памяти
+_SIGNAL_WORDS = (
+    "люблю",
+    "ненавижу",
+    "боюсь",
+    "мечта",
+    "план",
+    "помни",
+    "запомни",
+    "всегда",
+    "никогда",
+    "родил",
+    "умер",
+    "работа",
+    "здоровье",
+    "имя",
+    "зовут",
+    "день рождения",
+    "не люблю",
+    "верю",
+    "решил",
+    "переехал",
+    "проблема",
+    "страшно",
+    "рад",
+)
+
+
+def estimate_importance(text: str, role: str) -> float:
+    """Грубая оценка важности реплики: длина + сигнальные слова + вопросы о человеке."""
+    lowered = text.lower()
+    score = 0.25
+    if any(word in lowered for word in _SIGNAL_WORDS):
+        score += 0.35
+    if len(text) > 300:
+        score += 0.15
+    if role == "user" and text.strip().endswith("?"):
+        score += 0.05
+    if any(ch.isdigit() for ch in text):
+        score += 0.05
+    return round(min(score, 1.0), 3)
+
+
+@dataclass
+class MemoryFragment:
+    """Фрагмент памяти, который попадает в промпт."""
+
+    kind: str  # message | fact
+    text: str
+    score: float
+    ts: str = ""
+    source_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "text": self.text,
+            "score": round(self.score, 3),
+            "ts": self.ts,
+            "id": self.source_id,
+        }
+
+
+# --- запись ----------------------------------------------------------------
+
+
+def save_message(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    chat_id: str,
+    role: str,
+    text: str,
+    pad: tuple[float, float, float] | None = None,
+    emotion: str | None = None,
+    intensity: float | None = None,
+    persona_id: str = "her",
+    meta: dict[str, Any] | None = None,
+) -> int:
+    """Записать реплику вместе с состоянием в момент её произнесения."""
+    importance = estimate_importance(text, role)
+    payload = dict(meta or {})
+    payload["importance"] = importance
+    return record_message(
+        conn,
+        channel=channel,
+        chat_id=chat_id,
+        role=role,
+        text=text,
+        persona_id=persona_id,
+        pad=pad,
+        emotion=emotion,
+        mood_intensity=intensity,
+        meta=payload,
+    )
+
+
+def add_fact(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    subject: str = "user",
+    confidence: float = 0.7,
+    importance: float = 0.6,
+    source_message_id: int | None = None,
+    pinned: bool = False,
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO facts(ts, subject, text, source_message_id, confidence, importance, pinned)
+        VALUES (datetime('now'), ?, ?, ?, ?, ?, ?)
+        """,
+        (subject, text, source_message_id, confidence, importance, int(pinned)),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def set_profile(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO profile(key, value, updated_at) VALUES (?, ?, datetime('now')) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, value),
+    )
+
+
+def record_activity(
+    conn: sqlite3.Connection, kind: str, target: str = "", result: str = "", note: str = ""
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO activities(ts, kind, target, result, note) VALUES (datetime('now'), ?, ?, ?, ?)",
+        (kind, target, result, note),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def record_game(
+    conn: sqlite3.Connection,
+    game: str,
+    opponent: str,
+    score: str,
+    result: str,
+    moves: int,
+    log: str = "",
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO game_sessions(ts, game, opponent, score, result, moves, log)
+        VALUES (datetime('now'), ?, ?, ?, ?, ?, ?)
+        """,
+        (game, opponent, score, result, moves, log),
+    )
+    return int(cur.lastrowid or 0)
+
+
+# --- чтение ----------------------------------------------------------------
+
+
+def recent_messages(
+    conn: sqlite3.Connection, channel: str, chat_id: str, limit: int = 20
+) -> list[sqlite3.Row]:
+    rows = conn.execute(
+        """
+        SELECT id, ts, role, text, emotion, mood_intensity, meta
+        FROM messages
+        WHERE channel = ? AND chat_id = ?
+        ORDER BY id DESC LIMIT ?
+        """,
+        (channel, chat_id, limit),
+    ).fetchall()
+    return list(reversed(rows))
+
+
+def last_activity_ts(conn: sqlite3.Connection, channel: str, chat_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT MAX(ts) AS ts FROM messages WHERE channel = ? AND chat_id = ? AND role = 'user'",
+        (channel, chat_id),
+    ).fetchone()
+    return row["ts"] if row and row["ts"] else None
+
+
+def list_facts(
+    conn: sqlite3.Connection, limit: int = 100, subject: str | None = None
+) -> list[dict[str, Any]]:
+    where = ["superseded_by IS NULL"]
+    params: list[Any] = []
+    if subject:
+        where.append("subject = ?")
+        params.append(subject)
+    params.append(limit)
+    sql = f"SELECT * FROM facts WHERE {' AND '.join(where)} ORDER BY pinned DESC, importance DESC, id DESC LIMIT ?"
+    return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def list_profile(conn: sqlite3.Connection) -> dict[str, str]:
+    return {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM profile")}
+
+
+def list_activities(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM activities ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    ]
+
+
+def list_games(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM game_sessions ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    ]
+
+
+def counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Счётчики для панели памяти."""
+    out: dict[str, int] = {}
+    for table in ("messages", "facts", "activities", "game_sessions", "episodes", "tool_audit"):
+        row = conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()
+        out[table] = int(row["c"]) if row else 0
+    return out
+
+
+def message_meta(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        return json.loads(row["meta"] or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def within_days(days: int) -> str:
+    return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")

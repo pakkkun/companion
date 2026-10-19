@@ -1,0 +1,129 @@
+"""Сборка промпта.
+
+Личность статична (файлы в prompts/), а контекст динамичен: время, состояние,
+что она помнит, канал. Динамика собирается отдельным блоком, чтобы её можно было
+показать в панели и отлаживать как обычный текст.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from ..emotions.core import EmotionState
+from ..memory.store import MemoryFragment
+from .persona import Persona
+
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+@dataclass
+class ContextBundle:
+    """Всё, что она знает прямо сейчас."""
+
+    channel: str = "web"
+    now: datetime = field(default_factory=datetime.now)
+    emotion: EmotionState = field(default_factory=EmotionState)
+    style: str = ""
+    memories: list[MemoryFragment] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    machine: str = ""
+    activity: str = ""
+    absence: str = ""
+    tools: str = ""
+
+    def as_text(self) -> str:
+        now = self.now
+        lines = [f"Время: {now:%H:%M}, {WEEKDAYS[now.weekday()]}"]
+        lines.append(f"Канал: {self.channel}")
+        lines.append(f"Ты сейчас: {self.emotion.describe()}")
+        if self.absence:
+            lines.append(f"Он не появлялся: {self.absence}")
+        if self.machine:
+            lines.append(f"Что видно на его компьютере: {self.machine}")
+        if self.activity:
+            lines.append(f"Чем ты занималась до этого: {self.activity}")
+        if self.style:
+            lines.append(f"Как сейчас звучишь: {self.style}")
+        if self.memories:
+            lines.append("Что ты помнишь:")
+            lines += [f"- {fragment.text}" for fragment in self.memories]
+        else:
+            # Самое важное здесь: пустая память должна читаться как запрет на выдумки
+            lines.append(
+                "Память пуста: ты пока ничего о нём не знаешь. "
+                "Не выдумывай факты о нём. Если не знаешь — так и скажи."
+            )
+        if self.tools:
+            lines.append(self.tools)
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel": self.channel,
+            "now": self.now.isoformat(timespec="seconds"),
+            "emotion": self.emotion.as_dict(),
+            "style": self.style,
+            "memories": [fragment.to_dict() for fragment in self.memories],
+            "history": self.history,
+            "machine": self.machine,
+            "activity": self.activity,
+            "absence": self.absence,
+            "tools": self.tools,
+            "text": self.as_text(),
+        }
+
+
+def build_system_prompt(persona: Persona) -> str:
+    """Статичная часть: характер и правила. Один раз читается из файлов."""
+    blocks = []
+    if persona.instructions:
+        blocks.append(persona.instructions)
+    if persona.character:
+        blocks.append(f"### Кто ты\n{persona.character}")
+    if persona.scene:
+        blocks.append(f"### Ситуация\n{persona.scene}")
+    examples = persona.examples_block()
+    if examples:
+        blocks.append(examples)
+    blocks.append(
+        "Отвечай только текстом для чата. Никаких служебных пометок, тегов и описаний действий."
+    )
+    return "\n\n".join(blocks)
+
+
+def build_messages(
+    system_prompt: str, context: ContextBundle, user_text: str, history_limit: int = 20
+) -> list[dict[str, Any]]:
+    """Полный список сообщений для обычных API (Gemini/Groq/OpenRouter)."""
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for item in context.history[-history_limit:]:
+        role = "assistant" if item.get("role") == "her" else "user"
+        messages.append({"role": role, "content": item.get("text", "")})
+    messages.append({"role": "user", "content": f"{context.as_text()}\n\nОн пишет: {user_text}"})
+    return messages
+
+
+def build_prompt_text(system_prompt: str, context: ContextBundle, user_text: str) -> str:
+    """Одно сообщение для транспорта OpenCode: там агент держит историю сам."""
+    return (
+        f"{system_prompt}\n\n"
+        f"---\n{context.as_text()}\n\n"
+        f"Он пишет: {user_text}\n\n"
+        "Ответь ей сейчас, одним сообщением."
+    )
+
+
+def describe_absence(seconds: float | None) -> str:
+    """Человеческое описание того, как давно он молчал."""
+    if not seconds:
+        return ""
+    hours = seconds / 3600
+    if hours < 0.2:
+        return ""
+    if hours < 1:
+        return f"{int(hours * 60)} минут"
+    if hours < 24:
+        return f"{int(hours)} часов"
+    return f"{int(hours // 24)} дней"

@@ -1,0 +1,212 @@
+"""Поиск по памяти: гибрид из трёх сил.
+
+Слово (FTS5) + важность + свежесть. Векторный слой в проекте предусмотрен
+(таблица memory_vectors), но по умолчанию не используется: он требует тяжёлых
+зависимостей, а для одной собеседницы гибрида хватает.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime
+from typing import Any
+
+from .store import MemoryFragment
+
+_STOP = {
+    "и",
+    "в",
+    "на",
+    "с",
+    "не",
+    "что",
+    "как",
+    "это",
+    "какой",
+    "ты",
+    "я",
+    "мне",
+    "меня",
+    "быть",
+    "был",
+    "была",
+    "к",
+    "по",
+    "за",
+    "но",
+    "то",
+    "же",
+    "все",
+    "уже",
+    "ещё",
+}
+
+
+def _terms(query: str) -> list[str]:
+    words = [w.strip(".,!?;:«»\"'()").lower() for w in query.split()]
+    return [w for w in words if len(w) >= 3 and w not in _STOP][:6]
+
+
+def _fts_available(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+    ).fetchone()
+    return row is not None
+
+
+def search_messages(
+    conn: sqlite3.Connection, query: str, limit: int = 8, days: int | None = None
+) -> list[dict[str, Any]]:
+    """Полнотекстовый поиск по репликам."""
+    terms = _terms(query)
+    if not terms or not _fts_available(conn):
+        return []
+    match = " OR ".join(terms)
+    sql = """
+        SELECT m.id, m.ts, m.role, m.text, m.emotion, m.meta,
+               bm25(messages_fts) AS rank
+        FROM messages_fts
+        JOIN messages m ON m.id = messages_fts.rowid
+        WHERE messages_fts MATCH ?
+    """
+    params: list[Any] = [match]
+    if days:
+        sql += " AND m.ts >= datetime('now', ?)"
+        params.append(f"-{days} days")
+    sql += " ORDER BY rank LIMIT ?"
+    params.append(limit)
+    try:
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+    except sqlite3.OperationalError:
+        return []
+
+
+def score_fragment(row: dict[str, Any], now: datetime | None = None) -> float:
+    """Итоговый вес: релевантность (rank) + важность + свежесть."""
+    now = now or datetime.now()
+    rank = abs(float(row.get("rank", 0.0) or 0.0))
+    relevance = 1.0 / (1.0 + rank / 10.0)
+
+    importance = 0.3
+    if row.get("meta"):
+        try:
+            import json
+
+            importance = float(json.loads(row["meta"]).get("importance", 0.3))
+        except (ValueError, TypeError):
+            importance = 0.3
+
+    try:
+        ts = datetime.fromisoformat(str(row.get("ts", "")))
+        age_hours = max(0.0, (now - ts).total_seconds() / 3600.0)
+    except ValueError:
+        age_hours = 72.0
+    recency = 1.0 / (1.0 + age_hours / 48.0)
+
+    return round(0.45 * relevance + 0.25 * importance + 0.30 * recency, 4)
+
+
+def retrieve(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit: int = 8,
+    channel: str | None = None,
+    chat_id: str | None = None,
+) -> list[MemoryFragment]:
+    """Что она «помнит» по этому запросу: реплики + факты."""
+    fragments: list[MemoryFragment] = []
+
+    for row in search_messages(conn, query, limit=limit * 2):
+        if channel and chat_id and (row.get("channel") != channel or row.get("chat_id") != chat_id):
+            # личные переписки не подмешиваются в другие каналы
+            continue
+        fragments.append(
+            MemoryFragment(
+                kind="message",
+                text=f"{row['role']}: {row['text']}",
+                score=score_fragment(row),
+                ts=str(row.get("ts", "")),
+                source_id=row.get("id"),
+            )
+        )
+
+    terms = _terms(query)
+    if terms:
+        # Поиск по началу слова: так «тишина» находит «тишину» — русская
+        # морфология слишком богата для точного LIKE по словоформе.
+        stem = terms[0][: max(4, len(terms[0]) - 2)]
+        like = f"%{stem}%"
+        facts = conn.execute(
+            """
+            SELECT id, ts, text, subject, importance, confidence
+            FROM facts
+            WHERE superseded_by IS NULL AND (text LIKE ? OR subject LIKE ?)
+            ORDER BY pinned DESC, importance DESC LIMIT ?
+            """,
+            (like, like, limit),
+        ).fetchall()
+        for fact in facts:
+            fragments.append(
+                MemoryFragment(
+                    kind="fact",
+                    text=f"[{fact['subject']}] {fact['text']}",
+                    score=round(0.5 + 0.3 * float(fact["importance"] or 0.5), 3),
+                    ts=str(fact["ts"]),
+                    source_id=fact["id"],
+                )
+            )
+
+    # самые важные факты без запроса тоже полезны: это «кто я для тебя»
+    pinned = conn.execute(
+        """
+        SELECT id, ts, text, subject, importance FROM facts
+        WHERE pinned = 1 AND superseded_by IS NULL ORDER BY id DESC LIMIT 5
+        """
+    ).fetchall()
+    for fact in pinned:
+        fragments.append(
+            MemoryFragment(
+                kind="fact",
+                text=f"[{fact['subject']}] {fact['text']}",
+                score=0.95,
+                ts=str(fact["ts"]),
+                source_id=fact["id"],
+            )
+        )
+
+    # Если по запросу ничего не нашлось, подкладываем базовый профиль:
+    # иначе она ответит «ничего не помню», хотя факты уже есть.
+    if not fragments:
+        base = conn.execute(
+            """
+            SELECT id, ts, text, subject, importance FROM facts
+            WHERE superseded_by IS NULL
+            ORDER BY pinned DESC, importance DESC, id DESC LIMIT 3
+            """
+        ).fetchall()
+        for fact in base:
+            fragments.append(
+                MemoryFragment(
+                    kind="fact",
+                    text=f"[{fact['subject']}] {fact['text']}",
+                    score=0.7,
+                    ts=str(fact["ts"]),
+                    source_id=fact["id"],
+                )
+            )
+
+    fragments.sort(key=lambda f: f.score, reverse=True)
+
+    # убираем дубли по тексту
+    seen: set[str] = set()
+    unique: list[MemoryFragment] = []
+    for fragment in fragments:
+        key = fragment.text[:80]
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(fragment)
+        if len(unique) >= limit:
+            break
+    return unique

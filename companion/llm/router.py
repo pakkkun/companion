@@ -28,6 +28,9 @@ from .client import (
 log = logging.getLogger(__name__)
 
 FIRST_CHUNK_TIMEOUT_S = 8.0
+# Через CLI каждый вызов — это отдельный процесс и ожидание сессии OpenCode,
+# поэтому первый чанк приходит заметно позже, чем у прямого HTTP-вызова.
+CLI_FIRST_CHUNK_TIMEOUT_S = 30.0
 
 
 @dataclass
@@ -190,12 +193,17 @@ class Router:
             role_spec = self.config.role_models()[role]
             timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
             client = build_client(spec, _api_key(spec), timeout_ms)
+            first_timeout = (
+                CLI_FIRST_CHUNK_TIMEOUT_S
+                if spec.transport == "opencode_cli"
+                else FIRST_CHUNK_TIMEOUT_S
+            )
             try:
                 agen = client.stream_chat(messages, role_spec.get("params") | (params or {}))
-                first = await asyncio.wait_for(anext(agen), timeout=FIRST_CHUNK_TIMEOUT_S)
+                first = await asyncio.wait_for(anext(agen), timeout=first_timeout)
                 if not first:
                     raise LLMError("Модель вернула пустой первый чанк")
-            except (TimeoutError, LLMError, OSError) as exc:
+            except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
                 last_error = exc
                 log.warning(
                     "Роль %s: модель %s не подошла (%s)%s",

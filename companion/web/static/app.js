@@ -1,0 +1,332 @@
+/* Companion — панель управления. Без сборки и фреймворков: обычный JS. */
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const api = {
+  async get(path) {
+    const res = await fetch(path);
+    if (!res.ok) throw new Error(`${path} → ${res.status}`);
+    return res.json();
+  },
+  async post(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    });
+    return res.json();
+  },
+  async del(path) {
+    const res = await fetch(path, { method: "DELETE" });
+    return res.json();
+  },
+};
+
+/* --- вкладки --- */
+$$(".tab").forEach((btn) =>
+  btn.addEventListener("click", () => {
+    $$(".tab").forEach((b) => b.classList.remove("active"));
+    $$(".panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    $(`#tab-${btn.dataset.tab}`).classList.add("active");
+    refreshTab(btn.dataset.tab);
+  }),
+);
+
+/* --- чат: поток событий --- */
+const messages = $("#messages");
+
+function addMessage(role, text, meta) {
+  const el = document.createElement("div");
+  el.className = `msg ${role}`;
+  el.innerHTML = `<div>${esc(text)}</div>` + (meta ? `<div class="meta-line">${esc(meta)}</div>` : "");
+  messages.appendChild(el);
+  messages.scrollTop = messages.scrollHeight;
+  return el;
+}
+
+$("#chat-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("#chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  addMessage("user", text);
+  const bubble = addMessage("her", "");
+  $("#thinking").classList.remove("hidden");
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, channel: "web", chat_id: "local" }),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let acc = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop();
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith("data:")) continue;
+        const evt = JSON.parse(line.slice(5).trim());
+        if (evt.type === "delay") {
+          $("#thinking").classList.remove("hidden");
+        } else if (evt.type === "state") {
+          bubble.dataset.emotion = JSON.stringify(evt.emotion);
+        } else if (evt.type === "context") {
+          $("#now-context").textContent = evt.context?.text || "";
+          $("#now-state").innerHTML = emotionCard(evt.emotion, evt.appraisal);
+        } else if (evt.type === "tool_call") {
+          $("#thinking").innerHTML = `<span class="dots">делает: ${esc(evt.tool)}</span>`;
+        } else if (evt.type === "tool_result") {
+          const ok = evt.result?.ok;
+          $("#thinking").innerHTML = ok
+            ? `<span class="dots">сделала</span>`
+            : `<span class="dots">не вышло: ${esc(evt.result?.reason || "")}</span>`;
+        } else if (evt.type === "done") {
+          acc = evt.text || acc;
+          bubble.querySelector("div").innerHTML = esc(acc);
+          if (evt.emotion) bubble.dataset.emotion = JSON.stringify(evt.emotion);
+          bubble.querySelector("div").insertAdjacentHTML(
+            "afterend",
+            `<div class="meta-line">${esc(evt.emotion?.label || "")} · ${Math.round((evt.emotion?.intensity || 0) * 100)}%</div>`,
+          );
+        } else if (evt.type === "error") {
+          acc = evt.reason || "ошибка";
+          bubble.querySelector("div").textContent = acc;
+        }
+      }
+    }
+  } catch (err) {
+    bubble.querySelector("div").textContent = `ошибка связи: ${err}`;
+  } finally {
+    $("#thinking").classList.add("hidden");
+    refreshAll();
+  }
+});
+
+/* --- рендер --- */
+function emotionCard(emotion, appraisal) {
+  if (!emotion) return "";
+  const pad = `P ${fmt(emotion.pleasure)} · A ${fmt(emotion.arousal)} · D ${fmt(emotion.dominance)}`;
+  return `<div class="kv"><span>состояние</span><span>${esc(emotion.label)}</span></div>
+    <div class="kv"><span>интенсивность</span><span>${Math.round((emotion.intensity || 0) * 100)}%</span></div>
+    <div class="kv"><span>ядро</span><span>${pad}</span></div>
+    <div class="kv"><span>повод</span><span>${esc(emotion.reason || "—")}</span></div>
+    ${emotion.rumination ? `<div class="kv"><span>не отпускает</span><span>${esc(emotion.rumination)}</span></div>` : ""}
+    ${appraisal ? `<div class="kv"><span>оценка</span><span>${esc(appraisal.source)} · ${Math.round((appraisal.significance || 0) * 100)}%</span></div>` : ""}`;
+}
+const fmt = (v) => (v >= 0 ? "+" : "") + Number(v || 0).toFixed(2);
+
+function kvTable(obj) {
+  return Object.entries(obj || {})
+    .map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><span>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</span></div>`)
+    .join("");
+}
+
+function table(rows, cols) {
+  if (!rows.length) return '<span class="pill">пусто</span>';
+  const head = cols.map((c) => `<th>${esc(c.label)}</th>`).join("");
+  const body = rows
+    .map((r) => `<tr>${cols.map((c) => `<td>${esc(typeof c.get === "function" ? c.get(r) : r[c.key])}</td>`).join("")}</tr>`)
+    .join("");
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+/* --- обновление панелей --- */
+async function refreshState() {
+  const s = await api.get("/api/state");
+  $("#who").textContent = `${s.persona.name}${s.persona.character_filled ? "" : " (характер не заполнен)"}`;
+  $("#model").textContent = (s.models.chain || []).map((m) => m.id).join(" → ") || "нет моделей";
+  $("#privacy").textContent = s.privacy_strict ? "приватность: строгая" : "приватность: свободная";
+  $("#privacy").className = `badge ${s.privacy_strict ? "good" : "warn"}`;
+  $("#counters").innerHTML = kvTable(s.counters);
+  $("#now-state").innerHTML = emotionCard(s.emotion);
+}
+
+async function refreshMemory(query) {
+  const data = await api.get(`/api/memory${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+  $("#facts").innerHTML = table(data.facts, [
+    { label: "факт", key: "text" },
+    { label: "кто", key: "subject" },
+    { label: "важн.", get: (r) => r.importance },
+    { label: "", get: (r) => `<button data-del="${r.id}">✕</button>` },
+  ]);
+  $("#profile").innerHTML = data.profile && Object.keys(data.profile).length ? kvTable(data.profile) : '<span class="pill">пусто</span>';
+  $("#recent").innerHTML = table(data.recent.slice().reverse(), [
+    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "роль", key: "role" },
+    { label: "текст", key: "text" },
+  ]);
+  if (query) {
+    $("#found").innerHTML = table(data.found, [
+      { label: "тип", key: "kind" },
+      { label: "вес", key: "score" },
+      { label: "текст", key: "text" },
+    ]);
+  }
+  $$("[data-del]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      await api.del(`/api/facts/${btn.dataset.del}`);
+      refreshMemory();
+    }),
+  );
+}
+
+async function refreshEmotions() {
+  const data = await api.get("/api/emotions");
+  $("#emotion-now").innerHTML = emotionCard(data.current);
+  $("#emotion-params").innerHTML =
+    kvTable({ baseline: data.baseline, sigmoid: data.sigmoid, mirroring: data.mirroring, "руминация": data.rumination_chance }) +
+    `<h3>Времена жизни эмоций (мин)</h3>` + kvTable(data.tau);
+  $("#emotion-history").innerHTML = table(data.history.slice().reverse(), [
+    { label: "метка", key: "label" },
+    { label: "сила", key: "intensity" },
+    { label: "повод", key: "context" },
+  ]);
+  drawChart(data.history);
+}
+
+function drawChart(history) {
+  const canvas = $("#emotion-chart");
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!history.length) return;
+  const w = canvas.width, h = canvas.height, pad = 24;
+  const max = Math.max(0.2, ...history.map((x) => x.intensity || 0));
+  ctx.strokeStyle = "#3b4a75";
+  ctx.beginPath();
+  history.forEach((point, i) => {
+    const x = pad + (i / Math.max(history.length - 1, 1)) * (w - pad * 2);
+    const y = h - pad - ((point.intensity || 0) / max) * (h - pad * 2);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.stroke();
+  ctx.fillStyle = "#939aab";
+  ctx.font = "11px sans-serif";
+  ctx.fillText(`макс ${max.toFixed(2)}`, 4, 12);
+}
+
+async function refreshActivity() {
+  const data = await api.get("/api/activity");
+  $("#activities").innerHTML = table(data.activities, [
+    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "что", key: "kind" },
+    { label: "цель", key: "target" },
+    { label: "итог", key: "result" },
+  ]);
+  $("#games").innerHTML = table(data.games, [
+    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "игра", key: "game" },
+    { label: "счёт", key: "score" },
+    { label: "итог", key: "result" },
+  ]);
+  $("#projects").innerHTML = table(data.projects, [
+    { label: "название", key: "title" },
+    { label: "цель", key: "goal" },
+    { label: "статус", key: "status" },
+  ]);
+}
+
+async function refreshMachine() {
+  const data = await api.get("/api/machine");
+  const s = data.snapshot;
+  $("#machine-now").innerHTML =
+    kvTable({
+      окно: s.active_window || "—",
+      простой: s.idle_human,
+      cpu: s.load?.cpu_percent,
+      память: s.load?.ram_percent,
+      диск: s.disk ? `${s.disk.free_gb} ГБ свободно` : "—",
+      батарея: s.battery ? `${s.battery.percent}%` : "—",
+      вывод: s.summary || "—",
+    }) + `<div class="pill">psutil: ${s.available.psutil} · окна: ${s.available.window}</div>`;
+  $("#machine-history").innerHTML = table(
+    data.history.map((h) => ({ ts: h.ts, payload: h.payload })),
+    [
+      { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+      { label: "наблюдение", key: "payload" },
+    ],
+  );
+}
+
+async function refreshTools() {
+  const data = await api.get("/api/tools");
+  $("#tools-catalog").innerHTML = table(data.catalog, [
+    { label: "инструмент", key: "name" },
+    { label: "что делает", key: "description" },
+  ]);
+  $("#tools-policy").innerHTML = kvTable({
+    песочница: (data.sandbox_roots || []).join(", ") || "пусто (файлы недоступны)",
+    запрещено: (data.forbidden || []).length + " путей",
+    "требует подтверждения": (data.approval_actions || []).join(", ") || "—",
+  });
+  $("#approvals").innerHTML = data.approvals.length
+    ? data.approvals
+        .map(
+          (a) =>
+            `<div class="kv"><span>${esc(a.tool)}</span><span>${esc(a.args || "").slice(0, 40)}</span></div>` +
+            `<div class="actions"><button class="yes" data-ap="${a.id}">разрешить</button><button class="no" data-ap="${a.id}">запретить</button></div>`,
+        )
+        .join("")
+    : '<span class="pill">ничего не ждёт</span>';
+  $$("[data-ap]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      await api.post(`/api/approvals/${btn.dataset.ap}`, { approved: btn.classList.contains("yes") });
+      refreshTools();
+    }),
+  );
+  $("#audit").innerHTML = table(data.audit, [
+    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "инструмент", key: "tool" },
+    { label: "итог", key: "outcome" },
+    { label: "детали", key: "result_summary" },
+  ]);
+}
+
+async function refreshSettings() {
+  const data = await api.get("/api/settings");
+  $("#settings-service").innerHTML = kvTable({ ...data.service, ...data.latency });
+  $("#settings-memory").innerHTML = kvTable({ ...data.memory, ...data.autonomy, ...data.sleep });
+  $("#settings-privacy").innerHTML = kvTable({ privacy: data.privacy, budgets: data.budgets });
+  const logs = await api.get("/api/logs?lines=40");
+  $("#logs").innerHTML = `<pre>${esc(logs.lines.join("\n"))}</pre>`;
+}
+
+const REFRESHERS = {
+  chat: refreshState,
+  memory: refreshMemory,
+  emotions: refreshEmotions,
+  activity: refreshActivity,
+  machine: refreshMachine,
+  tools: refreshTools,
+  settings: refreshSettings,
+};
+
+function refreshTab(name) {
+  return REFRESHERS[name]?.();
+}
+function refreshAll() {
+  refreshState();
+  const active = $$(".tab").find((t) => t.classList.contains("active"))?.dataset.tab;
+  if (active && active !== "chat") refreshTab(active);
+}
+
+$("#memory-search").addEventListener("click", () => refreshMemory($("#memory-query").value.trim()));
+$("#memory-all").addEventListener("click", () => refreshMemory());
+
+refreshAll();
+setInterval(() => {
+  const active = $$(".tab").find((t) => t.classList.contains("active"))?.dataset.tab;
+  refreshState();
+  if (active && active !== "chat") refreshTab(active);
+}, 4000);
