@@ -122,7 +122,13 @@ class Initiator:
     def _activity_is_worth_mentioning(self, activity: dict[str, Any]) -> bool:
         """Скучную рутину она пересказывать не станет. И вчерашнее — тоже."""
         target = str(activity.get("target") or "")
-        if target not in {"games.play", "projects.progress", "web.find_books", "web.read_news"}:
+        if target not in {
+            "games.play",
+            "projects.progress",
+            "web.find_books",
+            "web.read_news",
+            "self.reflect",
+        }:
             return False
         try:
             when = datetime.strptime(str(activity.get("ts") or ""), "%Y-%m-%d %H:%M:%S")

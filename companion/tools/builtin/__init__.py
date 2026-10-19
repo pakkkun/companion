@@ -472,6 +472,7 @@ def _register_notes(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def self_reflect(conn: Any = None, ctx: Any = None, **_: Any) -> dict[str, Any]:
+        from ...autonomy.activities import ACTIVITY_WORDS, daily_note
         from ...memory.store import record_activity
 
         router = (ctx or {}).get("router")
@@ -483,6 +484,15 @@ def _register_notes(registry: Registry) -> None:
         if not rows:
             return {"ok": False, "reason": "пока нечего обдумывать"}
         transcript = "\n".join(row["text"] for row in rows)
+        # Журнал её собственных дел: мысль должна быть о том, что правда было.
+        # Без этого она сочиняет прошлое («вчера вечером ты был занят»).
+        journal_rows = conn.execute(
+            "SELECT target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 12"
+        ).fetchall()
+        journal = "\n".join(
+            f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {str(row['result'])[:120]}"
+            for row in journal_rows
+        ) or "пока ничего"
         text = await router.complete(
             "summary",
             [
@@ -490,17 +500,22 @@ def _register_notes(registry: Registry) -> None:
                     "role": "system",
                     "content": (
                         "Ты — девушка, ИИ-компаньон. Отвечай по-русски, от первого лица "
-                        "женского рода, 1–2 предложения, без списков."
+                        "женского рода, 1–2 предложения, без списков. Не выдумывай: пиши "
+                        "только о том, что есть в списке дел и в его словах. Прошедшее "
+                        "не придумывай — вчерашнего дня в списке нет."
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Вот твои последние реплики:\n{transcript}\n\nО чём ты сейчас думаешь?",
+                    "content": (
+                        f"Вот что ты на самом деле делала сегодня:\n{journal}\n\n"
+                        f"Вот твои последние реплики:\n{transcript}\n\n"
+                        "О чём ты сейчас думаешь?"
+                    ),
                 },
             ],
             {"conversation": "reflect"},
         )
-        from ...autonomy.activities import daily_note
 
         daily_note(conn, [f"мысль: {text}"])
         record_activity(conn, "self", target="self.reflect", result=text[:160])

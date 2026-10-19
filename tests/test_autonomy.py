@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -191,6 +191,7 @@ async def test_tick_during_conversation_does_nothing(db, cfg):
 async def test_tick_performs_real_activity(db, cfg):
     router = FakeRouter()
     loop = make_loop(db, cfg, router)
+    _touch_all_projects(db)
     result = await loop.tick(force=True)
     assert result["acted"] is True
     assert result["tool"] == "games.play"
@@ -284,6 +285,109 @@ async def test_broken_channel_target_does_not_break_the_tick(db, cfg):
     assert initiator.calls == [("web", "local")]
 
 
+# --- долги: что тянет её, пока она свободна ------------------------------------
+
+
+def _age_hours_ago(hours: float) -> str:
+    """Отметка времени в базе — там UTC."""
+    return (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _touch_all_projects(db) -> None:
+    """Все проекты свежие — чтобы долгом был ровно один."""
+    db.execute("UPDATE projects SET last_progress_ts = datetime('now')")
+
+
+def test_duty_picks_the_project_that_stood(db, cfg, monkeypatch):
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+    loop = make_loop(db, cfg)
+    _touch_all_projects(db)
+    db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
+    duty = loop.duty()
+    assert duty is not None
+    assert duty["tool"] == "projects.progress"
+    assert duty["project_id"] == 1
+    assert "стоит" in duty["why"]
+
+
+def test_no_duty_when_nothing_stalled(db, cfg, monkeypatch):
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+    loop = make_loop(db, cfg)
+    _touch_all_projects(db)
+    assert loop.duty() is None
+
+
+def test_diary_duty_when_notes_are_stale(db, cfg, monkeypatch):
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 9.0)
+    loop = make_loop(db, cfg)
+    _touch_all_projects(db)
+    duty = loop.duty()
+    assert duty is not None
+    assert duty["tool"] == "self.reflect"
+    assert "дневник" in duty["why"]
+
+
+async def test_duty_overrides_reading_news(db, cfg, monkeypatch):
+    """Пока есть долг, «почитать новости» его не отменяет."""
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+    router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
+    loop = make_loop(db, cfg, router)
+    _touch_all_projects(db)
+    db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
+    result = await loop.tick(force=True)
+    assert result["tool"] == "projects.progress"
+    row = db.execute(
+        "SELECT * FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row["target"] == "projects.progress"
+
+
+async def test_duty_works_on_the_project_it_names(db, cfg, monkeypatch):
+    """Заметка и шаг должны быть про один и тот же проект."""
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+    router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
+    loop = make_loop(db, cfg, router)
+    _touch_all_projects(db)
+    db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
+    await loop.tick(force=True)
+    row = db.execute("SELECT * FROM projects WHERE id = 1").fetchone()
+    assert "стоял" in (row["notes"] or "")
+    assert row["last_progress_ts"] is not None
+
+
+async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch):
+    """Мысль в дневнике — про то, что правда было, а не про выдуманный вечер."""
+    from dataclasses import replace
+
+    real = load_config(REPO_ROOT)
+    fake = replace(real, paths=replace(real.paths, data_dir=tmp_path))
+    monkeypatch.setattr("companion.config.load_config", lambda *a, **k: fake)
+
+    class CapturingRouter:
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+
+        async def complete(self, role, messages, params=None):  # noqa: ANN001
+            self.messages = messages
+            return "думаю о партии"
+
+    db.execute(
+        "INSERT INTO activities(ts, kind, target, result) "
+        "VALUES (datetime('now'), 'self', 'games.play', 'крестики-нолики; она')"
+    )
+    store.save_message(db, channel="web", chat_id="local", role="her", text="я жду ответа")
+    router = CapturingRouter()
+    tool = register_all(Registry()).get("self.reflect")
+    result = await tool.handler(conn=db, ctx={"router": router})
+    assert result["ok"] is True
+    prompt = router.messages[1]["content"]
+    assert "крестики-нолики" in prompt  # журнал её настоящих дел
+    assert "я жду ответа" in prompt  # его слова
+    assert "не выдумывай" in router.messages[0]["content"].lower()
+    notes = list((tmp_path / "notes").glob("*.md"))
+    assert notes and "мысль:" in notes[0].read_text(encoding="utf-8")
+
+
 # --- честность «чем занялась» ---------------------------------------------------
 
 
@@ -307,6 +411,7 @@ def test_journal_lines_read_like_her_day():
 async def test_last_action_is_a_real_activity(db, cfg):
     """«Чем занялась» — это факт из журнала, а не план модели."""
     loop = make_loop(db, cfg, FakeRouter())
+    _touch_all_projects(db)
     await loop.tick(force=True)
     assert loop.last_action["target"] == "games.play"
     assert loop.last_action["action"] == "играла"
@@ -317,6 +422,7 @@ async def test_plan_is_not_reported_as_done(db, cfg):
     """Модель может захотеть чаю. Чая нет — значит, и в панели его быть не должно."""
     router = FakeRouter({"action": "выпить чай", "detail": "чай", "mood": "спокойно"})
     loop = make_loop(db, cfg, router)
+    _touch_all_projects(db)
     result = await loop.tick(force=True)
 
     assert result["acted"] is False
@@ -326,6 +432,7 @@ async def test_plan_is_not_reported_as_done(db, cfg):
 
 async def test_plan_does_not_erase_the_real_action(db, cfg):
     loop = make_loop(db, cfg, FakeRouter())
+    _touch_all_projects(db)
     await loop.tick(force=True)
     done = loop.last_action["target"]
 
@@ -337,6 +444,7 @@ async def test_plan_does_not_erase_the_real_action(db, cfg):
 async def test_last_action_is_known_after_restart(db, cfg):
     """После перезапуска панель всё равно знает, чем она занималась."""
     loop = make_loop(db, cfg, FakeRouter())
+    _touch_all_projects(db)
     await loop.tick(force=True)
     fresh = make_loop(db, cfg, FakeRouter())
     assert fresh.last_action["target"] == "games.play"

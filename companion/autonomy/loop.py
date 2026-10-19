@@ -12,7 +12,7 @@ import logging
 import random
 import sqlite3
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from . import projects
@@ -22,8 +22,10 @@ from .activities import (
     SELF_ACTIVITY,
     describe_activity,
     do_activity,
+    notes_age_hours,
     weighted_choice,
 )
+from .projects import list_projects
 from .sleep import Phase, SleepController
 
 log = logging.getLogger(__name__)
@@ -159,6 +161,12 @@ class AutonomyLoop:
             "фразой, чем именно. Если совсем не хочется — действие 'ничего'.\n"
             f"Ты недавно делала: {', '.join(recent) if recent else 'ничего'}"
         )
+        projects_line = self._projects_line()
+        if projects_line:
+            prompt += f"\nТвои проекты:\n{projects_line}"
+        duty = self.duty()
+        if duty:
+            prompt += f"\nТебя тянет: {duty['why']}. Возьмись за это, если можешь."
         try:
             data = await self.router.structured(
                 "autonomy",
@@ -174,6 +182,83 @@ class AutonomyLoop:
             log.info("Решение автономии через модель не удалось (%s): %s", type(exc).__name__, exc)
             tool = weighted_choice(list(self.allowed))
             return {"action": _tool_to_action(tool), "detail": "", "mood": "скука"}
+
+    # --- долги ---------------------------------------------------------------
+
+    def duty(self) -> dict[str, Any] | None:
+        """Что её тянет, пока она свободна.
+
+        Долг — это не настроение, а незакрытое дело: проект, который стоит,
+        или дневник, в который она давно не писала. Пока долг есть, желание
+        почитать новости его не отменяет: иначе проекты стоят месяцами,
+        а дневник остаётся пустым.
+        """
+        options: list[dict[str, Any]] = []
+
+        pull = max(0.1, float(self.config.autonomy.project_pull_hours))
+        target = projects.rotate(self.conn)
+        if target:
+            idle = _hours_since_utc(target.get("last_progress_ts"))
+            # Проект, которого ни разу не касались, тоже стоит — и стоит вечно.
+            if idle is None:
+                idle = 999.0
+            if idle >= pull:
+                title = str(target.get("title") or "свой проект")
+                options.append(
+                    {
+                        "action": "работать",
+                        "tool": "projects.progress",
+                        "project_id": int(target.get("id") or 0),
+                        "detail": (
+                            f"вернулась к «{title}» — он стоял {int(idle)} ч"
+                            if idle < 999
+                            else f"вернулась к «{title}» — он ещё не тронут"
+                        ),
+                        "why": (
+                            f"проект «{title}» стоит уже {int(idle)} ч"
+                            if idle < 999
+                            else f"проект «{title}» ещё не тронут"
+                        ),
+                        "overdue": idle / pull,
+                    }
+                )
+
+        diary_pull = max(0.1, float(self.config.autonomy.diary_pull_hours))
+        age = notes_age_hours()
+        if age is None:
+            # Дневника ещё нет: это тоже долг, но не самый срочный.
+            options.append(
+                {
+                    "action": "думать",
+                    "tool": "self.reflect",
+                    "detail": "записываю первую мысль в дневник",
+                    "why": "в дневнике пока пусто",
+                    "overdue": 1.0,
+                }
+            )
+        elif age >= diary_pull:
+            options.append(
+                {
+                    "action": "думать",
+                    "tool": "self.reflect",
+                    "detail": f"записываю мысль в дневник — не писала {int(age)} ч",
+                    "why": f"в дневник не писала уже {int(age)} ч",
+                    "overdue": age / diary_pull,
+                }
+            )
+
+        if not options:
+            return None
+        return max(options, key=lambda item: item["overdue"])
+
+    def _projects_line(self) -> str:
+        """Её проекты — чтобы решение принималось с учётом того, что она бросила."""
+        lines: list[str] = []
+        for project in list_projects(self.conn, only_active=True):
+            idle = _hours_since_utc(project.get("last_progress_ts"))
+            when = f"не трогали {int(idle)} ч" if idle is not None else "ещё не трогала"
+            lines.append(f"- «{project.get('title')}»: {project.get('goal')} ({when})")
+        return "\n".join(lines)
 
     async def tick(self, *, force: bool = False) -> dict[str, Any]:
         """Один шаг автономии. Возвращает, что произошло."""
@@ -209,6 +294,20 @@ class AutonomyLoop:
             tool = ""
             plan = {**plan, "action": "ничего", "detail": f"{action} запрещено политикой"}
 
+        # Долг сильнее «почитать новости»: пока есть незакрытое дело, она им и занята.
+        # Но если она прямо решила ничего не делать — это её право, долг её не отменяет.
+        duty = self.duty()
+        if (
+            duty
+            and duty["tool"] in self.allowed
+            and tool != duty["tool"]
+            and action != "ничего"
+        ):
+            log.info("Автономия: тянет долг — %s", duty["why"])
+            action = duty["action"]
+            tool = duty["tool"]
+            detail = duty["detail"]
+            plan = {**plan, "action": action, "detail": detail, "mood": "решимость"}
         if not tool:
             result.update(
                 {**lifecycle, "acted": False, "reason": "решила ничего не делать", "plan": plan}
@@ -221,7 +320,13 @@ class AutonomyLoop:
             }
             return result
 
-        args = self._args_for(tool, detail)
+        args = self._args_for(
+            tool,
+            detail,
+            project_id=int(duty.get("project_id") or 0)
+            if duty and tool == duty["tool"]
+            else 0,
+        )
         tool_result = await do_activity(
             tool, self.gateway, self.conn, args=args, ctx={"router": self.router}
         )
@@ -316,7 +421,7 @@ class AutonomyLoop:
             return
         await self.dreamer.run_once()
 
-    def _args_for(self, tool: str, detail: str) -> dict[str, Any]:
+    def _args_for(self, tool: str, detail: str, project_id: int = 0) -> dict[str, Any]:
         """Аргументы для выбранного действия. Тема интереса — из её планов, не из выдумок."""
         if tool == "web.read_news":
             return {"limit": 5}
@@ -325,7 +430,20 @@ class AutonomyLoop:
         if tool == "games.play":
             return {"game": "tic_tac_toe"}
         if tool == "projects.progress":
-            target = projects.rotate(self.conn)
+            # Если долг назвал конкретный проект, работаем именно с ним:
+            # иначе заметка расскажет об одном, а шаг будет сделан в другом.
+            target = None
+            if project_id:
+                target = next(
+                    (
+                        item
+                        for item in list_projects(self.conn, only_active=True)
+                        if int(item.get("id") or 0) == project_id
+                    ),
+                    None,
+                )
+            if target is None:
+                target = projects.rotate(self.conn)
             note = detail.strip() or f"поработала над «{(target or {}).get('title', 'своим')}»"
             return {"project_id": (target or {}).get("id", 0), "note": note}
         return {}
@@ -336,6 +454,19 @@ def _tool_to_action(tool: str) -> str:
         if name == tool:
             return action
     return "ничего"
+
+
+def _hours_since_utc(value: Any) -> float | None:
+    """Сколько часов назад была отметка времени, записанная в базе (в базе — UTC)."""
+    if not value:
+        return None
+    try:
+        when = datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=UTC
+        )
+    except ValueError:
+        return None
+    return (datetime.now(UTC) - when).total_seconds() / 3600
 
 
 __all__ = ["AutonomyLoop", "DECISION_SCHEMA"]

@@ -149,6 +149,10 @@ class AutonomyConfig:
     write_first_cooldown_minutes: int = 240
     # Сколько он должен молчать, чтобы «вернулся за компьютер» считалось поводом
     write_first_absence_hours: float = 2.0
+    # Долги: что тянет её, пока она свободна. Проект, который стоит, и дневник,
+    # в который она давно не писала, сильнее желания почитать новости.
+    project_pull_hours: float = 3.0
+    diary_pull_hours: float = 4.0
 
 
 @dataclass(frozen=True)

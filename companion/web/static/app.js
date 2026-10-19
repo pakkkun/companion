@@ -222,6 +222,7 @@ async function refreshLife() {
         когда: localTime(act.ts, true),
         чем: act.detail || act.action || "—",
         настроение: data.mood || act.mood || "—",
+        "что тянет": data.duty?.why || "ничего",
       })
     : '<span class="pill">ещё ничего не делала</span>';
   // План — отдельно и честно: «собиралась» — это не «делала».

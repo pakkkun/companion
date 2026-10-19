@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import sqlite3
+import time
 from datetime import datetime
 from typing import Any
 
@@ -139,6 +140,24 @@ def notes_updated_at() -> str:
         return ""
     newest = max(path.stat().st_mtime for path in files)
     return datetime.fromtimestamp(newest).isoformat(timespec="seconds")
+
+
+def notes_age_hours() -> float | None:
+    """Сколько часов прошло с последней записи в дневнике.
+
+    Часы, а не «время обновления»: дневник — это долг, и важно, давно ли она
+    туда не заглядывала. None — дневника ещё нет.
+    """
+    from ..config import load_config
+
+    notes_dir = load_config().paths.data_dir / "notes"
+    if not notes_dir.exists():
+        return None
+    files = list(notes_dir.glob("*.md"))
+    if not files:
+        return None
+    newest = max(path.stat().st_mtime for path in files)
+    return (time.time() - newest) / 3600
 
 
 # Словарь занятий: в журнале лежат машинные имена, а в памяти и в реплике они

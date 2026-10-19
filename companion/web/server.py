@@ -331,10 +331,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         may_write, write_reason = initiator.may_write(lifecycle.state.phase)
         dialogue: Dialogue = state["dialogue"]
         mood = dialogue.emotions.load(state["conn"])
+        duty = autonomy.duty()
         return {
             "state": lifecycle.state.as_dict(),
             "last_action": autonomy.last_action,
             "last_plan": autonomy.last_plan,
+            "duty": {"why": duty["why"], "action": duty["action"]} if duty else None,
             "mood": mood.label,
             "budget_left": autonomy.budget_left(),
             "enabled": cfg.autonomy.enabled,
