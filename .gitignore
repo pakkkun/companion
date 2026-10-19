@@ -1,0 +1,44 @@
+# Личные данные и память компаньона — НИКОГДА в git
+data/
+screenshots/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Секреты
+.env
+.env.*
+!.env.example
+keys/
+*.pem
+*.key
+
+# Локальные модели и кэш (RVC, эмбеддинги, браузер)
+models/
+.cache/
+playwright/
+chromium/
+
+# Логи
+logs/
+*.log
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
