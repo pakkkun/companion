@@ -14,7 +14,7 @@ paths:
   screenshots_dir: data/screenshots
 
 persona:
-  name: "Ника"
+  name: "Зера"
   # Личность живёт в текстовых файлах: их правка = правка характера, поэтому версионируется в git
   instructions_file: instructions/main.md
   character_file: characters/main.md
@@ -33,7 +33,9 @@ channels:
     # Токен её собственного аккаунта (не бота). Только в .env, никогда в git.
     token_env: DISCORD_USER_TOKEN
     # Кому можно писать ей: список Discord id. Пусто — кому угодно, кто её нашёл.
-    allowed_user_ids: []
+    allowed_user_ids:
+      - "1495427472257454110"   # notzer0puck
+      - "1538386690299920438"   # n0zeru
 
 memory:
   retrieval_items: 8          # сколько фрагментов памяти подмешивается в промпт
