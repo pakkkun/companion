@@ -56,6 +56,7 @@ class AutonomyLoop:
         gateway,  # noqa: ANN001 - ToolGateway
         lifecycle: SleepController,
         dreamer=None,  # noqa: ANN001 - Dreamer | None
+        initiator=None,  # noqa: ANN001 - Initiator | None
     ) -> None:
         self.config = config
         self.conn = conn
@@ -63,6 +64,7 @@ class AutonomyLoop:
         self.gateway = gateway
         self.lifecycle = lifecycle
         self.dreamer = dreamer
+        self.initiator = initiator
         self._task: asyncio.Task | None = None
         self.last_action: dict[str, Any] = {}
         self.allowed = self._allowed_from_policy()
@@ -164,8 +166,9 @@ class AutonomyLoop:
         result: dict[str, Any] = {"acted": False, "reason": ""}
 
         await self._maybe_dream()
+        wrote = await self._maybe_write_first()
 
-        lifecycle = self.lifecycle.tick()
+        lifecycle = {**self.lifecycle.tick(), "wrote_first": wrote}
         phase = lifecycle["phase"]
 
         if phase == Phase.AWAKE.value:
@@ -208,6 +211,16 @@ class AutonomyLoop:
         self.last_action = {"ts": datetime.now().isoformat(timespec="seconds"), **plan}
         log.info("Автономия: %s (%s) -> %s", action, tool, str(tool_result)[:80])
         return result
+
+    async def _maybe_write_first(self) -> dict[str, Any]:
+        """Попытка написать первой по делу. Правила живут в инициативе."""
+        if self.initiator is None:
+            return {"wrote": False}
+        try:
+            return await self.initiator.write()
+        except Exception as exc:  # noqa: BLE001 - тик не должен падать из-за реплики
+            log.warning("Инициатива упала: %s", exc)
+            return {"wrote": False, "reason": "ошибка инициативы"}
 
     async def _maybe_dream(self) -> None:
         """Раз в сутки, в своё время, она собирает день в сводку."""

@@ -119,6 +119,12 @@ class AutonomyConfig:
     tick_seconds: int = 180
     hourly_call_budget: int = 20
     quiet_hours: tuple[str, str] = ("01:00", "08:00")
+    # Пишет ли она первой по делу. Ограничения жёсткие, иначе превращается в спам.
+    write_first: bool = True
+    write_first_per_day: int = 2
+    write_first_cooldown_minutes: int = 240
+    # Сколько он должен молчать, чтобы «вернулся за компьютер» считалось поводом
+    write_first_absence_hours: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -239,6 +245,14 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             tick_seconds=int(_sub(raw, "autonomy").get("tick_seconds", 180)),
             hourly_call_budget=int(_sub(raw, "autonomy").get("hourly_call_budget", 20)),
             quiet_hours=(quiet[0], quiet[1]),
+            write_first=bool(_sub(raw, "autonomy").get("write_first", True)),
+            write_first_per_day=int(_sub(raw, "autonomy").get("write_first_per_day", 2)),
+            write_first_cooldown_minutes=int(
+                _sub(raw, "autonomy").get("write_first_cooldown_minutes", 240)
+            ),
+            write_first_absence_hours=float(
+                _sub(raw, "autonomy").get("write_first_absence_hours", 2.0)
+            ),
         ),
         sleep=SleepConfig(**{**_sub(raw, "sleep")}),
         models=models,

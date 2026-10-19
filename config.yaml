@@ -90,6 +90,12 @@ autonomy:
   tick_seconds: 180
   hourly_call_budget: 20
   quiet_hours: ["01:00", "08:00"]
+  # Пишет ли она первой по делу. Повод обязан быть настоящим: реальное дело,
+  # его возврат за компьютер или долгая тишина. Иначе это просто спам.
+  write_first: true
+  write_first_per_day: 2
+  write_first_cooldown_minutes: 240
+  write_first_absence_hours: 2      # столько молчания считается «он вернулся за компьютер»
 
 sleep:
   idle_hours_before_sleep: 8   # сколько часов тишины до сна

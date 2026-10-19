@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from ..autonomy.initiative import Initiator
 from ..autonomy.loop import AutonomyLoop
 from ..autonomy.projects import list_projects
 from ..autonomy.sleep import SleepController
@@ -87,7 +88,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         lifecycle = SleepController(cfg, conn)
         dreamer = Dreamer(cfg, conn, router)
-        autonomy = AutonomyLoop(cfg, conn, router, gateway, lifecycle, dreamer)
+        initiator = Initiator(cfg, conn, router)
+        autonomy = AutonomyLoop(cfg, conn, router, gateway, lifecycle, dreamer, initiator)
 
         state.update(
             conn=conn,
@@ -97,6 +99,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             lifecycle=lifecycle,
             autonomy=autonomy,
             dreamer=dreamer,
+            initiator=initiator,
         )
         autonomy.start()
         log.info(
@@ -268,8 +271,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         lifecycle: SleepController = state["lifecycle"]
         autonomy: AutonomyLoop = state["autonomy"]
         dreamer: Dreamer = state["dreamer"]
+        initiator: Initiator = state["initiator"]
         snapshot = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
         woke = lifecycle.on_user_return(float(snapshot.get("idle_seconds") or 0.0))
+        may_write, write_reason = initiator.may_write(lifecycle.state.phase)
         return {
             "state": lifecycle.state.as_dict(),
             "last_action": autonomy.last_action,
@@ -279,7 +284,26 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "idle_seconds": snapshot.get("idle_seconds"),
             "woke": woke,
             "episodes": dreamer.episodes(limit=14),
+            "initiative": {
+                "enabled": cfg.autonomy.write_first,
+                "may_write": may_write,
+                "reason": write_reason,
+                "recent": initiator.recent(limit=5),
+            },
         }
+
+    @app.get("/api/chat/history")
+    async def api_chat_history(channel: str = "web", chat_id: str = "local", limit: int = 50):
+        """История диалога для панели: после перезагрузки чат не должен быть пустым."""
+        conn: sqlite3.Connection = state["conn"]
+        # recent_messages уже отдаёт от старых к новым — в чате нужен тот же порядок
+        return {"messages": store.recent_messages(conn, channel, chat_id, limit=limit)}
+
+    @app.post("/api/write-first")
+    async def api_write_first() -> dict[str, Any]:
+        """Попросить её написать первой сейчас — с теми же правилами, что у тика."""
+        initiator: Initiator = state["initiator"]
+        return await initiator.write()
 
     @app.post("/api/tick")
     async def api_tick() -> dict[str, Any]:

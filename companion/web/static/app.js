@@ -48,6 +48,16 @@ function addMessage(role, text, meta) {
   return el;
 }
 
+/* История диалога: после перезагрузки страницы чат не должен выглядеть пустым */
+let historyLoaded = false;
+
+async function loadHistory() {
+  if (historyLoaded) return;
+  const data = await api.get("/api/chat/history?limit=60");
+  (data.messages || []).forEach((m) => addMessage(m.role, m.text, (m.ts || "").slice(5, 16)));
+  historyLoaded = true;
+}
+
 $("#chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = $("#chat-input");
@@ -145,6 +155,7 @@ function table(rows, cols) {
 /* --- обновление панелей --- */
 async function refreshState() {
   const s = await api.get("/api/state");
+  await loadHistory();
   $("#who").textContent = `${s.persona.name}${s.persona.character_filled ? "" : " (характер не заполнен)"}`;
   $("#model").textContent = (s.models.chain || []).map((m) => m.id).join(" → ") || "нет моделей";
   $("#privacy").textContent = s.privacy_strict ? "приватность: строгая" : "приватность: свободная";
@@ -171,6 +182,12 @@ async function refreshLife() {
     автономия: data.enabled ? "вкл" : "выкл",
   });
   $("#life-budget").textContent = `бюджет часа: ${data.budget_left ?? "—"}`;
+  const init = data.initiative || {};
+  $("#life-initiative").innerHTML = kvTable({
+    "пишет первой": init.enabled ? "да" : "нет",
+    "почему сейчас": init.may_write ? `да — ${init.reason}` : `нет — ${init.reason}`,
+    "её последние инициативы": (init.recent || []).map((r) => r.text).join(" / ") || "—",
+  });
   const act = data.last_action || {};
   $("#life-action").innerHTML = Object.keys(act).length
     ? kvTable({
@@ -385,6 +402,20 @@ $("#life-tick").addEventListener("click", async () => {
 $("#life-dream").addEventListener("click", async () => {
   await api.post("/api/dream");
   refreshLife();
+});
+$("#life-write").addEventListener("click", async () => {
+  const btn = $("#life-write");
+  btn.disabled = true;
+  btn.textContent = "пишет…";
+  try {
+    const result = await api.post("/api/write-first");
+    if (result.wrote) addMessage("her", result.text, `написала первой: ${result.reason}`);
+    else $("#life-initiative").innerHTML += `<div class="meta-line">Молчит: ${esc(result.reason)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "написать первой сейчас";
+    refreshLife();
+  }
 });
 
 refreshAll();
