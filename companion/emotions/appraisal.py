@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from ..empathy import PERSON_LABELS, detect_his_state
 from .core import EMOTIONS, heuristic_deltas
 
 log = logging.getLogger(__name__)
@@ -29,6 +30,11 @@ APPRAISAL_SCHEMA: dict[str, Any] = {
         "arousal": {"type": "number", "description": "-1..1, calm or excited"},
         "dominance": {"type": "number", "description": "-1..1, feeling in control"},
         "reason": {"type": "string", "description": "повод своими словами, по-русски"},
+        "his_emotion": {
+            "type": "string",
+            "description": f"что чувствует он, а не компаньон: {', '.join(PERSON_LABELS)}",
+        },
+        "his_intensity": {"type": "number", "description": "насколько это заметно у него, 0..1"},
     },
     "required": [
         "event",
@@ -55,6 +61,8 @@ class Appraisal:
     source: str  # model | heuristic
     user_arousal: float = 0.0
     user_valence: float = 0.0
+    his_label: str = ""
+    his_intensity: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +71,8 @@ class Appraisal:
             "significance": self.significance,
             "reason": self.reason,
             "source": self.source,
+            "his_label": self.his_label,
+            "his_intensity": self.his_intensity,
         }
 
 
@@ -125,6 +135,13 @@ class Appraiser:
             )
             significance = max(0.0, min(1.0, _num(data.get("significance"), 0.3)))
             reason = str(data.get("reason", ""))[:160]
+            # Что чувствует он, а не компаньон: если модель промолчала, читаем сами.
+            his_label = str(data.get("his_emotion", "")).strip()
+            if his_label not in PERSON_LABELS:
+                his_label = ""
+            his_intensity = max(0.0, min(1.0, _num(data.get("his_intensity"), 0.0)))
+            if not his_label:
+                his_label, his_intensity = detect_his_state(user_text)
             return Appraisal(
                 deltas=deltas,
                 label=label,
@@ -133,6 +150,8 @@ class Appraiser:
                 source="model",
                 user_arousal=user_arousal,
                 user_valence=user_valence,
+                his_label=his_label,
+                his_intensity=his_intensity,
             )
         except Exception as exc:  # noqa: BLE001 - диалог не должен падать из-за оценки
             log.info("Оценка через модель не удалась (%s), беру эвристику", type(exc).__name__)
@@ -147,6 +166,7 @@ class Appraiser:
         просто грубее. И она не стоит лишних сорока секунд ожидания.
         """
         deltas, label, significance, reason = heuristic_deltas(user_text)
+        his_label, his_intensity = detect_his_state(user_text)
         return Appraisal(
             deltas=deltas,
             label=label,
@@ -155,6 +175,8 @@ class Appraiser:
             source="heuristic",
             user_arousal=user_arousal,
             user_valence=user_valence,
+            his_label=his_label,
+            his_intensity=his_intensity,
         )
 
 

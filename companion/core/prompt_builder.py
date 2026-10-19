@@ -35,6 +35,8 @@ class ContextBundle:
     diary: list[str] = field(default_factory=list)
     episodes: list[str] = field(default_factory=list)
     tools: str = ""
+    his: str = ""
+    preferences: str = ""
 
     def as_text(self) -> str:
         now = self.now
@@ -62,6 +64,10 @@ class ContextBundle:
             lines.append("Твой дневник пока пуст. Если спросят, чем ты занималась, — так и скажи: ничем.")
         if self.style:
             lines.append(f"Как сейчас звучишь: {self.style}")
+        if self.his:
+            lines.append(self.his)
+        if self.preferences:
+            lines.append(self.preferences)
         if self.memories:
             lines.append("Что ты помнишь:")
             lines += [f"- {fragment.text}" for fragment in self.memories]
@@ -90,6 +96,8 @@ class ContextBundle:
             "diary": self.diary,
             "episodes": self.episodes,
             "tools": self.tools,
+            "his": self.his,
+            "preferences": self.preferences,
             "text": self.as_text(),
         }
 

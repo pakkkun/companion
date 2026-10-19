@@ -18,6 +18,7 @@ WEEKDAYS = ("понедельник", "вторник", "среда", "четв�
 def register_all(registry: Registry) -> Registry:
     _register_clock(registry)
     _register_memory(registry)
+    _register_empathy(registry)
     _register_games(registry)
     _register_web(registry)
     _register_notes(registry)
@@ -140,6 +141,58 @@ def _register_memory(registry: Registry) -> None:
             "fact_id": row["id"],
             "correction_id": correction,
             "importance": float(row["importance"] or 0.6),
+        }
+
+
+# --- чтение людей ------------------------------------------------------------
+
+
+def _register_empathy(registry: Registry) -> None:
+    @registry.tool(
+        "emotions.read",
+        "Прочитать, что чувствуют люди в тексте: в отрывке книги, в новости, в чужом "
+        "сообщении. Возвращает по каждому: кто, что чувствует, насколько сильно и по каким "
+        "словам это видно. Работает и на вымышленных персонажах.",
+        {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "отрывок или сообщение целиком"},
+                "source": {
+                    "type": "string",
+                    "description": "откуда это: книга, новость, его реплика, что угодно",
+                },
+            },
+            "required": ["text"],
+        },
+        policy=READ,
+    )
+    async def emotions_read(
+        text: str, source: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...empathy import read_people
+        from ...memory.store import record_activity
+
+        router = (ctx or {}).get("router")
+        people, via = await read_people(text, router=router, context=source)
+        summary = (
+            ", ".join(f"{person.who} — {person.emotion} ({person.intensity:.2f})" for person in people)
+            or "ничего явного"
+        )
+        if conn is not None:
+            record_activity(
+                conn,
+                "notes",
+                target="empathy",
+                result=summary[:160],
+                note=(source or "текст")[:60],
+            )
+        dominant = max(people, key=lambda person: person.intensity, default=None)
+        return {
+            "ok": True,
+            "source": via,
+            "people": [person.to_dict() for person in people],
+            "dominant": dominant.to_dict() if dominant else None,
+            "summary": summary,
         }
 
 

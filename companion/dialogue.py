@@ -19,6 +19,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from . import empathy
 from .autonomy.activities import describe_activity, recent_notes
 from .config import AppConfig
 from .core.bus import DialogueStream
@@ -33,7 +34,7 @@ from .core.prompt_builder import (
 from .core.session import SessionRegistry
 from .db.db import transaction
 from .emotions.appraisal import Appraiser
-from .emotions.core import EmotionCore
+from .emotions.core import EMOTIONS, EmotionCore
 from .emotions.expression import (
     anti_repeat,
     clean_chat_text,
@@ -110,7 +111,14 @@ class Dialogue:
         return max(0.0, (datetime.now() - then).total_seconds())
 
     def build_context(
-        self, channel: str, chat_id: str, state, user_text: str, game: str = ""
+        self,
+        channel: str,
+        chat_id: str,
+        state,
+        user_text: str,
+        game: str = "",
+        his: str = "",
+        prefs: str = "",
     ) -> ContextBundle:
         memories = retrieve(
             self.conn,
@@ -140,6 +148,8 @@ class Dialogue:
             diary=recent_notes(),
             episodes=self._episode_lines(),
             tools=self.tool_catalog(),
+            his=his,
+            preferences=prefs,
         )
 
     async def _maybe_play_move(self, chat_id: str, user_text: str) -> tuple[str, bool]:
@@ -436,7 +446,19 @@ class Dialogue:
         )
 
         # 2. контекст и промпт
-        context = self.build_context(channel, chat_id, state, user_text, game=game_note)
+        # Что он чувствует и как с ним обращаться: это читается, а не выдумывается.
+        empathy.remember_preferences(self.conn, user_text)
+        his_line = empathy.his_state_line(appraisal.his_label, appraisal.his_intensity)
+        prefs_line = empathy.preferences_line(empathy.load_preferences(self.conn))
+        context = self.build_context(
+            channel,
+            chat_id,
+            state,
+            user_text,
+            game=game_note,
+            his=his_line,
+            prefs=prefs_line,
+        )
         await stream.emit("context", context=context.to_dict())
 
         delay = compute_delay(state, user_text, self.config.latency)
@@ -491,8 +513,26 @@ class Dialogue:
                 ]
                 continue
             await stream.emit("tool_call", tool=name, args=args)
-            result = await self.gateway.execute(name, args, channel=channel, ctx={"chat_id": chat_id})
+            result = await self.gateway.execute(
+                name, args, channel=channel, ctx={"chat_id": chat_id, "router": self.router}
+            )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
+            if name == "emotions.read" and isinstance(result.value, dict) and result.value.get("ok"):
+                # Прочитанные чужие чувства её слегка задевают: не сильно, но задевают.
+                dominant = result.value.get("dominant") or {}
+                label = str(dominant.get("emotion") or "")
+                if label in EMOTIONS:
+                    strength = float(dominant.get("intensity") or 0.0)
+                    state = self.emotions.apply_event(
+                        state,
+                        (0.0, 0.0, 0.0),
+                        label,
+                        0.12 + 0.25 * strength,
+                        f"прочитала, что {dominant.get('who', 'человек')} чувствует {label}",
+                        now,
+                    )
+                    self.emotions.save(self.conn, state)
+                    self.emotions.log(self.conn, state, context="прочитала чужие чувства")
             if name == "memory.retract" and isinstance(result.value, dict) and result.value.get("ok"):
                 # Узнать, что её прежнее знание было ложным, — тоже событие: стыдно,
                 # что держалась за неправду, и легче, что правда на месте.
