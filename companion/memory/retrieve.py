@@ -178,10 +178,13 @@ def retrieve(
         if channel and chat_id and (row.get("channel") != channel or row.get("chat_id") != chat_id):
             # личные переписки не подмешиваются в другие каналы
             continue
+        # Чьи это слова — прямо в тексте: без пометки она принимает свои
+        # реплики за слова собеседника.
+        speaker = "он" if row.get("role") == "user" else "она"
         fragments.append(
             MemoryFragment(
                 kind="message",
-                text=f"{row['role']}: {row['text']}",
+                text=f"{speaker}: {row['text']}",
                 score=score_fragment(row),
                 ts=str(row.get("ts", "")),
                 source_id=row.get("id"),

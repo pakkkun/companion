@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 from companion.config import load_config
 from companion.emotions.core import EMOTIONS, EmotionCore, EmotionState, heuristic_deltas
@@ -118,7 +119,9 @@ def test_intensity_calms_down_after_a_strong_moment():
 
 def test_mirroring_moves_but_does_not_copy():
     core = make_core()
-    mirrored = core.mirror(EmotionState(), user_arousal=1.0, user_valence=1.0, now=time.time())
+    # Полдень: ночью базовая линия сонная, и проверка ломалась бы после полуночи.
+    noon = datetime.now().replace(hour=14, minute=0, second=0, microsecond=0).timestamp()
+    mirrored = core.mirror(EmotionState(), user_arousal=1.0, user_valence=1.0, now=noon)
     assert mirrored.arousal > 0.0
     assert mirrored.arousal < 1.0, "она не должна становиться копией собеседника"
 

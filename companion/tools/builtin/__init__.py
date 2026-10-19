@@ -10,9 +10,20 @@ import random
 from datetime import datetime
 from typing import Any
 
+from ...browser import CARDS_JS
+from ...config import load_limits
 from ..registry import READ, WRITE, Registry
 
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+def activity_result_limit() -> int:
+    """Сколько знаков её дела хранить в журнале.
+
+    Обрезанная запись в панели читается как ошибка, а не как «там дальше ещё
+    что-то», поэтому длина живёт в конфиге.
+    """
+    return load_limits().activity_result
 
 
 def register_all(registry: Registry) -> Registry:
@@ -21,6 +32,8 @@ def register_all(registry: Registry) -> Registry:
     _register_empathy(registry)
     _register_games(registry)
     _register_web(registry)
+    _register_browser(registry)
+    _register_discord(registry)
     _register_notes(registry)
     _register_machine(registry)
     return registry
@@ -72,7 +85,7 @@ def _register_memory(registry: Registry) -> None:
         from ...memory.store import add_fact, record_activity
 
         fact_id = add_fact(conn, text, subject=subject)
-        record_activity(conn, "notes", target="memory", result=text[:120], note="запомнила сама")
+        record_activity(conn, "notes", target="memory", result=text[:activity_result_limit()], note="запомнила сама")
         return {"fact_id": fact_id, "saved": text}
 
     @registry.tool(
@@ -183,7 +196,7 @@ def _register_empathy(registry: Registry) -> None:
                 conn,
                 "notes",
                 target="empathy",
-                result=summary[:160],
+                result=summary[:activity_result_limit()],
                 note=(source or "текст")[:60],
             )
         dominant = max(people, key=lambda person: person.intensity, default=None)
@@ -330,12 +343,20 @@ def _register_games(registry: Registry) -> None:
 # --- интернет (только чтение, без ключей) ----------------------------------
 # Википедия с этого адреса отвечает 403 («robot policy»), поэтому источники другие:
 # RSS-ленты новостей и каталог книг. Оба бесплатны и не требуют регистрации.
+#
+# Ленты подобраны по тону: наука, технологии, игры, спорт, стартапы. Новостные
+# агентства (лента.ру, ТАСС) убраны — из них она читала только трагедии и
+# санкции, и после этого весь её день был грустным.
 
 NEWS_FEEDS = {
-    "lenta": "https://lenta.ru/rss/news",
-    "tass": "https://tass.ru/rss/v2.xml",
     "nplus1": "https://nplus1.ru/rss",
+    "naked_science": "https://naked-science.ru/feed/",
     "habr": "https://habr.com/ru/rss/news/?fl=ru",
+    "ixbt": "https://www.ixbt.com/export/news.rss",
+    "vc": "https://vc.ru/rss",
+    "3dnews": "https://3dnews.ru/news/rss/",
+    "dtf": "https://dtf.ru/rss/",
+    "championat": "https://www.championat.com/rss/news",
 }
 BOOKS_API = "https://openlibrary.org/search.json"
 # Заголовки HTTP обязаны быть ASCII: кириллица в User-Agent роняет запрос целиком,
@@ -343,32 +364,63 @@ BOOKS_API = "https://openlibrary.org/search.json"
 USER_AGENT = "companion/0.1 (local ai companion)"
 
 
+def news_feeds() -> dict[str, str]:
+    """Ленты новостей: из конфига, а этот список — запасной.
+
+    Ленты живут в config.yaml, чтобы их можно было менять, не трогая код.
+    """
+    from ...config import load_config
+
+    feeds = dict(load_config().news.feeds)
+    return feeds or dict(NEWS_FEEDS)
+
+
+def twitter_accounts() -> tuple[str, ...]:
+    """Аккаунты X, которые она читает."""
+    from ...config import load_config
+
+    return tuple(load_config().news.twitter_accounts)
+
+
+def browser_pages() -> tuple[str, ...]:
+    """Страницы, которые она открывает сама, если адрес не назвали."""
+    from ...config import load_config
+
+    return tuple(load_config().browser_pages.pages)
+
+
 def _register_web(registry: Registry) -> None:
     import httpx
 
     def _rss_text(xml: str, limit: int) -> list[str]:
         """Заголовки из RSS. Разбор — без внешних библиотек: ленты простые."""
+        import html
         import re
 
-        items = re.findall(r"<item>(.*?)</item>", xml, re.DOTALL)
+        # <item> у некоторых лент с атрибутами («<item >»): жёсткий разбор
+        # их молча терял, и лента выглядела пустой.
+        items = re.findall(r"<item[^>]*>(.*?)</item>", xml, re.DOTALL)
         out: list[str] = []
         for item in items[:limit]:
             title = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", item, re.DOTALL)
             link = re.search(r"<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>", item, re.DOTALL)
             if not title:
                 continue
-            clean = re.sub(r"<[^>]+>", "", title.group(1)).strip()
-            url = link.group(1).strip() if link else ""
+            clean = html.unescape(re.sub(r"<[^>]+>", "", title.group(1))).strip()
+            url = html.unescape(link.group(1).strip()) if link else ""
             out.append(f"{clean} — {url}" if url else clean)
         return out
 
     @registry.tool(
         "web.read_news",
-        "Прочитать свежие новости из русских RSS-лент",
+        f"Прочитать свежие новости из RSS-лент ({', '.join(news_feeds())})",
         {
             "type": "object",
             "properties": {
-                "source": {"type": "string", "description": "лента: lenta | tass | nplus1 | habr"},
+                "source": {
+                    "type": "string",
+                    "description": f"лента: {' | '.join(news_feeds())}",
+                },
                 "limit": {"type": "integer", "description": "сколько заголовков, по умолчанию 5"},
             },
         },
@@ -376,9 +428,10 @@ def _register_web(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def web_read_news(source: str = "", limit: int = 5, **_: Any) -> dict[str, Any]:
-        name = source if source in NEWS_FEEDS else random.choice(list(NEWS_FEEDS))
+        feeds = news_feeds()
+        name = source if source in feeds else random.choice(list(feeds))
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.get(NEWS_FEEDS[name], headers={"User-Agent": USER_AGENT})
+            resp = await client.get(feeds[name], headers={"User-Agent": USER_AGENT})
             resp.raise_for_status()
         return {"source": name, "items": _rss_text(resp.text, max(1, min(int(limit), 10)))}
 
@@ -414,6 +467,280 @@ def _register_web(registry: Registry) -> None:
             for doc in docs
         ]
         return {"query": query, "books": books}
+
+    @registry.tool(
+        "web.read_page",
+        "Открыть страницу в браузере и прочитать её: заголовки или текст. "
+        "Так читается лента X (Twitter) и страницы без RSS",
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "адрес страницы, http или https"},
+                "selector": {
+                    "type": "string",
+                    "description": "необязательно: css-селектор нужных элементов",
+                },
+                "limit": {"type": "integer", "description": "сколько заголовков, по умолчанию 20"},
+            },
+            "required": ["url"],
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def web_read_page(
+        url: str, selector: str = "", limit: int = 20, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        reader = (ctx or {}).get("reader")
+        if reader is None or not getattr(reader, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        return await reader.read(url, selector=selector, limit=limit)
+
+    @registry.tool(
+        "web.read_twitter",
+        "Прочитать свежие посты из X (Twitter): страница аккаунта видна и без входа",
+        {
+            "type": "object",
+            "properties": {
+                "account": {
+                    "type": "string",
+                    "description": f"аккаунт: {' | '.join(twitter_accounts())}",
+                },
+                "limit": {"type": "integer", "description": "сколько постов, по умолчанию 5"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def web_read_twitter(
+        account: str = "", limit: int = 5, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        reader = (ctx or {}).get("reader")
+        if reader is None or not getattr(reader, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        accounts = list(twitter_accounts())
+        if not accounts:
+            return {"ok": False, "reason": "не заданы аккаунты X для чтения"}
+        name = account if account in accounts else random.choice(accounts)
+        count = max(1, min(int(limit), 20))
+        url = f"https://x.com/{name}"
+        # Разбор общий: посты — это «карточки» на странице, как и записи
+        # в любой ленте. Под X ничего особенного дописывать не приходится.
+        data = await reader.read(
+            url,
+            extract_js=CARDS_JS,
+            wait_selector="article",
+            limit=count,
+        )
+        if not data.get("ok"):
+            return data
+        items = list(data.get("items") or [])
+        if not items:
+            # Ничего не пришло: говорим об этом и показываем, что было
+            # на странице. Молчаливый пустой список выглядит как «постов
+            # нет», а на деле это поломка чтения.
+            return {
+                "ok": False,
+                "reason": "лента X оказалась пустой",
+                "title": str(data.get("title") or ""),
+                "note": str(data.get("text") or "")[:400],
+            }
+        return {"ok": True, "source": f"x.com/{name}", "items": items}
+
+
+# --- вкладки браузера ------------------------------------------------------------
+
+
+def _register_browser(registry: Registry) -> None:
+    """Вкладки браузера: она сама выбирает, что открыть, и читает это.
+
+    Отдельный инструмент под каждый сайт не нужен: открыть страницу, прочитать
+    и закрыть вкладку умеет любой браузер. Под X, новости или что-то ещё
+    ничего дописывать не приходится.
+    """
+
+    def _tabs(ctx: Any) -> Any:
+        return (ctx or {}).get("tabs")
+
+    @registry.tool(
+        "browser.tabs",
+        "Список вкладок браузера: номер, заголовок, адрес",
+        {"type": "object", "properties": {}},
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def browser_tabs(ctx: Any = None, **_: Any) -> dict[str, Any]:
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        return {"ok": True, "tabs": await tabs.list_tabs()}
+
+    @registry.tool(
+        "browser.open",
+        "Открыть страницу в браузере: новая вкладка или переход в уже открытую",
+        {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": (
+                        "адрес страницы, http или https. Пусто — открыть одну из "
+                        f"её страниц: {' | '.join(browser_pages())}"
+                    ),
+                },
+                "tab": {
+                    "type": "integer",
+                    "description": "номер вкладки из browser.tabs; 0 — новая",
+                },
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def browser_open(
+        url: str = "", tab: int = 0, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        target = str(url or "").strip()
+        if not target:
+            pages = browser_pages()
+            if not pages:
+                return {"ok": False, "reason": "не задано, какие страницы открывать"}
+            target = random.choice(list(pages))
+        return await tabs.open(target, tab=int(tab or 0))
+
+    @registry.tool(
+        "browser.read",
+        "Прочитать вкладку: заголовок страницы и её карточки (посты, статьи, записи)",
+        {
+            "type": "object",
+            "properties": {
+                "tab": {"type": "integer", "description": "номер вкладки; 0 — последняя"},
+                "selector": {
+                    "type": "string",
+                    "description": "необязательно: css-селектор карточек вместо article",
+                },
+                "limit": {"type": "integer", "description": "сколько карточек, по умолчанию 10"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def browser_read(
+        tab: int = 0, selector: str = "", limit: int = 10, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        return await tabs.read(tab=int(tab or 0), selector=selector, limit=limit)
+
+    @registry.tool(
+        "browser.focus",
+        "Переключить окно браузера на вкладку, чтобы человек её увидел",
+        {
+            "type": "object",
+            "properties": {
+                "tab": {"type": "integer", "description": "номер вкладки; 0 — последняя"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def browser_focus(tab: int = 0, ctx: Any = None, **_: Any) -> dict[str, Any]:
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        return await tabs.focus(tab=int(tab or 0))
+
+    @registry.tool(
+        "browser.close",
+        "Закрыть вкладку браузера (только ту, что открыла она сама)",
+        {
+            "type": "object",
+            "properties": {
+                "tab": {"type": "integer", "description": "номер вкладки; 0 — последняя"},
+            },
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def browser_close(tab: int = 0, ctx: Any = None, **_: Any) -> dict[str, Any]:
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        return await tabs.close(tab=int(tab or 0))
+
+
+# --- серверы Discord ----------------------------------------------------------
+
+
+def _register_discord(registry: Registry) -> None:
+    """Серверы Discord: где она есть, что там написано и как она туда пишет.
+
+    В чат (диалог) пересылается только личка. Серверные каналы она читает и
+    пишет сама — но в разговор они не превращаются.
+    """
+
+    def _bot(ctx: Any) -> Any:
+        return (ctx or {}).get("discord")
+
+    @registry.tool(
+        "discord.servers",
+        "Список серверов Discord, где она состоит, и их каналов",
+        {"type": "object", "properties": {}},
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def discord_servers(ctx: Any = None, **_: Any) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.list_servers()
+
+    @registry.tool(
+        "discord.read_channel",
+        "Открыть канал сервера Discord и прочитать последние сообщения",
+        {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "название сервера, если известно"},
+                "channel": {"type": "string", "description": "название канала"},
+                "limit": {"type": "integer", "description": "сколько сообщений, по умолчанию 15"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def discord_read_channel(
+        server: str = "", channel: str = "", limit: int = 15, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.read_server_channel(server=server, channel=channel, limit=limit)
+
+    @registry.tool(
+        "discord.write_channel",
+        "Написать сообщение в канал сервера Discord",
+        {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "название сервера"},
+                "channel": {"type": "string", "description": "название канала"},
+                "text": {"type": "string", "description": "что написать"},
+            },
+            "required": ["text"],
+        },
+        policy=WRITE,
+    )
+    async def discord_write_channel(
+        server: str = "", channel: str = "", text: str = "", ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.write_server_channel(server=server, channel=channel, text=text)
 
 
 # --- свои заметки и проекты -------------------------------------------------
@@ -478,19 +805,24 @@ def _register_notes(registry: Registry) -> None:
         router = (ctx or {}).get("router")
         if router is None:
             return {"ok": False, "reason": "модель недоступна"}
+        # Переписка целиком и с указанием, чьи это слова. Без пометок она
+        # читала собственные реплики как слова собеседника и в дневнике
+        # писала: «ты мне рассказала, что ведёшь дневник».
         rows = conn.execute(
-            "SELECT text FROM messages WHERE role='her' ORDER BY id DESC LIMIT 12"
+            "SELECT role, text FROM messages ORDER BY id DESC LIMIT 12"
         ).fetchall()
         if not rows:
             return {"ok": False, "reason": "пока нечего обдумывать"}
-        transcript = "\n".join(row["text"] for row in rows)
+        transcript = "\n".join(
+            f"{'Он' if row['role'] == 'user' else 'Ты'}: {row['text']}" for row in rows
+        )
         # Журнал её собственных дел: мысль должна быть о том, что правда было.
         # Без этого она сочиняет прошлое («вчера вечером ты был занят»).
         journal_rows = conn.execute(
             "SELECT target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 12"
         ).fetchall()
         journal = "\n".join(
-            f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {str(row['result'])[:120]}"
+            f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {str(row['result'])[:activity_result_limit()]}"
             for row in journal_rows
         ) or "пока ничего"
         text = await router.complete(
@@ -502,14 +834,16 @@ def _register_notes(registry: Registry) -> None:
                         "Ты — девушка, ИИ-компаньон. Отвечай по-русски, от первого лица "
                         "женского рода, 1–2 предложения, без списков. Не выдумывай: пиши "
                         "только о том, что есть в списке дел и в его словах. Прошедшее "
-                        "не придумывай — вчерашнего дня в списке нет."
+                        "не придумывай — вчерашнего дня в списке нет. Строки «Он:» — это "
+                        "его слова, строки «Ты:» — твои собственные: не выдавай свои "
+                        "реплики за его."
                     ),
                 },
                 {
                     "role": "user",
                     "content": (
                         f"Вот что ты на самом деле делала сегодня:\n{journal}\n\n"
-                        f"Вот твои последние реплики:\n{transcript}\n\n"
+                        f"Вот слова переписки (в начале строки — чья реплика):\n{transcript}\n\n"
                         "О чём ты сейчас думаешь?"
                     ),
                 },
@@ -518,7 +852,7 @@ def _register_notes(registry: Registry) -> None:
         )
 
         daily_note(conn, [f"мысль: {text}"])
-        record_activity(conn, "self", target="self.reflect", result=text[:160])
+        record_activity(conn, "self", target="self.reflect", result=text[:activity_result_limit()])
         return {"ok": True, "thought": text}
 
 

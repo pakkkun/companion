@@ -1,0 +1,425 @@
+"""Чтение страниц через тот браузер, который у неё уже есть.
+
+Отдельный браузер ради новостей не нужен: у неё уже есть окно, в котором она
+пишет в Discord. Новая вкладка открывается, страница читается и закрывается —
+окно возвращается к Discord, а лишняя память не тратится.
+
+Через браузер читается то, что по RSS не отдаётся: лента X (Twitter) без API,
+страницы без RSS и всё, где нужен живой JavaScript.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+# Страховка: только обычные страницы. Никаких file://, data: и прочих схем.
+ALLOWED_SCHEMES = ("http://", "https://")
+# Сколько ждать, пока страница отдаст содержимое.
+PAGE_TIMEOUT_MS = 25000
+# Сколько ждать конкретного элемента (лента X рисуется скриптом).
+WAIT_TIMEOUT_MS = 20000
+# Пауза после загрузки, если нужный элемент не ждём: страница могла ещё дорисовываться.
+SETTLE_MS = 1500
+# Сколько ждать и пробовать снова, если страница ещё пустая.
+# Тяжёлые страницы (лента X) рисуются долго: элемент появляется раньше текста.
+RETRY_MS = 3000
+RETRY_ATTEMPTS = 3
+# Сколько текста забрать, если разобрать по элементам не вышло.
+TEXT_LIMIT = 4000
+# Селекторы заголовков — по очереди, пока что-нибудь не найдётся.
+HEADLINE_SELECTORS = (
+    "[data-testid='tweetText']",  # X (Twitter)
+    "article h2",
+    "h1",
+    "h2",
+    "h3",
+)
+
+# Общий разбор страницы. Правило не привязано к сайту: внутри «карточки»
+# (статья, пост, запись) берём заголовок и самый длинный блок без вложенных
+# div'ов — обычно это сам текст, а не кнопки и счётчики.
+# Один разбор на все сайты: под каждый новый сайт ничего дописывать не надо.
+CARDS_JS = r"""
+(sel) => {
+  const text = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  const lines = (el) => (el.innerText || el.textContent || '').trim().split('\n')
+    .map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const card of Array.from(document.querySelectorAll(sel || 'article'))) {
+    const head = card.querySelector('h1, h2, h3, h4');
+    let title = head ? text(head) : '';
+    if (!title) {
+      // Заголовка нет: берём первую строку карточки — обычно это имя
+      // автора или рубрика. Правило общее: строка короткая, а дальше текст.
+      const parts = lines(card);
+      if (parts.length > 1 && parts[0].length <= 60) title = parts[0];
+    }
+    let body = '';
+    for (const div of card.querySelectorAll('div')) {
+      if (div.querySelector('div')) continue;   // не лист — значит, это контейнер
+      const value = text(div);
+      if (value.length > body.length) body = value;
+    }
+    if (!body) body = text(card);
+    if (!body && !title) continue;
+    out.push({title: title, text: body});
+  }
+  return out;
+}
+"""
+
+
+async def page_cards(page: Any, selector: str = "", limit: int = 20) -> list[str]:
+    """Карточки страницы как строки «заголовок: текст».
+
+    Пустой список означает «не нашлось», а не «страница пустая»: тогда
+    читатель берёт сам текст страницы.
+    """
+    try:
+        found = await page.evaluate(CARDS_JS, selector or "article")
+    except Exception as exc:  # noqa: BLE001 - разметка могла поменяться
+        log.debug("Не разобрала карточки страницы: %s", exc)
+        return []
+    out: list[str] = []
+    for item in found or []:
+        if isinstance(item, dict):
+            title = str(item.get("title") or "").strip()
+            body = str(item.get("text") or "").strip()
+            if title and body.startswith(title):
+                body = body[len(title) :].strip(" -—:·|")
+            line = f"{title}: {body}" if title and body else (body or title)
+        else:
+            line = " ".join(str(item).split())
+        if line:
+            out.append(line)
+    return out[: max(1, min(int(limit), 50))]
+
+
+async def page_body(page: Any, limit: int = TEXT_LIMIT) -> str:
+    """Весь текст страницы — когда структуру разобрать не удалось."""
+    try:
+        text = await page.inner_text("body")
+    except Exception:  # noqa: BLE001 - страница могла быть пустой
+        return ""
+    return str(text or "")[:limit]
+
+
+class PageReader:
+    """Читает страницу в уже открытом браузере."""
+
+    def __init__(self, context: Any = None) -> None:
+        self._context = context
+
+    @property
+    def available(self) -> bool:
+        return self._context is not None
+
+    async def read(
+        self,
+        url: str,
+        *,
+        selector: str = "",
+        limit: int = 20,
+        extract_js: str = "",
+        wait_selector: str = "",
+    ) -> dict[str, Any]:
+        """Открыть адрес и вернуть заголовки (или текст, если заголовков нет).
+
+        extract_js — функция на JavaScript, которая возвращает список строк.
+        Так вытаскиваются твиты: их разметка меняется, а текст лежит в статье.
+        """
+        if not url.startswith(ALLOWED_SCHEMES):
+            return {"ok": False, "reason": "только http и https"}
+        if self._context is None:
+            return {"ok": False, "reason": "браузер не открыт"}
+        try:
+            return await self._read(
+                url,
+                selector=selector,
+                limit=limit,
+                extract_js=extract_js,
+                wait_selector=wait_selector,
+            )
+        except Exception as exc:  # noqa: BLE001 - страница могла не открыться
+            log.info("Страница не прочиталась (%s): %s", type(exc).__name__, exc)
+            return {"ok": False, "reason": f"не открылось: {exc}"}
+
+    async def _read(
+        self,
+        url: str,
+        *,
+        selector: str,
+        limit: int,
+        extract_js: str,
+        wait_selector: str,
+    ) -> dict[str, Any]:
+        page = await self._context.new_page()
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            await self._settle(page, wait_selector)
+            title = ""
+            try:
+                title = (await page.title()) or ""
+            except Exception:  # noqa: BLE001 - заголовок не обязателен
+                title = ""
+            items: list[str] = []
+            # Тяжёлые страницы рисуются долго: элемент появляется раньше
+            # текста. Поэтому пустой результат — это «ещё не догрузилось»,
+            # а не «ничего нет»: пробуем ещё несколько раз.
+            for attempt in range(RETRY_ATTEMPTS):
+                if extract_js:
+                    items = await self._extract(page, extract_js)
+                else:
+                    selectors = [selector] if selector else list(HEADLINE_SELECTORS)
+                    for sel in selectors:
+                        items = await self._texts(page, sel)
+                        if items:
+                            break
+                if items or attempt == RETRY_ATTEMPTS - 1:
+                    break
+                await page.wait_for_timeout(RETRY_MS)
+            text = ""
+            if not items:
+                text = (await self._body(page))[:TEXT_LIMIT]
+            return {
+                "ok": True,
+                "url": url,
+                "title": title,
+                "items": items[: max(1, min(int(limit), 50))],
+                "text": text,
+            }
+        finally:
+            # Вкладка закрывается сразу: окно пользователя не должно остаться
+            # на чужой странице.
+            try:
+                await page.close()
+            except Exception as exc:  # noqa: BLE001 - вкладка могла закрыться сама
+                log.debug("Не удалось закрыть вкладку: %s", exc)
+
+    async def _settle(self, page: Any, wait_selector: str) -> None:
+        """Дождаться содержимого: страница могла дорисовываться."""
+        if wait_selector:
+            try:
+                await page.wait_for_selector(wait_selector, timeout=WAIT_TIMEOUT_MS)
+                return
+            except Exception:  # noqa: BLE001 - элемента могло не быть
+                log.debug("Не дождались элемента %s", wait_selector)
+        await page.wait_for_timeout(SETTLE_MS)
+
+    async def _extract(self, page: Any, extract_js: str) -> list[str]:
+        try:
+            found = await page.evaluate(extract_js)
+        except Exception as exc:  # noqa: BLE001 - скрипт мог упасть на разметке
+            log.info("Разбор страницы не удался (%s): %s", type(exc).__name__, exc)
+            return []
+        out: list[str] = []
+        for item in found or []:
+            if isinstance(item, dict):
+                title = str(item.get("title") or "").strip()
+                body = str(item.get("text") or "").strip()
+                text = f"{title}: {body}" if title and body else (body or title)
+            else:
+                text = " ".join(str(item).split())
+            if text:
+                out.append(text)
+        return out
+
+    async def _texts(self, page: Any, selector: str) -> list[str]:
+        try:
+            found = await page.eval_on_selector_all(
+                selector,
+                "els => els.map(e => (e.innerText || e.textContent || '').trim()).filter(Boolean)",
+            )
+        except Exception:  # noqa: BLE001 - селектор мог не совпасть
+            return []
+        return [str(item).strip() for item in (found or []) if str(item).strip()]
+
+    async def _body(self, page: Any) -> str:
+        try:
+            return await page.inner_text("body")
+        except Exception:  # noqa: BLE001 - страница могла быть пустой
+            return ""
+
+
+class TabManager:
+    """Живые вкладки браузера: открыть, переключиться, прочитать, закрыть.
+
+    Отдельный инструмент под каждый сайт не нужен: она сама выбирает, что
+    открыть, и читает это одним общим способом (см. CARDS_JS).
+
+    Рабочие вкладки — личная переписка и навигация по серверам — закрывать
+    нельзя: на них держится её связь с Discord. Поэтому менеджер помнит
+    только те вкладки, которые открыл сам.
+    """
+
+    def __init__(self, context: Any = None, max_tabs: int = 6) -> None:
+        self._context = context
+        self._max_tabs = max(1, int(max_tabs))
+        # Номера вкладок не переиспользуются: закрытая вкладка не должна
+        # вдруг оказаться другой страницей.
+        self._numbers: dict[int, int] = {}
+        self._mine: dict[int, Any] = {}
+        self._counter = 0
+        self._current = 0
+
+    @property
+    def available(self) -> bool:
+        return self._context is not None
+
+    async def list_tabs(self) -> list[dict[str, Any]]:
+        """Все вкладки окна: номер, заголовок, адрес."""
+        out: list[dict[str, Any]] = []
+        for page in self._pages():
+            out.append(
+                {
+                    "tab": self._number(page),
+                    "title": await self._title(page),
+                    "url": self._url(page),
+                    "own": id(page) in self._mine,
+                }
+            )
+        return out
+
+    async def open(self, url: str, tab: int = 0) -> dict[str, Any]:
+        """Открыть адрес: в новой вкладке или в уже открытой (если указана)."""
+        if not url.startswith(ALLOWED_SCHEMES):
+            return {"ok": False, "reason": "только http и https"}
+        if self._context is None:
+            return {"ok": False, "reason": "браузер не открыт"}
+        page = await self._find(tab) if tab else None
+        if page is None:
+            await self._trim()
+            try:
+                page = await self._context.new_page()
+            except Exception as exc:  # noqa: BLE001 - окно могли закрыть
+                return {"ok": False, "reason": f"не открылась вкладка: {exc}"}
+            self._mine[id(page)] = page
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 - страница могла не открыться
+            return {"ok": False, "reason": f"не открылось: {exc}"}
+        number = self._number(page)
+        self._current = number
+        return {"ok": True, "tab": number, "url": self._url(page)}
+
+    async def read(self, tab: int = 0, selector: str = "", limit: int = 20) -> dict[str, Any]:
+        """Прочитать вкладку: заголовок страницы и её карточки."""
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        cards = await page_cards(page, selector, limit)
+        text = "" if cards else await page_body(page)
+        number = self._number(page)
+        self._current = number
+        return {
+            "ok": True,
+            "tab": number,
+            "title": await self._title(page),
+            "url": self._url(page),
+            "cards": cards,
+            "text": text,
+        }
+
+    async def focus(self, tab: int = 0) -> dict[str, Any]:
+        """Переключить окно на вкладку: чтобы человек её увидел."""
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        try:
+            await page.bring_to_front()
+        except Exception as exc:  # noqa: BLE001 - окно могло уйти в фон
+            log.debug("Не переключилась вкладка: %s", exc)
+        number = self._number(page)
+        self._current = number
+        return {"ok": True, "tab": number, "title": await self._title(page)}
+
+    async def close(self, tab: int = 0) -> dict[str, Any]:
+        """Закрыть вкладку. Рабочие вкладки закрывать нельзя."""
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        if id(page) not in self._mine:
+            return {"ok": False, "reason": "рабочие вкладки закрывать нельзя"}
+        try:
+            await page.close()
+        except Exception as exc:  # noqa: BLE001 - вкладка могла закрыться сама
+            return {"ok": False, "reason": f"не закрылось: {exc}"}
+        number = self._numbers.get(id(page), tab)
+        self._mine.pop(id(page), None)
+        self._numbers.pop(id(page), None)
+        if self._current == number:
+            self._current = 0
+        return {"ok": True, "tab": number}
+
+    # --- внутреннее ---------------------------------------------------------
+
+    def _pages(self) -> list[Any]:
+        if self._context is None:
+            return []
+        try:
+            return list(self._context.pages)
+        except Exception:  # noqa: BLE001 - контекст мог закрыться
+            return []
+
+    def _number(self, page: Any) -> int:
+        key = id(page)
+        number = self._numbers.get(key)
+        if number is None:
+            self._counter += 1
+            number = self._counter
+            self._numbers[key] = number
+        return number
+
+    def _url(self, page: Any) -> str:
+        try:
+            return str(page.url or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def _title(self, page: Any) -> str:
+        try:
+            return str(await page.title() or "")
+        except Exception:  # noqa: BLE001 - вкладка могла закрыться
+            return ""
+
+    async def _find(self, tab: int) -> Any:
+        """Вкладка по номеру. 0 — та, с которой она работала последней."""
+        pages = self._pages()
+        if tab:
+            for page in pages:
+                if self._numbers.get(id(page)) == tab:
+                    return page
+            return None
+        if self._current:
+            for page in pages:
+                if self._numbers.get(id(page)) == self._current:
+                    return page
+        for page in reversed(pages):
+            if id(page) in self._mine:
+                return page
+        return pages[-1] if pages else None
+
+    async def _trim(self) -> None:
+        """Много своих вкладок — закрываем самую старую."""
+        own = list(self._mine.values())
+        while len(own) >= self._max_tabs:
+            oldest = own.pop(0)
+            try:
+                await oldest.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._mine.pop(id(oldest), None)
+            self._numbers.pop(id(oldest), None)
+
+
+__all__ = [
+    "PageReader",
+    "TabManager",
+    "ALLOWED_SCHEMES",
+    "CARDS_JS",
+    "page_cards",
+    "page_body",
+]

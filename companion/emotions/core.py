@@ -145,7 +145,9 @@ class EmotionCore:
         elapsed_min = max(0.0, (now - state.updated_at) / 60.0)
         if elapsed_min <= 0:
             return state
-        hour = datetime.now().hour
+        # Час берём из того же момента, что и затухание: иначе состояние
+        # тянется к ночной базовой линии в полдень (и наоборот).
+        hour = datetime.fromtimestamp(now).hour
         bp, ba, bd = self.baseline_for_hour(hour)
         tau = self.tau_for(state.label)
         factor = math.exp(-elapsed_min / max(tau, 1.0))

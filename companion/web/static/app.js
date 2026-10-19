@@ -77,21 +77,26 @@ function deliveryNote(meta) {
 }
 
 async function loadHistory() {
-  if (chatTarget.channel === "discord") {
-    await renderDiscordHistory();
+  // Пока грузили, беседа могла смениться: тогда показывать нечего — иначе
+  // в зеркале Discord окажутся реплики из веба.
+  const target = { ...chatTarget };
+  if (target.channel === "discord") {
+    await renderDiscordHistory(target);
     return;
   }
   if (historyLoaded) return;
   const data = await api.get("/api/chat/history?limit=60");
+  if (chatTarget.channel !== target.channel) return;
   (data.messages || []).forEach((m) => addMessage(m.role, m.text, localTime(m.ts, true)));
   historyLoaded = true;
 }
 
-async function renderDiscordHistory() {
+async function renderDiscordHistory(target = chatTarget) {
   if (!discordChatId) return;
   const data = await api.get(
     `/api/chat/history?channel=discord&chat_id=${encodeURIComponent(discordChatId)}&limit=60`,
   );
+  if (chatTarget.channel !== target.channel) return;
   const rows = data.messages || [];
   rows
     .filter((m) => m.id > lastRenderedId)
@@ -111,9 +116,13 @@ function setChatTarget(target) {
   const isDiscord = target.channel === "discord";
   $("#chat-input").disabled = isDiscord;
   $("#chat-input").placeholder = isDiscord
-    ? "здесь окно в переписку — пиши ей в самом Discord"
+    ? "здесь показывают её переписку в Discord"
     : "напиши ей…";
-  $("#chat-note").textContent = isDiscord && discordRestricted ? "Discord ограничил отправку" : "";
+  $("#chat-note").textContent = isDiscord
+    ? discordRestricted
+      ? "Discord ограничил отправку"
+      : "зеркало переписки: окно браузера — это её аккаунт, писать ей нужно из своего Discord"
+    : "";
 }
 
 $$(".chan").forEach((btn) =>
@@ -358,6 +367,12 @@ async function refreshLife() {
     "следующая попытка": init.next_possible || "—",
     "её последние инициативы": (init.recent || []).map((r) => `${localTime(r.ts, true)} — ${r.text}`).join(" / ") || "—",
   });
+  const notice = data.noticing || {};
+  $("#life-notice").innerHTML = kvTable({
+    "замечает": notice.enabled ? "да" : "нет",
+    "что она видела": (notice.recent || []).join(" / ") || "—",
+    "фактов о нём сегодня": `${notice.facts_today ?? 0} из ${notice.facts_per_day ?? "?"}`,
+  });
   const act = data.last_action || {};
   $("#life-action").innerHTML = Object.keys(act).length
     ? kvTable({
@@ -516,7 +531,7 @@ async function refreshTools() {
     ? data.approvals
         .map(
           (a) =>
-            `<div class="kv"><span>${esc(a.tool)}</span><span>${esc(a.args || "").slice(0, 40)}</span></div>` +
+            `<div class="kv"><span>${esc(a.tool)}</span><span>${esc(a.args || "").slice(0, 200)}</span></div>` +
             `<div class="actions"><button class="yes" data-ap="${a.id}">разрешить</button><button class="no" data-ap="${a.id}">запретить</button></div>`,
         )
         .join("")

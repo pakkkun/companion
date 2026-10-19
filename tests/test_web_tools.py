@@ -102,3 +102,113 @@ async def test_find_books_parses_russian_authors(fake_http):
 def test_feeds_are_real_urls():
     assert all(url.startswith("https://") for url in NEWS_FEEDS.values())
     assert "openlibrary.org" in BOOKS_API
+
+
+# --- чтение X (Twitter) --------------------------------------------------------
+# Ленты X мертвы: зеркала закрыты, отдают 404 или 451. Живая страница аккаунта
+# видна без входа, поэтому читать её приходится тем же браузером, в котором она
+# уже сидит в Discord.
+
+
+class FakeReader:
+    """Читалка страниц-заглушка: видно, какую страницу открыли и с каким скриптом."""
+
+    def __init__(self, items: list[str] | None = None, ok: bool = True) -> None:
+        self.available = True
+        self.items = list(items or [])
+        self.ok = ok
+        self.calls: list[dict] = []
+
+    async def read(self, url: str, **kwargs: object) -> dict:
+        self.calls.append({"url": url, **kwargs})
+        return {"ok": self.ok, "url": url, "title": "X", "items": list(self.items), "text": ""}
+
+
+async def test_read_twitter_opens_the_account_page():
+    """Аккаунт читается браузером: страница аккаунта и разбор постов."""
+    from companion.tools.builtin import _register_web
+    from companion.tools.registry import Registry
+
+    registry = Registry()
+    _register_web(registry)
+    reader = FakeReader(["NASA: запуск состоялся", "Nature: новая статья"])
+    result = await registry.get("web.read_twitter").handler(
+        account="NASA", limit=5, ctx={"reader": reader}
+    )
+    assert result["source"] == "x.com/NASA"
+    assert "запуск состоялся" in result["items"][0]
+    call = reader.calls[0]
+    assert call["url"] == "https://x.com/NASA"
+    # Посты рисуются скриптом: без ожидания и разбора страница пустая.
+    assert call["wait_selector"] == "article"
+    assert "article" in str(call["extract_js"])
+
+
+async def test_read_twitter_without_browser_says_so():
+    """Без окна браузера она не выдумывает посты: говорит, что читать нечем."""
+    from companion.tools.builtin import _register_web
+    from companion.tools.registry import Registry
+
+    registry = Registry()
+    _register_web(registry)
+    result = await registry.get("web.read_twitter").handler(account="NASA", ctx={})
+    assert result["ok"] is False
+    assert result["reason"]
+
+
+async def test_read_twitter_picks_a_known_account():
+    """Аккаунт не из списка — берём любой из заданных, а не выдуманный."""
+    from companion.tools.builtin import _register_web, twitter_accounts
+    from companion.tools.registry import Registry
+
+    registry = Registry()
+    _register_web(registry)
+    reader = FakeReader(["пост"])
+    await registry.get("web.read_twitter").handler(account="нет-такого", ctx={"reader": reader})
+    assert reader.calls[0]["url"].removeprefix("https://x.com/") in twitter_accounts()
+
+
+async def test_read_twitter_uses_the_common_parser():
+    """X читается общим разбором страницы: под каждый сайт свой код не нужен."""
+    from companion.browser import CARDS_JS
+    from companion.tools.builtin import _register_web
+    from companion.tools.registry import Registry
+
+    registry = Registry()
+    _register_web(registry)
+    reader = FakeReader(["NASA: запуск состоялся"])
+    await registry.get("web.read_twitter").handler(account="NASA", ctx={"reader": reader})
+    assert reader.calls[0]["extract_js"] == CARDS_JS
+
+
+async def test_read_twitter_says_so_when_nothing_came():
+    """Пустая лента — это поломка чтения, а не «постов нет»: она говорит об этом."""
+    from companion.tools.builtin import _register_web
+    from companion.tools.registry import Registry
+
+    registry = Registry()
+    _register_web(registry)
+    reader = FakeReader([])
+    result = await registry.get("web.read_twitter").handler(account="NASA", ctx={"reader": reader})
+    assert result["ok"] is False
+    assert "пуст" in result["reason"]
+    # Что было на странице — видно: с этим можно разобраться.
+    assert "note" in result
+
+
+def test_twitter_accounts_come_from_config():
+    """Аккаунты живут в конфиге: их можно менять без правки кода."""
+    from companion.config import load_config
+    from companion.tools.builtin import twitter_accounts
+
+    assert twitter_accounts() == tuple(load_config().news.twitter_accounts)
+    assert twitter_accounts()
+
+
+def test_news_feeds_come_from_config():
+    """Ленты новостей — из конфига; запасной список в коде — только на случай пустоты."""
+    from companion.config import load_config
+    from companion.tools.builtin import news_feeds
+
+    assert news_feeds() == dict(load_config().news.feeds)
+    assert news_feeds()

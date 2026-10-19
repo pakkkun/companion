@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -74,9 +75,14 @@ class BrowserConfig:
     profile_dir: str = "data/discord_profile"
     executable_path: str = ""  # пусто — искать установленный Chrome
     headless: bool = False
-    # Набор текста: задержка между символами, мс. Быстрый ровный набор выглядит
+    # Набор текста: средняя задержка между символами, мс. Быстрый ровный набор выглядит
     # для Discord как автоматизация — печатаем медленно, как человек.
     typing_delay_ms: int = 70
+    # Во сколько раз набор быстрее этой задержки. Пауза между символами при этом
+    # остаётся разной: человек печатает неровно, и ровный ритм выдаёт бота.
+    typing_speed_factor: float = 1.5
+    # Разброс паузы между символами: доля от средней (0.7 — примерно от 30% до 170%).
+    typing_jitter: float = 0.7
     # Пауза между словами, мс. Разброс делает ритм живым, а не машинным.
     word_pause_ms: int = 400
     # Пауза между частями одного сообщения и перед отправкой, с.
@@ -104,6 +110,63 @@ class ChannelConfig:
     # реплики в одну минуту спамом, даже если каждая по отдельности живая.
     min_send_interval_seconds: float = 20.0
     browser: BrowserConfig = field(default_factory=BrowserConfig)
+
+
+@dataclass(frozen=True)
+class NewsConfig:
+    """Источники новостей.
+
+    Ленты подобраны по тону: наука, технологии, игры, спорт. Новостные агентства
+    (лента.ру, ТАСС) убраны — из них она читала в основном трагедии, и после
+    этого весь её день был грустным.
+    """
+
+    # RSS-ленты: имя → адрес.
+    feeds: dict[str, str] = field(default_factory=dict)
+    # Аккаунты X (Twitter), которые она читает браузером: RSS-зеркала X мертвы
+    # (закрыты, отдают 404 или 451), а страница аккаунта видна и без входа.
+    twitter_accounts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BrowserPagesConfig:
+    """Страницы, которые она открывает сама.
+
+    Если конкретный адрес не назвали, она берёт любой из этих. Список живёт
+    в конфиге: добавить новый интересный сайт — не значит менять код.
+    """
+
+    pages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LimitsConfig:
+    """Сколько символов показывать целиком.
+
+    Обрезанный текст в панели читается как ошибка, а не как «там дальше ещё
+    что-то»: поэтому пороги показа живут в конфиге, а не в коде. Слишком
+    маленькие значения выглядят как поломка — «повод» эмоции и заголовки
+    новостей обрезались на середине фразы.
+    """
+
+    # «Повод» эмоции: что она почувствовала и почему.
+    emotion_reason: int = 600
+    # «Повод» в истории эмоций: реплика, на которую отреагировала.
+    emotion_context: int = 600
+    # Итог занятия в журнале жизни.
+    activity_result: int = 2000
+    # Строка «чем занималась» в промпте.
+    activity_line: int = 1500
+    # Сводка дня в дневнике.
+    episode_summary: int = 600
+    # Что показывают модели после действия: новости целиком, а не обрывок.
+    tool_note: int = 1200
+    # Один заголовок новости и сколько заголовков брать.
+    news_item: int = 240
+    news_items: int = 6
+    # Аргументы и итог действия в журнале аудита.
+    audit_args: int = 1200
+    audit_summary: int = 1000
 
 
 @dataclass(frozen=True)
@@ -194,6 +257,12 @@ class AutonomyConfig:
     # это её собственная выдумка, и чистый лист должен оставаться чистым,
     # пока она сама не придумает себе занятие.
     starter_projects: bool = False
+    # Замечать ли его действия и решать, что с ними делать. Раз она живёт,
+    # информация приходит к ней сама: из диалога и с его компьютера.
+    notice_enabled: bool = True
+    # Сколько фактов о нём она может записать сама за сутки. Память о нём
+    # должна наполняться осмысленно, а не потоком наблюдений.
+    notice_facts_per_day: int = 5
 
 
 @dataclass(frozen=True)
@@ -212,6 +281,9 @@ class AppConfig:
     paths: PathsConfig
     persona: PersonaConfig
     channels: dict[str, ChannelConfig]
+    news: NewsConfig
+    browser_pages: BrowserPagesConfig
+    limits: LimitsConfig
     memory: MemoryConfig
     emotions: EmotionsConfig
     latency: LatencyConfig
@@ -244,6 +316,17 @@ class AppConfig:
 def _resolve(root: Path, value: str) -> Path:
     path = Path(value)
     return path if path.is_absolute() else (root / path)
+
+
+@lru_cache(maxsize=1)
+def load_limits() -> LimitsConfig:
+    """Пороги показа текста.
+
+    Кэшируются: конфиг читается один раз при старте, а смотреть в разные
+    места на разные значения бессмысленно — тогда журнал, панель и промпт
+    показывают разное.
+    """
+    return load_config().limits
 
 
 def load_env(root: Path = REPO_ROOT) -> None:
@@ -290,6 +373,8 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             executable_path=str(raw_browser.get("executable_path", "")),
             headless=bool(raw_browser.get("headless", False)),
             typing_delay_ms=int(raw_browser.get("typing_delay_ms", 70)),
+            typing_speed_factor=float(raw_browser.get("typing_speed_factor", 1.5)),
+            typing_jitter=float(raw_browser.get("typing_jitter", 0.7)),
             word_pause_ms=int(raw_browser.get("word_pause_ms", 400)),
             message_pause_seconds=float(raw_browser.get("message_pause_seconds", 6.0)),
         )
@@ -318,12 +403,42 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
     emo_raw = _sub(raw, "emotions")
     quiet = _sub(raw, "autonomy").get("quiet_hours") or ["01:00", "08:00"]
 
+    news_raw = _sub(raw, "news")
+    feeds_raw = news_raw.get("feeds") or {}
+    news = NewsConfig(
+        feeds={
+            str(name): str(url)
+            for name, url in feeds_raw.items()
+            if isinstance(feeds_raw, dict)
+        },
+        twitter_accounts=tuple(
+            str(acc) for acc in (news_raw.get("twitter_accounts") or [])
+        ),
+    )
+
+    # Страницы, которые она открывает сама: из конфига, а не из кода.
+    browser_pages = BrowserPagesConfig(
+        pages=tuple(str(url) for url in (_sub(raw, "browser").get("pages") or []))
+    )
+
+    # Пороги показа: в конфиге, чтобы их можно было менять, не трогая код.
+    limits_raw = _sub(raw, "limits")
+    limits = LimitsConfig(
+        **{
+            field_name: int(limits_raw.get(field_name, default))
+            for field_name, default in LimitsConfig().__dict__.items()
+        }
+    )
+
     cfg = AppConfig(
         root=root,
         service=ServiceConfig(**{**_sub(raw, "service")}),
         paths=paths,
         persona=PersonaConfig(**{**_sub(raw, "persona")}),
         channels=channels,
+        news=news,
+        browser_pages=browser_pages,
+        limits=limits,
         memory=MemoryConfig(**{**_sub(raw, "memory")}),
         emotions=EmotionsConfig(
             baseline={

@@ -79,12 +79,20 @@ autonomy:
   allowed_self_activity:
     - games.play
     - web.read_news
+    - web.read_twitter
     - web.find_books
+    - browser.open
+    - browser.read
     - notes.write
     - machine.observe
     - projects.progress
     - self.reflect
+    - discord.servers
+    - discord.read_channel
   forbidden_self_activity:
     - shell.exec
     - net.send_on_behalf
     - system.settings
+    # Писать в серверный канал Discord она может только по просьбе:
+    # сама она туда не пишет, иначе сервер забивается её спамом.
+    - discord.write_channel

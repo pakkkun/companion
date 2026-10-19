@@ -432,6 +432,51 @@ async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch)
     assert notes and "мысль:" in notes[0].read_text(encoding="utf-8")
 
 
+async def test_reflect_prompt_says_whose_words_are_whose(db, cfg, tmp_path, monkeypatch):
+    """Она не должна принимать свои реплики за слова собеседника.
+
+    Реальный случай: в дневнике появилось «ты мне рассказала, что ведёшь
+    дневник» — она прочитала собственную реплику как его слова.
+    """
+    from dataclasses import replace
+
+    real = load_config(REPO_ROOT)
+    fake = replace(real, paths=replace(real.paths, data_dir=tmp_path))
+    monkeypatch.setattr("companion.config.load_config", lambda *a, **k: fake)
+
+    class CapturingRouter:
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+
+        async def complete(self, role, messages, params=None):  # noqa: ANN001
+            self.messages = messages
+            return "думаю"
+
+    store.save_message(db, channel="web", chat_id="local", role="user", text="Привет. Кто ты?")
+    store.save_message(
+        db, channel="web", chat_id="local", role="her", text="Зера. Девушка, которая ведёт дневник."
+    )
+    router = CapturingRouter()
+    tool = register_all(Registry()).get("self.reflect")
+    result = await tool.handler(conn=db, ctx={"router": router})
+    assert result["ok"] is True
+    prompt = router.messages[1]["content"]
+    assert "Он: Привет. Кто ты?" in prompt
+    assert "Ты: Зера." in prompt
+    assert "не выдавай свои реплики за его" in router.messages[0]["content"].lower()
+
+
+def test_memory_fragments_say_whose_words_are_whose(db):
+    """В памяти тоже: чьи слова — видно по подписи."""
+    from companion.memory.retrieve import retrieve
+
+    store.save_message(db, channel="web", chat_id="local", role="user", text="я люблю тишину")
+    store.save_message(db, channel="web", chat_id="local", role="her", text="я слышу твою тишину")
+    texts = [fragment.text for fragment in retrieve(db, "тишину", limit=5)]
+    assert "он: я люблю тишину" in texts
+    assert any(text.startswith("она: ") for text in texts)
+
+
 # --- честность «чем занялась» ---------------------------------------------------
 
 

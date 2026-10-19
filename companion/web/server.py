@@ -25,6 +25,7 @@ from ..autonomy.initiative import Initiator
 from ..autonomy.loop import AutonomyLoop
 from ..autonomy.projects import list_projects
 from ..autonomy.sleep import SleepController
+from ..browser import PageReader, TabManager
 from ..config import AppConfig, load_config, load_env
 from ..core.bus import DialogueStream
 from ..core.persona import persona_summary
@@ -100,6 +101,8 @@ async def _start_discord(
             executable_path=channel_cfg.browser.executable_path or None,
             headless=channel_cfg.browser.headless,
             typing_delay_ms=channel_cfg.browser.typing_delay_ms,
+            typing_speed_factor=channel_cfg.browser.typing_speed_factor,
+            typing_jitter=channel_cfg.browser.typing_jitter,
             word_pause_ms=channel_cfg.browser.word_pause_ms,
             message_pause_seconds=channel_cfg.browser.message_pause_seconds,
         )
@@ -204,6 +207,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             autonomy.deliver = discord_bot.deliver
             # Она должна знать, что с её каналом: «Discord пока не даёт писать».
             dialogue.channel_note = discord_bot.channel_note
+            # Читать страницы она может тем же браузером, в котором пишет:
+            # отдельный браузер ради новостей не нужен.
+            reader = PageReader(discord_bot.browser.context if discord_bot.browser else None)
+            autonomy.reader = reader
+            dialogue.reader = reader
+            # И вкладки те же: она открывает страницы и переключается по ним
+            # сама, без отдельного инструмента под каждый сайт.
+            tabs = TabManager(discord_bot.browser.context if discord_bot.browser else None)
+            autonomy.tabs = tabs
+            dialogue.tabs = tabs
+            # И ходить по серверам Discord она может тем же окном: читать
+            # каналы и писать в них.
+            autonomy.discord = discord_bot
+            dialogue.discord = discord_bot
         state["discord"] = discord_bot
         try:
             yield
@@ -217,11 +234,24 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     # --- чат -----------------------------------------------------------------
 
+    def _normalize_chat_id(channel: str, chat_id: str) -> str:
+        """Один вид идентификатора беседы — иначе переписка выглядит пустой.
+
+        Внутри канала Discord беседа называется «discord:<id>», а панель
+        присылает голый id. Если это не привести к одному виду, панель
+        покажет пустую беседу, хотя сообщения лежат в базе.
+        """
+        if channel != "discord" or not chat_id:
+            return chat_id
+        raw = chat_id.split(":", 1)[-1]
+        return f"discord:{raw}"
+
     @app.post("/api/chat")
     async def chat(request: ChatRequest) -> StreamingResponse:
         """Диалог в виде потока событий: пауза, состояние, контекст, текст, финал."""
         dialogue: Dialogue = state["dialogue"]
         lifecycle: SleepController = state["lifecycle"]
+        chat_id = _normalize_chat_id(request.channel, request.chat_id)
         # любая реплика будит её, после разговора она снова «свободна»
         lifecycle.on_message(text=request.text)
 
@@ -233,7 +263,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         async def run_dialogue() -> None:
             try:
                 await dialogue.handle(
-                    request.channel, request.chat_id, request.text, stream=stream
+                    request.channel, chat_id, request.text, stream=stream
                 )
             finally:
                 lifecycle.mark_idle()
@@ -242,7 +272,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 # И это не зависит от клиента: если он отвалился, ход всё равно уходит.
                 bot = state.get("discord")
                 if bot is not None and request.channel == "discord" and stream.final_text:
-                    await bot.deliver(request.chat_id, stream.final_text)
+                    await bot.deliver(chat_id, stream.final_text)
 
         task = asyncio.create_task(run_dialogue(), name="dialog")
         # Ссылку держим сами: иначе задача может исчезнуть из сборщика мусора
@@ -314,6 +344,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """
         dialogue: Dialogue = state["dialogue"]
         conn: sqlite3.Connection = state["conn"]
+        chat_id = _normalize_chat_id(channel, chat_id)
         state_emotion = dialogue.emotions.load(conn)
         bundle = dialogue.build_context(channel, chat_id, state_emotion, "")
         return {
@@ -493,12 +524,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "cooldown_minutes": int(cfg.autonomy.write_first_cooldown_minutes),
                 "next_possible": initiator.next_possible(),
             },
+            "noticing": {
+                "enabled": cfg.autonomy.notice_enabled,
+                "recent": autonomy.noticer.recent(limit=5),
+                "facts_today": autonomy.noticer.facts_today(),
+                "facts_per_day": int(cfg.autonomy.notice_facts_per_day),
+            },
         }
 
     @app.get("/api/chat/history")
     async def api_chat_history(channel: str = "web", chat_id: str = "local", limit: int = 50):
         """История диалога для панели: после перезагрузки чат не должен быть пустым."""
         conn: sqlite3.Connection = state["conn"]
+        chat_id = _normalize_chat_id(channel, chat_id)
         # recent_messages уже отдаёт от старых к новым — в чате нужен тот же порядок
         return {"messages": store.recent_messages(conn, channel, chat_id, limit=limit)}
 
@@ -510,6 +548,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         В Discord реплика не просто пишется в память — она реально уходит в беседу.
         """
         initiator: Initiator = state["initiator"]
+        chat_id = _normalize_chat_id(channel, chat_id)
         result = await initiator.write(channel=channel, chat_id=chat_id, force=True)
         if result.get("wrote") and channel == "discord":
             bot = state.get("discord")

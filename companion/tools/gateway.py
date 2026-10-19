@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from ..config import load_limits
 from .registry import DESTRUCTIVE, READ, WRITE, Registry, Tool, validate_args
 
 log = logging.getLogger(__name__)
@@ -120,6 +121,9 @@ class ToolGateway:
             return
         import json
 
+        # Сколько символов хранить в журнале действий. Обрезанный аргумент в
+        # панели нечитаем, а журнал — это и объяснение, что она делала.
+        limits = load_limits()
         self.conn.execute(
             """
             INSERT INTO tool_audit(ts, tool, args, result_summary, approved, outcome)
@@ -127,8 +131,8 @@ class ToolGateway:
             """,
             (
                 tool_name,
-                json.dumps(args, ensure_ascii=False)[:500],
-                summary[:300],
+                json.dumps(args, ensure_ascii=False)[: limits.audit_args],
+                summary[: limits.audit_summary],
                 approved,
                 outcome,
             ),
@@ -199,7 +203,7 @@ class ToolGateway:
             return ToolResult(ok=False, reason=str(exc))
 
         self._last_call[tool.name] = time.time()
-        self._audit(name, args, "ok", summary=str(value)[:200])
+        self._audit(name, args, "ok", summary=str(value)[: load_limits().audit_summary])
         return ToolResult(ok=True, value=value)
 
     def _request_approval(self, name: str, args: dict[str, Any], channel: str) -> int:

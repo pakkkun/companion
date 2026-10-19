@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from typing import Any
 
@@ -98,6 +99,24 @@ def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
 def tool_phrase(tool: str) -> str:
     """Человеческое название действия для подтверждения."""
     return TOOL_WORDS.get(tool, tool)
+
+
+def _matches(reference: str, name: str) -> bool:
+    """Подходит ли канал под то, что она назвала.
+
+    Она говорит по-человечески («общий», «про обновления»), а не по
+    идентификаторам, поэтому сравниваем по словам: любое общее слово из её
+    фразы и названия канала считается совпадением.
+    """
+    reference = str(reference or "").strip().casefold()
+    if not reference:
+        return True
+    target = str(name or "").casefold()
+    if reference in target:
+        return True
+    words = {word for word in re.split(r"[^\w]+", reference) if len(word) >= 3}
+    target_words = {word for word in re.split(r"[^\w]+", target) if len(word) >= 3}
+    return bool(words & target_words)
 
 
 class DiscordCompanion:
@@ -261,6 +280,10 @@ class DiscordCompanion:
         channel_id = str(data.get("channel_id") or "")
         if not text or not channel_id:
             return
+        if self._last_chat and channel_id != self._last_chat[0]:
+            # Серверный канал: в чат пересылается только личка.
+            log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
+            return
         if self._already_seen(channel_id, str(data.get("id") or "")):
             return
         # Запоминаем ДО обработки: если отправка сорвётся, она всё равно уже
@@ -274,6 +297,11 @@ class DiscordCompanion:
         text = str(data.get("content") or "").strip()
         channel_id = str(data.get("channel_id") or "")
         if not text or not channel_id:
+            return
+        if str(data.get("guild") or "").strip():
+            # Серверный канал: в чат пересылается только личка. Сервер она
+            # читает сама, когда захочет, и отвечает там сама.
+            log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
             return
         if self.self_name and author.casefold() == self.self_name.casefold():
             return  # это она сама
@@ -375,7 +403,11 @@ class DiscordCompanion:
     # --- диалог ---------------------------------------------------------------
 
     def chat_id(self, channel_id: int | str) -> str:
-        """Идентификатор беседы: канал Discord — это отдельная беседа."""
+        """Идентификатор беседы: канал Discord — это отдельная беседа.
+
+        С префиксом «discord:», чтобы беседы разных каналов не перемешивались:
+        голый id из панели приводится к этому виду на сервере.
+        """
         return f"{CHANNEL_NAME}:{channel_id}"
 
     def initiative_target(self) -> tuple[str, str] | None:
@@ -599,9 +631,13 @@ class DiscordCompanion:
             log.warning("Discord: не смогла отметить недоставленное (%s): %s", type(exc).__name__, exc)
 
     async def deliver(self, chat_id: str, text: str, force: bool = False) -> bool:
-        """Отправить реплику в беседу Discord: chat_id вида discord:<id>."""
-        channel_id = chat_id.split(":", 1)[1] if ":" in chat_id else chat_id
-        return await self._send(channel_id, text, chat_id=chat_id, force=force)
+        """Отправить реплику в беседу Discord.
+
+        Принимает и «discord:<id>», и голый id — старые клиенты и панель
+        присылают по-разному, а беседа одна и та же.
+        """
+        channel_id = chat_id.split(":", 1)[-1] if ":" in chat_id else chat_id
+        return await self._send(channel_id, text, chat_id=self.chat_id(channel_id), force=force)
 
     def active_chat_id(self) -> str:
         """Последняя беседа в Discord — её показывает панель."""
@@ -655,6 +691,103 @@ class DiscordCompanion:
             "source": "шлюз" if self.token else "окно браузера",
             "browser": self.browser.status() if self.browser is not None else {"running": False},
         }
+
+    # --- серверы: где она есть, что там происходит -----------------------------
+
+    async def list_servers(self) -> dict[str, Any]:
+        """Серверы, на которых она состоит, и их каналы."""
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        guilds = await self.browser.list_guilds()
+        if not guilds:
+            return {"ok": False, "reason": "не вижу ни одного сервера"}
+        servers: list[dict[str, Any]] = []
+        for guild in guilds:
+            channels = await self.browser.list_channels(str(guild.get("id") or ""))
+            servers.append(
+                {
+                    "server": str(guild.get("name") or ""),
+                    "server_id": str(guild.get("id") or ""),
+                    "channels": [
+                        {"channel": str(channel.get("name") or ""), "channel_id": str(channel.get("id") or "")}
+                        for channel in channels
+                    ],
+                }
+            )
+        return {"ok": True, "servers": servers}
+
+    async def read_server_channel(
+        self, server: str = "", channel: str = "", limit: int = 15
+    ) -> dict[str, Any]:
+        """Открыть канал сервера и прочитать, что там написано."""
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        target = await self._resolve_channel(server, channel)
+        if target is None:
+            return {"ok": False, "reason": "не нашла такой канал"}
+        guild_id, channel_id, title = target
+        if not await self.browser.open_server_channel(guild_id, channel_id):
+            return {"ok": False, "reason": "не открылся канал"}
+        messages = await self.browser.read_messages(limit)
+        if not messages:
+            return {"source": title, "items": [], "note": "в канале пока пусто"}
+        items = []
+        for message in messages:
+            author = str(message.get("author") or "").strip()
+            text = str(message.get("text") or "").strip()
+            if not text:
+                continue
+            # Системные сообщения автора не имеют: «X вступил на сервер».
+            items.append(f"{author}: {text}" if author else text)
+        return {"source": title, "items": items}
+
+    async def write_server_channel(
+        self, server: str = "", channel: str = "", text: str = ""
+    ) -> dict[str, Any]:
+        """Написать в канал сервера — как человек, посимвольно."""
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        if not text.strip():
+            return {"ok": False, "reason": "нечего писать"}
+        target = await self._resolve_channel(server, channel)
+        if target is None:
+            return {"ok": False, "reason": "не нашла такой канал"}
+        guild_id, channel_id, title = target
+        try:
+            message = await self.browser.send_to(guild_id, channel_id, split_message(text))
+        except DiscordBrowserError as exc:
+            log.error("Discord: не написала в серверный канал: %s", exc)
+            return {"ok": False, "reason": str(exc)}
+        log.info("Discord: написала в серверный канал %s", title)
+        return {"ok": True, "source": title, "id": str(message.get("id") or "")}
+
+    async def _resolve_channel(
+        self, server: str = "", channel: str = ""
+    ) -> tuple[str, str, str] | None:
+        """Найти канал по названию или id: вернуть (сервер, канал, название).
+
+        Пустое имя канала означает «первый текстовый канал сервера» — так ей
+        проще: не надо знать, как он называется.
+        """
+        if self.browser is None:
+            return None
+        guilds = await self.browser.list_guilds()
+        if not guilds:
+            return None
+        wanted_channel = str(channel or "").strip()
+        for guild in guilds:
+            guild_id = str(guild.get("id") or "")
+            guild_name = str(guild.get("name") or "")
+            if not _matches(server, guild_name):
+                continue
+            for item in await self.browser.list_channels(guild_id):
+                channel_id = str(item.get("id") or "")
+                channel_name = str(item.get("name") or "")
+                if wanted_channel and wanted_channel != channel_id:
+                    if not _matches(wanted_channel, channel_name):
+                        continue
+                return (guild_id, channel_id, f"{guild_name} / {channel_name}")
+        return None
 
     # --- память о беседе ------------------------------------------------------
 

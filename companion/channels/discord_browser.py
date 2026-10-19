@@ -27,13 +27,26 @@ log = logging.getLogger(__name__)
 
 APP_URL = "https://discord.com/app"
 CHAT_URL = "https://discord.com/channels/@me/{channel_id}"
+GUILD_URL = "https://discord.com/channels/{guild_id}/{channel_id}"
+# Сервер без канала: Discord сам откроет первый канал, а список каналов
+# в боковой полосе станет виден.
+GUILD_HOME_URL = "https://discord.com/channels/{guild_id}"
 COMPOSER = (
     "div[contenteditable='true'][role='textbox'], "
     "div[contenteditable='true'][aria-label='Message'], "
     "form div[contenteditable='true']"
 )
 MESSAGE_ITEM = "[data-list-item-id]"
+CHANNEL_ITEM = '[data-list-item-id^="channels___"]'
+MESSAGE_LIST = '[data-list-item-id^="chat-messages___chat-messages-"]'
 CAPTCHA_FRAME = "iframe[src*='hcaptcha'], iframe[title*='captcha' i]"
+
+# Сколько ждать, пока отрисуется канал сервера.
+SERVER_PAGE_TIMEOUT_MS = 20000
+# Сколько ждать, пока страница отдаст содержимое.
+PAGE_TIMEOUT_MS = 25000
+# Типы каналов, куда можно писать: текстовый и объявления.
+TEXT_CHANNEL_TYPES = (0, 5)
 
 # Наблюдение за окном. Скрипт живёт в странице и следит за появлением новых
 # сообщений: Discord показывает их как новые элементы списка, у каждого в
@@ -50,6 +63,12 @@ WATCH_SCRIPT = r"""
     const readIds = (listId) => {
         const parts = listId.split('-');
         return {channel: parts[parts.length - 2] || '', message: parts[parts.length - 1] || ''};
+    };
+
+    // Адрес канала: /channels/@me/<id> — личка, /channels/<сервер>/<канал> — нет.
+    const guildOf = (pathname) => {
+        const match = /^\/channels\/(\d+)\//.exec(pathname || '');
+        return match ? match[1] : '';
     };
 
     const authorOf = (el) => {
@@ -107,6 +126,9 @@ WATCH_SCRIPT = r"""
                 author: author,
                 content: text,
                 ts: time ? (time.getAttribute('datetime') || '') : '',
+                // Где это написано: личная переписка или серверный канал.
+                // В чат пересылается только личка, поэтому канал известен сразу.
+                guild: guildOf(location.pathname),
             };
             try { window.__companionMessage(payload); } catch (e) { /* страница могла уйти */ }
         });
@@ -167,6 +189,96 @@ _PAGE_PROBES = {
         " text: (c ? c.innerText : '').slice(0, 60)};})"
     ),
 }
+
+# Запрос к API Discord изнутри страницы. Так он выглядит как запрос самого
+# веб-клиента: тот же адрес, тот же токен из localStorage, тот же браузер.
+# Снаружи такие запросы Discord метит как спам — внутри страницы нет.
+API_GET_JS = r"""
+async (path) => {
+    let token = '';
+    try { token = window.localStorage.getItem('token') || ''; } catch (e) { token = ''; }
+    const headers = token ? {Authorization: token} : {};
+    const resp = await fetch('/api/v10' + path, {headers: headers});
+    if (!resp.ok) return {ok: false, status: resp.status};
+    try { return {ok: true, status: resp.status, data: await resp.json()}; }
+    catch (e) { return {ok: false, status: resp.status}; }
+}
+"""
+
+# Серверы в левой полосе Discord: у каждого значка свой id.
+# В id есть «guildsnav_» и лишние подчёркивания, а кнопки интерфейса
+# («Добавить сервер», «Путешествие») лежат рядом с настоящими серверами.
+# Настоящий сервер отличается тем, что его id — число.
+GUILDS_JS = r"""
+() => {
+  const out = [];
+  for (const el of document.querySelectorAll('[data-list-item-id^="guildsnav_"]')) {
+    const raw = el.getAttribute('data-list-item-id') || '';
+    const id = raw.replace('guildsnav_', '').replace(/^_+/, '');
+    if (!/^\d+$/.test(id)) continue;   // кнопки интерфейса, а не серверы
+    // Имя сервера лежит в скрытом span, рядом — аббревиатура (иконка).
+    const hidden = el.querySelector('span:not([aria-hidden="true"])');
+    const name = ((hidden ? hidden.innerText : el.innerText) || '').trim();
+    out.push({id: id, name: name});
+  }
+  return out;
+}
+"""
+
+# Каналы сервера в боковой полосе. Текстовый канал — это ссылка на
+# /channels/<сервер>/<канал>; категории и голосовые каналы ссылок не имеют.
+CHANNELS_JS = r"""
+() => {
+  const out = [];
+  for (const el of document.querySelectorAll('a[data-list-item-id^="channels___"]')) {
+    const href = el.getAttribute('href') || '';
+    const parts = /\/channels\/(\d+)\/(\d+)/.exec(href);
+    if (!parts) continue;   // голосовой канал или категория
+    const nameEl = el.querySelector('div[class*="name__"]');
+    const label = el.getAttribute('aria-label') || '';
+    const name = ((nameEl ? nameEl.innerText : label) || '').trim();
+    out.push({id: parts[2], name: name, label: label});
+  }
+  return out;
+}
+"""
+
+# Сообщения открытого канала: то, что видно в окне.
+MESSAGES_JS = r"""
+() => {
+  const nameOf = (el) => {
+    const own = el.querySelector('[id^="message-username-"]');
+    if (own) {
+      const text = (own.innerText || own.textContent || '').trim();
+      if (text) return text;
+    }
+    const labelled = el.getAttribute('aria-labelledby') || '';
+    for (const ref of labelled.split(/\s+/)) {
+      if (!ref.startsWith('message-username-')) continue;
+      const node = document.getElementById(ref);
+      if (!node) continue;
+      const text = (node.innerText || node.textContent || '').trim();
+      if (text) return text;
+    }
+    return '';
+  };
+  const out = [];
+  document.querySelectorAll('[data-list-item-id^="chat-messages___chat-messages-"]')
+    .forEach((el) => {
+      const body = el.querySelector('[id^="message-content-"]');
+      if (!body) return;
+      const text = (body.innerText || '').trim();
+      if (!text) return;
+      const time = el.querySelector('time');
+      out.push({
+        author: nameOf(el),
+        text: text,
+        ts: time ? (time.getAttribute('datetime') || '') : '',
+      });
+    });
+  return out;
+}
+"""
 
 # Куда искать установленный Chrome, если путь не задан в конфиге.
 CHROME_PATHS = (
@@ -254,6 +366,8 @@ class DiscordBrowser:
         executable_path: str | None = None,
         headless: bool = False,
         typing_delay_ms: int = 70,
+        typing_speed_factor: float = 1.5,
+        typing_jitter: float = 0.7,
         word_pause_ms: int = 400,
         message_pause_seconds: float = 6.0,
     ) -> None:
@@ -263,6 +377,8 @@ class DiscordBrowser:
         # Ритм набора: медленный и с разбросом. Быстрый ровный набор Discord
         # читает как автоматизацию, а аккаунт за это метит.
         self.typing_delay_ms = max(1, int(typing_delay_ms))
+        self.typing_speed_factor = max(1.0, float(typing_speed_factor))
+        self.typing_jitter = max(0.0, float(typing_jitter))
         self.word_pause_ms = max(0, int(word_pause_ms))
         self.message_pause_seconds = max(0.0, float(message_pause_seconds))
         # Поле ввода в окне одно на всех: два набора одновременно перепутали бы
@@ -271,11 +387,19 @@ class DiscordBrowser:
         self._playwright: Any = None
         self._context: Any = None
         self._page: Any = None
+        # Вторая вкладка: в ней она ходит по серверам. Личная переписка живёт
+        # в первой: пока она смотрит сервер, входящие в личку не теряются.
+        self._free_page: Any = None
         self.logged_in = False
         self.last_error = ""
         self._token = ""
 
     # --- запуск --------------------------------------------------------------
+
+    @property
+    def context(self) -> Any:
+        """Контекст браузера — им же читают страницы (companion/browser.py)."""
+        return self._context
 
     async def start(self) -> bool:
         """Поднять окно браузера и открыть Discord."""
@@ -317,6 +441,33 @@ class DiscordBrowser:
         self._context = None
         self._playwright = None
         self._page = None
+        self._free_page = None
+
+    # --- вкладка для «свободной навигации» -----------------------------------
+
+    async def free_page(self) -> Any:
+        """Отдельная вкладка, в которой она ходит по серверам.
+
+        Личная переписка остаётся в первой вкладке: пока она смотрит сервер,
+        входящие в личку продолжают приходить. Эта вкладка ей нужна, чтобы
+        читать и писать в серверные каналы — и она же показывает человеку,
+        где она сейчас.
+        """
+        if self._free_page is not None:
+            try:
+                if not self._free_page.is_closed():
+                    return self._free_page
+            except Exception as exc:  # noqa: BLE001 - вкладку могли закрыть
+                log.debug("Discord: вкладка навигации закрыта: %s", exc)
+            self._free_page = None
+        if self._context is None:
+            return None
+        try:
+            self._free_page = await self._context.new_page()
+        except Exception as exc:  # noqa: BLE001 - окно могли закрыть
+            log.debug("Discord: не открылась вкладка навигации: %s", exc)
+            return None
+        return self._free_page
 
     # --- вход и токен ---------------------------------------------------------
 
@@ -435,20 +586,34 @@ class DiscordBrowser:
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не получилось взвести наблюдение: %s", exc)
 
-    def current_channel_id(self) -> str:
-        """Какая беседа сейчас открыта в окне (по адресу)."""
-        page = self._page
+    def current_location(self, page: Any = None) -> tuple[str, str]:
+        """Где она сейчас смотрит: (сервер, канал).
+
+        В личной переписке сервер пустой — адрес выглядит как /channels/@me/<id>.
+        """
+        page = page or self._page
         if page is None:
-            return ""
+            return ("", "")
         try:
             url = page.url
         except Exception:  # noqa: BLE001
-            return ""
-        marker = "/channels/@me/"
+            return ("", "")
+        marker = "/channels/"
         if marker not in url:
-            return ""
+            return ("", "")
         tail = url.split(marker, 1)[1]
-        return tail.split("/", 1)[0].split("?", 1)[0]
+        parts = [part for part in tail.split("/") if part]
+        if not parts:
+            return ("", "")
+        guild = parts[0]
+        channel = parts[1] if len(parts) > 1 else ""
+        if guild == "@me":
+            guild = ""
+        return (guild, channel.split("?", 1)[0])
+
+    def current_channel_id(self) -> str:
+        """Какая беседа сейчас открыта в окне (по адресу)."""
+        return self.current_location()[1]
 
     async def open_chat(self, channel_id: str) -> bool:
         """Открыть беседу в окне, если она ещё не открыта."""
@@ -465,6 +630,125 @@ class DiscordBrowser:
         await self.install_watch()
         await self.arm_watch()
         return True
+
+    # --- серверы: открыть, прочитать, написать --------------------------------
+
+    async def open_server_channel(self, guild_id: str, channel_id: str) -> bool:
+        """Открыть канал сервера в отдельной вкладке."""
+        page = await self.free_page()
+        if page is None:
+            return False
+        url = GUILD_URL.format(guild_id=guild_id, channel_id=channel_id)
+        try:
+            if page.url != url:
+                await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не открылся канал сервера %s: %s", channel_id, exc)
+            return False
+        try:
+            await page.wait_for_selector(
+                f"{MESSAGE_LIST}, {CHANNEL_ITEM}", timeout=SERVER_PAGE_TIMEOUT_MS
+            )
+        except Exception as exc:  # noqa: BLE001 - канал мог быть пустым
+            log.debug("Discord: канал сервера не отрисовался: %s", exc)
+        await page.wait_for_timeout(600)
+        return True
+
+    async def list_guilds(self) -> list[dict[str, Any]]:
+        """Серверы, к которым у неё есть доступ."""
+        data = await self._api_get("/users/@me/guilds")
+        out: list[dict[str, Any]] = []
+        if isinstance(data, dict) and data.get("ok"):
+            for guild in data.get("data") or []:
+                if not isinstance(guild, dict):
+                    continue
+                guild_id = str(guild.get("id") or "")
+                if guild_id:
+                    out.append({"id": guild_id, "name": str(guild.get("name") or "")})
+        if out:
+            return out
+        return await self._dom_list(GUILDS_JS)
+
+    async def list_channels(self, guild_id: str) -> list[dict[str, Any]]:
+        """Текстовые каналы сервера.
+
+        Список каналов виден только у открытого сервера, поэтому сначала
+        открываем его в отдельной вкладке и уже потом читаем полосу.
+        """
+        data = await self._api_get(f"/guilds/{guild_id}/channels")
+        out: list[dict[str, Any]] = []
+        if isinstance(data, dict) and data.get("ok"):
+            for channel in data.get("data") or []:
+                if not isinstance(channel, dict):
+                    continue
+                if int(channel.get("type") or 0) not in TEXT_CHANNEL_TYPES:
+                    continue
+                channel_id = str(channel.get("id") or "")
+                if channel_id:
+                    out.append({"id": channel_id, "name": str(channel.get("name") or "")})
+        if out:
+            return out
+        page = await self.open_guild(guild_id)
+        if page is None:
+            return []
+        return await self._dom_list(CHANNELS_JS, page=page)
+
+    async def open_guild(self, guild_id: str) -> Any:
+        """Открыть сервер (без указания канала) и дождаться его полосы."""
+        page = await self.free_page()
+        if page is None:
+            return None
+        url = GUILD_HOME_URL.format(guild_id=guild_id)
+        try:
+            if page.url != url:
+                await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 - страница могла не открыться
+            log.debug("Discord: не открылся сервер %s: %s", guild_id, exc)
+            return None
+        try:
+            await page.wait_for_selector(CHANNEL_ITEM, timeout=SERVER_PAGE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 - полоса могла не отрисоваться
+            log.debug("Discord: сервер %s не отрисовался: %s", guild_id, exc)
+        await page.wait_for_timeout(600)
+        return page
+
+    async def read_messages(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Последние сообщения в открытом канале — как она их видит."""
+        page = await self.free_page()
+        if page is None:
+            return []
+        try:
+            found = await page.evaluate(MESSAGES_JS)
+        except Exception as exc:  # noqa: BLE001 - страница могла переехать
+            log.debug("Discord: не прочитала сообщения канала: %s", exc)
+            return []
+        messages = [msg for msg in (found or []) if isinstance(msg, dict)]
+        if limit > 0:
+            return messages[-limit:]
+        return messages
+
+    async def _api_get(self, path: str) -> Any:
+        """Запрос к API Discord изнутри окна."""
+        page = self._page
+        if page is None:
+            return None
+        try:
+            return await page.evaluate(API_GET_JS, path)
+        except Exception as exc:  # noqa: BLE001 - запрос мог не пройти
+            log.debug("Discord: запрос %s не удался: %s", path, exc)
+            return None
+
+    async def _dom_list(self, script: str, page: Any = None) -> list[dict[str, Any]]:
+        """Список прямо из разметки окна: запасной путь, если API не ответил."""
+        target = page if page is not None else self._page
+        if target is None:
+            return []
+        try:
+            found = await target.evaluate(script)
+        except Exception as exc:  # noqa: BLE001 - разметка могла поменяться
+            log.debug("Discord: не разобрала список в окне: %s", exc)
+            return []
+        return [item for item in (found or []) if isinstance(item, dict)]
 
     async def show_typing(self, channel_id: str) -> bool:
         """Показать «печатает…» как человек: просто коснуться поля ввода.
@@ -490,20 +774,37 @@ class DiscordBrowser:
     # --- отправка -------------------------------------------------------------
 
     async def send(self, channel_id: str, chunks: list[str]) -> dict[str, Any]:
-        """Написать в канал как человек: открыть беседу, напечатать, отправить.
+        """Написать в личку как человек: открыть беседу, напечатать, отправить.
 
         Возвращает id отправленного сообщения — по нему потом можно поставить
         реакцию «принято» через обычный API.
         """
         async with self._send_lock:
             try:
-                return await self._send(channel_id, chunks)
+                return await self._send(self._page, "", channel_id, chunks)
             except DiscordBrowserError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 # Окно могли закрыть посреди набора. Это не «ошибка отправки»,
                 # а «писать нечем» — так и и говорим, иначе панель решит,
                 # будто реплика ушла.
+                self._note_window_gone(exc)
+                raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
+
+    async def send_to(self, guild_id: str, channel_id: str, chunks: list[str]) -> dict[str, Any]:
+        """Написать в серверный канал — в отдельной вкладке.
+
+        Личная переписка от этого не страдает: она остаётся в первой вкладке.
+        """
+        async with self._send_lock:
+            page = await self.free_page()
+            if page is None:
+                raise DiscordBrowserError("окно браузера не открыто")
+            try:
+                return await self._send(page, guild_id, channel_id, chunks)
+            except DiscordBrowserError:
+                raise
+            except Exception as exc:  # noqa: BLE001
                 self._note_window_gone(exc)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
 
@@ -522,23 +823,32 @@ class DiscordBrowser:
         log.error("Discord: окно браузера закрыто — писать пока нечем")
         return True
 
-    async def _send(self, channel_id: str, chunks: list[str]) -> dict[str, Any]:
-        page = self._page
+    async def _send(
+        self, page: Any, guild_id: str, channel_id: str, chunks: list[str]
+    ) -> dict[str, Any]:
         if page is None:
             raise DiscordBrowserError("окно браузера не открыто")
         if not self.logged_in:
             raise DiscordBrowserError("в окне нет входа в аккаунт")
 
-        if self.current_channel_id() != str(channel_id):
-            await page.goto(CHAT_URL.format(channel_id=channel_id), wait_until="domcontentloaded")
-            await self.install_watch()
-            # История этой беседы — не новость. Взводим наблюдение до набора
-            # текста, чтобы то, что придёт во время ответа, она услышала.
-            await self.arm_watch()
+        target = (str(guild_id or ""), str(channel_id))
+        if self.current_location(page) != target:
+            url = (
+                GUILD_URL.format(guild_id=guild_id, channel_id=channel_id)
+                if guild_id
+                else CHAT_URL.format(channel_id=channel_id)
+            )
+            await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            if not guild_id:
+                # В личке ещё и наблюдение: входящие не должны потеряться.
+                await self.install_watch()
+                # История этой беседы — не новость. Взводим наблюдение до набора
+                # текста, чтобы то, что придёт во время ответа, она услышала.
+                await self.arm_watch()
         try:
             await page.wait_for_selector(COMPOSER, timeout=30000)
         except Exception as exc:  # noqa: BLE001
-            if await self._captcha_visible():
+            if await self._captcha_visible(page):
                 raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
             if self._note_window_gone(exc):
                 raise DiscordBrowserError("окно браузера закрыто") from exc
@@ -549,18 +859,18 @@ class DiscordBrowser:
             # Перед отправкой — пауза: человек не жмёт Enter мгновенно.
             await self._pause(int(self.message_pause_seconds * 500))
             await page.keyboard.press("Enter")
-            list_id = await self._wait_for_message(chunk)
+            list_id = await self._wait_for_message(page, chunk)
             if not list_id:
-                if await self._captcha_visible():
+                if await self._captcha_visible(page):
                     raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера")
                 raise DiscordBrowserError("сообщение не появилось в беседе")
-            if await self._message_failed(list_id):
+            if await self._message_failed(page, list_id):
                 # Discord показал сообщение, но отправить не смог: аккаунт
-                # ограничен. Правду говорить — «доставлено» здесь неправда.
+                # ограничен. Правду говорим — «доставлено» здесь неправда.
                 raise DiscordMessageNotDelivered(
                     "Discord не доставил сообщение: аккаунт ограничен"
                 )
-            sent = await self._sent_text(list_id)
+            sent = await self._sent_text(page, list_id)
             if sent and not _same_text(sent, chunk):
                 log.warning(
                     "Discord: отправленное отличается от задуманного: %s",
@@ -665,9 +975,8 @@ class DiscordBrowser:
             log.debug("Discord: не прочитала видимый текст поля: %s", exc)
             return ""
 
-    async def _sent_text(self, list_id: str) -> str:
+    async def _sent_text(self, page: Any, list_id: str) -> str:
         """Текст уже отправленного сообщения: что Discord показал в переписке."""
-        page = self._page
         if page is None or not list_id:
             return ""
         try:
@@ -688,12 +997,12 @@ class DiscordBrowser:
             return ""
 
     async def _type_text(self, page: Any, text: str) -> None:
-        """Печатает как человек: посимвольно, с паузами между словами.
+        """Печатает как человек: посимвольно, с разной паузой и паузами между словами.
 
         Discord смотрит на ритм клавиш: ровный быстрый набор выглядит как
-        автоматизация, и аккаунт за это метит. Поэтому медленно и с разбросом.
+        автоматизация, и аккаунт за это метит. Поэтому пауза между символами
+        всякая разная, а средняя скорость набора — как у живого человека.
         """
-        delay = self.typing_delay_ms
         for line_index, line in enumerate(text.split("\n")):
             if line_index:
                 # Обычный Enter отправляет сообщение, поэтому перенос строки —
@@ -703,10 +1012,26 @@ class DiscordBrowser:
             words = line.split(" ")
             for word_index, word in enumerate(words):
                 if word:
-                    await page.keyboard.type(word, delay=delay)
+                    await self._type_word(page, word)
                 if word_index < len(words) - 1:
                     await page.keyboard.press("Space")
                     await self._pause(self.word_pause_ms)
+
+    async def _type_word(self, page: Any, word: str) -> None:
+        """Одно слово посимвольно: у человека пауза между буквами всякая разная."""
+        for char in word:
+            await page.keyboard.type(char)
+            await asyncio.sleep(self._char_delay_ms() / 1000)
+
+    def _char_delay_ms(self) -> float:
+        """Пауза перед очередной буквой, мс: разброс вокруг средней.
+
+        Средняя берётся с поправкой на скорость: typing_delay_ms — это база,
+        а typing_speed_factor говорит, во сколько раз набор быстрее неё.
+        """
+        mean = self.typing_delay_ms / self.typing_speed_factor
+        spread = mean * self.typing_jitter
+        return max(1.0, mean + random.uniform(-spread, spread))
 
     async def _pause(self, base_ms: int) -> None:
         """Пауза с разбросом: одинаковые интервалы выдают автоматизацию."""
@@ -714,13 +1039,12 @@ class DiscordBrowser:
             return
         await asyncio.sleep(base_ms * random.uniform(0.5, 1.6) / 1000)
 
-    async def _wait_for_message(self, chunk: str, timeout_ms: int = 20000) -> str:
+    async def _wait_for_message(self, page: Any, chunk: str, timeout_ms: int = 20000) -> str:
         """Ждёт, пока отправленное сообщение появится в списке беседы.
 
         Проверяем не число элементов (список виртуализирован и может не
         вырасти), а сам текст последнего сообщения. Возвращает id элемента.
         """
-        page = self._page
         if page is None:
             return ""
         needle = " ".join(chunk.split())[:60]
@@ -759,13 +1083,12 @@ class DiscordBrowser:
         except Exception:  # noqa: BLE001
             return ""
 
-    async def _message_failed(self, list_id: str, wait_ms: int = 2000) -> bool:
+    async def _message_failed(self, page: Any, list_id: str, wait_ms: int = 2000) -> bool:
         """Не доставил ли Discord сообщение: он красит такие красным (isFailed).
 
         Пока сообщение только нарисовано, ответа от сервера ещё нет — поэтому
         ждём и смотрим, не пометил ли его Discord.
         """
-        page = self._page
         if page is None or not list_id:
             return False
         try:
@@ -785,9 +1108,9 @@ class DiscordBrowser:
             log.debug("Discord: не получилось проверить доставку: %s", exc)
             return False
 
-    async def _captcha_visible(self) -> bool:
+    async def _captcha_visible(self, page: Any = None) -> bool:
         """Показана ли проверка: капча живёт в отдельном фрейме."""
-        page = self._page
+        page = page or self._page
         if page is None:
             return False
         try:

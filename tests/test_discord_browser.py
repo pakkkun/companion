@@ -148,13 +148,30 @@ def test_difference_is_described():
 
 
 @pytest.mark.asyncio()
-async def test_typing_is_slow_and_by_word(tmp_path):
-    """Набор идёт посимвольно с задержкой, слова — отдельно, между ними пауза."""
+async def test_typing_is_by_char_with_a_varying_pause(tmp_path):
+    """Набор посимвольный, слова — отдельно, между ними пауза."""
     browser = make_browser(tmp_path, typing_delay_ms=70, word_pause_ms=10)
     page = FakePage()
     await browser._type_text(page, "привет мир")
-    assert page.keyboard.typed == [("привет", 70), ("мир", 70)]
+    assert [text for text, _ in page.keyboard.typed] == list("приветмир")
     assert page.keyboard.pressed == ["Space"]
+
+
+def test_typing_pause_varies_and_average_is_faster(tmp_path):
+    """Пауза между буквами всякая разная, но в среднем набор быстрее.
+
+    Ровный ритм — это метка автоматизации. Медленный ровный — тоже плохо:
+    человек печатает быстро и неровно.
+    """
+    browser = make_browser(
+        tmp_path, typing_delay_ms=70, typing_speed_factor=1.5, typing_jitter=0.7
+    )
+    delays = [browser._char_delay_ms() for _ in range(300)]
+    assert len(set(delays)) > 50  # пауза не одинаковая
+    mean = sum(delays) / len(delays)
+    # Средняя пауза — около 70/1.5 = 47 мс: набор в полтора раза быстрее.
+    assert 40 < mean < 55
+    assert min(delays) < mean < max(delays)
 
 
 @pytest.mark.asyncio()
@@ -179,3 +196,44 @@ async def test_pause_has_jitter(tmp_path):
     elapsed = _time.monotonic() - started
     # 4 паузы по 100 мс с разбросом 0.5-1.6: ожидаем 0.2-0.64 с.
     assert 0.15 < elapsed < 1.2
+
+
+# --- где она сейчас смотрит --------------------------------------------------------
+
+
+class UrlPage:
+    """Страница-заглушка: известен только адрес."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+
+def test_location_of_a_private_chat_has_no_server(tmp_path):
+    """Личная переписка: адрес /channels/@me/<id>, сервера в нём нет."""
+    browser = make_browser(tmp_path)
+    assert browser.current_location(UrlPage("https://discord.com/channels/@me/1561782365972603040")) == (
+        "",
+        "1561782365972603040",
+    )
+
+
+def test_location_of_a_server_channel(tmp_path):
+    """Серверный канал: адрес /channels/<сервер>/<канал>."""
+    browser = make_browser(tmp_path)
+    assert browser.current_location(UrlPage("https://discord.com/channels/111/222")) == ("111", "222")
+
+
+def test_location_ignores_the_tail_after_the_channel(tmp_path):
+    """Хвост адреса (вкладка, метка) — не часть идентификатора канала."""
+    browser = make_browser(tmp_path)
+    assert browser.current_location(UrlPage("https://discord.com/channels/111/222?message=333")) == (
+        "111",
+        "222",
+    )
+
+
+def test_location_of_an_unknown_page_is_empty(tmp_path):
+    """Вне Discord адрес ничего не значит: пусто — и она ничего не сделает."""
+    browser = make_browser(tmp_path)
+    assert browser.current_location(UrlPage("https://example.com/")) == ("", "")
+    assert browser.current_location(None) == ("", "")

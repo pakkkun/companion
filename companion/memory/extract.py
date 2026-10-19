@@ -25,7 +25,8 @@ FACTS_SCHEMA: dict[str, Any] = {
                     "text": {"type": "string", "description": "факт коротко, своими словами"},
                     "subject": {
                         "type": "string",
-                        "description": "user | her | relationship | project",
+                        "description": "user — факт о нём; her — только о ней самой; "
+                        "relationship — про то, как вы с ним; project — про дело",
                     },
                     "importance": {"type": "number", "description": "0..1"},
                 },
@@ -48,7 +49,9 @@ class FactExtractor:
         """Возвращает сохранённые факты. Ошибка модели не должна ломать диалог."""
         if not messages:
             return []
-        transcript = "\n".join(f"{item['role']}: {item['text']}" for item in messages)
+        transcript = "\n".join(
+            f"{'Он' if item['role'] == 'user' else 'Она'}: {item['text']}" for item in messages
+        )
         try:
             data = await self.router.structured(
                 "autonomy",
@@ -58,8 +61,14 @@ class FactExtractor:
                         "content": (
                             "Ты вытаскиваешь из разговора факты о человеке, которые пригодятся "
                             "в будущем: имя, привычки, предпочтения, важные события, обещания. "
-                            "Не пиши мелочей и не повторяй то, что и так очевидно из последней реплики. "
-                            "Если фактов нет — верни пустой список."
+                            "Только факты о нём. Строки «Он:» — его слова, строки «Она:» — её "
+                            "собственные: не записывай то, что она говорит о себе (о том, какая "
+                            "она, что она делает, чем она увлекается) — это не факты о нём. "
+                            "subject — о ком факт: user, если факт про него (в том числе если "
+                            "он это сказал о себе), relationship, если про то, как вы с ним, "
+                            "her — только про неё саму. Не пиши мелочей и не повторяй то, что и "
+                            "так очевидно из последней реплики. Если фактов нет — верни пустой "
+                            "список."
                         ),
                     },
                     {"role": "user", "content": f"Разговор:\n{transcript}"},

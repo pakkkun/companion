@@ -12,41 +12,61 @@ import time
 from datetime import datetime
 from typing import Any
 
+from ..config import load_limits
 from ..memory.store import record_activity
 
 # Что доступно без разрешения пользователя (совпадает с tools_policy.yaml)
 SELF_ACTIVITY = (
     "games.play",
     "web.read_news",
+    "web.read_twitter",
     "web.find_books",
+    "browser.open",
+    "browser.read",
     "notes.write",
     "machine.observe",
     "projects.progress",
     "self.reflect",
+    "discord.servers",
+    "discord.read_channel",
 )
 
 WEIGHTS = {
     "games.play": 3,
     "web.read_news": 2,
+    "web.read_twitter": 2,
     "web.find_books": 1,
+    "browser.open": 2,
+    "browser.read": 2,
     "notes.write": 1,
     "machine.observe": 1,
     "projects.progress": 2,
     "self.reflect": 1,
+    "discord.servers": 1,
+    "discord.read_channel": 2,
 }
 
 # О чём ей интересно подумать, когда она сама выбирает тему
 READ_TOPICS = ("новости", "книги", "то, что он любит", "сны", "свои проекты")
 
 
-def summarize_result(value: Any, limit: int = 160) -> str:
+def summarize_result(value: Any, limit: int | None = None) -> str:
     """Человеческая строка вместо repr словаря.
 
     Журнал читает и она, и панель. `{'source': 'tass', 'items': [...]}` — это
     выгрузка; «tass: В Белгородской области…» — это её день.
+
+    Длины берутся из конфига: обрезанный заголовок новости или обрывок фразы
+    в «поводе» читаются как поломка, а не как её день.
     """
 
-    def brief(item: Any, size: int = 40) -> str:
+    limits = load_limits()
+    if limit is None:
+        limit = limits.activity_result
+
+    def brief(item: Any, size: int | None = None) -> str:
+        if size is None:
+            size = limits.news_item
         return " ".join(str(item).split())[:size]
 
     def one(key: str, val: Any) -> str:
@@ -54,9 +74,11 @@ def summarize_result(value: Any, limit: int = 160) -> str:
             return ""
         label = _RESULT_KEYS.get(key, key)
         if isinstance(val, dict):
-            val = summarize_result(val, limit=120)
+            val = summarize_result(val, limit=max(120, limit // 2))
         elif isinstance(val, list) and val:
-            val = ", ".join(brief(v) for v in val[:2])
+            # Списки — это в первую очередь новости. Раньше здесь оставалось
+            # два заголовка по 40 символов, и новость обрезалась на середине.
+            val = ", ".join(brief(v) for v in val[: limits.news_items])
         elif isinstance(val, str):
             val = brief(val)
         elif isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -75,7 +97,7 @@ def summarize_result(value: Any, limit: int = 160) -> str:
         bits = [one(key, val) for key, val in value.items()]
         text = "; ".join(bit for bit in bits if bit)
     elif isinstance(value, list):
-        text = ", ".join(brief(v) for v in value[:3])
+        text = ", ".join(brief(v) for v in value[: limits.news_items])
     else:
         text = str(value)
     text = " ".join(text.split())
@@ -168,12 +190,17 @@ ACTIVITY_WORDS = {
     "coin_flip": "кидала монетку",
     "dice": "бросала кубик",
     "web.read_news": "читала новости",
+    "web.read_twitter": "читала посты в X",
     "web.find_books": "искала книги",
+    "browser.open": "открывала страницу",
+    "browser.read": "читала страницу",
     "notes.write": "записала мысль",
     "machine.observe": "смотрела на машину",
     "observe": "смотрела на машину",
     "projects.progress": "двигала свой проект",
     "self.reflect": "думала о себе",
+    "discord.servers": "смотрела, где она есть в Discord",
+    "discord.read_channel": "читала серверный канал",
     "initiative": "написала первой",
     "sleep": "спала и собрала день",
     "facts": "запомнила",
@@ -235,12 +262,14 @@ _GAME_NAMES = {
 }
 
 
-def _readable_result(result: str, limit: int = 160) -> str:
+def _readable_result(result: str, limit: int | None = None) -> str:
     """Починить старые строки журнала, где итог лежал python-repr.
 
     Разбираем на лету при чтении: переписывать базу не нужно, а в памяти
     и в панели всё равно должно читаться по-человечески.
     """
+    if limit is None:
+        limit = load_limits().activity_result
     text = result.strip()
     if text[:1] not in "{[":
         return result[:limit] + ("…" if len(result) > limit else "")
@@ -267,7 +296,7 @@ def _readable_result(result: str, limit: int = 160) -> str:
 def describe_activity(target: str, result: str = "", when: str = "") -> str:
     """Строка журнала по-человечески: «вчера читала новости: nplus1, хабр»."""
     verb = ACTIVITY_WORDS.get(target, target or "была занята")
-    clean = RESULT_WORDS.get(result.strip(), "") or (_readable_result(result, limit=160) if result else "")
+    clean = RESULT_WORDS.get(result.strip(), "") or (_readable_result(result) if result else "")
     tail = f": {clean}" if clean else ""
     stamp = f"[{when}] " if when else ""
     return f"{stamp}{verb}{tail}"

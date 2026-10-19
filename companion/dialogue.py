@@ -90,6 +90,12 @@ class Dialogue:
         # Каналы могут рассказать, что с ними: «Discord пока не даёт писать».
         # Подменяется каналом, если он есть.
         self.channel_note: Any = None
+        # Читать страницы она может тем же браузером, в котором пишет.
+        self.reader: Any = None
+        # Вкладки того же окна: открыть, переключиться, прочитать, закрыть.
+        self.tabs: Any = None
+        # Канал Discord: через него она ходит по серверам и пишет в них.
+        self.discord: Any = None
         # Счётчик ходов и «не трогать модель» для оценки эмоции.
         self._appraisal_turn = 0
         self._appraisal_skip_until = 0
@@ -121,7 +127,7 @@ class Dialogue:
         if not rows:
             return ""
         bits = [describe_activity(row.get("target") or "", row.get("result") or "") for row in rows]
-        return "; ".join(bits)[:300]
+        return "; ".join(bits)[: self.config.limits.activity_line]
 
     def _absence_seconds(self, channel: str, chat_id: str) -> float:
         """Как давно он молчал.
@@ -372,7 +378,9 @@ class Dialogue:
         for episode in reversed(Dreamer(self.config, self.conn, None).episodes(limit=limit)):
             summary = (episode.get("summary") or "").strip()
             if summary:
-                out.append(f"{episode.get('day', '')}: {summary[:160]}")
+                out.append(
+                    f"{episode.get('day', '')}: {summary[: self.config.limits.episode_summary]}"
+                )
         return out
 
     async def maybe_extract_facts(self, channel: str, chat_id: str) -> list[dict[str, Any]]:
@@ -498,7 +506,9 @@ class Dialogue:
         state = self.emotions.mirror(state, appraisal.user_arousal, appraisal.user_valence, now)
         state = self.emotions.maybe_ruminate(state, now)
         self.emotions.save(self.conn, state)
-        self.emotions.log(self.conn, state, context=user_text[:40])
+        self.emotions.log(
+            self.conn, state, context=user_text[: self.config.limits.emotion_context]
+        )
         await stream.emit(
             "state",
             emotion=state.as_dict(),
@@ -574,7 +584,16 @@ class Dialogue:
                 continue
             await stream.emit("tool_call", tool=name, args=args)
             result = await self.gateway.execute(
-                name, args, channel=channel, ctx={"chat_id": chat_id, "router": self.router}
+                name,
+                args,
+                channel=channel,
+                ctx={
+                    "chat_id": chat_id,
+                    "router": self.router,
+                    "reader": self.reader,
+                    "tabs": self.tabs,
+                    "discord": self.discord,
+                },
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
             if name == "emotions.read" and isinstance(result.value, dict) and result.value.get("ok"):
@@ -608,7 +627,13 @@ class Dialogue:
                 )
                 self.emotions.save(self.conn, state)
                 self.emotions.log(self.conn, state, context="перекрыла ложный факт")
-            tool_notes.append(f"{name}: {json.dumps(result.to_dict(), ensure_ascii=False)[:400]}")
+            # Что она видит после действия: новости целиком, а не обрывок.
+            # Раньше здесь обрезалось до 400 знаков, и заголовок новости
+            # обрывался на середине — модель потом говорила о нём наугад.
+            tool_notes.append(
+                f"{name}: "
+                f"{json.dumps(result.to_dict(), ensure_ascii=False)[: self.config.limits.tool_note]}"
+            )
             if result.needs_approval:
                 text = ""
                 break

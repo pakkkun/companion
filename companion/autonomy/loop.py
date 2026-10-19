@@ -25,17 +25,25 @@ from .activities import (
     notes_age_hours,
     weighted_choice,
 )
+from .noticing import Noticer
 from .projects import list_projects
 from .sleep import Phase, SleepController
 
 log = logging.getLogger(__name__)
+
+# Сколько символов её плана показывать целиком: обрезанный план в панели
+# выглядит как ошибка, а не как «там дальше ещё что-то».
+PLAN_DETAIL_LIMIT = 400
 
 DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "action": {
             "type": "string",
-            "description": "ничего | играть | читать | искать | следить | работать | думать | спать",
+            "description": (
+                "ничего | играть | читать | твиттер | искать | смотреть | вкладка | "
+                "следить | работать | думать | спать | сервер | серверы"
+            ),
         },
         "detail": {"type": "string", "description": "что именно, по-русски"},
         "mood": {"type": "string", "description": "как она сейчас, одной меткой"},
@@ -46,10 +54,15 @@ DECISION_SCHEMA: dict[str, Any] = {
 ACTION_TO_TOOL = {
     "играть": "games.play",
     "читать": "web.read_news",
+    "твиттер": "web.read_twitter",
     "искать": "web.find_books",
+    "смотреть": "browser.open",
+    "вкладка": "browser.read",
     "следить": "machine.observe",
     "работать": "projects.progress",
     "думать": "self.reflect",
+    "серверы": "discord.servers",
+    "сервер": "discord.read_channel",
     "ничего": "",
     "спать": "",
 }
@@ -75,6 +88,14 @@ class AutonomyLoop:
         self.lifecycle = lifecycle
         self.dreamer = dreamer
         self.initiator = initiator
+        # Читать страницы она может тем же браузером, в котором пишет.
+        self.reader: Any = None
+        # Вкладки того же окна: открыть страницу и прочитать её.
+        self.tabs: Any = None
+        # Канал Discord: через него она ходит по серверам и читает их.
+        self.discord: Any = None
+        # Внимание к нему: смотрит на компьютер и решает, что с увиденным делать.
+        self.noticer = Noticer(config, conn, router)
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
         # был, могут подменить цель (например, Discord).
         self.initiative_target: Callable[[], tuple[str, str] | None] | None = None
@@ -165,6 +186,9 @@ class AutonomyLoop:
             "фразой, чем именно. Если совсем не хочется — действие 'ничего'.\n"
             f"Ты недавно делала: {', '.join(recent) if recent else 'ничего'}"
         )
+        seen = self.noticer.recent()
+        if seen:
+            prompt += f"\nТы недавно видела: {'; '.join(seen)}"
         projects_line = self._projects_line()
         if projects_line:
             prompt += f"\nТвои проекты:\n{projects_line}"
@@ -269,6 +293,7 @@ class AutonomyLoop:
         result: dict[str, Any] = {"acted": False, "reason": ""}
 
         await self._maybe_dream()
+        await self._sample_notice()
         wrote = await self._maybe_write_first()
 
         lifecycle = {**self.lifecycle.tick(), "wrote_first": wrote}
@@ -283,9 +308,19 @@ class AutonomyLoop:
         if SleepController.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)) and not force:
             return {**lifecycle, "acted": False, "reason": "тихие часы"}
 
+        noticed = await self._notice()
+        log.info(
+            "Внимание к нему: %s (%s)",
+            noticed.get("kind", "промолчать"),
+            noticed.get("reason", ""),
+        )
+        if noticed.get("acted") and noticed.get("kind") in {"сказать", "сделать"}:
+            # Одно дело за тик: сказала — значит, не занимается ничем другим.
+            return {**lifecycle, "acted": True, "reason": noticed.get("reason", ""), "noticed": noticed}
+
         plan = await self.decide()
         action = str(plan.get("action", "ничего")).lower().strip()
-        detail = str(plan.get("detail", ""))[:200]
+        detail = str(plan.get("detail", ""))[:PLAN_DETAIL_LIMIT]
         tool = ACTION_TO_TOOL.get(action, "")
         if not tool and action:
             # Модель может ответить «почитать что-нибудь» или «выпить чай».
@@ -332,7 +367,11 @@ class AutonomyLoop:
             else 0,
         )
         tool_result = await do_activity(
-            tool, self.gateway, self.conn, args=args, ctx={"router": self.router}
+            tool,
+                self.gateway,
+                self.conn,
+                args=args,
+                ctx={"router": self.router, "reader": self.reader, "tabs": self.tabs, "discord": self.discord},
         )
         result.update(
             {
@@ -390,7 +429,17 @@ class AutonomyLoop:
         """Попытка написать первой по делу. Правила живут в инициативе."""
         if self.initiator is None:
             return {"wrote": False}
-        channel, chat_id = "web", "local"
+        channel, chat_id = self._initiative_target()
+        try:
+            result = await self.initiator.write(channel=channel, chat_id=chat_id)
+        except Exception as exc:  # noqa: BLE001 - тик не должен падать из-за реплики
+            log.warning("Инициатива упала: %s", exc)
+            return {"wrote": False, "reason": "ошибка инициативы"}
+        await self._deliver_initiative(result, channel, chat_id)
+        return result
+
+    def _initiative_target(self) -> tuple[str, str]:
+        """Куда ей писать первой: по умолчанию веб, но канал может подменить."""
         if self.initiative_target is not None:
             try:
                 target = self.initiative_target()
@@ -398,20 +447,108 @@ class AutonomyLoop:
                 log.warning("Не удалось выбрать канал для инициативы: %s", exc)
                 target = None
             if target:
-                channel, chat_id = target
-        try:
-            result = await self.initiator.write(channel=channel, chat_id=chat_id)
-        except Exception as exc:  # noqa: BLE001 - тик не должен падать из-за реплики
-            log.warning("Инициатива упала: %s", exc)
-            return {"wrote": False, "reason": "ошибка инициативы"}
-        # Реплика записана в память — но «написала первой» значит, что её увидели.
-        # В Discord её нужно ещё и отправить.
+                return target
+        return "web", "local"
+
+    async def _deliver_initiative(
+        self, result: dict[str, Any], channel: str, chat_id: str
+    ) -> None:
+        """Реплика записана в память — но «написала первой» значит, что её увидели.
+
+        В Discord её нужно ещё и отправить.
+        """
         if result.get("wrote") and channel == "discord" and self.deliver is not None:
             delivered = await self.deliver(chat_id, str(result.get("text") or ""))
             result["delivered"] = delivered
             if not delivered:
                 log.info("Инициативная реплика в Discord не доставлена")
-        return result
+
+    # --- внимание к нему -----------------------------------------------------
+
+    async def _sample_notice(self) -> list[str]:
+        """Взгляд на его компьютер: что изменилось с прошлого раза."""
+        if not self.config.autonomy.notice_enabled:
+            return []
+        try:
+            return self.noticer.sample()
+        except Exception as exc:  # noqa: BLE001 - сенсоры не должны ронять тик
+            log.warning("Не удалось посмотреть на компьютер: %s", exc)
+            return []
+
+    async def _notice(self) -> dict[str, Any]:
+        """Она увидела что-то новое и решает: запомнить, сказать, сделать или молчать."""
+        if not self.config.autonomy.notice_enabled:
+            return {"acted": False, "reason": "выключено"}
+        notes = self.noticer.pending()
+        if not notes:
+            return {"acted": False, "reason": "нечего нового"}
+
+        decision = await self.noticer.decide(notes)
+        reaction = str(decision.get("reaction") or "промолчать").strip().lower()
+        # Увиденное разобрано: дальше она на это не смотрит, даже если решила молчать.
+        self.noticer.mark_seen(self.noticer.latest_id())
+        seen = "; ".join(note["text"] for note in notes)
+
+        if reaction == "запомнить":
+            saved = self.noticer.remember(str(decision.get("fact") or ""))
+            if not saved.get("ok"):
+                return {
+                    "acted": False,
+                    "kind": "запомнить",
+                    "reason": str(saved.get("reason") or "не запомнила"),
+                }
+            log.info("Она запомнила: %s (%s)", saved["text"], seen)
+            return {
+                "acted": True,
+                "kind": "запомнить",
+                "reason": saved["text"],
+                "fact_id": saved["fact_id"],
+            }
+
+        if reaction == "сказать":
+            text = str(decision.get("message") or "").strip()
+            if not text:
+                return {"acted": False, "kind": "сказать", "reason": "нечего сказать"}
+            if self.initiator is None:
+                return {"acted": False, "kind": "сказать", "reason": "нечем писать"}
+            channel, chat_id = self._initiative_target()
+            result = await self.initiator.speak(
+                f"увидела: {seen}", text, channel=channel, chat_id=chat_id
+            )
+            if not result.get("wrote"):
+                return {
+                    "acted": False,
+                    "kind": "сказать",
+                    "reason": str(result.get("reason") or "не написала"),
+                }
+            await self._deliver_initiative(result, channel, chat_id)
+            log.info("Она сказала про увиденное: %s", seen)
+            return {"acted": True, "kind": "сказать", "reason": seen, "text": result.get("text", "")}
+
+        if reaction == "сделать":
+            action = str(decision.get("action") or "").strip().lower()
+            detail = str(decision.get("detail") or "")[:PLAN_DETAIL_LIMIT]
+            tool = ACTION_TO_TOOL.get(action, "")
+            if not tool or tool not in self.allowed:
+                return {"acted": False, "kind": "сделать", "reason": "не поняла, что делать"}
+            args = self._args_for(tool, detail)
+            tool_result = await do_activity(
+                tool,
+                self.gateway,
+                self.conn,
+                args=args,
+                ctx={"router": self.router, "reader": self.reader, "tabs": self.tabs, "discord": self.discord},
+            )
+            self._remember_action(tool_result)
+            return {
+                "acted": bool(tool_result.get("ok")),
+                "kind": "сделать",
+                "reason": seen,
+                "tool": tool,
+                "result": tool_result,
+            }
+
+        return {"acted": False, "kind": "промолчать", "reason": "промолчала"}
 
     async def _maybe_dream(self) -> None:
         """Раз в сутки, в своё время, она собирает день в сводку."""
@@ -437,8 +574,22 @@ class AutonomyLoop:
         """Аргументы для выбранного действия. Тема интереса — из её планов, не из выдумок."""
         if tool == "web.read_news":
             return {"limit": 5}
+        if tool == "web.read_twitter":
+            return {"limit": 5}
         if tool == "web.find_books":
             return {"query": detail.strip() or random.choice(READ_TOPICS), "limit": 3}
+        if tool == "browser.open":
+            # Адрес из её плана — если она его назвала. Иначе она открывает
+            # одну из своих страниц (список в конфиге).
+            address = detail.strip()
+            return {"url": address} if address.startswith(("http://", "https://")) else {}
+        if tool == "browser.read":
+            return {"limit": 10}
+        if tool == "discord.servers":
+            return {}
+        if tool == "discord.read_channel":
+            # Название канала — из её плана, если она его назвала.
+            return {"channel": detail.strip(), "limit": 15}
         if tool == "games.play":
             return {"game": "tic_tac_toe"}
         if tool == "projects.progress":
