@@ -1,9 +1,12 @@
 """Инициатива: она пишет первая.
 
 Самое рискованное место проекта: легко превратить «живую девушку» в спам-бота.
-Поэтому условия жёсткие: молчать в разговоре нельзя, ночь — нельзя, а повод
-обязан быть настоящим (что-то реально сделала, он вернулся за компьютер,
-прошло много времени тишины).
+Поэтому условия жёсткие: молчать в разговоре нельзя, в пустоту писать нельзя
+(если его нет рядом), а повод обязан быть настоящим (что-то реально сделала,
+он вернулся за компьютер, прошло много времени тишины).
+
+Ночи в часах нет: человек бывает за компьютером и в два часа, и спать ей в это
+время незачем. Спит она, когда его рядом нет, — тогда же отдыхает и думает.
 
 Ограничений по времени больше нет: ни паузы между репликами, ни «не больше
 двух за день». Сколько она может написать первой — решает бюджет часа
@@ -20,7 +23,6 @@ import logging
 import sqlite3
 import time
 from datetime import UTC, datetime
-from datetime import time as dt_time
 from typing import Any
 
 from ..memory.store import record_activity, save_message
@@ -63,6 +65,7 @@ class Initiator:
         *,
         force: bool = False,
         reason: str | None = None,
+        around: bool = True,
     ) -> tuple[bool, str]:
         """Условия, при которых первая реплика уместна. Порядок — от дешёвых к дорогим.
 
@@ -76,16 +79,17 @@ class Initiator:
         reason — готовый повод (например, она увидела, что он отошёл от
         компьютера). Тогда проверка «есть ли настоящий повод» не нужна, но все
         остальные ограничения остаются в силе.
-        """
-        from .sleep import SleepController
 
+        around — он сейчас за компьютером. Если его рядом нет, она не пишет:
+        отправлять реплику в пустоту — не «жизнь», а шум в журнале.
+        """
         now = now or time.time()
         if not self.config.autonomy.write_first:
             return False, "выключено в конфиге"
         if phase == Phase.AWAKE.value:
             return False, "идёт разговор"
-        if not force and SleepController.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)):
-            return False, "тихие часы"
+        if not force and not around:
+            return False, "он отошёл"
 
         if reason is None:
             reason = self._reason_to_write(now)
@@ -213,11 +217,16 @@ class Initiator:
         return (text or "").strip()[:400]
 
     async def write(
-        self, channel: str = "web", chat_id: str = "local", *, force: bool = False
+        self,
+        channel: str = "web",
+        chat_id: str = "local",
+        *,
+        force: bool = False,
+        around: bool = True,
     ) -> dict[str, Any]:
         """Основной вход: можно ли, о чём, и запись в чат. Возвращает, что вышло."""
         phase = self._current_phase()
-        allowed, reason = self.may_write(phase, force=force)
+        allowed, reason = self.may_write(phase, force=force, around=around)
         if not allowed:
             return {"wrote": False, "reason": reason}
 
@@ -227,15 +236,21 @@ class Initiator:
         return self._save(text, reason, channel, chat_id)
 
     async def speak(
-        self, reason: str, text: str, channel: str = "web", chat_id: str = "local"
+        self,
+        reason: str,
+        text: str,
+        channel: str = "web",
+        chat_id: str = "local",
+        *,
+        around: bool = True,
     ) -> dict[str, Any]:
         """Написать по конкретному поводу: например, увидела, что он отошёл.
 
         Текст уже есть — его составили не из пустоты, а из того, что она
-        увидела. Ограничения те же: не в разговоре и не в тихие часы.
+        увидела. Ограничения те же: не в разговоре и не когда его нет рядом.
         """
         phase = self._current_phase()
-        allowed, why = self.may_write(phase, reason=reason)
+        allowed, why = self.may_write(phase, reason=reason, around=around)
         if not allowed:
             return {"wrote": False, "reason": why}
         clean = (text or "").strip()[:400]
@@ -284,25 +299,12 @@ class Initiator:
             return 0
         return int(state.get("count", 0))
 
-    def next_possible(self) -> str:
+    def next_possible(self, around: bool = True) -> str:
         """Когда она сможет написать первой снова — по-человечески.
 
-        Ограничений по частоте нет, поэтому мешает только ночь: в тихие часы
-        она не пишет, а в остальное время может хоть каждый час.
+        Ограничений по частоте нет, поэтому мешает только одно: его нет рядом.
         """
-        quiet = tuple(self.config.autonomy.quiet_hours)
-        if not SleepController.in_quiet_hours(quiet):
-            return "сейчас"
-        start = dt_time.fromisoformat(str(quiet[0]))
-        end = dt_time.fromisoformat(str(quiet[1]))
-        now = datetime.now().time()
-        if start <= end:
-            # Окно не переходит через полночь: конец сегодня.
-            return end.strftime("%H:%M")
-        if now >= start:
-            # Окно началось вчера и кончится завтра.
-            return f"завтра {end.strftime('%H:%M')}"
-        return end.strftime("%H:%M")
+        return "сейчас" if around else "когда он вернётся"
 
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Её собственные реплики, написанные первой.

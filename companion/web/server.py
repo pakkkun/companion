@@ -495,8 +495,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dreamer: Dreamer = state["dreamer"]
         initiator: Initiator = state["initiator"]
         snapshot = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
-        woke = lifecycle.on_user_return(float(snapshot.get("idle_seconds") or 0.0))
-        may_write, write_reason = initiator.may_write(lifecycle.state.phase)
+        idle = float(snapshot.get("idle_seconds") or 0.0)
+        # Рядом ли он: пока он за компьютером, «ночь» не причина.
+        around = idle < float(cfg.autonomy.presence_away_seconds)
+        woke = lifecycle.on_user_return(idle)
+        may_write, write_reason = initiator.may_write(lifecycle.state.phase, around=around)
         dialogue: Dialogue = state["dialogue"]
         mood = dialogue.emotions.load(state["conn"])
         duty = autonomy.duty()
@@ -508,7 +511,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "mood": mood.label,
             "budget_left": autonomy.budget_left(),
             "enabled": cfg.autonomy.enabled,
-            "quiet_hours": list(cfg.autonomy.quiet_hours),
+            "he_around": around,
             "idle_seconds": snapshot.get("idle_seconds"),
             "woke": woke,
             "episodes": dreamer.episodes(limit=14),
@@ -521,7 +524,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "recent": initiator.recent(limit=5),
                 "count_today": initiator.count_today(),
                 "budget_left": autonomy.budget_left(),
-                "next_possible": initiator.next_possible(),
+                "next_possible": initiator.next_possible(around=around),
             },
             "noticing": {
                 "enabled": cfg.autonomy.notice_enabled,
@@ -631,7 +634,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "autonomy": {
                 "enabled": cfg.autonomy.enabled,
                 "tick_seconds": cfg.autonomy.tick_seconds,
-                "quiet_hours": list(cfg.autonomy.quiet_hours),
+                "presence_away_seconds": cfg.autonomy.presence_away_seconds,
             },
             "sleep": cfg.sleep.__dict__,
             "privacy": cfg.models.get("privacy"),

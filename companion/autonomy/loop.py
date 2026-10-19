@@ -26,6 +26,7 @@ from .activities import (
     weighted_choice,
 )
 from .noticing import Noticer
+from .presence import presence
 from .projects import list_projects
 from .sleep import Phase, SleepController
 
@@ -104,6 +105,9 @@ class AutonomyLoop:
         self.deliver: Callable[[str, str], Awaitable[bool]] | None = None
         self._task: asyncio.Task | None = None
         self.last_action: dict[str, Any] = {}
+        # Последний срез: он сейчас за компьютером или отошёл. От этого зависит,
+        # спит ли она и пишет ли первой.
+        self.presence: dict[str, Any] = {"around": True, "idle_seconds": 0.0}
         # План отдельно от сделанного: план — это «собиралась», а не «делала».
         self.last_plan: dict[str, Any] = {}
         self._load_last_action()
@@ -294,9 +298,15 @@ class AutonomyLoop:
 
         await self._maybe_dream()
         await self._sample_notice()
-        wrote = await self._maybe_write_first(force=force)
+        # Он сейчас за компьютером или отошёл: пока он рядом, «ночь» не причина.
+        self.presence = presence(
+            self.config,
+            away_seconds=float(self.config.autonomy.presence_away_seconds),
+        )
+        around = bool(self.presence.get("around"))
+        wrote = await self._maybe_write_first(force=force, around=around)
 
-        lifecycle = {**self.lifecycle.tick(), "wrote_first": wrote}
+        lifecycle = {**self.lifecycle.tick(around=around), "wrote_first": wrote}
         phase = lifecycle["phase"]
 
         if phase == Phase.AWAKE.value:
@@ -305,10 +315,14 @@ class AutonomyLoop:
             return {**lifecycle, "acted": False, "reason": lifecycle["sleep_reason"] or "спит"}
         if self.budget_left() <= 0 and not force:
             return {**lifecycle, "acted": False, "reason": "бюджет часа исчерпан"}
-        if SleepController.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)) and not force:
-            return {**lifecycle, "acted": False, "reason": "тихие часы"}
+        if not around and not force:
+            # Его нет рядом: она отдыхает. Думать — да, но только когда дневник
+            # давно не тронут: остальное можно сделать, когда он вернётся.
+            duty = self.duty()
+            if not duty or duty.get("tool") != "self.reflect":
+                return {**lifecycle, "acted": False, "reason": "он отошёл, она отдыхает"}
 
-        noticed = await self._notice()
+        noticed = await self._notice(around=around)
         log.info(
             "Внимание к нему: %s (%s)",
             noticed.get("kind", "промолчать"),
@@ -425,7 +439,7 @@ class AutonomyLoop:
             "target": row["target"],
         }
 
-    async def _maybe_write_first(self, *, force: bool = False) -> dict[str, Any]:
+    async def _maybe_write_first(self, *, force: bool = False, around: bool = True) -> dict[str, Any]:
         """Попытка написать первой по делу. Правила живут в инициативе.
 
         Ограничений по частоте у инициативы нет, поэтому единственный предел —
@@ -437,7 +451,7 @@ class AutonomyLoop:
             return {"wrote": False, "reason": "бюджет часа исчерпан"}
         channel, chat_id = self._initiative_target()
         try:
-            result = await self.initiator.write(channel=channel, chat_id=chat_id)
+            result = await self.initiator.write(channel=channel, chat_id=chat_id, around=around)
         except Exception as exc:  # noqa: BLE001 - тик не должен падать из-за реплики
             log.warning("Инициатива упала: %s", exc)
             return {"wrote": False, "reason": "ошибка инициативы"}
@@ -481,7 +495,7 @@ class AutonomyLoop:
             log.warning("Не удалось посмотреть на компьютер: %s", exc)
             return []
 
-    async def _notice(self) -> dict[str, Any]:
+    async def _notice(self, around: bool = True) -> dict[str, Any]:
         """Она увидела что-то новое и решает: запомнить, сказать, сделать или молчать."""
         if not self.config.autonomy.notice_enabled:
             return {"acted": False, "reason": "выключено"}
@@ -515,11 +529,15 @@ class AutonomyLoop:
             text = str(decision.get("message") or "").strip()
             if not text:
                 return {"acted": False, "kind": "сказать", "reason": "нечего сказать"}
+            if not around:
+                # Его нет рядом: говорить в пустоту — не «жизнь». Увиденное
+                # разобрано и без этого.
+                return {"acted": False, "kind": "промолчать", "reason": "он отошёл"}
             if self.initiator is None:
                 return {"acted": False, "kind": "сказать", "reason": "нечем писать"}
             channel, chat_id = self._initiative_target()
             result = await self.initiator.speak(
-                f"увидела: {seen}", text, channel=channel, chat_id=chat_id
+                f"увидела: {seen}", text, channel=channel, chat_id=chat_id, around=around
             )
             if not result.get("wrote"):
                 return {

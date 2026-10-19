@@ -355,7 +355,7 @@ async function refreshLife() {
     "почему спит": st.sleep_reason || "—",
     "чем проснулась": st.woke || st.wake_reason || "—",
     "его простой": data.idle_seconds != null ? `${Math.round(data.idle_seconds / 60)} мин` : "—",
-    "тихие часы": (data.quiet_hours || []).join("–"),
+    "он рядом": data.he_around ? "да, за компьютером" : "отошёл",
     автономия: data.enabled ? "вкл" : "выкл",
   });
   $("#life-budget").textContent = `бюджет часа: ${data.budget_left ?? "—"}`;

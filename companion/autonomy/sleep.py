@@ -1,7 +1,8 @@
 """Жизненный цикл: бодрствует, бездельничает, дремлет, спит.
 
-Она не должна быть «всегда онлайн». Молчание пользователя и ночь — это поводы
-успокоиться, а не ошибка. Решения принимает она сама, но по понятным правилам.
+Она не должна быть «всегда онлайн». Молчание пользователя — повод успокоиться,
+а не ошибка. Ночи в часах нет: если человек за компьютером, спать ей незачем,
+поэтому сон приходит по тишине и по его отсутствию, а не по часам.
 """
 
 from __future__ import annotations
@@ -46,7 +47,8 @@ class SleepController:
     """Решает, когда она засыпает и когда просыпается.
 
     Настройки сна и автономии живут в разных разделах конфига, поэтому принимаем
-    весь AppConfig: правила сна читаются из `sleep`, тихие часы — из `autonomy`.
+    весь AppConfig: правила сна читаются из `sleep`, порог присутствия — из
+    `autonomy`. Часов тишины как таковых нет: важно, рядом ли человек.
     """
 
     def __init__(self, config, conn: sqlite3.Connection) -> None:  # noqa: ANN001 - AppConfig
@@ -117,26 +119,22 @@ class SleepController:
 
     # --- решения -------------------------------------------------------------
 
-    @staticmethod
-    def in_quiet_hours(quiet_hours: tuple[str, str]) -> bool:
-        now = datetime.now().time()
-        start = dt_time.fromisoformat(quiet_hours[0])
-        end = dt_time.fromisoformat(quiet_hours[1])
-        if start <= end:
-            return start <= now < end
-        return now >= start or now < end
+    def should_sleep(self, now: float | None = None, around: bool = True) -> tuple[bool, str]:
+        """Условия сна: его рядом нет и он давно не отвечает.
 
-    def should_sleep(self, now: float | None = None) -> tuple[bool, str]:
-        """Условия сна: давно нет сообщений либо ночь в тихие часы."""
+        Ночи в часах больше нет: человек бывает за компьютером и в два часа,
+        и ждать его есть кого. Сон приходит по отсутствию: он отошёл и молчит.
+        """
         now = now or datetime.now().timestamp()
         if not self.state.last_user_ts:
             # Свежий запуск: она ещё ни разу не слышала его, «молчать полвека» не считается
             return False, ""
+        if around:
+            # Он за компьютером: спать ей незачем, сколько бы тишины ни было.
+            return False, ""
         silent_hours = (now - self.state.last_user_ts) / 3600.0
         if silent_hours >= float(self.config.sleep.idle_hours_before_sleep):
             return True, f"тишина {int(silent_hours)} ч"
-        if self.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)) and silent_hours >= 1:
-            return True, "ночь"
         return False, ""
 
     def may_be_curious(self) -> bool:
@@ -154,7 +152,7 @@ class SleepController:
         self.state.curiosity_on = datetime.now().date().isoformat()
         self.save()
 
-    def tick(self, now: float | None = None) -> dict[str, Any]:
+    def tick(self, now: float | None = None, around: bool = True) -> dict[str, Any]:
         """Пересчёт фазы. Возвращает, что изменилось.
 
         Пока идёт разговор, фазу не трогаем: переход в «свободна» делает
@@ -172,7 +170,7 @@ class SleepController:
                 "sleep_reason": self.state.sleep_reason,
             }
 
-        should, reason = self.should_sleep(now)
+        should, reason = self.should_sleep(now, around=around)
         if should and self.state.phase not in (Phase.ASLEEP.value,):
             self.state.phase = Phase.ASLEEP.value
             self.state.since = now

@@ -36,10 +36,11 @@ def cfg():
 
 
 @pytest.fixture(autouse=True)
-def no_quiet_hours(monkeypatch):
-    """Тесты не должны зависеть от времени суток: ночью она молчит, и это верно."""
+def he_is_around(monkeypatch):
+    """Тесты не должны зависеть от того, трогал ли кто-то мышь: он рядом."""
     monkeypatch.setattr(
-        "companion.autonomy.sleep.SleepController.in_quiet_hours", staticmethod(lambda *a, **k: False)
+        "companion.autonomy.loop.presence",
+        lambda config, **kwargs: {"around": True, "idle_seconds": 0.0},
     )
 
 
@@ -229,6 +230,16 @@ async def test_the_reason_she_speaks_is_what_she_saw(db, cfg):
     await loop._notice()
     rows = store.recent_messages(db, "web", "local", limit=5)
     assert "он отошёл от компьютера" in rows[-1]["meta"]
+
+
+async def test_she_does_not_speak_to_an_absent_man(db, cfg):
+    """Его нет рядом — говорить в пустоту она не станет."""
+    router = ReactionRouter({"reaction": "сказать", "message": "Ты опять за кодом?"})
+    loop = make_loop(db, cfg, router)
+    seed_observation(db)
+    result = await loop._notice(around=False)
+    assert result["acted"] is False
+    assert db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"] == 0
 
 
 async def test_noticing_can_be_switched_off(db, cfg):

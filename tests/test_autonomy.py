@@ -79,9 +79,10 @@ def test_message_wakes_her_from_sleep(db, cfg):
 
 
 def test_long_silence_puts_her_to_sleep(db, cfg):
+    """Спит она, когда его нет рядом и он давно не отвечает."""
     ctrl = SleepController(cfg, db)
     ctrl.state.last_user_ts = (datetime.now() - timedelta(hours=9)).timestamp()
-    should, reason = ctrl.should_sleep()
+    should, reason = ctrl.should_sleep(around=False)
     assert should is True
     assert "тишина" in reason
 
@@ -89,7 +90,7 @@ def test_long_silence_puts_her_to_sleep(db, cfg):
 def test_recent_message_keeps_her_awake(db, cfg):
     ctrl = SleepController(cfg, db)
     ctrl.on_message()
-    should, _ = ctrl.should_sleep()
+    should, _ = ctrl.should_sleep(around=False)
     assert should is False
 
 
@@ -109,9 +110,53 @@ def test_curiosity_is_limited_to_once_a_day(db, cfg):
     assert ctrl.may_be_curious() in (True, False)  # зависит от часа, но не падает
 
 
-def test_quiet_hours_cover_night(db, cfg):
-    assert SleepController.in_quiet_hours(("00:00", "23:59")) is True
-    assert SleepController.in_quiet_hours(("23:59", "00:01")) is False
+def test_sleep_depends_on_his_presence_not_on_the_clock(db, cfg):
+    """Ночи в часах нет: решает, рядом ли он.
+
+    Он за компьютером — она не спит, сколько бы тишины ни было. Он отошёл
+    надолго — спит.
+    """
+    ctrl = SleepController(cfg, db)
+    now = datetime.now().timestamp()
+    ctrl.state.last_user_ts = now - 3600  # час тишины
+
+    # Он рядом: ждать есть кого, спать незачем.
+    assert ctrl.should_sleep(now, around=True)[0] is False
+    # Он отошёл час назад: отдыхает, но ещё не спит.
+    assert ctrl.should_sleep(now, around=False)[0] is False
+    # Он отошёл надолго: спит.
+    ctrl.state.last_user_ts = now - 9 * 3600
+    assert ctrl.should_sleep(now, around=False)[0] is True
+
+
+def test_presence_reads_the_machine(monkeypatch, cfg):
+    """Рядом ли он — берётся из простоя компьютера, а не из часов."""
+    from companion.autonomy import presence as presence_mod
+
+    monkeypatch.setattr(
+        presence_mod.sensors,
+        "snapshot",
+        lambda policy: {"idle_seconds": 10.0},
+    )
+    assert presence_mod.presence(cfg)["around"] is True
+
+    monkeypatch.setattr(
+        presence_mod.sensors,
+        "snapshot",
+        lambda policy: {"idle_seconds": 10_000.0},
+    )
+    assert presence_mod.presence(cfg)["around"] is False
+
+
+def test_presence_survives_broken_sensors(monkeypatch, cfg):
+    """Сенсоры молчат — считаем, что он рядом: лишняя реплика лучше тишины."""
+    from companion.autonomy import presence as presence_mod
+
+    def boom(policy):
+        raise RuntimeError("сенсор молчит")
+
+    monkeypatch.setattr(presence_mod.sensors, "snapshot", boom)
+    assert presence_mod.presence(cfg)["around"] is True
 
 
 # --- проекты ------------------------------------------------------------------
@@ -223,6 +268,31 @@ async def test_tick_performs_real_activity(db, cfg):
     assert len(rows) == 1  # занятие попало в журнал, а не только в ответ
 
 
+async def test_she_rests_when_he_is_away(db, cfg, monkeypatch):
+    """Его нет рядом — она не шумит, а отдыхает."""
+    monkeypatch.setattr(
+        "companion.autonomy.loop.presence",
+        lambda config, **kwargs: {"around": False, "idle_seconds": 10_000.0},
+    )
+    loop = make_loop(db, cfg)
+    result = await loop.tick()
+    assert result["acted"] is False
+    assert "отошёл" in result["reason"]
+
+
+async def test_she_thinks_when_he_is_away_and_the_diary_is_stale(db, cfg, monkeypatch):
+    """Когда его нет рядом, она рефлексирует — но только если есть что записать."""
+    monkeypatch.setattr(
+        "companion.autonomy.loop.presence",
+        lambda config, **kwargs: {"around": False, "idle_seconds": 10_000.0},
+    )
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 99.0)
+    loop = make_loop(db, cfg, FakeRouter({"action": "думать", "detail": "о своём", "mood": "скука"}))
+    result = await loop.tick()
+    assert result["acted"] is True
+    assert result["tool"] == "self.reflect"
+
+
 async def test_hourly_budget_counts_recent_activities(db, cfg):
     loop = make_loop(db, cfg)
     assert loop.budget_left() == cfg.autonomy.hourly_call_budget
@@ -274,7 +344,9 @@ class FakeInitiator:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    async def write(self, channel: str = "web", chat_id: str = "local") -> dict:
+    async def write(
+        self, channel: str = "web", chat_id: str = "local", *, around: bool = True
+    ) -> dict:
         self.calls.append((channel, chat_id))
         return {"wrote": True, "text": "я тут"}
 

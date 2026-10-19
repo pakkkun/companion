@@ -32,14 +32,15 @@ def db(tmp_path):
 
 @pytest.fixture()
 def cfg():
-    """Конфиг, в котором тихие часы сейчас не действуют.
+    """Конфиг для тестов инициативы.
 
-    Иначе набор тестов зависит от времени запуска: ночью половина тестов
-    падала бы, днём — проходила. Окно с одинаковыми границами не действует
-    никогда, а проверка тихих часов в тестах задаёт своё окно явно.
+    Ночи в часах больше нет, поэтому набор тестов не зависит от времени
+    запуска: «он рядом» передаётся явно, а порог присутствия в конфиге
+    большой — иначе компьютер бездействующего тестового стенда решил бы,
+    что человека рядом нет.
     """
     base = load_config(REPO_ROOT)
-    return replace(base, autonomy=replace(base.autonomy, quiet_hours=("03:00", "03:00")))
+    return replace(base, autonomy=replace(base.autonomy, presence_away_seconds=900))
 
 
 class FakeRouter:
@@ -128,21 +129,20 @@ def test_never_writes_during_conversation(db, cfg):
     assert reason == "идёт разговор"
 
 
-def test_never_writes_at_night(db, cfg):
-    night = replace(cfg, autonomy=replace(cfg.autonomy, quiet_hours=("00:00", "23:59")))
-    set_phase(night and db, Phase.IDLE.value, last_user_hours_ago=9)
-    add_activity(db)
-    ok, reason = Initiator(night, db, FakeRouter()).may_write(Phase.IDLE.value)
-    assert ok is False
-    assert reason == "тихие часы"
-
-
-async def test_personal_request_ignores_quiet_hours(db, cfg):
-    """Его личная просьба — и ночь не помеха: человек позвал, ждать нечего."""
-    night = replace(cfg, autonomy=replace(cfg.autonomy, quiet_hours=("00:00", "23:59")))
+def test_never_writes_when_he_is_away(db, cfg):
+    """Его нет рядом — писать в пустоту незачем."""
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
     add_activity(db)
-    result = await Initiator(night, db, FakeRouter()).write(force=True)
+    ok, reason = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value, around=False)
+    assert ok is False
+    assert reason == "он отошёл"
+
+
+async def test_personal_request_ignores_his_absence(db, cfg):
+    """Его личная просьба — даже когда его рядом нет: человек позвал, ждать нечего."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    result = await Initiator(cfg, db, FakeRouter()).write(force=True, around=False)
     assert result["wrote"] is True
 
 
@@ -166,17 +166,16 @@ async def test_no_frequency_limits_left(db, cfg):
     assert second["reason"]
 
 
-async def test_next_possible_is_now_outside_quiet_hours(db, cfg):
+async def test_next_possible_is_now_when_he_is_around(db, cfg):
     """Ограничений по частоте нет — значит, следующая попытка «сейчас»."""
     initiator = Initiator(cfg, db, FakeRouter())
-    assert initiator.next_possible() == "сейчас"
+    assert initiator.next_possible(around=True) == "сейчас"
 
 
-async def test_next_possible_waits_for_the_morning(db, cfg):
-    """Ночью она не пишет: панель показывает, когда её ждать."""
-    night = replace(cfg, autonomy=replace(cfg.autonomy, quiet_hours=("00:00", "23:59")))
-    initiator = Initiator(night, db, FakeRouter())
-    assert initiator.next_possible() != "сейчас"
+async def test_next_possible_waits_until_he_returns(db, cfg):
+    """Его нет рядом: панель показывает, что она ждёт его возвращения."""
+    initiator = Initiator(cfg, db, FakeRouter())
+    assert initiator.next_possible(around=False) == "когда он вернётся"
 
 
 async def test_switch_in_config_keeps_her_quiet(db, cfg):

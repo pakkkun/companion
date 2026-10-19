@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import Any
 
 from ..machine import sensors
+from .presence import AWAY_SECONDS
 
 log = logging.getLogger(__name__)
 
@@ -28,8 +29,6 @@ OBSERVATION_KIND = "machine"
 # Ключи в kv: «что было в прошлый раз» и курсор «до чего она уже посмотрела».
 STATE_KEY = "autonomy:notice:state"
 SEEN_KEY = "autonomy:notice:seen"
-# Простой, после которого считается, что он отошёл от компьютера.
-AWAY_SECONDS = 900.0
 # Возвращение: несколько секунд активности после отсутствия.
 BACK_SECONDS = 120.0
 # Сколько наблюдений она держит перед глазами за раз.

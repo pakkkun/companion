@@ -242,7 +242,10 @@ class AutonomyConfig:
     enabled: bool = False
     tick_seconds: int = 180
     hourly_call_budget: int = 20
-    quiet_hours: tuple[str, str] = ("01:00", "08:00")
+    # Рядом ли он: столько секунд простоя значит, что он отошёл от компьютера.
+    # Ночи в часах нет — он может быть за компьютером и в два часа, и спать ей
+    # тогда незачем. Когда он уходит, она отдыхает и думает о своём.
+    presence_away_seconds: int = 900
     # Пишет ли она первой по делу. Ограничений по частоте нет: сколько она
     # успеет написать первой — решает бюджет часа и настоящий повод.
     write_first: bool = True
@@ -400,7 +403,6 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
     }
 
     emo_raw = _sub(raw, "emotions")
-    quiet = _sub(raw, "autonomy").get("quiet_hours") or ["01:00", "08:00"]
 
     news_raw = _sub(raw, "news")
     feeds_raw = news_raw.get("feeds") or {}
@@ -467,7 +469,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             enabled=bool(_sub(raw, "autonomy").get("enabled", False)),
             tick_seconds=int(_sub(raw, "autonomy").get("tick_seconds", 180)),
             hourly_call_budget=int(_sub(raw, "autonomy").get("hourly_call_budget", 20)),
-            quiet_hours=(quiet[0], quiet[1]),
+            presence_away_seconds=int(
+                _sub(raw, "autonomy").get("presence_away_seconds", 900)
+            ),
             write_first=bool(_sub(raw, "autonomy").get("write_first", True)),
             write_first_absence_hours=float(
                 _sub(raw, "autonomy").get("write_first_absence_hours", 2.0)
