@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from ..autonomy.activities import notes_updated_at, recent_notes
@@ -63,6 +63,13 @@ class ApprovalRequest(BaseModel):
 class ProfileRequest(BaseModel):
     key: str
     value: str
+
+
+class DiscordSendRequest(BaseModel):
+    """Проверка доставки: короткое сообщение прямо в Discord."""
+
+    chat_id: str = ""
+    text: str = "Проверка связи. Это Зера, я тут."
 
 
 async def _start_discord(
@@ -238,6 +245,32 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=f"не открылось: {exc}") from exc
         return {"running": True, "message": "окно открыто"}
+
+    @app.post("/api/discord/send")
+    async def api_discord_send(request: DiscordSendRequest) -> dict[str, Any]:
+        """Проверить доставку: отправить короткое сообщение в беседу Discord.
+
+        Модель тут не нужна — проверяем именно канал: дошло сообщение или нет.
+        """
+        bot = state.get("discord")
+        if bot is None:
+            raise HTTPException(status_code=400, detail="канал Discord не поднят")
+        chat_id = request.chat_id or bot.active_chat_id()
+        if not chat_id:
+            raise HTTPException(status_code=400, detail="ещё нет беседы в Discord")
+        delivered = await bot.deliver(chat_id, request.text)
+        return {"delivered": delivered, "chat_id": chat_id}
+
+    @app.get("/api/discord/screenshot")
+    async def api_discord_screenshot() -> Response:
+        """Снимок окна Discord: видно, что она видит и куда смотрит."""
+        bot = state.get("discord")
+        if bot is None or bot.browser is None:
+            raise HTTPException(status_code=400, detail="браузер Discord не включён")
+        image = await bot.browser.screenshot()
+        if not image:
+            raise HTTPException(status_code=503, detail="окно не отвечает")
+        return Response(content=image, media_type="image/png")
 
     @app.get("/api/state")
     async def api_state() -> dict[str, Any]:

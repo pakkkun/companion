@@ -146,11 +146,10 @@ class DiscordCompanion:
         await self.connection.start()
 
     async def _start_browser(self) -> None:
-        """Поднять окно браузера и взять из него токен аккаунта.
+        """Поднять окно браузера: в нём она пишет сама.
 
-        Токен из окна всегда свежий: Discord выдаёт новый при каждом входе в
-        веб-клиент, и старый сразу перестаёт работать. Поэтому источник
-        правды — браузер, а .env — запасной путь.
+        Токен из окна — подарок, а не условие работы: если веб-клиент его не
+        отдаёт, она всё равно пишет через окно, а читает входящее по шлюзу.
         """
         if self.browser is None:
             return
@@ -161,31 +160,25 @@ class DiscordCompanion:
             return
         if not started:
             return
-        token = await self.browser.token()
-        if token:
-            self._use_token(token)
-            log.info("Discord: взяла токен из окна браузера")
-            return
-        log.warning(
-            "Discord: войди в аккаунт в открытом окне браузера — тогда она получит токен"
-        )
         # Ждём входа в фоне: сервис должен работать и без Discord.
         self._browser_task = asyncio.create_task(
-            self._wait_for_browser_login(), name="discord-browser-login"
+            self._watch_browser(), name="discord-browser"
         )
 
-    async def _wait_for_browser_login(self) -> None:
-        """Дождаться входа в аккаунт и забрать оттуда свежий токен."""
+    async def _watch_browser(self) -> None:
+        """Следит за окном: вошла ли она и не протух ли токен."""
         if self.browser is None:
             return
         try:
-            if not await self.browser.wait_for_login(wait_seconds=600):
-                log.info("Discord: вход в окне браузера так и не случился")
-                return
+            await self.browser.wait_for_login(wait_seconds=600)
             token = await self.browser.token()
             if token:
                 self._use_token(token)
-                log.info("Discord: токен обновлён из окна браузера")
+                log.info("Discord: взяла токен из окна браузера")
+            # Дальше — просто держим состояние окна в актуальном виде.
+            while True:
+                await asyncio.sleep(30)
+                await self.browser.check_login()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - ожидание входа не должно ронять сервис

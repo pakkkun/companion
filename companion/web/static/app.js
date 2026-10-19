@@ -143,6 +143,25 @@ $("#chan-open").addEventListener("click", async () => {
   }
 });
 
+// Проверка доставки: короткое сообщение уходит в Discord мимо модели —
+// видно, работает ли канал вообще.
+$("#chan-check").addEventListener("click", async () => {
+  const btn = $("#chan-check");
+  btn.disabled = true;
+  btn.textContent = "проверяю…";
+  try {
+    const res = await api.post("/api/discord/send", { chat_id: discordChatId });
+    btn.textContent = res.delivered ? "доставлено ✓" : "не доставилось";
+  } catch (err) {
+    btn.textContent = "не получилось";
+  } finally {
+    btn.disabled = false;
+    setTimeout(() => {
+      btn.textContent = "проверить связь";
+    }, 5000);
+  }
+});
+
 $("#chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = $("#chat-input");
@@ -276,6 +295,7 @@ async function refreshState() {
   const browser = dc.browser || {};
   // Окно браузера: в нём она пишет сама и в нём же проходит проверка Discord.
   $("#chan-open").hidden = !!browser.running;
+  $("#chan-check").hidden = !discordChatId;
   if (chatTarget.channel === "discord") {
     $("#chat-note").textContent = discordRestricted
       ? "Discord ограничил отправку"

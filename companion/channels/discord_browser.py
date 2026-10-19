@@ -26,9 +26,37 @@ log = logging.getLogger(__name__)
 
 APP_URL = "https://discord.com/app"
 CHAT_URL = "https://discord.com/channels/@me/{channel_id}"
-COMPOSER = "div[contenteditable='true'][role='textbox']"
+COMPOSER = (
+    "div[contenteditable='true'][role='textbox'], "
+    "div[contenteditable='true'][aria-label='Message'], "
+    "form div[contenteditable='true']"
+)
 MESSAGE_ITEM = "[data-list-item-id]"
 CAPTCHA_FRAME = "iframe[src*='hcaptcha'], iframe[title*='captcha' i]"
+
+# Что страница расскажет о себе. Значения сессии не выгружаются: только длина
+# токена и имена ключей — этого хватает, чтобы понять, где он лежит.
+_PAGE_PROBES = {
+    "origin": "() => location.origin",
+    "local_storage_type": "() => typeof window.localStorage",
+    "session_storage_type": "() => typeof window.sessionStorage",
+    "in_frame": "() => (window.frameElement ? 'в фрейме' : 'верхнее окно')",
+    "storage_props": (
+        "() => Object.getOwnPropertyNames(window).filter(k => /storage/i.test(k)).join(',')"
+    ),
+    "token_len": (
+        "() => { try { return String(window.localStorage.getItem('token') || '').length; }"
+        " catch (e) { return 'err: ' + e.message; } }"
+    ),
+    "storage_keys": (
+        "() => { try { return Object.keys(window.localStorage).join(','); }"
+        " catch (e) { return 'err: ' + e.message; } }"
+    ),
+    "cookie_names": (
+        "() => { try { return document.cookie.split(';').map(c => c.split('=')[0].trim())"
+        ".join(','); } catch (e) { return 'err: ' + e.message; } }"
+    ),
+}
 
 # Куда искать установленный Chrome, если путь не задан в конфиге.
 CHROME_PATHS = (
@@ -96,7 +124,10 @@ class DiscordBrowser:
             executable_path=self.executable_path,
             headless=self.headless,
             viewport={"width": 1400, "height": 900},
-            args=["--disable-blink-features=AutomationControlled", "--no-first-run"],
+            # Playwright по умолчанию добавляет --no-sandbox: на Windows он не нужен,
+            # а Chrome показывает из-за него предупреждение о неподдерживаемом флаге.
+            ignore_default_args=["--no-sandbox"],
+            args=["--no-first-run"],
         )
         pages = self._context.pages
         self._page = pages[0] if pages else await self._context.new_page()
@@ -122,7 +153,11 @@ class DiscordBrowser:
     # --- вход и токен ---------------------------------------------------------
 
     async def token(self) -> str:
-        """Токен аккаунта из окна: он свежий, его не нужно копировать руками."""
+        """Токен аккаунта из окна: он свежий, его не нужно копировать руками.
+
+        Не у всех версий веб-клиента он лежит в localStorage, поэтому пустой
+        результат — не беда: главное в окне — это вход, а не токен.
+        """
         if self._page is None:
             return self._token
         try:
@@ -135,8 +170,23 @@ class DiscordBrowser:
         token = str(value or "")
         if token:
             self._token = token
-            self.logged_in = True
         return token
+
+    async def check_login(self) -> bool:
+        """Вошла ли она в аккаунт: страница приложения, а не страница входа.
+
+        Проверяем адрес, а не токен: токен нужен только шлюзу, а работать
+        через окно она может и без него.
+        """
+        page = self._page
+        if page is None:
+            return False
+        try:
+            url = page.url
+        except Exception:  # noqa: BLE001
+            return False
+        self.logged_in = "/login" not in url and "discord.com/channels" in url
+        return self.logged_in
 
     async def wait_for_login(self, wait_seconds: float = 300.0) -> bool:
         """Ждёт, пока человек войдёт в аккаунт в открытом окне.
@@ -146,8 +196,8 @@ class DiscordBrowser:
         """
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
-            if await self.token():
-                log.info("Discord: вошла в аккаунт из окна браузера")
+            if await self.check_login():
+                log.info("Discord: вошла в аккаунт в окне браузера")
                 return True
             await asyncio.sleep(2)
         self.last_error = "не вошла в аккаунт"
@@ -175,28 +225,47 @@ class DiscordBrowser:
                 raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
             raise DiscordBrowserError("не нашлось поле ввода в беседе") from exc
 
-        before = await page.locator(MESSAGE_ITEM).count()
         composer = page.locator(COMPOSER).last
         for chunk in chunks:
             await composer.click()
-            await composer.fill(chunk)
+            # Настоящий набор с клавиатуры: Discord не отправляет то, что не
+            # «напечатали», — подстановка текста в поле для него пустая.
+            await page.keyboard.type(chunk, delay=8)
             await page.keyboard.press("Enter")
-            await page.wait_for_timeout(400)
-
-        try:
-            await page.wait_for_function(
-                "([n]) => document.querySelectorAll('[data-list-item-id]').length > n",
-                arg=before,
-                timeout=20000,
-            )
-        except Exception as exc:  # noqa: BLE001
-            if await self._captcha_visible():
-                raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
-            raise DiscordBrowserError("сообщение не отправилось") from exc
+            if not await self._wait_for_message(chunk):
+                if await self._captcha_visible():
+                    raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера")
+                raise DiscordBrowserError("сообщение не появилось в беседе")
 
         last = page.locator(MESSAGE_ITEM).last
         message_id = await last.get_attribute("data-list-item-id")
         return {"id": str(message_id or ""), "chunks": list(chunks)}
+
+    async def _wait_for_message(self, chunk: str, timeout_ms: int = 20000) -> bool:
+        """Ждёт, пока отправленное сообщение появится в списке беседы.
+
+        Проверяем не число элементов (список виртуализирован и может не
+        вырасти), а сам текст последнего сообщения.
+        """
+        page = self._page
+        if page is None:
+            return False
+        needle = " ".join(chunk.split())[:60]
+        try:
+            await page.wait_for_function(
+                """(text) => {
+                    const items = document.querySelectorAll('[data-list-item-id]');
+                    const last = items[items.length - 1];
+                    if (!last) return false;
+                    const body = last.querySelector('[id^="message-content-"]') || last;
+                    return (body.innerText || '').replace(/\\s+/g, ' ').includes(text);
+                }""",
+                arg=needle,
+                timeout=timeout_ms,
+            )
+        except Exception:  # noqa: BLE001 - просто не дождались
+            return False
+        return True
 
     async def _captcha_visible(self) -> bool:
         """Показана ли проверка: капча живёт в отдельном фрейме."""
@@ -219,17 +288,38 @@ class DiscordBrowser:
             "profile": str(self.profile_dir),
         }
 
+    async def screenshot(self) -> bytes:
+        """Снимок окна: видно, что она видит сама и куда смотрит."""
+        page = self._page
+        if page is None:
+            return b""
+        try:
+            return await page.screenshot(type="png")
+        except Exception as exc:  # noqa: BLE001 - снимок не критичен
+            log.debug("Discord: не получилось снять окно: %s", exc)
+            return b""
+
     async def describe(self) -> dict[str, Any]:
         """Состояние окна плюс страница: видно, куда он сейчас смотрит."""
         data = self.status()
         page = self._page
         if page is None:
             return data
+        await self.check_login()
+        data["logged_in"] = self.logged_in
         try:
             data["url"] = page.url
+        except Exception as exc:  # noqa: BLE001 - страница могла переехать
+            data["url_error"] = str(exc)[:120]
+        try:
             data["title"] = await page.title()
-        except Exception:  # noqa: BLE001 - страница могла закрыться
-            pass
+        except Exception as exc:  # noqa: BLE001
+            data["title_error"] = str(exc)[:120]
+        for name, expr in _PAGE_PROBES.items():
+            try:
+                data[name] = await page.evaluate(expr)
+            except Exception as exc:  # noqa: BLE001
+                data[f"{name}_error"] = str(exc)[:120]
         return data
 
 
