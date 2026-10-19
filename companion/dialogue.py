@@ -24,7 +24,7 @@ from .autonomy.activities import describe_activity, recent_notes
 from .config import AppConfig
 from .core.bus import DialogueStream
 from .core.clock import seconds_since
-from .core.persona import Persona, load_persona
+from .core.persona import Persona, load_persona, persona_stamps
 from .core.prompt_builder import (
     ContextBundle,
     build_messages,
@@ -80,6 +80,7 @@ class Dialogue:
         self.router = router
         self.persona: Persona = load_persona(config)
         self.system_prompt = build_system_prompt(self.persona)
+        self._persona_stamps = persona_stamps(config)
         self.emotions = EmotionCore(config.emotions)
         self.appraiser = Appraiser(router)
         self.extractor = FactExtractor(router)
@@ -91,6 +92,21 @@ class Dialogue:
         self.channel_note: Any = None
 
     # --- контекст ------------------------------------------------------------
+
+    def _refresh_persona(self) -> None:
+        """Перечитать личность, если файлы промптов изменились.
+
+        Характер лежит в обычных текстовых файлах, и правка в них должна
+        вступать в силу сразу: перезапуск ради одной строчки — это не то,
+        чего ждёт человек.
+        """
+        stamps = persona_stamps(self.config)
+        if stamps == self._persona_stamps:
+            return
+        self._persona_stamps = stamps
+        self.persona = load_persona(self.config)
+        self.system_prompt = build_system_prompt(self.persona)
+        log.info("Личность перечитана: файлы промптов изменились")
 
     def _machine_line(self) -> str:
         obs_policy = self.config.tool_policy.get("machine_observation") or {}
@@ -127,6 +143,7 @@ class Dialogue:
         his: str = "",
         prefs: str = "",
     ) -> ContextBundle:
+        self._refresh_persona()
         memories = retrieve(
             self.conn,
             user_text,

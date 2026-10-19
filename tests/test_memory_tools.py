@@ -378,6 +378,28 @@ def test_examples_block_is_rendered():
     assert block.count("—") == 3
 
 
+def test_persona_reloads_when_prompt_file_changes(tmp_path, db: sqlite3.Connection):
+    """Правка промпта вступает в силу сама, без перезапуска сервиса.
+
+    Иначе «подправил характер, а она всё та же» — правка вслепую.
+    """
+    from dataclasses import replace
+
+    prompts = tmp_path / "prompts"
+    (prompts / "characters").mkdir(parents=True)
+    character = prompts / "characters" / "main.md"
+    character.write_text("### Кто ты\nТы — Зера.\n", encoding="utf-8")
+
+    cfg = load_config(REPO_ROOT)
+    cfg = replace(cfg, paths=replace(cfg.paths, prompts_dir=prompts))
+    dialogue = Dialogue(cfg, db, _ToolObsessedRouter())
+    assert "Ты — Зера." in dialogue.system_prompt
+
+    character.write_text("### Кто ты\nТы — Зера, и теперь она другая.\n", encoding="utf-8")
+    dialogue.build_context("web", "local", EmotionState(label="спокойно"), "привет")
+    assert "теперь она другая" in dialogue.system_prompt
+
+
 _ = json  # используется в тестах памяти выше
 
 

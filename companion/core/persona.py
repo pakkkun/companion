@@ -68,6 +68,31 @@ def load_persona(config: AppConfig) -> Persona:
     )
 
 
+def persona_stamps(config: AppConfig) -> tuple[tuple[str, float, int], ...]:
+    """Отпечатки файлов личности: изменились — пора перечитать.
+
+    Правка промпта должна вступать в силу сразу, без перезапуска сервиса:
+    иначе «подправил, а не поменялось» — худший сорт поломки.
+    """
+    cfg: PersonaConfig = config.persona
+    prompts_dir: Path = config.paths.prompts_dir
+    stamps: list[tuple[str, float, int]] = []
+    for relative in (
+        cfg.instructions_file,
+        cfg.character_file,
+        cfg.scene_file,
+        cfg.examples_file,
+    ):
+        path = prompts_dir / relative
+        try:
+            stat = path.stat()
+        except OSError:
+            stamps.append((relative, 0.0, 0))
+            continue
+        stamps.append((relative, stat.st_mtime, stat.st_size))
+    return tuple(stamps)
+
+
 def persona_summary(persona: Persona) -> dict[str, object]:
     """Короткая сводка для панели: что за личность и насколько она заполнена."""
     return {
