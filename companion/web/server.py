@@ -520,8 +520,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "reason": write_reason,
                 "recent": initiator.recent(limit=5),
                 "count_today": initiator.count_today(),
-                "per_day": int(cfg.autonomy.write_first_per_day),
-                "cooldown_minutes": int(cfg.autonomy.write_first_cooldown_minutes),
+                "budget_left": autonomy.budget_left(),
                 "next_possible": initiator.next_possible(),
             },
             "noticing": {
@@ -544,7 +543,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_write_first(channel: str = "web", chat_id: str = "local") -> dict[str, Any]:
         """Попросить её написать первой сейчас.
 
-        Это его личная просьба, поэтому кулдаун не держит: ждать нечего.
+        Это его личная просьба: ни ночь, ни «уже было сегодня» её не держат.
         В Discord реплика не просто пишется в память — она реально уходит в беседу.
         """
         initiator: Initiator = state["initiator"]

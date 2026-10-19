@@ -1,9 +1,14 @@
 """Инициатива: она пишет первая.
 
 Самое рискованное место проекта: легко превратить «живую девушку» в спам-бота.
-Поэтому условия жёсткие: молчать в разговоре нельзя, ночь — нельзя, чаще заданного
-интервала — нельзя, а повод обязан быть настоящим (что-то реально сделала,
-он вернулся за компьютер, прошло много времени тишины).
+Поэтому условия жёсткие: молчать в разговоре нельзя, ночь — нельзя, а повод
+обязан быть настоящим (что-то реально сделала, он вернулся за компьютер,
+прошло много времени тишины).
+
+Ограничений по времени больше нет: ни паузы между репликами, ни «не больше
+двух за день». Сколько она может написать первой — решает бюджет часа
+(autonomy.hourly_call_budget) и настоящий повод. Фильтры по частоте были
+лишь заменой живого повода: повод всё равно остаётся главным условием.
 
 Текст тоже не выдумывается: модель получает факты и должна сказать о них.
 """
@@ -15,9 +20,11 @@ import logging
 import sqlite3
 import time
 from datetime import UTC, datetime
+from datetime import time as dt_time
 from typing import Any
 
 from ..memory.store import record_activity, save_message
+from ..tools.builtin import activity_result_limit
 from .sleep import Phase, SleepController
 
 log = logging.getLogger(__name__)
@@ -50,13 +57,25 @@ class Initiator:
         set_kv(self.conn, "autonomy:initiative", json.dumps(data, ensure_ascii=False))
 
     def may_write(
-        self, phase: str, now: float | None = None, *, force: bool = False
+        self,
+        phase: str,
+        now: float | None = None,
+        *,
+        force: bool = False,
+        reason: str | None = None,
     ) -> tuple[bool, str]:
         """Условия, при которых первая реплика уместна. Порядок — от дешёвых к дорогим.
 
-        force — это его личная просьба написать сейчас. Отмена кулдауна в этом
-        случае уместна: он позвал — значит, ждать нечего. Дневной лимит и тихие
-        часы остаются в силе даже так.
+        Ограничений по частоте здесь нет: сколько она успеет написать первой —
+        решает бюджет часа в петле автономии, а не счётчики здесь. Главное
+        условие остаётся настоящим: повод обязан быть.
+
+        force — это его личная просьба написать сейчас. Ночь и разговор при
+        этом отменяются: человек позвал — значит, ждать нечего.
+
+        reason — готовый повод (например, она увидела, что он отошёл от
+        компьютера). Тогда проверка «есть ли настоящий повод» не нужна, но все
+        остальные ограничения остаются в силе.
         """
         from .sleep import SleepController
 
@@ -65,26 +84,16 @@ class Initiator:
             return False, "выключено в конфиге"
         if phase == Phase.AWAKE.value:
             return False, "идёт разговор"
-        if SleepController.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)):
+        if not force and SleepController.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)):
             return False, "тихие часы"
 
-        state = self._initiative_state()
-        sent_today = state.get("date") == datetime.now().date().isoformat()
-        if sent_today and int(state.get("count", 0)) >= int(self.config.autonomy.write_first_per_day):
-            return False, "лимит на сегодня исчерпан"
-
-        last_ts = float(state.get("last_ts", 0.0))
-        if not force and last_ts and (now - last_ts) < int(
-            self.config.autonomy.write_first_cooldown_minutes
-        ) * 60:
-            return False, "рано, прошло мало времени"
-
-        reason = self._reason_to_write(now)
-        if not reason:
-            if not force:
-                return False, "нет настоящего повода"
-            # Его личная просьба — тоже настоящий повод.
-            reason = "он попросил написать"
+        if reason is None:
+            reason = self._reason_to_write(now)
+            if not reason:
+                if not force:
+                    return False, "нет настоящего повода"
+                # Его личная просьба — тоже настоящий повод.
+                reason = "он попросил написать"
         return True, reason
 
     def _reason_to_write(self, now: float) -> str:
@@ -142,6 +151,9 @@ class Initiator:
             "projects.progress",
             "web.find_books",
             "web.read_news",
+            "web.read_twitter",
+            "browser.open",
+            "browser.read",
             "self.reflect",
         }:
             return False
@@ -166,21 +178,31 @@ class Initiator:
         prompt = (
             f"Причина, по которой ты пишешь первой: {reason}.\n"
             f"Чем ты занималась последней: {activity.get('target', 'ничем')} — "
-            f"{str(activity.get('result', ''))[:160]}\n"
+            f"{str(activity.get('result', ''))[:activity_result_limit()]}\n"
             f"Сейчас {datetime.now():%H:%M}.\n"
             f"Что ты точно знаешь о нём: {'; '.join(facts) or 'почти ничего'}\n\n"
             "Напиши ему ОДНУ короткую реплику от первого лица женского рода, 1–2 предложения, "
-            "как в чате. Без приветствия «привет», без вопроса в конце и без обещаний. "
+            "как в чате. Ты пишешь ЕМУ, поэтому обращайся к нему на «ты» и не говори о нём "
+            "в третьем лице: он читает твоё сообщение, а не разбор поведения. "
+            "Без приветствия «привет», без вопроса в конце и без обещаний. "
             "Не выдумывай события: опирайся только на перечисленное."
         )
         try:
+            from ..core.persona import load_persona
+            from ..core.prompt_builder import build_system_prompt
+
+            # Личность — та же, что и в диалоге: иначе инициативная реплика
+            # звучит чужим голосом. Файлы промптов читаются каждый раз, поэтому
+            # правка характера действует сразу.
+            system = (
+                build_system_prompt(load_persona(self.config))
+                + "\n\nСейчас ты пишешь первой, без его вопроса. Одна короткая "
+                "реплика от первого лица женского рода, 1–2 предложения, по-русски."
+            )
             text = await self.router.complete(
                 "dialog",
                 [
-                    {
-                        "role": "system",
-                        "content": "Ты — девушка, ИИ-компаньон. Пишешь первой, коротко и по-русски.",
-                    },
+                    {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
                 ],
                 {"conversation": "initiative"},
@@ -202,7 +224,29 @@ class Initiator:
         text = await self.compose(reason)
         if not text:
             return {"wrote": False, "reason": "нечего сказать"}
+        return self._save(text, reason, channel, chat_id)
 
+    async def speak(
+        self, reason: str, text: str, channel: str = "web", chat_id: str = "local"
+    ) -> dict[str, Any]:
+        """Написать по конкретному поводу: например, увидела, что он отошёл.
+
+        Текст уже есть — его составили не из пустоты, а из того, что она
+        увидела. Ограничения те же: не в разговоре и не в тихие часы.
+        """
+        phase = self._current_phase()
+        allowed, why = self.may_write(phase, reason=reason)
+        if not allowed:
+            return {"wrote": False, "reason": why}
+        clean = (text or "").strip()[:400]
+        if not clean:
+            return {"wrote": False, "reason": "нечего сказать"}
+        return self._save(clean, reason, channel, chat_id)
+
+    def _save(
+        self, text: str, reason: str, channel: str = "web", chat_id: str = "local"
+    ) -> dict[str, Any]:
+        """Записать реплику и обновить счётчики инициативы."""
         message_id = save_message(
             self.conn,
             channel=channel,
@@ -217,7 +261,9 @@ class Initiator:
         state["date"] = today
         state["last_ts"] = time.time()
         self._save_state(state)
-        record_activity(self.conn, "self", target="initiative", result=text[:160], note=reason)
+        record_activity(
+            self.conn, "self", target="initiative", result=text[:activity_result_limit()], note=reason
+        )
         self.last_message = {"id": message_id, "ts": state["last_ts"], "text": text, "reason": reason}
         SleepController(self.config, self.conn).spend_curiosity()
         log.info("Она написала первой: %s (%s)", text[:80], reason)
@@ -239,18 +285,24 @@ class Initiator:
         return int(state.get("count", 0))
 
     def next_possible(self) -> str:
-        """Когда она сможет написать первой снова — по-человечески."""
-        state = self._initiative_state()
-        per_day = int(self.config.autonomy.write_first_per_day)
-        cooldown = int(self.config.autonomy.write_first_cooldown_minutes)
-        if self.count_today() >= per_day:
-            return "завтра"
-        last_ts = float(state.get("last_ts", 0.0))
-        if last_ts:
-            ready = last_ts + cooldown * 60
-            if ready > time.time():
-                return datetime.fromtimestamp(ready).strftime("%H:%M")
-        return "сейчас"
+        """Когда она сможет написать первой снова — по-человечески.
+
+        Ограничений по частоте нет, поэтому мешает только ночь: в тихие часы
+        она не пишет, а в остальное время может хоть каждый час.
+        """
+        quiet = tuple(self.config.autonomy.quiet_hours)
+        if not SleepController.in_quiet_hours(quiet):
+            return "сейчас"
+        start = dt_time.fromisoformat(str(quiet[0]))
+        end = dt_time.fromisoformat(str(quiet[1]))
+        now = datetime.now().time()
+        if start <= end:
+            # Окно не переходит через полночь: конец сегодня.
+            return end.strftime("%H:%M")
+        if now >= start:
+            # Окно началось вчера и кончится завтра.
+            return f"завтра {end.strftime('%H:%M')}"
+        return end.strftime("%H:%M")
 
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Её собственные реплики, написанные первой.

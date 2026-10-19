@@ -32,7 +32,14 @@ def db(tmp_path):
 
 @pytest.fixture()
 def cfg():
-    return load_config(REPO_ROOT)
+    """Конфиг, в котором тихие часы сейчас не действуют.
+
+    Иначе набор тестов зависит от времени запуска: ночью половина тестов
+    падала бы, днём — проходила. Окно с одинаковыми границами не действует
+    никогда, а проверка тихих часов в тестах задаёт своё окно явно.
+    """
+    base = load_config(REPO_ROOT)
+    return replace(base, autonomy=replace(base.autonomy, quiet_hours=("03:00", "03:00")))
 
 
 class FakeRouter:
@@ -130,31 +137,46 @@ def test_never_writes_at_night(db, cfg):
     assert reason == "тихие часы"
 
 
-async def test_daily_limit_stops_the_spam(db, cfg):
+async def test_personal_request_ignores_quiet_hours(db, cfg):
+    """Его личная просьба — и ночь не помеха: человек позвал, ждать нечего."""
+    night = replace(cfg, autonomy=replace(cfg.autonomy, quiet_hours=("00:00", "23:59")))
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
     add_activity(db)
-    limited = replace(cfg, autonomy=replace(cfg.autonomy, write_first_per_day=1))
-    initiator = Initiator(limited, db, FakeRouter())
+    result = await Initiator(night, db, FakeRouter()).write(force=True)
+    assert result["wrote"] is True
+
+
+async def test_no_frequency_limits_left(db, cfg):
+    """Ограничений по частоте больше нет: ни кулдауна, ни дневного лимита.
+
+    Предел теперь один — бюджет часа, и он общий со всеми её делами.
+    """
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    initiator = Initiator(cfg, db, FakeRouter())
     first = await initiator.write()
     assert first["wrote"] is True
 
-    # обходим кулдаун, чтобы проверить именно дневной лимит
+    # Сразу после этого — можно: никакой паузы и никакого «на сегодня хватит».
     state = initiator._initiative_state()
     state["last_ts"] = 0.0
     initiator._save_state(state)
     second = await initiator.write()
-    assert second["wrote"] is False
-    assert "лимит" in second["reason"]
+    assert second["wrote"] is True
+    assert second["reason"]
 
 
-async def test_cooldown_blocks_rapid_second_message(db, cfg):
-    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
-    add_activity(db)
+async def test_next_possible_is_now_outside_quiet_hours(db, cfg):
+    """Ограничений по частоте нет — значит, следующая попытка «сейчас»."""
     initiator = Initiator(cfg, db, FakeRouter())
-    assert (await initiator.write())["wrote"] is True
-    second = await initiator.write()
-    assert second["wrote"] is False
-    assert "рано" in second["reason"]
+    assert initiator.next_possible() == "сейчас"
+
+
+async def test_next_possible_waits_for_the_morning(db, cfg):
+    """Ночью она не пишет: панель показывает, когда её ждать."""
+    night = replace(cfg, autonomy=replace(cfg.autonomy, quiet_hours=("00:00", "23:59")))
+    initiator = Initiator(night, db, FakeRouter())
+    assert initiator.next_possible() != "сейчас"
 
 
 async def test_switch_in_config_keeps_her_quiet(db, cfg):
@@ -261,6 +283,37 @@ async def test_tick_can_trigger_a_message(db, cfg, monkeypatch):
     assert result["wrote_first"]["wrote"] is True
     assert result["acted"] is True
     assert result["tool"] == "games.play"
+
+
+async def test_hourly_budget_is_the_limit(db, cfg, monkeypatch):
+    """Бюджет часа — единственный предел для инициативы.
+
+    Ограничений по частоте нет, поэтому когда бюджет исчерпан, она молчит:
+    иначе она бы писала без остановки.
+    """
+    from companion.autonomy.loop import AutonomyLoop
+    from companion.tools.builtin import register_all
+    from companion.tools.gateway import ToolGateway
+    from companion.tools.registry import Registry
+
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    router = FakeRouter()
+    gateway = ToolGateway(register_all(Registry()), cfg.tool_policy, db)
+    loop = AutonomyLoop(
+        cfg,
+        db,
+        router,
+        gateway,
+        SleepController(cfg, db),
+        None,
+        Initiator(cfg, db, router),
+    )
+    monkeypatch.setattr(loop, "budget_left", lambda: 0)
+
+    result = await loop.tick()
+    assert result["wrote_first"]["wrote"] is False
+    assert "бюджет" in result["wrote_first"]["reason"]
 
 
 _ = timedelta  # используется в логике кулдауна через состояние, оставлено для ясности

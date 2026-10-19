@@ -363,7 +363,7 @@ async function refreshLife() {
   $("#life-initiative").innerHTML = kvTable({
     "пишет первой": init.enabled ? "да" : "нет",
     "почему сейчас": init.may_write ? `да — ${init.reason}` : `нет — ${init.reason}`,
-    "сегодня написала": `${init.count_today ?? 0} из ${init.per_day ?? "?"}`,
+    "сегодня написала": `${init.count_today ?? 0}`,
     "следующая попытка": init.next_possible || "—",
     "её последние инициативы": (init.recent || []).map((r) => `${localTime(r.ts, true)} — ${r.text}`).join(" / ") || "—",
   });

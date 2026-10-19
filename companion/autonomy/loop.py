@@ -294,7 +294,7 @@ class AutonomyLoop:
 
         await self._maybe_dream()
         await self._sample_notice()
-        wrote = await self._maybe_write_first()
+        wrote = await self._maybe_write_first(force=force)
 
         lifecycle = {**self.lifecycle.tick(), "wrote_first": wrote}
         phase = lifecycle["phase"]
@@ -425,10 +425,16 @@ class AutonomyLoop:
             "target": row["target"],
         }
 
-    async def _maybe_write_first(self) -> dict[str, Any]:
-        """Попытка написать первой по делу. Правила живут в инициативе."""
+    async def _maybe_write_first(self, *, force: bool = False) -> dict[str, Any]:
+        """Попытка написать первой по делу. Правила живут в инициативе.
+
+        Ограничений по частоте у инициативы нет, поэтому единственный предел —
+        бюджет часа: он общий со всеми её делами, и инициатива его тратит.
+        """
         if self.initiator is None:
             return {"wrote": False}
+        if not force and self.budget_left() <= 0:
+            return {"wrote": False, "reason": "бюджет часа исчерпан"}
         channel, chat_id = self._initiative_target()
         try:
             result = await self.initiator.write(channel=channel, chat_id=chat_id)
