@@ -126,8 +126,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         lifecycle: SleepController = state["lifecycle"]
         # любая реплика будит её, после разговора она снова «свободна»
         lifecycle.on_message()
-        stream = await dialogue.handle(request.channel, request.chat_id, request.text)
-        lifecycle.mark_idle()
+
+        async def run_dialogue():
+            try:
+                return await dialogue.handle(request.channel, request.chat_id, request.text)
+            finally:
+                lifecycle.mark_idle()
+
+        # Диалог ждёт модель, а клиент может уйти в этот момент. Без щита отмена
+        # запроса убила бы handle() вместе с репликой — и она бы просто исчезла.
+        stream = await asyncio.shield(asyncio.create_task(run_dialogue(), name="dialog"))
 
         async def event_source():
             async for event in _iter_events(stream):

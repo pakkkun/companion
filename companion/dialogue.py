@@ -19,7 +19,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from .autonomy.activities import recent_notes
+from .autonomy.activities import describe_activity, recent_notes
 from .config import AppConfig
 from .core.bus import DialogueStream
 from .core.persona import Persona, load_persona
@@ -92,9 +92,7 @@ class Dialogue:
         rows = list_activities(self.conn, limit=3)
         if not rows:
             return ""
-        bits = []
-        for row in rows:
-            bits.append(f"{row['kind']}: {row.get('target') or ''} → {row.get('result') or ''}")
+        bits = [describe_activity(row.get("target") or "", row.get("result") or "") for row in rows]
         return "; ".join(bits)[:300]
 
     def _absence_seconds(self, channel: str, chat_id: str) -> float:
@@ -136,6 +134,25 @@ class Dialogue:
             episodes=self._episode_lines(),
             tools=self.tool_catalog(),
         )
+
+    def _remember_reply(self, channel: str, chat_id: str, text: str, state) -> None:
+        """Сохранить её реплику вместе с состоянием в момент произнесения.
+
+        Отдельный метод, потому что реплика появляется в двух местах: обычный
+        ответ и честный отказ, когда модель молчит. Обе должны остаться в
+        истории, иначе диалог теряет собственную непрерывность.
+        """
+        with transaction(self.conn):
+            save_message(
+                self.conn,
+                channel=channel,
+                chat_id=chat_id,
+                role="her",
+                text=text,
+                pad=state.pad(),
+                emotion=state.label,
+                intensity=state.intensity,
+            )
 
     def _use_appraisal_model(self) -> bool:
         """Стоит ли тратить отдельный вызов модели на оценку эмоции.
@@ -308,7 +325,11 @@ class Dialogue:
                 # Модель недоступна — это не повод ронять запрос: она честно говорит,
                 # что не смогла ответить, вместо выдуманной реплики.
                 log.warning("Диалог без ответа модели: %s", exc)
-                await stream.fail(self._unavailable_text(exc))
+                reply = self._unavailable_text(exc)
+                await stream.fail(reply)
+                # И это тоже её реплика: значит, дальше она помнит, что уже
+                # сказала «молчу», и не начинает каждый раз заново объяснять.
+                self._remember_reply(channel, chat_id, reply, state)
                 return stream
             call = self.parse_tool_call(text)
             if not call or self.gateway is None:
@@ -341,17 +362,7 @@ class Dialogue:
         text = anti_repeat(limit_length(clean_chat_text(text), state), recent)
 
         # 5. сохраняем её реплику вместе с состоянием в момент произнесения
-        with transaction(self.conn):
-            save_message(
-                self.conn,
-                channel=channel,
-                chat_id=chat_id,
-                role="her",
-                text=text,
-                pad=state.pad(),
-                emotion=state.label,
-                intensity=state.intensity,
-            )
+        self._remember_reply(channel, chat_id, text, state)
         await stream.finish(text=text, emotion=state.as_dict())
 
         # факты достаём после ответа: диалог не должен ждать модельную обработку

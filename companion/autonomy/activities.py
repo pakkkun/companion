@@ -116,12 +116,27 @@ def daily_note(conn: sqlite3.Connection, lines: list[str]) -> str:
 # должны читаться как её жизнь, а не как выгрузка логов.
 ACTIVITY_WORDS = {
     "games.play": "играла",
+    "tic_tac_toe": "играла в крестики-нолики",
+    "coin_flip": "кидала монетку",
+    "dice": "бросала кубик",
     "web.read_news": "читала новости",
     "web.find_books": "искала книги",
     "notes.write": "записала мысль",
     "machine.observe": "смотрела на машину",
+    "observe": "смотрела на машину",
     "projects.progress": "двигала свой проект",
     "self.reflect": "думала о себе",
+    "initiative": "написала первой",
+    "sleep": "спала и собрала день",
+    "facts": "запомнила",
+    "memory": "запомнила",
+}
+
+RESULT_WORDS = {
+    "win": "выиграла",
+    "lose": "проиграла",
+    "draw": "ничья",
+    "abort": "бросила партию",
 }
 
 
@@ -157,7 +172,7 @@ def _readable_result(result: str, limit: int = 160) -> str:
 def describe_activity(target: str, result: str = "", when: str = "") -> str:
     """Строка журнала по-человечески: «вчера читала новости: nplus1, хабр»."""
     verb = ACTIVITY_WORDS.get(target, target or "была занята")
-    clean = _readable_result(result, limit=160) if result else ""
+    clean = RESULT_WORDS.get(result.strip(), "") or (_readable_result(result, limit=160) if result else "")
     tail = f": {clean}" if clean else ""
     stamp = f"[{when}] " if when else ""
     return f"{stamp}{verb}{tail}"

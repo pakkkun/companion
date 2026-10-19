@@ -236,6 +236,36 @@ def test_unavailable_model_is_reported_honestly():
     assert Dialogue._unavailable_text(TimeoutError("timed out")) != quota
 
 
+async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):
+    """Сказала «молчу» — значит, это тоже её реплика и она её помнит.
+
+    Иначе на следующем ходе она снова «впервые» сообщает, что модели нет.
+    """
+    from companion.llm.client import LLMUnavailable
+
+    class DeadRouter:
+        def chain(self, *args, **kwargs):
+            return []
+
+        def in_slow_lane(self, threshold_ms: int) -> bool:
+            return False
+
+        async def stream(self, *args, **kwargs):
+            raise LLMUnavailable("zen-bunny: provider.quota: limit reached")
+            yield  # pragma: no cover - генератор ради сигнатуры
+
+        async def structured(self, *args, **kwargs):
+            raise LLMUnavailable("zen-bunny: provider.quota: limit reached")
+
+    dialogue = Dialogue(load_config(REPO_ROOT), db, DeadRouter())
+    await dialogue.handle("web", "local", "привет")
+
+    rows = store.recent_messages(db, "web", "local", limit=10)
+    said = [row["text"] for row in rows if row["role"] == "her"]
+    assert said, "честный отказ должен остаться в истории"
+    assert any("молч" in text or "лимит" in text for text in said)
+
+
 # --- личность --------------------------------------------------------------
 
 

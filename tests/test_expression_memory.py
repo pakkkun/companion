@@ -87,3 +87,7 @@ def test_journal_entries_read_like_a_day_not_a_dump():
     salvaged = describe_activity("web.read_news", broken)
     assert "{" not in salvaged
     assert "читала новости" in salvaged and "В Белгородской" in salvaged
+
+    # партия тоже читается словами, а не «tic_tac_toe: lose»
+    assert describe_activity("tic_tac_toe", "lose") == "играла в крестики-нолики: проиграла"
+    assert describe_activity("initiative", "") == "написала первой"
