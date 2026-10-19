@@ -12,12 +12,14 @@
   <div class="meta">
     <span id="who">—</span>
     <span id="model">—</span>
+    <span id="phase" class="badge good">—</span>
     <span id="privacy" class="badge">—</span>
   </div>
 </header>
 
 <nav>
   <button class="tab active" data-tab="chat">Чат</button>
+  <button class="tab" data-tab="life">Жизнь</button>
   <button class="tab" data-tab="memory">Память</button>
   <button class="tab" data-tab="emotions">Эмоции</button>
   <button class="tab" data-tab="activity">Активности</button>
@@ -45,6 +47,31 @@
       <h3>Счётчики</h3>
       <div id="counters" class="card small"></div>
     </aside>
+  </section>
+
+  <!-- ЖИЗНЬ -->
+  <section id="tab-life" class="panel">
+    <div class="row">
+      <button id="life-tick">заняться делом сейчас</button>
+      <button id="life-dream">собрать день в сводку</button>
+      <span class="pill" id="life-budget">—</span>
+    </div>
+    <div class="grid">
+      <div>
+        <h3>Состояние</h3>
+        <div id="life-state" class="card"></div>
+        <h3>Чем занялась сама</h3>
+        <div id="life-action" class="card small"></div>
+      </div>
+      <div>
+        <h3>Дневные сводки (сон)</h3>
+        <div id="life-episodes" class="card scroll"></div>
+      </div>
+      <div>
+        <h3>Её проекты</h3>
+        <div id="life-projects" class="card scroll"></div>
+      </div>
+    </div>
   </section>
 
   <!-- ПАМЯТЬ -->

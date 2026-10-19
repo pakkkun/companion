@@ -97,10 +97,30 @@ class BaseClient:
         params: dict[str, Any] | None = None,
         retries: int = 1,
     ) -> dict[str, Any]:
-        """Базовая реализация: ответ -> JSON -> проверка схемы. Транспорты без
-        отдельного structured-режима используют её как есть."""
-        raw = await self.complete(messages, params)
-        return validate_json(raw, schema)
+        """Ответ -> JSON -> проверка схемы.
+
+        Общая реализация для всех транспортов: free-модели не всегда умеют
+        json_schema, поэтому схема идёт в текст промпта, а результат валидируется
+        вручную. Повтор отдаёт модели её же ошибку — второй раз она обычно чинит сама.
+        """
+        conversation = _with_json_instruction(messages, schema)
+        last_error: Exception | None = None
+        for attempt in range(retries + 1):
+            raw = await self.complete(conversation, params)
+            try:
+                return validate_json(raw, schema)
+            except LLMBadOutput as exc:
+                last_error = exc
+                log.debug("JSON не прошёл валидацию (%s/%s): %s", attempt + 1, retries + 1, exc)
+                conversation = [
+                    *conversation,
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": f"Это был неверный JSON ({exc}). Исправь и верни только JSON.",
+                    },
+                ]
+        raise LLMBadOutput(str(last_error) if last_error else "не удалось получить валидный JSON")
 
 
 class OpenAICompatClient(BaseClient):
@@ -114,7 +134,8 @@ class OpenAICompatClient(BaseClient):
             "messages": messages,
             "stream": stream,
         }
-        payload.update({k: v for k, v in params.items() if v is not None})
+        # conversation — наш служебный ключ для CLI-сессий, провайдеру он не нужен
+        payload.update({k: v for k, v in params.items() if v is not None and k != "conversation"})
         return payload
 
     async def stream_chat(
@@ -166,42 +187,11 @@ class OpenAICompatClient(BaseClient):
         params: dict[str, Any] | None = None,
         retries: int = 2,
     ) -> dict[str, Any]:
-        """JSON по схеме.
-
-        Free-модели не всегда умеют json_schema, поэтому схема идёт в текст промпта,
-        а результат валидируется вручную: это надёжнее и одинаково для всех моделей.
-        """
+        """Та же схема-в-промпт, но без попытки включить json_schema у провайдера:
+        у бесплатных тарифов она либо не поддержана, либо молча ломает ответ."""
         params = dict(params or {})
         params.pop("response_format", None)
-        messages = [
-            *messages,
-            {
-                "role": "user",
-                "content": (
-                    "Ответь ТОЛЬКО одним JSON-объектом без пояснений и без markdown-обёрток.\n"
-                    f"Требуемая структура:\n{json.dumps(schema, ensure_ascii=False)}\n"
-                    "Все поля обязательны, лишних полей не добавляй."
-                ),
-            },
-        ]
-        last_error: Exception | None = None
-        for attempt in range(retries + 1):
-            raw = await self.complete(messages, params)
-            try:
-                return validate_json(raw, schema)
-            except LLMBadOutput as exc:
-                last_error = exc
-                log.debug("JSON не прошёл валидацию (%s/%s): %s", attempt + 1, retries + 1, exc)
-                # Скормили модели её же ошибку — второй раз она обычно чинит сама
-                messages = [
-                    *messages,
-                    {"role": "assistant", "content": raw},
-                    {
-                        "role": "user",
-                        "content": f"Это был неверный JSON ({exc}). Исправь и верни только JSON.",
-                    },
-                ]
-        raise LLMBadOutput(str(last_error) if last_error else "не удалось получить валидный JSON")
+        return await super().structured(messages, schema, params, retries=retries)
 
 
 class SystemOneClient(BaseClient):
@@ -224,6 +214,27 @@ class SystemOneClient(BaseClient):
             resp = await client.post(self.url, headers=self._headers(), json=payload)
             self._raise_for_status(resp)
             return resp.json()
+
+
+def _with_json_instruction(
+    messages: list[dict[str, Any]], schema: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Дописать требование вернуть JSON строго по схеме.
+
+    Единый хелпер для обоих транспортов: через CLI модель тоже должна знать схему,
+    иначе она отвечает живой речью, а не объектом.
+    """
+    return [
+        *messages,
+        {
+            "role": "user",
+            "content": (
+                "Ответь ТОЛЬКО одним JSON-объектом без пояснений и без markdown-обёрток.\n"
+                f"Требуемая структура:\n{json.dumps(schema, ensure_ascii=False)}\n"
+                "Все поля обязательны, лишних полей не добавляй."
+            ),
+        },
+    ]
 
 
 def validate_json(raw: str, schema: dict[str, Any]) -> dict[str, Any]:
@@ -309,11 +320,28 @@ class OpenCodeCliClient(BaseClient):
     @staticmethod
     def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
         for message in reversed(messages):
-            if message.get("role") == "assistant":
-                content = message.get("content")
-                if isinstance(content, str):
-                    return content
+            if message.get("type") == "assistant":
+                parts = message.get("content") or []
+                text = "".join(p.get("text", "") for p in parts if p.get("type") == "text")
+                if text.strip():
+                    return text
         return ""
+
+    @staticmethod
+    def _session_error(context: list[dict[str, Any]]) -> str:
+        """Причина, по которой ассистент не ответил.
+
+        Без неё провайдерская ошибка (квота, 429, отказ) выглядит как «пустой ответ»,
+        и по логам невозможно понять, что вообще произошло.
+        """
+        for message in reversed(context):
+            error = message.get("error") or {}
+            text = str(error.get("message") or "").strip()
+            if text:
+                return f"{error.get('type', 'error')}: {text}"
+            if message.get("outcome") == "failed" and message.get("finish") != "error":
+                return "сессия прервалась без ответа"
+        return "OpenCode вернул сессию без ответа ассистента"
 
     # --- интерфейс клиента ----------------------------------------------------
 
@@ -330,13 +358,13 @@ class OpenCodeCliClient(BaseClient):
             self._api("post", f"/api/session/{sid}/prompt", {"text": prompt})
             self._api("post", f"/api/experimental/session/{sid}/wait", {})
             context = self._api("get", f"/api/session/{sid}/context")
-            for message in reversed(context):
-                if message.get("type") == "assistant":
-                    parts = message.get("content") or []
-                    text = "".join(p.get("text", "") for p in parts if p.get("type") == "text")
-                    if text.strip():
-                        return text
-            raise LLMError("OpenCode вернул сессию без ответа ассистента")
+            text = self._last_assistant_text(context or [])
+            if not text:
+                reason = self._session_error(context or [])
+                if "quota" in reason or "429" in reason:
+                    raise LLMUnavailable(f"{self.spec.id}: {reason}")
+                raise LLMError(f"{self.spec.id}: {reason}")
+            return text
 
         return await asyncio.to_thread(run)
 

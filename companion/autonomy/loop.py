@@ -1,0 +1,254 @@
+"""Автономный цикл: что она делает, когда он молчит.
+
+Тики редкие, бюджет ограничен, ночные часы уважаются. Решение принимает она сама
+(маленькая модель возвращает план), но рамку задаёт код: что можно, когда нельзя,
+в каком объёме и с каким интервалом.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import sqlite3
+from datetime import datetime
+from typing import Any
+
+from . import projects
+from .activities import READ_TOPICS, SELF_ACTIVITY, do_activity, weighted_choice
+from .sleep import Phase, SleepController
+
+log = logging.getLogger(__name__)
+
+DECISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {
+            "type": "string",
+            "description": "ничего | играть | читать | искать | следить | работать | думать | спать",
+        },
+        "detail": {"type": "string", "description": "что именно, по-русски"},
+        "mood": {"type": "string", "description": "как она сейчас, одной меткой"},
+    },
+    "required": ["action", "detail", "mood"],
+}
+
+ACTION_TO_TOOL = {
+    "играть": "games.play",
+    "читать": "web.read_news",
+    "искать": "web.find_books",
+    "следить": "machine.observe",
+    "работать": "projects.progress",
+    "думать": "self.reflect",
+    "ничего": "",
+    "спать": "",
+}
+
+
+class AutonomyLoop:
+    """Фоновая задача сервиса. Живёт, пока жив сервис."""
+
+    def __init__(
+        self,
+        config,  # noqa: ANN001 - AppConfig
+        conn: sqlite3.Connection,
+        router,  # noqa: ANN001 - Router
+        gateway,  # noqa: ANN001 - ToolGateway
+        lifecycle: SleepController,
+        dreamer=None,  # noqa: ANN001 - Dreamer | None
+    ) -> None:
+        self.config = config
+        self.conn = conn
+        self.router = router
+        self.gateway = gateway
+        self.lifecycle = lifecycle
+        self.dreamer = dreamer
+        self._task: asyncio.Task | None = None
+        self.last_action: dict[str, Any] = {}
+        self.allowed = self._allowed_from_policy()
+        projects.ensure_starter_projects(conn)
+
+    def _allowed_from_policy(self) -> set[str]:
+        """Пересечение кода и политики.
+
+        Политика может только сузить список (fail-closed): если ключ удалён из
+        tools_policy.yaml — автономия работает по списку кода, а не наоборот.
+        """
+        policy = (self.config.tool_policy.get("autonomy") or {}).get("allowed_self_activity")
+        code_set = set(SELF_ACTIVITY)
+        if not policy:
+            return code_set
+        narrowed = code_set & set(policy)
+        missing = code_set - narrowed
+        if missing:
+            log.warning("Политика запрещает часть занятий: %s", ", ".join(sorted(missing)))
+        return narrowed or code_set
+
+    # --- запуск --------------------------------------------------------------
+
+    def start(self) -> None:
+        if not self.config.autonomy.enabled or self._task is not None:
+            return
+        self._task = asyncio.create_task(self.run(), name="autonomy")
+        log.info("Автономия включена: тик каждые %s c", self.config.autonomy.tick_seconds)
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # noqa: B014
+                pass
+            self._task = None
+
+    async def run(self) -> None:
+        interval = max(30, int(self.config.autonomy.tick_seconds))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - фоновая задача не должна умирать
+                log.warning("Тик автономии упал: %s", exc)
+
+    # --- бюджет --------------------------------------------------------------
+
+    def _hour_key(self) -> str:
+        return datetime.now().strftime("%Y-%m-%d %H")
+
+    def spent_this_hour(self) -> int:
+        """Сколько своих дел она уже сделала за последний час — иначе бюджет не удержать."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM activities WHERE kind='self' AND ts >= datetime('now','-1 hour')"
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def budget_left(self) -> int:
+        return max(0, int(self.config.autonomy.hourly_call_budget) - self.spent_this_hour())
+
+    # --- решение -------------------------------------------------------------
+
+    async def decide(self) -> dict[str, Any]:
+        """Маленькая модель решает, чем заняться. План — обычный JSON по схеме."""
+        recent = [
+            row["target"]
+            for row in self.conn.execute(
+                "SELECT target FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 8"
+            ).fetchall()
+        ]
+        prompt = (
+            "Ты девушка, ИИ-компаньон на компьютере. Пользователь молчит, и ты сама решаешь, "
+            "чем заняться, чтобы не сидеть без дела. Выбери одно действие и напиши одной "
+            "фразой, чем именно. Если совсем не хочется — действие 'ничего'.\n"
+            f"Ты недавно делала: {', '.join(recent) if recent else 'ничего'}"
+        )
+        try:
+            data = await self.router.structured(
+                "autonomy",
+                [
+                    {"role": "system", "content": "Отвечай по-русски, кратко, от женского лица."},
+                    {"role": "user", "content": prompt},
+                ],
+                DECISION_SCHEMA,
+                {"conversation": "autonomy"},
+            )
+            return data
+        except Exception as exc:  # noqa: BLE001 - решение не обязано быть умным
+            log.info("Решение автономии через модель не удалось (%s): %s", type(exc).__name__, exc)
+            tool = weighted_choice(list(self.allowed))
+            return {"action": _tool_to_action(tool), "detail": "", "mood": "скука"}
+
+    async def tick(self, *, force: bool = False) -> dict[str, Any]:
+        """Один шаг автономии. Возвращает, что произошло."""
+        result: dict[str, Any] = {"acted": False, "reason": ""}
+
+        await self._maybe_dream()
+
+        lifecycle = self.lifecycle.tick()
+        phase = lifecycle["phase"]
+
+        if phase == Phase.AWAKE.value:
+            return {**lifecycle, "acted": False, "reason": "идёт разговор"}
+        if phase == Phase.ASLEEP.value and not force:
+            return {**lifecycle, "acted": False, "reason": lifecycle["sleep_reason"] or "спит"}
+        if self.budget_left() <= 0 and not force:
+            return {**lifecycle, "acted": False, "reason": "бюджет часа исчерпан"}
+        if SleepController.in_quiet_hours(tuple(self.config.autonomy.quiet_hours)) and not force:
+            return {**lifecycle, "acted": False, "reason": "тихие часы"}
+
+        plan = await self.decide()
+        action = str(plan.get("action", "ничего")).lower()
+        detail = str(plan.get("detail", ""))[:200]
+        tool = ACTION_TO_TOOL.get(action, "")
+        if tool and tool not in self.allowed:
+            tool = ""
+            plan = {**plan, "action": "ничего", "detail": f"{action} запрещено политикой"}
+
+        if not tool:
+            result.update(
+                {**lifecycle, "acted": False, "reason": "решила ничего не делать", "plan": plan}
+            )
+            self.last_action = {"ts": datetime.now().isoformat(timespec="seconds"), **plan}
+            return result
+
+        args = self._args_for(tool, detail)
+        tool_result = await do_activity(
+            tool, self.gateway, self.conn, args=args, ctx={"router": self.router}
+        )
+        result.update(
+            {
+                **lifecycle,
+                "acted": True,
+                "tool": tool,
+                "plan": plan,
+                "result": tool_result,
+            }
+        )
+        self.last_action = {"ts": datetime.now().isoformat(timespec="seconds"), **plan}
+        log.info("Автономия: %s (%s) -> %s", action, tool, str(tool_result)[:80])
+        return result
+
+    async def _maybe_dream(self) -> None:
+        """Раз в сутки, в своё время, она собирает день в сводку."""
+        if self.dreamer is None:
+            return
+        try:
+            target = datetime.strptime(
+                str(self.config.memory.daily_summary_at), "%H:%M"
+            ).time()
+        except ValueError:
+            return
+        now = datetime.now().time()
+        if now < target:
+            return
+        already = self.conn.execute(
+            "SELECT 1 FROM episodes WHERE day = ?", (datetime.now().date().isoformat(),)
+        ).fetchone()
+        if already:
+            return
+        await self.dreamer.run_once()
+
+    def _args_for(self, tool: str, detail: str) -> dict[str, Any]:
+        """Аргументы для выбранного действия. Тема интереса — из её планов, не из выдумок."""
+        if tool == "web.read_news":
+            return {"limit": 5}
+        if tool == "web.find_books":
+            return {"query": detail.strip() or random.choice(READ_TOPICS), "limit": 3}
+        if tool == "games.play":
+            return {"game": "tic_tac_toe"}
+        if tool == "projects.progress":
+            target = projects.rotate(self.conn)
+            note = detail.strip() or f"поработала над «{(target or {}).get('title', 'своим')}»"
+            return {"project_id": (target or {}).get("id", 0), "note": note}
+        return {}
+
+
+def _tool_to_action(tool: str) -> str:
+    for action, name in ACTION_TO_TOOL.items():
+        if name == tool:
+            return action
+    return "ничего"
+
+
+__all__ = ["AutonomyLoop", "DECISION_SCHEMA"]

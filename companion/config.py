@@ -127,6 +127,7 @@ class SleepConfig:
     wake_on_message: bool = True
     wake_on_user_return: bool = True
     curiosity_per_day: int = 1
+    curiosity_after: str = "09:00"
 
 
 @dataclass(frozen=True)

@@ -19,6 +19,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from ..autonomy.loop import AutonomyLoop
+from ..autonomy.projects import list_projects
+from ..autonomy.sleep import SleepController
 from ..config import AppConfig, load_config, load_env
 from ..core.persona import persona_summary
 from ..core.session import SessionRegistry
@@ -27,6 +30,7 @@ from ..dialogue import Dialogue
 from ..llm.router import Router
 from ..machine import sensors
 from ..memory import store
+from ..memory.dream import Dreamer
 from ..tools.builtin import register_all
 from ..tools.gateway import ToolGateway
 from ..tools.registry import Registry
@@ -81,16 +85,30 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dialogue.registry = registry
         dialogue.gateway = gateway
 
-        state.update(conn=conn, router=router, gateway=gateway, dialogue=dialogue)
+        lifecycle = SleepController(cfg, conn)
+        dreamer = Dreamer(cfg, conn, router)
+        autonomy = AutonomyLoop(cfg, conn, router, gateway, lifecycle, dreamer)
+
+        state.update(
+            conn=conn,
+            router=router,
+            gateway=gateway,
+            dialogue=dialogue,
+            lifecycle=lifecycle,
+            autonomy=autonomy,
+            dreamer=dreamer,
+        )
+        autonomy.start()
         log.info(
-            "Веб готов: личность=%s, инструментов=%d, роли=%s",
+            "Веб готов: личность=%s, инструментов=%d, автономия=%s",
             dialogue.persona.name,
             len(registry.all()),
-            ", ".join(cfg.role_models()),
+            "вкл" if cfg.autonomy.enabled else "выкл",
         )
         try:
             yield
         finally:
+            await autonomy.stop()
             conn.close()
 
     app = FastAPI(title="Companion", version=__version__, lifespan=lifespan)
@@ -101,7 +119,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def chat(request: ChatRequest) -> StreamingResponse:
         """Диалог в виде потока событий: пауза, состояние, контекст, текст, финал."""
         dialogue: Dialogue = state["dialogue"]
+        lifecycle: SleepController = state["lifecycle"]
+        # любая реплика будит её, после разговора она снова «свободна»
+        lifecycle.on_message()
         stream = await dialogue.handle(request.channel, request.chat_id, request.text)
+        lifecycle.mark_idle()
 
         async def event_source():
             async for event in _iter_events(stream):
@@ -121,6 +143,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dialogue: Dialogue = state["dialogue"]
         router: Router = state["router"]
         gateway: ToolGateway = state["gateway"]
+        lifecycle: SleepController = state["lifecycle"]
         registry: SessionRegistry = dialogue.sessions
         emotion = dialogue.emotions.load(conn)
 
@@ -152,6 +175,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "pending": len(gateway.pending_approvals()),
             },
             "channels": {name: ch.enabled for name, ch in cfg.channels.items()},
+            "lifecycle": lifecycle.state.as_dict(),
             "privacy_strict": not bool(
                 (cfg.models.get("privacy") or {}).get("allow_non_zero_retention", False)
             ),
@@ -230,14 +254,44 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.get("/api/activity")
     async def api_activity() -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
-        projects = [
-            dict(row) for row in conn.execute("SELECT * FROM projects ORDER BY id DESC").fetchall()
-        ]
         return {
             "activities": store.list_activities(conn, limit=60),
             "games": store.list_games(conn, limit=20),
-            "projects": projects,
+            "projects": list_projects(conn),
         }
+
+    # --- её собственная жизнь ------------------------------------------------
+
+    @app.get("/api/lifecycle")
+    async def api_lifecycle() -> dict[str, Any]:
+        """Кто она сейчас: бодрствует, свободна, дремлет или спит — и чем занята."""
+        lifecycle: SleepController = state["lifecycle"]
+        autonomy: AutonomyLoop = state["autonomy"]
+        dreamer: Dreamer = state["dreamer"]
+        snapshot = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
+        woke = lifecycle.on_user_return(float(snapshot.get("idle_seconds") or 0.0))
+        return {
+            "state": lifecycle.state.as_dict(),
+            "last_action": autonomy.last_action,
+            "budget_left": autonomy.budget_left(),
+            "enabled": cfg.autonomy.enabled,
+            "quiet_hours": list(cfg.autonomy.quiet_hours),
+            "idle_seconds": snapshot.get("idle_seconds"),
+            "woke": woke,
+            "episodes": dreamer.episodes(limit=14),
+        }
+
+    @app.post("/api/tick")
+    async def api_tick() -> dict[str, Any]:
+        """Ручной тик автономии: «заняться делом сейчас»."""
+        autonomy: AutonomyLoop = state["autonomy"]
+        return await autonomy.tick(force=True)
+
+    @app.post("/api/dream")
+    async def api_dream() -> dict[str, Any]:
+        """Собрать дневную сводку вручную."""
+        dreamer: Dreamer = state["dreamer"]
+        return await dreamer.run_once(force=True)
 
     @app.post("/api/projects")
     async def api_add_project(title: str, goal: str = "") -> dict[str, Any]:

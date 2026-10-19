@@ -40,6 +40,7 @@ from .emotions.expression import (
     limit_length,
     style_for,
 )
+from .llm.client import LLMError
 from .llm.router import Router
 from .machine import sensors
 from .memory.extract import FactExtractor
@@ -191,6 +192,18 @@ class Dialogue:
 
     # --- основной ход --------------------------------------------------------
 
+    @staticmethod
+    def _unavailable_text(exc: Exception) -> str:
+        """Что она скажет, когда модель молчит: правда вместо выдумки."""
+        reason = str(exc).lower()
+        if "quota" in reason or "rate limit" in reason or "429" in reason:
+            return "у меня сейчас не отвечает ни одна модель — лимит бесплатных запросов исчерпан"
+        if "timeout" in reason or "timed out" in reason:
+            return "модель не успела ответить, я зависла на этом"
+        if "key" in reason or "auth" in reason or "401" in reason or "403" in reason:
+            return "у меня сломался ключ, я не могу говорить, пока его не починят"
+        return "модель недоступна, я не смогла ответить"
+
     async def handle(self, channel: str, chat_id: str, user_text: str) -> DialogueStream:
         stream = DialogueStream()
         user_text = (user_text or "").strip()
@@ -255,7 +268,14 @@ class Dialogue:
         tool_notes: list[str] = []
         text = ""
         for _attempt in range(2):
-            text = await self._stream_text(messages, conversation)
+            try:
+                text = await self._stream_text(messages, conversation)
+            except LLMError as exc:
+                # Модель недоступна — это не повод ронять запрос: она честно говорит,
+                # что не смогла ответить, вместо выдуманной реплики.
+                log.warning("Диалог без ответа модели: %s", exc)
+                await stream.fail(self._unavailable_text(exc))
+                return stream
             call = self.parse_tool_call(text)
             if not call or self.gateway is None:
                 break

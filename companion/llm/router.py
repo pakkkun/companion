@@ -246,6 +246,7 @@ class Router:
                 text = await client.complete(messages, role_spec.get("params") | (params or {}))
             except (LLMError, OSError) as exc:
                 last_error = exc
+                log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
             return text
@@ -278,6 +279,7 @@ class Router:
                 )
             except (LLMError, OSError) as exc:
                 last_error = exc
+                log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
             return data

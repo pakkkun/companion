@@ -149,8 +149,52 @@ async function refreshState() {
   $("#model").textContent = (s.models.chain || []).map((m) => m.id).join(" → ") || "нет моделей";
   $("#privacy").textContent = s.privacy_strict ? "приватность: строгая" : "приватность: свободная";
   $("#privacy").className = `badge ${s.privacy_strict ? "good" : "warn"}`;
+  const phase = s.lifecycle?.phase || "—";
+  $("#phase").textContent = phase;
+  $("#phase").className = `badge ${phase === "спит" ? "warn" : "good"}`;
   $("#counters").innerHTML = kvTable(s.counters);
   $("#now-state").innerHTML = emotionCard(s.emotion);
+}
+
+async function refreshLife() {
+  const data = await api.get("/api/lifecycle");
+  const st = data.state || {};
+  const since = st.since ? new Date(st.since * 1000).toLocaleString("ru-RU") : "—";
+  $("#life-state").innerHTML = kvTable({
+    фаза: st.phase || "—",
+    "с этого момента": since,
+    "последняя реплика": st.last_message || "—",
+    "почему спит": st.sleep_reason || "—",
+    "чем проснулась": st.woke || st.wake_reason || "—",
+    "его простой": data.idle_seconds != null ? `${Math.round(data.idle_seconds / 60)} мин` : "—",
+    "тихие часы": (data.quiet_hours || []).join("–"),
+    автономия: data.enabled ? "вкл" : "выкл",
+  });
+  $("#life-budget").textContent = `бюджет часа: ${data.budget_left ?? "—"}`;
+  const act = data.last_action || {};
+  $("#life-action").innerHTML = Object.keys(act).length
+    ? kvTable({
+        когда: act.ts,
+        решение: act.action,
+        чем: act.detail,
+        настроение: act.mood,
+      })
+    : '<span class="pill">ещё ничего не выбирала</span>';
+  $("#life-episodes").innerHTML = (data.episodes || []).length
+    ? data.episodes
+        .map(
+          (e) =>
+            `<div class="kv"><span>${esc(e.day)}</span><span>${esc(e.summary || "")}</span></div>` +
+            (e.topics ? `<div class="meta-line">${esc(e.topics)}</div>` : ""),
+        )
+        .join("")
+    : '<span class="pill">ещё не спала</span>';
+  const projects = await api.get("/api/activity");
+  $("#life-projects").innerHTML = table(projects.projects, [
+    { label: "проект", key: "title" },
+    { label: "цель", key: "goal" },
+    { label: "когда последний раз", get: (r) => (r.last_progress_ts || "не начинала").slice(5, 16) },
+  ]);
 }
 
 async function refreshMemory(query) {
@@ -304,6 +348,7 @@ async function refreshSettings() {
 
 const REFRESHERS = {
   chat: refreshState,
+  life: refreshLife,
   memory: refreshMemory,
   emotions: refreshEmotions,
   activity: refreshActivity,
@@ -323,6 +368,24 @@ function refreshAll() {
 
 $("#memory-search").addEventListener("click", () => refreshMemory($("#memory-query").value.trim()));
 $("#memory-all").addEventListener("click", () => refreshMemory());
+
+$("#life-tick").addEventListener("click", async () => {
+  const btn = $("#life-tick");
+  btn.disabled = true;
+  btn.textContent = "занята…";
+  try {
+    await api.post("/api/tick");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "заняться делом сейчас";
+    refreshLife();
+    refreshActivity();
+  }
+});
+$("#life-dream").addEventListener("click", async () => {
+  await api.post("/api/dream");
+  refreshLife();
+});
 
 refreshAll();
 setInterval(() => {

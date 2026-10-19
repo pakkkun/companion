@@ -86,7 +86,7 @@ tools:
   stop_word: "стоп"            # команда аварийного тормоза в любом канале
 
 autonomy:
-  enabled: false               # включаем в Ф7, до этого тик выключен
+  enabled: true                # Ф7: она сама выбирает, чем заняться, когда он молчит
   tick_seconds: 180
   hourly_call_budget: 20
   quiet_hours: ["01:00", "08:00"]
@@ -94,5 +94,6 @@ autonomy:
 sleep:
   idle_hours_before_sleep: 8   # сколько часов тишины до сна
   wake_on_message: true
-  wake_on_user_return: true
+  wake_on_user_return: true    # вернулся за компьютер — можно проснуться
   curiosity_per_day: 1         # сколько раз в сутки может проснуться сама
+  curiosity_after: "09:00"     # раньше этого часа не любопытствует

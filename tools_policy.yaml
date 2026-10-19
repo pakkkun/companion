@@ -74,13 +74,16 @@ machine_observation:
   poll_seconds: 30
 
 autonomy:
-  # Что она может делать сама без присмотра
+  # Что она может делать сама без присмотра. Список совпадает с
+  # companion/autonomy/activities.py: расхождение — ошибка, а не свобода.
   allowed_self_activity:
     - games.play
-    - web.read
-    - web.search
-    - files.write_sandbox
+    - web.read_news
+    - web.find_books
     - notes.write
+    - machine.observe
+    - projects.progress
+    - self.reflect
   forbidden_self_activity:
     - shell.exec
     - net.send_on_behalf

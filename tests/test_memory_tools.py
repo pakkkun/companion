@@ -181,6 +181,15 @@ def test_limit_length_caps_sentences():
     assert len(limit_length(text, EmotionState(label="раздражение"))) < len(text)
 
 
+def test_unavailable_model_is_reported_honestly():
+    """Правда вместо выдумки: без модели она не сочиняет реплику."""
+    from companion.llm.client import LLMUnavailable
+
+    quota = Dialogue._unavailable_text(LLMUnavailable("space-bunny-free: provider.quota: Rate limit"))
+    assert "лимит" in quota
+    assert Dialogue._unavailable_text(TimeoutError("timed out")) != quota
+
+
 # --- личность --------------------------------------------------------------
 
 

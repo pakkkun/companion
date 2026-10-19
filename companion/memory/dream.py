@@ -1,0 +1,153 @@
+"""Сон: суточная сводка и затухание важности.
+
+Раз в сутки она перечитывает день, собирает эпизод, затухает старые факты и
+проверяет, что память не разрослась. Это и есть то, что отличает память от лога.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from datetime import datetime, timedelta
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+
+class Dreamer:
+    def __init__(self, config, conn: sqlite3.Connection, router) -> None:  # noqa: ANN001
+        self.config = config
+        self.conn = conn
+        self.router = router
+
+    async def run_once(self, *, force: bool = False) -> dict[str, Any]:
+        """Собрать сводку за сегодня. Повторный запуск в тот же день ничего не делает."""
+        today = datetime.now().date().isoformat()
+        exists = self.conn.execute("SELECT 1 FROM episodes WHERE day = ?", (today,)).fetchone()
+        if exists and not force:
+            return {"ok": True, "skipped": True, "reason": "сегодня уже спала"}
+
+        stats = self._day_stats()
+        mood = self._day_mood()
+        summary = await self._summarize(stats, mood)
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO episodes(day, summary, mood_delta, topics) VALUES (?, ?, ?, ?)",
+            (today, summary, mood, ", ".join(stats["topics"][:6])),
+        )
+        self._decay_importance()
+        self._prune_old()
+
+        from ..memory.store import record_activity
+
+        record_activity(self.conn, "self", target="sleep", result="поспала и собрала день")
+        log.info("Сон: сводка за %s готова (%d реплик)", today, stats["messages"])
+        return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
+
+    # --- сбор данных ---------------------------------------------------------
+
+    def _day_stats(self) -> dict[str, Any]:
+        rows = self.conn.execute(
+            """
+            SELECT role, text, meta FROM messages
+            WHERE ts >= datetime('now','-1 day') ORDER BY id
+            """
+        ).fetchall()
+        topics: list[str] = []
+        for row in rows:
+            if row["role"] != "user":
+                continue
+            for word in row["text"].lower().replace(",", " ").split():
+                if len(word) > 5 and word.isalpha():
+                    topics.append(word)
+        top = sorted(set(topics), key=topics.count, reverse=True)[:6]
+        return {
+            "messages": len(rows),
+            "user_messages": sum(1 for row in rows if row["role"] == "user"),
+            "activities": int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM activities WHERE ts >= datetime('now','-1 day')"
+                ).fetchone()["c"]
+            ),
+            "topics": top,
+            "sample": [row["text"][:120] for row in rows if row["role"] == "user"][-5:],
+        }
+
+    def _day_mood(self) -> str:
+        rows = self.conn.execute(
+            "SELECT payload FROM machine_observations WHERE kind='emotion' AND ts >= datetime('now','-1 day')"
+        ).fetchall()
+        if not rows:
+            return "нейтрально"
+        import json
+
+        total, count = 0.0, 0
+        for row in rows:
+            try:
+                total += float(json.loads(row["payload"]).get("intensity", 0.0))
+                count += 1
+            except (ValueError, TypeError, json.JSONDecodeError):
+                continue
+        average = total / count if count else 0.0
+        return "напряжённо" if average > 0.5 else "ровно"
+
+    async def _summarize(self, stats: dict[str, Any], mood: str) -> str:
+        if not stats["messages"]:
+            return "День был пустой: он не написал, я не скучала по-настоящему."
+        try:
+            text = await self.router.complete(
+                "summary",
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Ты — девушка, ИИ-компаньон. Пиши дневниковую запись за день: "
+                            "2–3 предложения, от первого лица женского рода, без списков и заголовков."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Настроение дня: {mood}. Реплик: {stats['user_messages']}. "
+                            f"Мои занятия: {stats['activities']}. О чём говорили: "
+                            f"{', '.join(stats['topics']) or 'о всяком'}.\n"
+                            f"Последние его реплики: {'; '.join(stats['sample'])}"
+                        ),
+                    },
+                ],
+                {"conversation": "dream"},
+            )
+            return text.strip()[:800]
+        except Exception as exc:  # noqa: BLE001 - сон не обязан быть умным
+            log.info("Сводка дня не удалась (%s), пишу по фактам", type(exc).__name__)
+            return (
+                f"День: {stats['user_messages']} реплик, {stats['activities']} моих дел. "
+                f"Настроение — {mood}."
+            )
+
+    # --- уборка --------------------------------------------------------------
+
+    def _decay_importance(self) -> None:
+        """Важное не глохнет совсем, но и не живёт вечно."""
+        factor = float(self.config.memory.importance_decay_per_day)
+        self.conn.execute(
+            "UPDATE facts SET importance = ROUND(importance * ?, 3) WHERE pinned = 0", (factor,)
+        )
+
+    def _prune_old(self) -> None:
+        """Старое забывается, но не выбрасывается молча."""
+        cutoff = (datetime.now() - timedelta(days=int(self.config.memory.keep_recent_days))).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        self.conn.execute(
+            "UPDATE facts SET importance = 0.05 WHERE ts < ? AND pinned = 0 AND importance > 0.05",
+            (cutoff,),
+        )
+
+    def episodes(self, limit: int = 30) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.conn.execute(
+                "SELECT * FROM episodes ORDER BY day DESC LIMIT ?", (limit,)
+            ).fetchall()
+        ]

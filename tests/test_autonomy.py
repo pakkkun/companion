@@ -1,0 +1,268 @@
+"""Проверки её собственной жизни: сон, проекты, бюджет, тики автономии."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timedelta
+
+import pytest
+
+from companion.autonomy import projects
+from companion.autonomy.activities import SELF_ACTIVITY, weighted_choice
+from companion.autonomy.loop import AutonomyLoop
+from companion.autonomy.sleep import Phase, SleepController
+from companion.config import load_config
+from companion.db.db import connect, init_db
+from companion.memory import store
+from companion.memory.dream import Dreamer
+from companion.tools.builtin import register_all
+from companion.tools.gateway import ToolGateway
+from companion.tools.registry import Registry
+
+REPO_ROOT = load_config().root
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "a.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def cfg():
+    return load_config(REPO_ROOT)
+
+
+class FakeRouter:
+    """Роутер-заглушка: решение и сводка не должны зависеть от сети."""
+
+    def __init__(self, plan: dict | None = None) -> None:
+        self.plan = plan or {"action": "играть", "detail": "крестики-нолики", "mood": "скука"}
+        self.calls: list[tuple[str, str]] = []
+
+    async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
+        self.calls.append(("structured", role))
+        return self.plan
+
+    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+        self.calls.append(("complete", role))
+        return "день был обычный"
+
+
+def make_gateway(conn: sqlite3.Connection) -> ToolGateway:
+    policy = load_config(REPO_ROOT).tool_policy
+    return ToolGateway(register_all(Registry()), policy, conn)
+
+
+# --- сон и пробуждение --------------------------------------------------------
+
+
+def test_message_wakes_her_from_sleep(db, cfg):
+    ctrl = SleepController(cfg, db)
+    ctrl.state.phase = Phase.ASLEEP.value
+    woke = ctrl.on_message()
+    assert ctrl.state.phase == Phase.AWAKE.value
+    assert woke  # причина пробуждения зафиксирована
+
+
+def test_long_silence_puts_her_to_sleep(db, cfg):
+    ctrl = SleepController(cfg, db)
+    ctrl.state.last_user_ts = (datetime.now() - timedelta(hours=9)).timestamp()
+    should, reason = ctrl.should_sleep()
+    assert should is True
+    assert "тишина" in reason
+
+
+def test_recent_message_keeps_her_awake(db, cfg):
+    ctrl = SleepController(cfg, db)
+    ctrl.on_message()
+    should, _ = ctrl.should_sleep()
+    assert should is False
+
+
+def test_she_wakes_when_user_returns_to_pc(db, cfg):
+    ctrl = SleepController(cfg, db)
+    ctrl.state.phase = Phase.ASLEEP.value
+    assert ctrl.on_user_return(3600.0)
+    assert ctrl.state.phase == Phase.IDLE.value
+    assert ctrl.on_user_return(5.0) == ""  # только что вернулся — не повод
+
+
+def test_curiosity_is_limited_to_once_a_day(db, cfg):
+    ctrl = SleepController(cfg, db)
+    ctrl.state.curiosity_on = datetime.now().date().isoformat()
+    assert ctrl.may_be_curious() is False
+    ctrl.state.curiosity_on = ""
+    assert ctrl.may_be_curious() in (True, False)  # зависит от часа, но не падает
+
+
+def test_quiet_hours_cover_night(db, cfg):
+    assert SleepController.in_quiet_hours(("00:00", "23:59")) is True
+    assert SleepController.in_quiet_hours(("23:59", "00:01")) is False
+
+
+# --- проекты ------------------------------------------------------------------
+
+
+def test_starter_projects_created_once(db):
+    assert projects.ensure_starter_projects(db) == 3
+    assert projects.ensure_starter_projects(db) == 0
+    assert len(projects.list_projects(db, only_active=True)) == 3
+
+
+def test_progress_appends_to_notes(db):
+    projects.ensure_starter_projects(db)
+    project = projects.rotate(db)
+    updated = projects.add_progress(db, project["id"], "сыграла партию")
+    assert "сыграла партию" in updated["notes"]
+    assert updated["last_progress_ts"] is not None
+
+
+def test_rotate_picks_least_recently_touched(db):
+    projects.ensure_starter_projects(db)
+    first = projects.rotate(db)
+    projects.add_progress(db, first["id"], "поговорила о сне")
+    second = projects.rotate(db)
+    assert second["id"] != first["id"]
+
+
+def test_progress_on_missing_project_returns_none(db):
+    assert projects.add_progress(db, 999, "несуществующий") is None
+
+
+# --- выбор занятия -------------------------------------------------------------
+
+
+def test_weighted_choice_only_returns_known_activity(db):
+    from companion.autonomy.activities import SELF_ACTIVITY
+
+    assert weighted_choice() in SELF_ACTIVITY
+
+
+def test_weighted_choice_respects_exclusion():
+    from companion.autonomy.activities import SELF_ACTIVITY
+
+    picked = {weighted_choice(exclude=list(SELF_ACTIVITY[1:])) for _ in range(20)}
+    assert picked == {SELF_ACTIVITY[0]}
+
+
+def test_policy_and_code_agree_on_activities(db, cfg):
+    """Расхождение политики и кода — ошибка, а не повод расширить права."""
+    loop = make_loop(db, cfg)
+    policy = set((cfg.tool_policy.get("autonomy") or {}).get("allowed_self_activity") or [])
+    assert policy == set(SELF_ACTIVITY)
+    assert loop.allowed == policy
+
+
+def test_policy_can_narrow_but_not_widen(db, cfg):
+    from dataclasses import replace
+
+    narrow = replace(
+        cfg,
+        tool_policy={
+            **cfg.tool_policy,
+            "autonomy": {"allowed_self_activity": ["games.play", "shell.exec"]},
+        },
+    )
+    loop = make_loop(db, narrow)
+    assert loop.allowed == {"games.play"}  # shell.exec не в коде — в разрешение не попадает
+
+
+# --- тик автономии --------------------------------------------------------------
+
+
+def make_loop(db, cfg, router=None):  # noqa: ANN001
+    gateway = make_gateway(db)
+    ctrl = SleepController(cfg, db)
+    return AutonomyLoop(cfg, db, router or FakeRouter(), gateway, ctrl)
+
+
+async def test_tick_during_conversation_does_nothing(db, cfg):
+    loop = make_loop(db, cfg)
+    loop.lifecycle.on_message()
+    loop.lifecycle.state.phase = Phase.AWAKE.value
+    result = await loop.tick()
+    assert result["acted"] is False
+    assert result["reason"] == "идёт разговор"
+
+
+async def test_tick_performs_real_activity(db, cfg):
+    router = FakeRouter()
+    loop = make_loop(db, cfg, router)
+    result = await loop.tick(force=True)
+    assert result["acted"] is True
+    assert result["tool"] == "games.play"
+    rows = db.execute("SELECT * FROM activities WHERE kind='self'").fetchall()
+    assert len(rows) == 1  # занятие попало в журнал, а не только в ответ
+
+
+async def test_hourly_budget_counts_recent_activities(db, cfg):
+    loop = make_loop(db, cfg)
+    assert loop.budget_left() == cfg.autonomy.hourly_call_budget
+    db.execute(
+        "INSERT INTO activities(ts, kind, target) VALUES (datetime('now'), 'self', 'games.play')"
+    )
+    assert loop.budget_left() == cfg.autonomy.hourly_call_budget - 1
+
+
+async def test_budget_blocks_autonomy(db, cfg):
+    from dataclasses import replace
+
+    tiny = replace(cfg, autonomy=replace(cfg.autonomy, hourly_call_budget=1))
+    loop = make_loop(db, tiny)
+    db.execute(
+        "INSERT INTO activities(ts, kind, target) VALUES (datetime('now'), 'self', 'games.play')"
+    )
+    assert loop.budget_left() == 0
+    result = await loop.tick()
+    assert result["acted"] is False
+    assert result["reason"] == "бюджет часа исчерпан"
+
+
+async def test_she_can_decide_to_do_nothing(db, cfg):
+    router = FakeRouter({"action": "ничего", "detail": "лень", "mood": "скука"})
+    loop = make_loop(db, cfg, router)
+    result = await loop.tick(force=True)
+    assert result["acted"] is False
+    assert result["reason"] == "решила ничего не делать"
+
+
+async def test_model_failure_falls_back_to_random_activity(db, cfg):
+    class BrokenRouter(FakeRouter):
+        async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+            raise TimeoutError("модель молчит")
+
+    loop = make_loop(db, cfg, BrokenRouter())
+    result = await loop.tick(force=True)
+    assert "plan" in result
+    assert result["plan"]["action"] in {"играть", "читать", "искать", "следить", "работать", "думать"}
+
+# --- сон как суточная сводка ----------------------------------------------------
+
+
+async def test_dream_summarizes_day_once(db, cfg):
+    store.save_message(db, channel="web", chat_id="local", role="user", text="привет, как дела")
+    dreamer = Dreamer(cfg, db, FakeRouter())
+    first = await dreamer.run_once()
+    assert first["ok"] is True and first.get("skipped") is not True
+    second = await dreamer.run_once()
+    assert second["skipped"] is True
+    assert len(dreamer.episodes()) == 1
+
+
+async def test_dream_declines_importance_but_keeps_pinned(db, cfg):
+    store.add_fact(db, "его зовут Саша", subject="user", pinned=True, importance=1.0)
+    store.add_fact(db, "он любит тишину", subject="user", importance=0.8)
+    Dreamer(cfg, db, FakeRouter())._decay_importance()
+    rows = {row["text"]: row for row in db.execute("SELECT * FROM facts").fetchall()}
+    assert rows["его зовут Саша"]["importance"] == 1.0
+    assert rows["он любит тишину"]["importance"] < 0.8
+
+
+async def test_dream_without_messages_still_writes_something(db, cfg):
+    dreamer = Dreamer(cfg, db, FakeRouter())
+    result = await dreamer.run_once()
+    assert result["ok"] is True
+    assert result["summary"]
