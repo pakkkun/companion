@@ -240,6 +240,50 @@ async def test_model_failure_falls_back_to_random_activity(db, cfg):
     assert result["plan"]["action"] in {"играть", "читать", "искать", "следить", "работать", "думать"}
 
 
+# --- инициатива: в какой канал она пишет первой --------------------------------
+
+
+class FakeInitiator:
+    """Инициатива-заглушка: важно, в какой канал ушла реплика."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def write(self, channel: str = "web", chat_id: str = "local") -> dict:
+        self.calls.append((channel, chat_id))
+        return {"wrote": True}
+
+
+async def test_initiative_defaults_to_web(db, cfg):
+    loop = make_loop(db, cfg)
+    initiator = FakeInitiator()
+    loop.initiator = initiator
+    await loop._maybe_write_first()
+    assert initiator.calls == [("web", "local")]
+
+
+async def test_initiative_goes_where_he_was(db, cfg):
+    """Если он только что был в Discord, она пишет первой туда же."""
+    loop = make_loop(db, cfg)
+    initiator = FakeInitiator()
+    loop.initiator = initiator
+    loop.initiative_target = lambda: ("discord", "discord:42")
+    await loop._maybe_write_first()
+    assert initiator.calls == [("discord", "discord:42")]
+
+
+async def test_broken_channel_target_does_not_break_the_tick(db, cfg):
+    def broken() -> tuple[str, str]:
+        raise RuntimeError("канал упал")
+
+    loop = make_loop(db, cfg)
+    initiator = FakeInitiator()
+    loop.initiator = initiator
+    loop.initiative_target = broken
+    await loop._maybe_write_first()
+    assert initiator.calls == [("web", "local")]
+
+
 # --- честность «чем занялась» ---------------------------------------------------
 
 

@@ -11,6 +11,7 @@ import asyncio
 import logging
 import random
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -72,6 +73,9 @@ class AutonomyLoop:
         self.lifecycle = lifecycle
         self.dreamer = dreamer
         self.initiator = initiator
+        # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
+        # был, могут подменить цель (например, Discord).
+        self.initiative_target: Callable[[], tuple[str, str] | None] | None = None
         self._task: asyncio.Task | None = None
         self.last_action: dict[str, Any] = {}
         # План отдельно от сделанного: план — это «собиралась», а не «делала».
@@ -277,8 +281,17 @@ class AutonomyLoop:
         """Попытка написать первой по делу. Правила живут в инициативе."""
         if self.initiator is None:
             return {"wrote": False}
+        channel, chat_id = "web", "local"
+        if self.initiative_target is not None:
+            try:
+                target = self.initiative_target()
+            except Exception as exc:  # noqa: BLE001 - канал не должен ломать тик
+                log.warning("Не удалось выбрать канал для инициативы: %s", exc)
+                target = None
+            if target:
+                channel, chat_id = target
         try:
-            return await self.initiator.write()
+            return await self.initiator.write(channel=channel, chat_id=chat_id)
         except Exception as exc:  # noqa: BLE001 - тик не должен падать из-за реплики
             log.warning("Инициатива упала: %s", exc)
             return {"wrote": False, "reason": "ошибка инициативы"}

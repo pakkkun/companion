@@ -1,0 +1,283 @@
+"""Discord-канал: та же личность, другая доставка.
+
+Канал не должен менять её: тот же диалог, та же память. Проверяем, что
+реплика доехала, чужого не слушаем, а подтверждение спрашивается честно.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from companion.channels.discord import DiscordCompanion, split_message, tool_phrase
+from companion.channels.discord_api import DiscordApiError
+from companion.config import load_config
+from companion.core.bus import DialogueStream
+
+CFG = load_config()
+
+
+class FakeApi:
+    """REST-заглушка: ответы и отправленные сообщения видны в тесте."""
+
+    def __init__(self, me: dict | None = None, fail_login: bool = False) -> None:
+        self.me_data = me or {"id": "42", "username": "nika", "global_name": "Ника"}
+        self.fail_login = fail_login
+        self.sent: list[tuple[str, str]] = []
+        self.typed: list[str] = []
+        self.closed = False
+        self.messages: list[dict] = []
+
+    async def me(self) -> dict:
+        if self.fail_login:
+            raise DiscordApiError("Discord отвечает 401")
+        return self.me_data
+
+    async def send_message(self, channel_id: str, content: str) -> dict:
+        self.sent.append((channel_id, content))
+        message = {"id": str(1000 + len(self.messages)), "content": content}
+        self.messages.append(message)
+        return message
+
+    async def start_typing(self, channel_id: str) -> None:
+        self.typed.append(channel_id)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeConnection:
+    """Шлюз-заглушка: только факт подъёма и остановки."""
+
+    def __init__(self) -> None:
+        self.started = False
+        self.stopped = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+class FakeDialogue:
+    """Диалог-заглушка: отдаёт заранее заданные события потока."""
+
+    def __init__(self, events: list[tuple[str, dict]] | None = None) -> None:
+        self.events = events or [("done", {"text": "Привет"})]
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def handle(self, channel: str, chat_id: str, text: str) -> DialogueStream:
+        self.calls.append((channel, chat_id, text))
+        stream = DialogueStream()
+        for kind, data in self.events:
+            await stream.emit(kind, **data)
+        return stream
+
+
+def make_bot(dialogue: FakeDialogue | None = None, **kwargs) -> DiscordCompanion:
+    api = kwargs.pop("api", None) or FakeApi()
+    connection = kwargs.pop("connection", None) or FakeConnection()
+    bot = DiscordCompanion(CFG, dialogue or FakeDialogue(), token="test-token", **kwargs)
+    bot.api = api
+    bot.connection = connection
+    return bot
+
+
+def incoming(
+    content: str,
+    author_id: str = "7",
+    channel_id: str = "42",
+    bot: bool = False,
+) -> dict:
+    return {
+        "id": "999",
+        "channel_id": channel_id,
+        "content": content,
+        "author": {"id": author_id, "bot": bot, "username": "он"},
+    }
+
+
+# --- разбиение длинных сообщений ----------------------------------------------
+
+
+def test_split_message_keeps_all_text():
+    text = "строка\n" * 500
+    chunks = split_message(text, limit=100)
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert "".join(chunks) == text
+
+
+def test_split_message_cuts_long_word():
+    text = "я" * 250
+    chunks = split_message(text, limit=100)
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert "".join(chunks) == text
+
+
+def test_tool_phrase_is_human():
+    assert tool_phrase("fs.write") == "записать файл"
+    assert tool_phrase("что-то неизвестное") == "что-то неизвестное"
+
+
+# --- приём сообщений ----------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_reply_reaches_channel():
+    bot = make_bot(FakeDialogue([("done", {"text": "Я здесь"})]))
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert bot.api.sent == [("42", "Я здесь")]
+    assert bot.dialogue.calls == [("discord", "discord:42", "привет")]
+
+
+@pytest.mark.asyncio()
+async def test_typing_indicator_is_shown():
+    bot = make_bot()
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert "42" in bot.api.typed
+
+
+@pytest.mark.asyncio()
+async def test_error_is_sent_honestly():
+    """Если модель недоступна — она говорит об этом, а не молчит."""
+    bot = make_bot(
+        FakeDialogue([("error", {"reason": "модель недоступна, я не смогла ответить"})])
+    )
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert bot.api.sent == [("42", "модель недоступна, я не смогла ответить")]
+
+
+@pytest.mark.asyncio()
+async def test_bot_messages_ignored():
+    dialogue = FakeDialogue()
+    bot = make_bot(dialogue)
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет", bot=True))
+    assert bot.api.sent == []
+    assert dialogue.calls == []
+
+
+@pytest.mark.asyncio()
+async def test_own_messages_ignored():
+    """Она не отвечает сама себе."""
+    bot = make_bot()
+    await bot.start()
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет", author_id="42"))
+    assert bot.api.sent == []
+    assert bot.dialogue.calls == []
+
+
+@pytest.mark.asyncio()
+async def test_strangers_are_ignored_when_list_given():
+    dialogue = FakeDialogue()
+    bot = make_bot(dialogue, allowed_user_ids=("7",))
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет", author_id="1"))
+    assert bot.api.sent == []
+    assert dialogue.calls == []
+
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет", author_id="7"))
+    assert bot.api.sent == [("42", "Привет")]
+
+
+@pytest.mark.asyncio()
+async def test_stop_word_does_not_call_model():
+    dialogue = FakeDialogue()
+    bot = make_bot(dialogue)
+    await bot._handle_event("MESSAGE_CREATE", incoming("стоп"))
+    assert dialogue.calls == []
+    assert bot.api.sent == [("42", "Остановилась.")]
+
+
+# --- куда она пишет первой ------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_initiative_target_follows_last_chat():
+    bot = make_bot()
+    assert bot.initiative_target() is None
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert bot.initiative_target() == ("discord", "discord:42")
+
+
+@pytest.mark.asyncio()
+async def test_initiative_target_forgets_old_chat():
+    bot = make_bot()
+    bot._last_chat = ("42", time.time() - 10 * 3600)
+    assert bot.initiative_target() is None
+
+
+# --- подтверждения ------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_approval_is_asked():
+    events = [
+        (
+            "tool_result",
+            {
+                "tool": "fs.write",
+                "args": {"path": "C:/tmp/a.txt"},
+                "result": {"ok": False, "needs_approval": True, "approval_id": 12},
+            },
+        ),
+        ("done", {"text": "…"}),
+    ]
+    bot = make_bot(FakeDialogue(events))
+    await bot._handle_event("MESSAGE_CREATE", incoming("запиши файл"))
+    assert "подтверждение" in bot.api.sent[0][1]
+    assert "записать файл" in bot.api.sent[0][1]
+    assert "нужно твоё подтверждение" in bot.api.sent[1][1].lower()
+    assert bot._approvals == {"1000": 12}
+
+
+@pytest.mark.asyncio()
+async def test_reaction_resolves_approval():
+    class FakeTools:
+        def __init__(self) -> None:
+            self.resolved: list[tuple[int, bool]] = []
+
+        def resolve_approval(self, approval_id: int, approved: bool) -> None:
+            self.resolved.append((approval_id, approved))
+
+    tools = FakeTools()
+    bot = make_bot(tools=tools)
+    bot._approvals["1000"] = 12
+    await bot._handle_event(
+        "MESSAGE_REACTION_ADD",
+        {"message_id": "1000", "channel_id": "42", "user_id": "7", "emoji": {"name": "✅"}},
+    )
+    assert tools.resolved == [(12, True)]
+    assert bot._approvals == {}
+    assert bot.api.sent == [("42", "Принято.")]
+
+
+# --- запуск -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_start_logs_in_and_opens_gateway():
+    connection = FakeConnection()
+    bot = make_bot(connection=connection)
+    await bot.start()
+    assert connection.started is True
+    assert bot._user_id == "42"
+
+
+@pytest.mark.asyncio()
+async def test_start_survives_bad_token():
+    connection = FakeConnection()
+    bot = make_bot(api=FakeApi(fail_login=True), connection=connection)
+    await bot.start()
+    assert connection.started is False
+
+
+@pytest.mark.asyncio()
+async def test_stop_closes_gateway_and_api():
+    connection = FakeConnection()
+    api = FakeApi()
+    bot = make_bot(api=api, connection=connection)
+    await bot.start()
+    await bot.stop()
+    assert connection.stopped is True
+    assert api.closed is True

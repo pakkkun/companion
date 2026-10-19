@@ -29,8 +29,11 @@ channels:
     enabled: false
     token_env: TELEGRAM_BOT_TOKEN
   discord:
-    enabled: false
-    token_env: DISCORD_BOT_TOKEN
+    enabled: true
+    # Токен её собственного аккаунта (не бота). Только в .env, никогда в git.
+    token_env: DISCORD_USER_TOKEN
+    # Кому можно писать ей: список Discord id. Пусто — кому угодно, кто её нашёл.
+    allowed_user_ids: []
 
 memory:
   retrieval_items: 8          # сколько фрагментов памяти подмешивается в промпт

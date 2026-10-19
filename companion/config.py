@@ -67,6 +67,9 @@ class ChannelConfig:
     name: str
     enabled: bool = False
     token_env: str | None = None
+    # Кому можно писать в канал: пустой список — кому угодно, кто дотянется.
+    # В личных каналах лучше ограничить себя одним id.
+    allowed_user_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -235,6 +238,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             name=name,
             enabled=bool(_sub(channels_raw, name).get("enabled", False)),
             token_env=_sub(channels_raw, name).get("token_env"),
+            allowed_user_ids=tuple(
+                str(uid) for uid in (_sub(channels_raw, name).get("allowed_user_ids") or [])
+            ),
         )
         for name in ("web", "telegram", "discord")
     }

@@ -18,10 +18,12 @@
 | Ф5 ПК-наблюдение | окна, простой, нагрузка, диск, батарея (только чтение) |
 | Ф6 Инструменты | реестр, шлюз безопасности, подтверждения, аудит, встроенные действия |
 | Ф7 Автономия | следующий шаг: свои активности, сон/пробуждение |
+| Ф9 Discord | канал под её собственным аккаунтом: вход, шлюз, ответы, подтверждения |
 
 Спецификация: [`docs/implementation-plan.md`](docs/implementation-plan.md) — фазы Ф0…Ф12.
 Роли и каскад моделей: [`docs/model-routing.md`](docs/model-routing.md).
 Эмоции: [`docs/emotions-and-human-likeness.md`](docs/emotions-and-human-likeness.md).
+Discord-аккаунт: [`docs/discord-account.md`](docs/discord-account.md).
 
 ## Панель
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -64,6 +65,38 @@ class ProfileRequest(BaseModel):
     value: str
 
 
+async def _start_discord(
+    cfg: AppConfig,
+    dialogue: Dialogue,
+    gateway: ToolGateway,
+    lifecycle: SleepController,
+) -> Any:
+    """Поднимает канал Discord, если он включён и токен есть в окружении.
+
+    Токен читается только из переменной окружения: в коде, конфиге и логах его нет.
+    """
+    channel_cfg = cfg.channel("discord")
+    if not channel_cfg.enabled:
+        return None
+    token = os.environ.get(channel_cfg.token_env or "DISCORD_USER_TOKEN", "").strip()
+    if not token:
+        log.info("Discord: канал включён, но токен не найден (%s)", channel_cfg.token_env)
+        return None
+
+    from ..channels.discord import DiscordCompanion
+
+    bot = DiscordCompanion(
+        cfg,
+        dialogue,
+        token,
+        tools=gateway,
+        lifecycle=lifecycle,
+        allowed_user_ids=channel_cfg.allowed_user_ids,
+    )
+    await bot.start()
+    return bot
+
+
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
     state: dict[str, Any] = {"conn": None, "dialogue": None, "router": None, "gateway": None}
@@ -109,9 +142,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             len(registry.all()),
             "вкл" if cfg.autonomy.enabled else "выкл",
         )
+        discord_bot = await _start_discord(cfg, dialogue, gateway, lifecycle)
+        if discord_bot is not None:
+            # Если он только что был в Discord, она пишет первой туда же.
+            autonomy.initiative_target = discord_bot.initiative_target
         try:
             yield
         finally:
+            if discord_bot is not None:
+                await discord_bot.stop()
             await autonomy.stop()
             conn.close()
 
