@@ -1,0 +1,298 @@
+"""Роутер ролей и моделей.
+
+Роль («диалог», «эмоции», «автономия») — это не модель, а цепочка моделей с каскадом.
+Роутер сам выбирает: отбрасывает непрошедшие пробу, следит за бюджетом и приватностью,
+переключается на следующую модель при ошибке или таймауте.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from ..config import AppConfig
+from .client import (
+    LLMAuthError,
+    LLMError,
+    LLMUnavailable,
+    ModelSpec,
+    build_client,
+)
+
+log = logging.getLogger(__name__)
+
+FIRST_CHUNK_TIMEOUT_S = 8.0
+
+
+@dataclass
+class ProbeResult:
+    ok: bool = False
+    probed_at: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row | None) -> ProbeResult:
+        if row is None:
+            return cls()
+        try:
+            details = json.loads(row["details"] or "{}")
+        except json.JSONDecodeError:
+            details = {}
+        return cls(ok=bool(row["ok"]), probed_at=row["probed_at"], details=details)
+
+
+@dataclass
+class Usage:
+    """Счётчики вызовов: роутер не даёт автономии съесть бюджет диалога."""
+
+    hour: dict[str, int] = field(default_factory=dict)
+    day: dict[str, int] = field(default_factory=dict)
+
+    def bump(self, role: str) -> None:
+        self.hour[role] = self.hour.get(role, 0) + 1
+        self.day[role] = self.day.get(role, 0) + 1
+
+    def reset_if_needed(self) -> None:
+        today = datetime.now(UTC).date().isoformat()
+        stamp = self.hour.get("_day")
+        if stamp != today:
+            self.hour.clear()
+            self.day.clear()
+            self.hour["_day"] = today
+
+    def hourly(self, role: str) -> int:
+        return self.hour.get(role, 0)
+
+    def daily(self, role: str) -> int:
+        return self.day.get(role, 0)
+
+
+class BudgetExceeded(LLMError):
+    """Лимит вызовов исчерпан — дальше звать модель нельзя."""
+
+
+class Router:
+    def __init__(self, config: AppConfig, probes: dict[str, ProbeResult] | None = None) -> None:
+        self.config = config
+        self.probes = probes or {}
+        self.usage = Usage()
+
+    # --- Спецификации моделей -------------------------------------------------
+
+    def spec_for(self, alias: str) -> ModelSpec:
+        model = self.config.model_alias(alias)
+        providers = self.config.models.get("providers") or {}
+        base_url = providers.get("opencode", {}).get(
+            "base_url", "https://opencode.ai/inference/openai/v1"
+        )
+        return ModelSpec(
+            alias=alias,
+            id=str(model["id"]),
+            protocol=str(model.get("protocol", "openai_chat")),
+            privacy=str(model.get("privacy", "standard")),
+            base_url=base_url,
+            caps=dict(model.get("caps") or {}),
+        )
+
+    def chain(
+        self, role: str, *, personal: bool = True, skip_unprobed: bool = True
+    ) -> list[ModelSpec]:
+        """Модели роли в порядке предпочтения, с учётом проб и приватности."""
+        spec = self.config.role_models().get(role)
+        if not spec:
+            raise KeyError(f"Роль '{role}' не описана в models.yaml")
+
+        aliases = [a for a in [spec.get("primary"), *(spec.get("fallbacks") or [])] if a]
+        out: list[ModelSpec] = []
+        for alias in aliases:
+            try:
+                model_spec = self.spec_for(alias)
+            except KeyError:
+                log.warning("Роль %s: модель '%s' не описана в models.yaml", role, alias)
+                continue
+            if personal and self.config.llm.privacy_require_zero_retention:
+                if not model_spec.is_personal_safe:
+                    log.info("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
+                    continue
+            probe = self.probes.get(alias)
+            if skip_unprobed and probe is not None and not probe.ok:
+                log.info("Роль %s: пропускаю '%s' — не прошла пробу", role, alias)
+                continue
+            out.append(model_spec)
+        if not out:
+            raise LLMError(f"Для роли '{role}' не осталось доступных моделей")
+        return out
+
+    # --- Бюджеты --------------------------------------------------------------
+
+    def _check_budget(self, role: str) -> None:
+        self.usage.reset_if_needed()
+        budgets = self.config.models.get("budgets") or {}
+        hourly = (budgets.get("per_hour") or {}).get(role)
+        daily = (budgets.get("per_day") or {}).get(role)
+        if hourly is not None and self.usage.hourly(role) >= int(hourly):
+            raise BudgetExceeded(f"Часовой лимит роли '{role}' исчерпан")
+        if daily is not None and self.usage.daily(role) >= int(daily):
+            raise BudgetExceeded(f"Дневной лимит роли '{role}' исчерпан")
+
+    # --- Вызовы ---------------------------------------------------------------
+
+    async def stream(
+        self,
+        role: str,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        *,
+        personal: bool = True,
+    ) -> AsyncIterator[str]:
+        """Поток текста с каскадом: если первая модель не пошла — берём следующую."""
+        self._check_budget(role)
+        chain = self.chain(role, personal=personal)
+        last_error: Exception | None = None
+
+        for index, spec in enumerate(chain):
+            role_spec = self.config.role_models()[role]
+            timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+            client = build_client(spec, _api_key(self.config), timeout_ms)
+            try:
+                agen = client.stream_chat(messages, role_spec.get("params") | (params or {}))
+                first = await asyncio.wait_for(anext(agen), timeout=FIRST_CHUNK_TIMEOUT_S)
+                if not first:
+                    raise LLMError("Модель вернула пустой первый чанк")
+            except (TimeoutError, LLMError, OSError) as exc:
+                last_error = exc
+                log.warning(
+                    "Роль %s: модель %s не подошла (%s)%s",
+                    role,
+                    spec.id,
+                    type(exc).__name__,
+                    ", пробуем следующую" if index < len(chain) - 1 else "",
+                )
+                continue
+
+            self.usage.bump(role)
+            log.info("Роль %s: ответ через %s", role, spec.id)
+            yield first
+            try:
+                async for chunk in agen:
+                    yield chunk
+            finally:
+                await agen.aclose()
+            return
+
+        raise LLMUnavailable(f"Ни одна модель роли '{role}' не ответила: {last_error}")
+
+    async def complete(
+        self,
+        role: str,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        *,
+        personal: bool = True,
+    ) -> str:
+        self._check_budget(role)
+        chain = self.chain(role, personal=personal)
+        role_spec = self.config.role_models()[role]
+        timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+
+        last_error: Exception | None = None
+        for spec in chain:
+            client = build_client(spec, _api_key(self.config), timeout_ms)
+            try:
+                text = await client.complete(messages, role_spec.get("params") | (params or {}))
+            except (LLMError, OSError) as exc:
+                last_error = exc
+                continue
+            self.usage.bump(role)
+            return text
+        raise LLMUnavailable(f"Ни одна модель роли '{role}' не ответила: {last_error}")
+
+    async def structured(
+        self,
+        role: str,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        params: dict[str, Any] | None = None,
+        *,
+        personal: bool = True,
+    ) -> dict[str, Any]:
+        self._check_budget(role)
+        chain = self.chain(role, personal=personal)
+        role_spec = self.config.role_models()[role]
+        timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+        retries = int(role_spec.get("retries", 1))
+
+        last_error: Exception | None = None
+        for spec in chain:
+            if spec.protocol == "systemone":
+                # Jev не генерирует JSON по инструкции — его вызывают напрямую (см. probe/appraisal)
+                continue
+            client = build_client(spec, _api_key(self.config), timeout_ms)
+            try:
+                data = await client.structured(
+                    messages, schema, role_spec.get("params") | (params or {}), retries=retries
+                )
+            except (LLMError, OSError) as exc:
+                last_error = exc
+                continue
+            self.usage.bump(role)
+            return data
+        raise LLMUnavailable(f"Ни одна модель роли '{role}' не вернула валидный JSON: {last_error}")
+
+    # --- Пробы ----------------------------------------------------------------
+
+    def load_probes(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute("SELECT * FROM model_probe").fetchall()
+        self.probes = {row["model_alias"]: ProbeResult.from_row(row) for row in rows}
+
+    def save_probe(
+        self, conn: sqlite3.Connection, alias: str, model_id: str, ok: bool, details: dict[str, Any]
+    ) -> None:
+        conn.execute(
+            "INSERT INTO model_probe(model_alias, model_id, probed_at, ok, details) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(model_alias) DO UPDATE SET model_id=excluded.model_id, "
+            "probed_at=excluded.probed_at, ok=excluded.ok, details=excluded.details",
+            (
+                alias,
+                model_id,
+                datetime.now(UTC).isoformat(timespec="seconds"),
+                int(ok),
+                json.dumps(details, ensure_ascii=False),
+            ),
+        )
+        self.probes[alias] = ProbeResult(
+            ok=ok, probed_at=datetime.now(UTC).isoformat(timespec="seconds"), details=details
+        )
+
+
+def _api_key(config: AppConfig) -> str:
+    import os
+
+    key = os.environ.get("OPENCODE_API_KEY", "")
+    if not key:
+        raise LLMAuthError("OPENCODE_API_KEY не задан. Скопируй .env.example в .env и впиши ключ.")
+    return key
+
+
+def probe_key() -> str | None:
+    import os
+
+    return os.environ.get("OPENCODE_API_KEY") or None
+
+
+__all__ = [
+    "Router",
+    "ProbeResult",
+    "BudgetExceeded",
+    "LLMAuthError",
+    "LLMError",
+    "LLMUnavailable",
+    "probe_key",
+]

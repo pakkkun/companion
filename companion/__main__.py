@@ -45,6 +45,43 @@ def _info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _probe(args: argparse.Namespace) -> int:
+    import asyncio
+    import json
+
+    from .db.db import connect, init_db
+    from .llm.probe import aliases_to_probe, run_probes
+
+    load_env()
+    cfg = load_config()
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+
+    if args.alias:
+        aliases = [args.alias]
+    else:
+        aliases = aliases_to_probe(cfg, [args.role] if args.role else None)
+    if not aliases:
+        print("Нет моделей для пробы.")
+        return 1
+
+    print(f"Пробую {len(aliases)} моделей: {', '.join(aliases)}")
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        results = asyncio.run(run_probes(cfg, conn, aliases))
+    finally:
+        conn.close()
+
+    print("\nИтог:")
+    for alias, details in results:
+        status = "OK  " if details.get("ok") else "FAIL"
+        extra = ""
+        if "latency_ms" in details:
+            extra = f" ~{details['latency_ms']:.0f}ms"
+        print(f"  [{status}] {alias:<20}{extra} {json.dumps(details, ensure_ascii=False)[:120]}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="companion", description="ИИ-компаньон")
     parser.add_argument("--version", action="version", version=__version__)
@@ -58,6 +95,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_info = sub.add_parser("info", help="показать загруженную конфигурацию")
     p_info.set_defaults(func=_info)
+
+    p_probe = sub.add_parser("probe", help="проверить, что модели реально умеют")
+    p_probe.add_argument("--role", help="ограничить пробу одной ролью (dialog, appraisal...)")
+    p_probe.add_argument("--alias", help="проверить конкретную модель из models.yaml")
+    p_probe.set_defaults(func=_probe)
 
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

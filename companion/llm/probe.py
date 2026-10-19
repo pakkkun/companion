@@ -1,0 +1,216 @@
+"""Пробы возможностей моделей.
+
+Каталог обещает одно, реальность — другое: бесплатные модели меняются, часть из них
+уже помечена deprecated, качество tool-calling и русского языка никто не публикует.
+Поэтому перед использованием модель коротко «прощупывается», результат пишется в БД,
+а роутер выкидывает из ротации то, что не прошло.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import time
+from typing import Any
+
+from ..config import AppConfig
+from .client import LLMAuthError, LLMBadOutput, LLMError, build_client
+from .router import Router
+
+log = logging.getLogger(__name__)
+
+_SAMPLE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "mood": {"type": "string"},
+        "intensity": {"type": "number"},
+    },
+    "required": ["mood", "intensity"],
+}
+
+_PROBE_PROMPT = "Пользователь написал: «ты сегодня пропала». Кратко опиши её состояние."
+
+
+async def _check_reachable(client) -> tuple[bool, float]:
+    start = time.perf_counter()
+    try:
+        await client.complete(
+            [{"role": "user", "content": "Ответь одним словом: ок"}], {"max_tokens": 16}
+        )
+        return True, (time.perf_counter() - start) * 1000
+    except Exception as exc:  # noqa: BLE001 — проба не должна падать на одной модели
+        log.debug("reachable: %s", exc)
+        return False, (time.perf_counter() - start) * 1000
+
+
+async def _check_stream(client) -> dict[str, Any]:
+    try:
+        chunks: list[str] = []
+        start = time.perf_counter()
+        async for piece in client.stream_chat(
+            [{"role": "user", "content": "Напиши три короткие фразы про погоду."}],
+            {"max_tokens": 80},
+        ):
+            chunks.append(piece)
+        return {
+            "ok": len(chunks) >= 2,
+            "chunks": len(chunks),
+            "first_token_ms": (time.perf_counter() - start) * 1000,
+        }
+    except Exception as exc:  # noqa: BLE001
+        log.debug("stream: %s", exc)
+        return {"ok": False, "error": type(exc).__name__}
+
+
+async def _check_json_schema(client, attempts: int = 3) -> dict[str, Any]:
+    valid = 0
+    for _ in range(attempts):
+        try:
+            await client.structured(
+                [{"role": "user", "content": _PROBE_PROMPT}], _SAMPLE_SCHEMA, retries=0
+            )
+            valid += 1
+        except LLMBadOutput:
+            pass
+        except LLMError:
+            pass
+    return {"ok": valid >= max(1, attempts - 1), "valid": valid, "attempts": attempts}
+
+
+async def _check_tool_plan(client) -> dict[str, Any]:
+    """Модель должна уметь вернуть план действий строго по схеме."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string"},
+            "args": {"type": "object"},
+        },
+        "required": ["action", "args"],
+    }
+    try:
+        await client.structured(
+            [
+                {
+                    "role": "user",
+                    "content": "Пользователь попросил открыть папку с загрузками. Составь план.",
+                }
+            ],
+            schema,
+            retries=1,
+        )
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        log.debug("tool_plan: %s", exc)
+        return {"ok": False, "error": type(exc).__name__}
+
+
+async def _check_systemone(client) -> dict[str, Any]:
+    try:
+        data = await client.evaluate(
+            state="Пользователь не отвечал три дня.",
+            questions={
+                "trouble": {
+                    "type": "noul",
+                    "instructions": "Испытывает ли она дискомфорт?",
+                }
+            },
+        )
+        return {"ok": bool(data), "sample": data}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": type(exc).__name__}
+
+
+async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True) -> dict[str, Any]:
+    """Прогнать набор проверок и вернуть детали (без записи в БД)."""
+    router = Router(config)
+    spec = router.spec_for(alias)
+    probe_cfg = config.models.get("probe") or {}
+    timeout_ms = 20000
+    client = build_client(spec, _key(), timeout_ms)
+
+    details: dict[str, Any] = {"model_id": spec.id, "protocol": spec.protocol}
+
+    if spec.protocol == "systemone":
+        details["systemone"] = await _check_systemone(client)
+        details["ok"] = details["systemone"]["ok"]
+        return details
+
+    reachable, latency_ms = await _check_reachable(client)
+    details["reachable"] = reachable
+    details["latency_ms"] = round(latency_ms)
+
+    if not reachable:
+        details["ok"] = False
+        return details
+
+    details["stream"] = await _check_stream(client)
+    details["json_schema"] = await _check_json_schema(client)
+    details["tool_plan"] = await _check_tool_plan(client)
+
+    if not skip_vision and spec.supports_vision:
+        details["vision"] = {"ok": False, "note": "проверка зрения добавится вместе с Ф5"}
+
+    details["ok"] = bool(
+        details["stream"]["ok"]
+        and details["json_schema"]["ok"]
+        and details["tool_plan"]["ok"]
+        and latency_ms <= float(probe_cfg.get("max_dialog_p50_ms", 3000)) * 2
+    )
+    return details
+
+
+def _key() -> str:
+    import os
+
+    key = os.environ.get("OPENCODE_API_KEY", "")
+    if not key:
+        raise LLMAuthError("OPENCODE_API_KEY не задан: скопируй .env.example в .env")
+    return key
+
+
+async def run_probes(
+    config: AppConfig,
+    conn: sqlite3.Connection,
+    aliases: list[str],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Прогнать пробы и записать результаты. Плохая модель не роняет остальные."""
+    router = Router(config)
+    results: list[tuple[str, dict[str, Any]]] = []
+    for alias in aliases:
+        log.info("Проба модели %s ...", alias)
+        try:
+            details = await probe_model(config, alias)
+        except LLMAuthError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            details = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        router.save_probe(
+            conn, alias, str(router.spec_for(alias).id), bool(details.get("ok")), details
+        )
+        results.append((alias, details))
+        status = "OK" if details.get("ok") else "FAIL"
+        log.info("Проба %s: %s %s", alias, status, json.dumps(details, ensure_ascii=False)[:160])
+    return results
+
+
+def aliases_to_probe(config: AppConfig, roles: list[str] | None = None) -> list[str]:
+    """По умолчанию — все модели из персональных ролей (без платных и nemotron)."""
+    out: list[str] = []
+    for role, spec in config.role_models().items():
+        if roles and role not in roles:
+            continue
+        for alias in [spec.get("primary"), *(spec.get("fallbacks") or [])]:
+            if alias and alias not in out:
+                try:
+                    model = config.model_alias(alias)
+                except KeyError:
+                    continue
+                # платные и trial-провайдеры не трогаем без явного запроса
+                if model.get("privacy") in {"standard", "trial_no_personal_data"}:
+                    continue
+                out.append(alias)
+    return out
+
+
+__all__ = ["probe_model", "run_probes", "aliases_to_probe"]
