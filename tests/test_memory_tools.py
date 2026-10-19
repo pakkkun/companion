@@ -13,7 +13,7 @@ from companion.config import load_config
 from companion.core.persona import load_persona, persona_summary
 from companion.core.prompt_builder import ContextBundle
 from companion.db.db import connect, init_db
-from companion.dialogue import Dialogue
+from companion.dialogue import MAX_TOOL_ROUNDS, Dialogue
 from companion.emotions.core import EmotionState
 from companion.emotions.expression import anti_repeat, compute_delay, limit_length
 from companion.memory import store
@@ -236,6 +236,70 @@ def test_unavailable_model_is_reported_honestly():
     assert Dialogue._unavailable_text(TimeoutError("timed out")) != quota
 
 
+class _ToolObsessedRouter:
+    """Модель, которая вместо ответа только и делает, что просит инструменты."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chain(self, *args, **kwargs):
+        return []
+
+    def in_slow_lane(self, threshold_ms: int) -> bool:
+        return False
+
+    async def stream(self, *args, **kwargs):
+        self.calls += 1
+        yield '{"tool": "clock.now", "args": {}}'
+
+    async def structured(self, *args, **kwargs):
+        self.calls += 1
+        return {"label": "спокойно", "deltas": [0, 0, 0], "significance": 0.2, "reason": ""}
+
+
+async def test_tool_call_never_reaches_the_user(db: sqlite3.Connection):
+    """Служебный JSON — это не реплика. Пользователь его видеть не должен."""
+    router = _ToolObsessedRouter()
+    dialogue = Dialogue(load_config(REPO_ROOT), db, router)
+    dialogue.gateway = make_gateway(db)
+
+    await dialogue.handle("web", "local", "скажи который час")
+
+    said = [row["text"] for row in store.recent_messages(db, "web", "local", limit=10) if row["role"] == "her"]
+    assert said
+    assert all("{" not in text for text in said), f"в реплику попал служебный JSON: {said}"
+    assert router.calls <= MAX_TOOL_ROUNDS + 1, "она не должна бесконечно просить инструменты"
+
+
+async def test_game_move_is_not_applied_twice(db: sqlite3.Connection):
+    """Ход считает код. Если модель ещё раз попросит games.play — второй крестик
+    на доске был бы подменой, а партия поехала бы не туда."""
+    from companion.tools import games
+
+    class MoveRouter:
+        def chain(self, *args, **kwargs):
+            return []
+
+        def in_slow_lane(self, threshold_ms: int) -> bool:
+            return False
+
+        async def stream(self, *args, **kwargs):
+            yield '{"tool": "games.play", "args": {"game": "tic_tac_toe", "move": 5}}'
+
+        async def structured(self, *args, **kwargs):
+            return {"label": "интерес", "deltas": [0.1, 0.2, 0.0], "significance": 0.3, "reason": "игра"}
+
+    games.start(db, "local")
+    dialogue = Dialogue(load_config(REPO_ROOT), db, MoveRouter())
+    dialogue.gateway = make_gateway(db)
+
+    await dialogue.handle("web", "local", "ставлю 5")
+
+    state = games.load(db, "local")
+    assert state.board.count(games.HE) == 1, "его ход должен быть ровно один"
+    assert state.board.count(games.SHE) == 1, "она отвечает один раз"
+
+
 async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):
     """Сказала «молчу» — значит, это тоже её реплика и она её помнит.
 
@@ -295,3 +359,87 @@ def test_examples_block_is_rendered():
 
 
 _ = json  # используется в тестах памяти выше
+
+
+# --- правка памяти ----------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_memory_retract_supersedes_without_deleting(db: sqlite3.Connection):
+    """Перекрытый факт исчезает из памяти, но строка остаётся — правка, а не удаление."""
+    gateway = make_gateway(db)
+    await gateway.execute("memory.remember", {"text": "у него была кошка"}, channel="web")
+    fact_id = db.execute("SELECT id FROM facts WHERE text LIKE '%кошка%'").fetchone()["id"]
+
+    result = await gateway.execute(
+        "memory.retract", {"fact_id": fact_id, "reason": "тестовые данные"}, channel="web"
+    )
+
+    assert result.value["ok"] is True
+    row = db.execute("SELECT superseded_by FROM facts WHERE id = ?", (fact_id,)).fetchone()
+    assert row["superseded_by"] is not None, "факт должен быть помечен перекрытым"
+    assert db.execute("SELECT COUNT(*) AS c FROM facts WHERE id = ?", (fact_id,)).fetchone()["c"] == 1
+    facts_found = [f for f in retrieve(db, "кошка", limit=5) if f.kind == "fact"]
+    assert not any("перекрыт" not in fragment.text for fragment in facts_found), (
+        "оригинал исчез, остаётся только отметка о правке"
+    )
+
+
+@pytest.mark.asyncio()
+async def test_memory_retract_refuses_pinned(db: sqlite3.Connection):
+    """Закреплённый факт — опора личности, её самодеятельность тут опасна."""
+    store.add_fact(db, "он мой человек", subject="user", pinned=True)
+    fact_id = db.execute("SELECT id FROM facts WHERE text LIKE '%человек%'").fetchone()["id"]
+    gateway = make_gateway(db)
+
+    result = await gateway.execute("memory.retract", {"fact_id": fact_id}, channel="web")
+
+    assert result.value["ok"] is False
+    assert "закрепл" in result.value["error"]
+    row = db.execute("SELECT superseded_by FROM facts WHERE id = ?", (fact_id,)).fetchone()
+    assert row["superseded_by"] is None
+
+
+@pytest.mark.asyncio()
+async def test_retract_is_an_emotional_event(db: sqlite3.Connection):
+    """Узнать, что её память держалась за ложное, — событие: стыд и облегчение."""
+    from companion.emotions.core import EmotionCore
+
+    store.add_fact(db, "он работает в офисе", subject="user")
+    fact_id = db.execute("SELECT id FROM facts WHERE text LIKE '%офис%'").fetchone()["id"]
+
+    class RetractRouter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chain(self, *args, **kwargs):
+            return []
+
+        def in_slow_lane(self, threshold_ms: int) -> bool:
+            return False
+
+        async def stream(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield json.dumps(
+                    {
+                        "tool": "memory.retract",
+                        "args": {"fact_id": fact_id, "reason": "это были тестовые данные"},
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                yield "перекрыла. немного стыдно, что помнила неправду"
+
+        async def structured(self, *args, **kwargs):
+            return {"label": "спокойно", "deltas": [0, 0, 0], "significance": 0.2, "reason": ""}
+
+    dialogue = Dialogue(load_config(REPO_ROOT), db, RetractRouter())
+    dialogue.gateway = make_gateway(db)
+    await dialogue.handle("web", "local", "этот факт был ложным, перекрой его")
+
+    state = EmotionCore(load_config(REPO_ROOT).emotions).load(db)
+    assert state.label == "стыд", "перекрытие ложного должно её задеть"
+    assert "ложный" in state.reason or "неправд" in state.reason
+    row = db.execute("SELECT superseded_by FROM facts WHERE id = ?", (fact_id,)).fetchone()
+    assert row["superseded_by"] is not None, "факт перекрыт настоящим инструментом"

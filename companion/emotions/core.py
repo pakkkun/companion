@@ -97,6 +97,15 @@ class EmotionCore:
         self.mirroring = float(config.mirroring)
         self.rumination_chance = float(config.rumination_chance)
         self.baseline = config.baseline
+        self.saturation_gamma = float(getattr(config, "saturation_gamma", 2.0))
+        self.saturation_floor = float(getattr(config, "saturation_floor", 0.12))
+        self.target_pull_k = float(getattr(config, "target_pull_k", 1.6))
+        self.target_bias = float(getattr(config, "target_bias", 0.3))
+        self.max_step_per_event = float(getattr(config, "max_step_per_event", 0.5))
+        self.max_step_per_minute = float(getattr(config, "max_step_per_minute", 0.45))
+        self.min_step_per_event = float(getattr(config, "min_step_per_event", 0.03))
+        self.label_hysteresis = float(getattr(config, "label_hysteresis", 0.7))
+        self.calm_intensity_cap = float(getattr(config, "calm_intensity_cap", 0.4))
 
     # --- базовая линия ------------------------------------------------------
 
@@ -153,6 +162,29 @@ class EmotionCore:
             state.reason = ""
         return state
 
+    def _headroom(self, value: float) -> float:
+        """Насыщение прибавки: у края шкалы событие почти не двигает состояние."""
+        return max(self.saturation_floor, 1.0 - abs(value) ** self.saturation_gamma)
+
+    def _target_for(
+        self, label: str, deltas: tuple[float, float, float]
+    ) -> tuple[float, float, float] | None:
+        """Куда событие тянет состояние.
+
+        У каждой метки своя PAD-точка («тепло» — это 0.8 / -0.1 / 0.0), и оценка
+        модели смещает её, но не ломает: без такой цели повторяющиеся тёплые
+        реплики просто копятся и прижимают удовольствие к единице, где все
+        эмоции сливаются в одно «хорошо».
+        """
+        spec = EMOTIONS.get(label)
+        if not spec:
+            return None
+        pad = spec.get("pad", (0.0, 0.0, 0.0))
+        return tuple(  # noqa: C416
+            _clamp(base + self.target_bias * delta, -0.95, 0.95)
+            for base, delta in zip(pad, deltas, strict=False)
+        )
+
     def apply_event(
         self,
         state: EmotionState,
@@ -162,18 +194,62 @@ class EmotionCore:
         reason: str,
         now: float,
     ) -> EmotionState:
-        """Событие сдвигает состояние. Малое событие почти не видно — это и делает её живой."""
+        """Событие сдвигает состояние — со скоростью, а не по щелчку.
+
+        Малое событие почти не видно — это и делает её живой. А крупное не может
+        перекрашивать всё разом: сколько шкалы уйдёт, решает бюджет шага.
+        """
+        # минуты от последнего события — до decay, он обновляет метку времени
+        elapsed_min = max(0.0, (now - state.updated_at) / 60.0)
         state = self.decay(state, now)
         intensity = self.intensity_for(significance)
         dp, da, dd = deltas
-        state.pleasure = _clamp(state.pleasure + dp * intensity)
-        state.arousal = _clamp(state.arousal + da * intensity)
-        state.dominance = _clamp(state.dominance + dd * intensity)
+        # чем сильнее событие, тем быстрее состояние идёт к своей точке
+        alpha = 1.0 - math.exp(-intensity * self.target_pull_k)
+        # Бюджет шага: за минуту переписки не больше max_step_per_minute, за один
+        # рывок — не больше max_step_per_event, но любое событие двигает хоть немного.
+        budget = max(
+            self.min_step_per_event,
+            min(self.max_step_per_event, self.max_step_per_minute * elapsed_min),
+        )
+
+        def step(current: float, wanted: float) -> float:
+            delta = wanted - current
+            delta = max(-budget, min(budget, delta))
+            return _clamp(current + delta)
+
+        target = self._target_for(label, deltas)
+        if target is None:
+            # метка неизвестна — простое прибавление, пусть с насыщением
+            state.pleasure = step(
+                state.pleasure, state.pleasure + dp * intensity * self._headroom(state.pleasure)
+            )
+            state.arousal = step(
+                state.arousal, state.arousal + da * intensity * self._headroom(state.arousal)
+            )
+            state.dominance = step(
+                state.dominance, state.dominance + dd * intensity * self._headroom(state.dominance)
+            )
+        else:
+            state.pleasure = step(state.pleasure, state.pleasure + (target[0] - state.pleasure) * alpha)
+            state.arousal = step(state.arousal, state.arousal + (target[1] - state.arousal) * alpha)
+            state.dominance = step(
+                state.dominance, state.dominance + (target[2] - state.dominance) * alpha
+            )
 
         if intensity >= 0.12:
-            state.label = label if label in EMOTIONS else state.label
-            state.reason = reason or state.reason
-            state.intensity = _clamp(max(state.intensity, intensity))
+            # Гистерезис: лёгкая реплика не снимает сильное чувство, а повод следует
+            # за меткой — иначе в промпте окажется «обида; повод: он похвалил».
+            strong_enough = intensity >= state.intensity * self.label_hysteresis
+            if label in EMOTIONS and (label == state.label or strong_enough):
+                state.label = label
+                state.reason = reason or state.reason
+            # Сила тоже сходится к силе события, а не только растёт. Иначе после
+            # одной сильной реплики она навсегда остаётся «очень сильно».
+            state.intensity = _clamp(state.intensity + (intensity - state.intensity) * alpha)
+            if state.label == "спокойно":
+                # «Спокойно (сильно)» — внутреннее противоречие в промпте
+                state.intensity = min(state.intensity, self.calm_intensity_cap)
             state.updated_at = now
 
         # руминация: сильная эмоция может не отпустить и вернуться позже
@@ -253,22 +329,50 @@ def heuristic_deltas(text: str) -> tuple[tuple[float, float, float], str, float,
     """Грубая эвристика на случай, если модель оценки недоступна.
 
     Возвращает (дельты, метка, значимость, повод). Это запасной путь, а не основной:
-    настоящая оценка делается моделью (emotions/appraisal.py).
+    настоящая оценка делается моделью (emotions/appraisal.py). Но когда апстрим в
+    вязкой полосе, именно эвристика отвечает за то, увидит ли она горе — поэтому
+    ключевые поводы (потеря, страх, скука, усталость) распознаются явно.
     """
     lowered = text.lower()
     greeting = ("привет", "здравствуй", "доброе утро", "добрый день", "добрый вечер", "хай", "прив")
-    positive = ("спасибо", "люблю", "круто", "хорошо", "рад", "ура", "смешно")
-    negative = ("ненавижу", "бесишь", "отстой", "устал", "плохо", "злюсь", "заткнись", "надоел")
-    teasing = ("ха-ха", "лол", "ржу", "шучу")
+    affection = ("люблю тебя", "мне тепло", "скучаю по тебе", "обнимаю", "целую")
+    positive = ("спасибо", "люблю", "круто", "хорошо", "рад", "ура", "смешно", "отлично")
+    grief = (
+        "умер", "умерла", "ушла навсегда", "ушёл навсегда", "кошка ушла", "питомец",
+        "тяжело", "плачу", "слёзы", "скучаю", "тоска", "потеря", "расставани", "больно",
+        "плохо", "дурно", "хоронил", "похорон",
+    )
+    anxiety = (
+        "боюсь", "страшно", "тревожно", "волнуюсь", "паника", "не сплю", "нервничаю",
+        "стресс", "экзамен", "собеседовани",
+    )
+    boredom = ("скучно", "нечего делать", "ничем не хочется", "нудно", "рутин")
+    fatigue = ("устал", "вымотан", "хочу спать", "измотал", "не выспал")
+    insult = (
+        "ненавижу", "бесишь", "отстой", "заткнись", "надоел", "дурак", "тупая", "глупая",
+        "злюсь", "замолчи", "закройся", "наорал", "орал", "кричал", "хамит", "унижал",
+        "злост", "злоб",
+    )
+    teasing = ("ха-ха", "лол", "ржу", "шучу", "хохочу", "смеял", "уморил", "ржач")
+    if any(word in lowered for word in grief):
+        return (-0.55, -0.2, -0.3), "грусть", 0.65, "ему тяжело"
+    if any(word in lowered for word in anxiety):
+        return (-0.3, 0.6, -0.4), "тревога", 0.6, "он волнуется"
+    if any(word in lowered for word in insult):
+        return (-0.45, 0.4, -0.1), "раздражение", 0.55, "он грубит"
     if any(word in lowered for word in greeting):
         # приветствие — тёплое, но мелкое событие: состояние не перекрашиваем
         return (0.15, 0.10, 0.05), "спокойно", 0.15, "он поздоровался"
+    if any(word in lowered for word in affection):
+        return (0.5, -0.1, 0.1), "тепло", 0.55, "он выразил теплоту"
     if any(word in lowered for word in positive):
         return (0.35, 0.25, 0.15), "радость", 0.45, "он сказал что-то приятное"
+    if any(word in lowered for word in fatigue):
+        return (0.0, -0.15, 0.05), "спокойно", 0.3, "он устал"
+    if any(word in lowered for word in boredom):
+        return (-0.1, -0.4, -0.1), "скука", 0.35, "ему скучно"
     if any(word in lowered for word in teasing):
         return (0.25, 0.35, 0.1), "интерес", 0.35, "он пошутил"
-    if any(word in lowered for word in negative):
-        return (-0.45, 0.4, -0.1), "раздражение", 0.55, "он грубит"
     if len(text.strip()) < 3:
         return (0.0, 0.05, 0.0), "спокойно", 0.1, "почти ничего не сказал"
     return (0.0, 0.1, 0.0), "спокойно", 0.2, "обычная реплика"

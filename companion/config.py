@@ -88,6 +88,23 @@ class EmotionsConfig:
     sigmoid: dict[str, float] = field(default_factory=lambda: {"k": 4.0, "s0": 0.3, "i_max": 1.0})
     mirroring: float = 0.15
     rumination_chance: float = 0.15
+    # Насыщение прибавки (запасной путь, если метка неизвестна модели)
+    saturation_gamma: float = 2.0
+    saturation_floor: float = 0.12
+    # Обычное дело: событие не прибавляется к состоянию, а тянет его к PAD-точке
+    # метки. Так повторяющиеся тёплые реплики сходятся к «теплу», а не к единице.
+    target_pull_k: float = 1.6   # насколько резко состояние идёт к цели
+    target_bias: float = 0.3     # насколько оценка модели смещает цель от метки
+    # Эмоции у людей не переключаются по щелчку — у перемены настроения есть скорость.
+    # Сколько шкалы может уйти за одно событие и за минуту переписки.
+    max_step_per_event: float = 0.5
+    max_step_per_minute: float = 0.45
+    min_step_per_event: float = 0.03   # но событие всегда двигает состояние хоть немного
+    # Лёгкая реплика не отменяет сильное чувство: новая метка берёт, только если
+    # событие хотя бы на столько же сильное, как то, что уже живёт.
+    label_hysteresis: float = 0.7
+    # «Спокойно» — не «сильно»: сила чувства у спокойствия ограничена.
+    calm_intensity_cap: float = 0.4
     # Оценка эмоций отдельным вызовом модели. "auto" отключает её, когда модель
     # и так вязнет: лучше честная эвристика через минуту, чем точный ответ через две.
     appraisal_model: str = "auto"  # auto | always | never
@@ -240,6 +257,15 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             sigmoid={**_sub(emo_raw, "sigmoid")},
             mirroring=float(emo_raw.get("mirroring", 0.15)),
             rumination_chance=float(emo_raw.get("rumination_chance", 0.15)),
+            saturation_gamma=float(emo_raw.get("saturation_gamma", 2.0)),
+            saturation_floor=float(emo_raw.get("saturation_floor", 0.12)),
+            target_pull_k=float(emo_raw.get("target_pull_k", 1.6)),
+            target_bias=float(emo_raw.get("target_bias", 0.3)),
+            max_step_per_event=float(emo_raw.get("max_step_per_event", 0.5)),
+            max_step_per_minute=float(emo_raw.get("max_step_per_minute", 0.45)),
+            min_step_per_event=float(emo_raw.get("min_step_per_event", 0.03)),
+            label_hysteresis=float(emo_raw.get("label_hysteresis", 0.7)),
+            calm_intensity_cap=float(emo_raw.get("calm_intensity_cap", 0.4)),
             appraisal_model=str(emo_raw.get("appraisal_model", "auto")),
             appraisal_slow_ms=int(emo_raw.get("appraisal_slow_ms", 12000)),
         ),

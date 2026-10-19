@@ -31,6 +31,7 @@ class ContextBundle:
     machine: str = ""
     activity: str = ""
     absence: str = ""
+    game: str = ""
     diary: list[str] = field(default_factory=list)
     episodes: list[str] = field(default_factory=list)
     tools: str = ""
@@ -46,6 +47,9 @@ class ContextBundle:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+        if self.game:
+            lines.append(f"Партия в крестики-нолики: {self.game}")
+            lines.append("Говори о партии коротко и по-человечески, не перечисляй клетки.")
         # Её собственная биография. Без этого блока она легко выдумывает прошлое:
         # не из вредности, а просто потому, что не помнит.
         if self.episodes:
@@ -81,6 +85,7 @@ class ContextBundle:
             "history": self.history,
             "machine": self.machine,
             "activity": self.activity,
+            "game": self.game,
             "absence": self.absence,
             "diary": self.diary,
             "episodes": self.episodes,

@@ -183,6 +183,21 @@ async def test_written_message_lands_in_chat_as_her_own(db, cfg):
     assert initiator.recent(limit=3)[0]["text"] == rows[0]["text"]
 
 
+async def test_initiative_stays_visible_after_a_long_chat(db, cfg):
+    """Обычный разговор не должен стирать её инициативу из панели."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    initiator = Initiator(cfg, db, FakeRouter())
+    await initiator.write()
+
+    for i in range(20):
+        store.save_message(db, channel="web", chat_id="local", role="her", text=f"обычный ответ {i}")
+
+    recent = initiator.recent(limit=5)
+    assert len(recent) == 1, "инициативная реплика должна остаться видимой"
+    assert "проиграла" in recent[0]["text"]
+
+
 async def test_her_own_message_is_not_retrieved_as_his(db, cfg):
     """Реплика, написанная первой, не должна выглядеть как его слова."""
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)

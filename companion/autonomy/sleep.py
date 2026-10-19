@@ -73,14 +73,20 @@ class SleepController:
 
     # --- события -------------------------------------------------------------
 
-    def on_message(self, ts: float | None = None) -> str:
-        """Любое сообщение пользователя будит её."""
+    def on_message(self, ts: float | None = None, text: str = "") -> str:
+        """Любое сообщение пользователя будит её.
+
+        Текст запоминаем коротким — в панели видно, чем закончился разговор,
+        и это же служит проверкой: пустое поле означает, что клиент прислал
+        пустую реплику.
+        """
         ts = ts or datetime.now().timestamp()
         woke = ""
         if self.state.phase != Phase.AWAKE.value:
             woke = f"сообщение ({self.state.phase})"
         self.state.last_user_ts = ts
         self.state.last_message_ts = ts
+        self.state.last_message = " ".join(text.split())[:120]
         self.state.phase = Phase.AWAKE.value
         self.state.since = ts
         self.state.sleep_reason = ""

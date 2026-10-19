@@ -95,6 +95,53 @@ def _register_memory(registry: Registry) -> None:
         fragments = retrieve(conn, query, limit=int(limit))
         return [fragment.to_dict() for fragment in fragments]
 
+    @registry.tool(
+        "memory.retract",
+        "Перекрыть прежний факт, который оказался ложным или устаревшим. "
+        "Факт не удаляется, а перестаёт попадать в память — оригинал остаётся. "
+        "fact_id берётся из memory.recall (поле id). Удалить нельзя, только перекрыть.",
+        {
+            "type": "object",
+            "properties": {
+                "fact_id": {"type": "integer", "description": "id факта из memory.recall"},
+                "reason": {"type": "string", "description": "почему факт был ложным"},
+            },
+            "required": ["fact_id"],
+        },
+        policy=WRITE,
+    )
+    async def memory_retract(
+        fact_id: int, reason: str = "", conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.store import add_fact, record_activity
+
+        row = conn.execute(
+            "SELECT id, text, importance, pinned, superseded_by FROM facts WHERE id = ?",
+            (int(fact_id),),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "нет такого факта"}
+        if row["superseded_by"]:
+            return {"ok": False, "error": "факт уже перекрыт"}
+        if row["pinned"]:
+            return {"ok": False, "error": "закреплённый факт перекрывать нельзя"}
+        why = f": {reason}" if reason.strip() else ""
+        correction = add_fact(
+            conn,
+            f"факт «{row['text']}» перекрыт как ложный{why}",
+            subject="correction",
+        )
+        conn.execute("UPDATE facts SET superseded_by = ? WHERE id = ?", (correction, row["id"]))
+        record_activity(
+            conn, "notes", target="facts", result=f"перекрыла факт #{row['id']}", note="перекрыла сама"
+        )
+        return {
+            "ok": True,
+            "fact_id": row["id"],
+            "correction_id": correction,
+            "importance": float(row["importance"] or 0.6),
+        }
+
 
 # --- игры ------------------------------------------------------------------
 
@@ -156,19 +203,55 @@ def _play_tic_tac_toe() -> dict[str, Any]:
 def _register_games(registry: Registry) -> None:
     @registry.tool(
         "games.play",
-        "Сыграть партию в простую игру (tic_tac_toe, coin_flip, dice)",
+        "Сыграть партию: tic_tac_toe (с ним по очереди, поле передаётся по номерам клеток), "
+        "coin_flip, dice. В чате его ход ставится по его словам, а не через этот инструмент.",
         {
             "type": "object",
-            "properties": {"game": {"type": "string"}},
+            "properties": {
+                "game": {"type": "string"},
+                "move": {"type": "integer", "minimum": 1, "maximum": 9},
+            },
             "required": ["game"],
         },
         policy=READ,
         tags=["autonomy"],
     )
-    async def games_play(game: str, conn: Any = None, **_: Any) -> dict[str, Any]:
+    async def games_play(
+        game: str, move: int | None = None, conn: Any = None, ctx: dict[str, Any] | None = None, **_: Any
+    ) -> dict[str, Any]:
         from ...memory.store import record_activity, record_game
+        from ..games import load, render, start
 
         choice = game if game in _GAMES else random.choice(list(_GAMES))
+        chat_id = str((ctx or {}).get("chat_id") or "")
+
+        if choice == "tic_tac_toe" and chat_id:
+            state = load(conn, chat_id)
+            if move is not None:
+                # Его ход ставится только по его словам — разбирает код, а не она.
+                # Иначе она начинает отвечать за него: «вниз» превращается в
+                # «поставлю в левый нижний», и партия идёт не туда.
+                return {
+                    "ok": False,
+                    "reason": "твой ход ставится только по твоим словам («ставлю 5», «клетка 5»), я не решаю за тебя",
+                    "board": render(state.board, with_numbers=True) if state is not None else "",
+                }
+            # партия уже идёт — показываем поле, а не начинаем заново
+            if state is not None and not state.finished:
+                return {
+                    "game": "tic_tac_toe",
+                    "board": render(state.board, with_numbers=True),
+                    "your_move": True,
+                    "outcome": "твой ход",
+                }
+            start(conn, chat_id)
+            return {
+                "game": "tic_tac_toe",
+                "board": render(["."] * 9, with_numbers=True),
+                "your_move": True,
+                "outcome": "партия началась, твой ход",
+            }
+
         if choice == "tic_tac_toe":
             outcome = _play_tic_tac_toe()
             record_game(

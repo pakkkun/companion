@@ -73,6 +73,49 @@ def test_apply_event_moves_state_in_expected_direction():
     assert moved.label == "радость"
 
 
+def test_repeated_warm_events_do_not_pin_her_at_the_ceiling():
+    """Без насыщения пара тёплых фраз прижимает удовольствие к единице навсегда."""
+    core = make_core()
+    state = EmotionState()
+    now = time.time()
+    steps: list[float] = []
+    for i in range(12):
+        before = state.pleasure
+        state = core.apply_event(state, (0.4, -0.3, 0.5), "тепло", 0.5, f"реплика {i}", now + i)
+        steps.append(state.pleasure - before)
+
+    assert state.pleasure > 0.4, "тёплые события всё же должны её поднимать"
+    assert state.pleasure < 0.95, "но не прижимать к краю шкалы"
+    assert steps[0] > steps[-1], "отклик должен убывать, а не быть постоянным"
+
+
+def test_saturation_keeps_the_first_reaction_visible():
+    core = make_core()
+    state = core.apply_event(EmotionState(), (0.5, 0.4, 0.2), "радость", 0.8, "похвалил", time.time())
+    assert state.pleasure > 0.3, "первая же хорошая новость должна быть заметна"
+
+
+def test_bad_news_still_bites_from_a_high_state():
+    """Насыщение симметрично, но обидное всё равно должно пробивать хорошее настроение."""
+    core = make_core()
+    now = time.time()
+    state = EmotionState(pleasure=0.8, arousal=0.2, dominance=0.3, label="тепло", updated_at=now)
+    after = core.apply_event(state, (-0.6, 0.5, -0.3), "раздражение", 0.7, "он сказал грубость", now)
+    assert after.pleasure < 0.8
+    assert after.label == "раздражение"
+
+
+def test_intensity_calms_down_after_a_strong_moment():
+    """Сила чувства тоже должна отпускать, иначе всё всегда «очень сильно»."""
+    core = make_core()
+    now = time.time()
+    state = core.apply_event(EmotionState(), (0.5, 0.4, 0.2), "радость", 0.9, "он похвалил", now)
+    loud = state.intensity
+    state = core.apply_event(state, (0.0, 0.1, 0.0), "спокойно", 0.15, "просто привет", now + 120)
+    assert loud > 0.7
+    assert state.intensity < loud, "мелочь не должна звучать так же сильно, как хорошая новость"
+
+
 def test_mirroring_moves_but_does_not_copy():
     core = make_core()
     mirrored = core.mirror(EmotionState(), user_arousal=1.0, user_valence=1.0, now=time.time())
@@ -90,6 +133,73 @@ def test_night_baseline_is_calmer():
 def test_heuristics_cover_common_cases():
     assert heuristic_deltas("спасибо, ты классная")[1] == "радость"
     assert heuristic_deltas("бесишь меня уже")[1] == "раздражение"
+
+
+def test_heuristics_recognise_grief_anxiety_and_boredom():
+    """Когда модель оценки недоступна, горе не должно читаться как «спокойно»."""
+    assert heuristic_deltas("сегодня ушла моя старая кошка, мне тяжело")[1] == "грусть"
+    assert heuristic_deltas("завтра экзамен, я боюсь и не сплю")[1] == "тревога"
+    assert heuristic_deltas("мне скучно, ничего не происходит")[1] == "скука"
+    assert heuristic_deltas("начальник наорал на меня, я злюсь")[1] == "раздражение"
+    assert heuristic_deltas("я устал, вымотан")[1] == "спокойно"
+
+
+def test_one_event_cannot_flip_the_whole_scale():
+    """Одно сообщение двигает состояние с ограниченной скоростью — без щелчков."""
+    core = make_core()
+    now = time.time()
+    state = EmotionState(pleasure=-0.8, updated_at=now - 3600)
+    decayed = core.decay(state, now).pleasure  # decay мутирует состояние на месте
+    moved = core.apply_event(state, (0.9, 0.4, 0.3), "радость", 0.95, "большая новость", now)
+    assert moved.pleasure > decayed, "событие всё же должно быть заметным"
+    assert moved.pleasure - decayed <= core.max_step_per_event + 1e-9, "рывок ограничен бюджетом"
+
+
+def test_rapid_events_share_a_budget():
+    """Вторая реплика через десять секунд двигает меньше, чем первая."""
+    core = make_core()
+    now = time.time()
+    state = EmotionState(pleasure=-0.5, updated_at=now - 3600)
+    before_first = state.pleasure
+    first = core.apply_event(state, (0.9, 0.4, 0.3), "радость", 0.95, "новость", now)
+    before_second = first.pleasure
+    second = core.apply_event(first, (0.9, 0.4, 0.3), "радость", 0.95, "ещё новость", now + 10)
+    assert first.pleasure - before_first > second.pleasure - before_second
+
+
+def test_minor_message_does_not_cancel_a_strong_feeling():
+    """Гистерезис: мелочь не снимает сильное чувство, но сила потихоньку сходит."""
+    core = make_core()
+    now = time.time()
+    state = core.apply_event(
+        EmotionState(updated_at=now - 3600), (-0.6, 0.5, -0.3), "злость", 0.9, "он накричал", now
+    )
+    assert state.label == "злость"
+    loud = state.intensity
+    state = core.apply_event(state, (0.0, 0.1, 0.0), "спокойно", 0.2, "обычная реплика", now + 30)
+    assert state.label == "злость", "мелочь не снимает сильное чувство"
+    assert state.intensity < loud, "сила всё равно сходит"
+
+
+def test_strong_event_overrides_stale_emotion():
+    """Сравнимо сильное событие переключает метку."""
+    core = make_core()
+    now = time.time()
+    state = core.apply_event(
+        EmotionState(updated_at=now - 3600), (-0.6, 0.5, -0.3), "злость", 0.9, "он накричал", now
+    )
+    state = core.apply_event(state, (0.9, 0.4, 0.3), "радость", 0.95, "большая новость", now + 3600)
+    assert state.label == "радость"
+
+
+def test_calm_never_reads_as_strong():
+    """«Спокойно (сильно)» — внутреннее противоречие в промпте."""
+    core = make_core()
+    now = time.time()
+    state = EmotionState(label="спокойно", intensity=0.9, updated_at=now - 3600)
+    state = core.apply_event(state, (0.0, 0.0, 0.0), "спокойно", 0.2, "тишина", now)
+    assert state.label == "спокойно"
+    assert state.intensity <= core.calm_intensity_cap + 1e-9
 
 
 def test_all_emotions_have_parameters():

@@ -125,7 +125,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dialogue: Dialogue = state["dialogue"]
         lifecycle: SleepController = state["lifecycle"]
         # любая реплика будит её, после разговора она снова «свободна»
-        lifecycle.on_message()
+        lifecycle.on_message(text=request.text)
 
         async def run_dialogue():
             try:
@@ -225,12 +225,18 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.delete("/api/facts/{fact_id}")
     async def api_delete_fact(fact_id: int) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
+        row = conn.execute("SELECT id, text FROM facts WHERE id = ?", (fact_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": "нет такого факта"}
+        # Помечаем, а не удаляем: иначе не понять, что здесь было и почему
+        # это перекрыто. Оригинал остаётся, в памяти его больше нет.
+        correction = store.add_fact(
+            conn, f"факт «{row['text']}» перекрыт по запросу", subject="correction"
+        )
         conn.execute(
-            "UPDATE facts SET superseded_by = superseded_by WHERE id = ?", (fact_id,)
-        )  # no-op guard: помечаем, а не удаляем
-        conn.execute("UPDATE facts SET pinned = 0 WHERE id = ?", (fact_id,))
-        conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
-        return {"ok": True, "deleted": fact_id}
+            "UPDATE facts SET superseded_by = ?, pinned = 0 WHERE id = ?", (correction, fact_id)
+        )
+        return {"ok": True, "deleted": fact_id, "superseded_by": correction}
 
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:

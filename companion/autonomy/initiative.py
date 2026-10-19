@@ -199,9 +199,14 @@ class Initiator:
             return ""
 
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
-        """Её собственные реплики, написанные первой."""
+        """Её собственные реплики, написанные первой.
+
+        Отбор прямо в SQL: если искать их среди последних N её реплик, то
+        инициатива пропадёт из панели, как только пройдёт обычный разговор.
+        """
         rows = self.conn.execute(
-            "SELECT id, ts, text, meta FROM messages WHERE role='her' ORDER BY id DESC LIMIT ?",
+            "SELECT id, ts, text, meta FROM messages "
+            "WHERE role='her' AND meta LIKE '%initiated%' ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         out: list[dict[str, Any]] = []

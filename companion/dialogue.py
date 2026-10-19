@@ -52,6 +52,7 @@ from .memory.store import (
     list_activities,
     recent_messages,
     record_activity,
+    record_game,
     save_message,
 )
 from .tools.gateway import ToolGateway
@@ -59,6 +60,9 @@ from .tools.gateway import ToolGateway
 log = logging.getLogger(__name__)
 
 TOOL_CALL_PATTERN = re.compile(r"\{.*\}", re.DOTALL)
+# Сколько раз подряд она может просить действие, прежде чем мы всё-таки
+# потребовать от неё слова. Без предела она способна зациклиться.
+MAX_TOOL_ROUNDS = 3
 TOOL_SCHEMA_HINT = (
     "Если тебе нужно действие, верни ТОЛЬКО JSON: "
     '{"tool": "имя", "args": {...}}. Иначе просто ответь текстом.'
@@ -105,7 +109,9 @@ class Dialogue:
             return 0.0
         return max(0.0, (datetime.now() - then).total_seconds())
 
-    def build_context(self, channel: str, chat_id: str, state, user_text: str) -> ContextBundle:
+    def build_context(
+        self, channel: str, chat_id: str, state, user_text: str, game: str = ""
+    ) -> ContextBundle:
         memories = retrieve(
             self.conn,
             user_text,
@@ -130,10 +136,140 @@ class Dialogue:
             machine=self._machine_line(),
             activity=self._activity_line(),
             absence=describe_absence(absence_seconds),
+            game=game,
             diary=recent_notes(),
             episodes=self._episode_lines(),
             tools=self.tool_catalog(),
         )
+
+    async def _maybe_play_move(self, chat_id: str, user_text: str) -> tuple[str, bool]:
+        """Если идёт партия и он назвал клетку — считаем ход сами.
+
+        Модель не должна ни разбираться в очереди, ни считать поле: она получает
+        уже произошедшее и просто реагирует. Так партия идёт настоящая, а не
+        «я сыграла сама с собой и рассказала».
+
+        Второе значение — действительно ли клетка применялась (или пыталась).
+        По нему петля инструментов понимает, что ход уже сделан, и не даёт
+        модели применить его второй раз.
+        """
+        from .tools.games import (
+            active,
+            apply_move,
+            load,
+            parse_command,
+            parse_move,
+            render,
+            start,
+            surrender,
+        )
+
+        if not chat_id:
+            return "", False
+        command = parse_command(user_text)
+        if command == "restart":
+            # Перезапускать можно только то, что уже было: если партии никогда
+            # не было, «заново» в обычном разговоре не должно оживлять игру.
+            if load(self.conn, chat_id) is None:
+                return "", False
+            state = start(self.conn, chat_id)
+            return (
+                "Он начал партию заново. Поле пустое: "
+                f"{render(state.board, with_numbers=True)}. "
+                "Ход его, ты ещё не ходила — свой ход не заявляй заранее.",
+                False,
+            )
+        if command == "surrender":
+            result = surrender(self.conn, chat_id)
+            if result.get("ok"):
+                with transaction(self.conn):
+                    record_game(
+                        self.conn,
+                        "tic_tac_toe",
+                        opponent="он",
+                        score=result["board"],
+                        result=result["outcome"],
+                        moves=result.get("moves", 0),
+                    )
+                    record_activity(self.conn, "game", target="tic_tac_toe", result=result["outcome"])
+                return (
+                    f"Он сдался. Партия закончилась: {result['outcome']}. Поле: {result['board']}.",
+                    True,
+                )
+        if not active(self.conn, chat_id):
+            return "", False
+        cell = parse_move(user_text)
+        if not cell:
+            return "", False
+        result = apply_move(self.conn, chat_id, cell)
+        if not result.get("ok"):
+            return (
+                f"Ход не сделан: {result.get('reason')}. Поле: {result.get('board')}.",
+                True,
+            )
+        with transaction(self.conn):
+            if result.get("finished"):
+                # В журнал идёт только доигранная партия: «ходила пять раз» —
+                # это не событие её жизни, а «сыграла и проиграла» — событие.
+                record_game(
+                    self.conn,
+                    "tic_tac_toe",
+                    opponent="он",
+                    score=result["board"],
+                    result=result["outcome"],
+                    moves=result.get("moves", 0),
+                )
+                record_activity(self.conn, "game", target="tic_tac_toe", result=result["outcome"])
+        if result.get("finished"):
+            return (
+                f"Партия закончилась: {result['outcome']}. Поле: {result['board']}. "
+                "Поздравляю, но говорить за тебя не буду.",
+                True,
+            )
+        return (
+            f"Его ход: клетка {result['your_cell']}. Поле: {result['board']}. "
+            f"Ходов сделано: {result['moves']}. "
+            "Твоя отметка уже на поле — вторую не придумывай.",
+            True,
+        )
+
+    async def _game_status_note(self, chat_id: str, user_text: str) -> str:
+        """Партия идёт, его ход не распознан — напомнить про игру в промпте.
+
+        Только для реплик, похожих на ход: без этого напоминание про поле
+        улетало в промпт на каждое сообщение, и он отвечал про игру, когда
+        просто рассказывал свой день.
+        """
+        from .tools.games import active, load, looks_like_move, render
+
+        if not chat_id or not looks_like_move(user_text):
+            return ""
+        if not active(self.conn, chat_id):
+            return ""
+        state = load(self.conn, chat_id)
+        if state is None:
+            return ""
+        return (
+            f"Партия идёт, его ход. Поле: {render(state.board, with_numbers=True)}. "
+            "Если он называет клетку непонятно — попроси сказать номером, сама за него не ходи."
+        )
+
+    @staticmethod
+    def _tool_hint(tool_notes: list[str], strict: bool = False) -> str:
+        """Что показать модели после действия. На последнем круге — только слова."""
+        hint = "Результат действия:\n" + "\n".join(tool_notes)
+        if strict:
+            return (
+                hint
+                + "\n\nДействий больше не будет. Ответь ему обычной репликой: "
+                "без JSON, без фигурных скобок, просто словами."
+            )
+        return hint + "\n\nТеперь ответь ему текстом, опираясь на результат." + TOOL_SCHEMA_HINT
+
+    @staticmethod
+    def _no_words_text() -> str:
+        """Она слишком долго просила инструменты и так и не сказала ничего."""
+        return "Я так и не смогла это сказать словами. Спроси ещё раз — постараюсь ответить."
 
     def _remember_reply(self, channel: str, chat_id: str, text: str, state) -> None:
         """Сохранить её реплику вместе с состоянием в момент произнесения.
@@ -267,6 +403,11 @@ class Dialogue:
         with transaction(self.conn):
             save_message(self.conn, channel=channel, chat_id=chat_id, role="user", text=user_text)
 
+        # 0. партия с человеком: ход считает код, а не модель
+        game_note, move_done = await self._maybe_play_move(chat_id, user_text)
+        if not game_note:
+            game_note = await self._game_status_note(chat_id, user_text)
+
         # 1. оценка события и сдвиг состояния
         state = self.emotions.load(self.conn)
         appraisal = await self.appraiser.evaluate(
@@ -295,7 +436,7 @@ class Dialogue:
         )
 
         # 2. контекст и промпт
-        context = self.build_context(channel, chat_id, state, user_text)
+        context = self.build_context(channel, chat_id, state, user_text, game=game_note)
         await stream.emit("context", context=context.to_dict())
 
         delay = compute_delay(state, user_text, self.config.latency)
@@ -315,10 +456,10 @@ class Dialogue:
                 self.system_prompt, context, user_text, self.config.persona.history_window
             )
 
-        # 3. модель (до двух кругов: текст -> инструмент -> финальный текст)
+        # 3. модель (текст -> инструмент -> текст, но не бесконечно)
         tool_notes: list[str] = []
         text = ""
-        for _attempt in range(2):
+        for attempt in range(MAX_TOOL_ROUNDS):
             try:
                 text = await self._stream_text(messages, conversation)
             except LLMError as exc:
@@ -335,21 +476,52 @@ class Dialogue:
             if not call or self.gateway is None:
                 break
             name, args = call
+            if attempt == MAX_TOOL_ROUNDS - 1:
+                # Хватит действий. Последний круг — только слова, иначе она
+                # так и не ответит, а пользователю улетит служебный JSON.
+                log.info("Модель на третьем круге всё ещё просит инструмент '%s' — отвечаю текстом", name)
+                break
+            if move_done and name == "games.play":
+                # Ход уже посчитан кодом: второй раз его применять нельзя,
+                # иначе на доске окажется две отметки вместо одной.
+                tool_notes.append("games.play: ход уже сделан в этом сообщении, поле описано выше")
+                messages = [
+                    *messages,
+                    {"role": "user", "content": self._tool_hint(tool_notes, strict=True)},
+                ]
+                continue
             await stream.emit("tool_call", tool=name, args=args)
-            result = await self.gateway.execute(name, args, channel=channel)
+            result = await self.gateway.execute(name, args, channel=channel, ctx={"chat_id": chat_id})
             await stream.emit("tool_result", tool=name, result=result.to_dict())
+            if name == "memory.retract" and isinstance(result.value, dict) and result.value.get("ok"):
+                # Узнать, что её прежнее знание было ложным, — тоже событие: стыдно,
+                # что держалась за неправду, и легче, что правда на месте.
+                importance = float(result.value.get("importance") or 0.6)
+                significance = max(0.25, min(0.8, 0.3 + 0.4 * importance))
+                state = self.emotions.apply_event(
+                    state,
+                    (-0.2, 0.05, -0.25),
+                    "стыд",
+                    significance,
+                    "выяснилось, что её память держалась за ложный факт",
+                    now,
+                )
+                self.emotions.save(self.conn, state)
+                self.emotions.log(self.conn, state, context="перекрыла ложный факт")
             tool_notes.append(f"{name}: {json.dumps(result.to_dict(), ensure_ascii=False)[:400]}")
             if result.needs_approval:
                 text = ""
                 break
-            tool_hint = (
-                "Результат действия:\n"
-                + "\n".join(tool_notes)
-                + "\n\nТеперь ответь ему текстом, опираясь на результат."
-                + TOOL_SCHEMA_HINT
-            )
-            messages = [*messages, {"role": "user", "content": tool_hint}]
+            last_round = attempt == MAX_TOOL_ROUNDS - 2
+            messages = [
+                *messages,
+                {"role": "user", "content": self._tool_hint(tool_notes, strict=last_round)},
+            ]
 
+        if self.parse_tool_call(text):
+            # Служебный мусор не показываем: вместо него — честная фраза.
+            log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
+            text = self._no_words_text()
         if not text:
             text = "…"
 
