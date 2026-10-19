@@ -1,4 +1,4 @@
-"""Роутер ролей и моделей.
+﻿"""Роутер ролей и моделей.
 
 Роль («диалог», «эмоции», «автономия») — это не модель, а цепочка моделей с каскадом.
 Роутер сам выбирает: отбрасывает непрошедшие пробу, следит за бюджетом и приватностью,
@@ -12,6 +12,7 @@ import json
 import logging
 import sqlite3
 import time
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -90,13 +91,34 @@ class Router:
         # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
         # не только лог, но и вызывающий код.
         self.last_first_chunk_ms: dict[str, float] = {}
+        # Журнал последних вызовов: роль, сколько занял, удался ли. По нему
+        # видно, что апстрим пошёл в тугую полосу, ещё до следующего запроса.
+        self._calls: deque[tuple[str, float, bool]] = deque(maxlen=30)
+
+    def record_call(self, role: str, elapsed_ms: float, ok: bool) -> None:
+        self.last_first_chunk_ms[role] = elapsed_ms
+        self._calls.append((role, elapsed_ms, ok))
 
     def in_slow_lane(self, threshold_ms: int) -> bool:
-        """Стоит ли экономить на дополнительных вызовах прямо сейчас."""
-        recent = list(self.last_first_chunk_ms.values())[-3:]
-        if not recent:
+        """Стоит ли экономить на дополнительных вызовах прямо сейчас.
+
+        Смотрим на последний вызов: апстрим либо ушёл в медную полосу, либо
+        выкарабкался — и это важно прямо сейчас, а не в среднем за полчаса.
+        Неудавшийся вызов тоже считается медленным.
+        """
+        if not self._calls:
             return False
-        return sum(recent) / len(recent) > threshold_ms
+        _role, elapsed_ms, ok = self._calls[-1]
+        if not ok:
+            return True
+        return elapsed_ms > threshold_ms
+
+    def last_call(self, role: str) -> tuple[float, bool] | None:
+        """Сколько занял последний вызов этой роли и удался ли он."""
+        for name, elapsed_ms, ok in reversed(self._calls):
+            if name == role:
+                return elapsed_ms, ok
+        return None
 
     # --- Спецификации моделей -------------------------------------------------
 
@@ -220,6 +242,7 @@ class Router:
             except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
+                self.record_call(role, (time.monotonic() - started) * 1000, False)
                 log.warning(
                     "Роль %s: модель %s не подошла (%s)%s",
                     role,
@@ -230,7 +253,7 @@ class Router:
                 continue
 
             self.usage.bump(role)
-            self.last_first_chunk_ms[role] = (time.monotonic() - started) * 1000
+            self.record_call(role, (time.monotonic() - started) * 1000, True)
             log.info("Роль %s: ответ через %s", role, spec.id)
             yield first
             try:
@@ -259,6 +282,7 @@ class Router:
 
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
+        started = time.monotonic()
         for spec in chain:
             client = build_client(spec, _api_key(spec), timeout_ms)
             try:
@@ -266,9 +290,11 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
+                self.record_call(role, (time.monotonic() - started) * 1000, False)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
+            self.record_call(role, (time.monotonic() - started) * 1000, True)
             return text
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
@@ -291,6 +317,7 @@ class Router:
 
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
+        started = time.monotonic()
         for spec in chain:
             if spec.protocol == "systemone":
                 # Jev не генерирует JSON по инструкции — его вызывают напрямую (см. probe/appraisal)
@@ -303,9 +330,11 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
+                self.record_call(role, (time.monotonic() - started) * 1000, False)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
+            self.record_call(role, (time.monotonic() - started) * 1000, True)
             return data
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не вернула валидный JSON: "

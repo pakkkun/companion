@@ -206,6 +206,10 @@ $("#chat-form").addEventListener("submit", async (event) => {
           $("#thinking").innerHTML = ok
             ? `<span class="dots">сделала</span>`
             : `<span class="dots">не вышло: ${esc(evt.result?.reason || "")}</span>`;
+        } else if (evt.type === "token") {
+          // Текст приходит кусками: показываем его сразу, как она пишет.
+          acc += evt.text || "";
+          bubble.querySelector("div").textContent = acc;
         } else if (evt.type === "done") {
           acc = evt.text || acc;
           bubble.querySelector("div").innerHTML = esc(acc);
@@ -315,6 +319,20 @@ async function refreshState() {
   $("#phase").className = `badge ${phase === "спит" ? "warn" : "good"}`;
   $("#counters").innerHTML = kvTable(s.counters);
   $("#now-state").innerHTML = emotionCard(s.emotion);
+  await refreshContext();
+}
+
+/* Контекст — живой: «он не появлялся N часов» меняется само, без нового хода. */
+async function refreshContext() {
+  try {
+    const c = await api.get(
+      `/api/context?channel=${encodeURIComponent(chatTarget.channel)}` +
+        `&chat_id=${encodeURIComponent(chatTarget.chat_id)}`,
+    );
+    $("#now-context").textContent = c.text || "";
+  } catch (err) {
+    /* контекст не показался — не беда, следующая попытка */
+  }
 }
 
 async function refreshLife() {

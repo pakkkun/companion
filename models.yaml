@@ -139,12 +139,15 @@ roles:
     retries: 1
 
   appraisal:
-    primary: zen-deepseek
-    fallbacks: [zen-bunny, gemini-flash, space-bunny]
+    # Оценка эмоции идёт перед ответом, поэтому у неё короткий поводок:
+    # лучше эвристика за полсекунды, чем минута ожидания ради нюанса.
+    # Цепочки нет: если модель не ответила — эвристика, и ход не встаёт.
+    primary: zen-bunny
+    fallbacks: []
     requires: [structured]
     params: { temperature: 0.2 }
-    timeout_ms: 90000
-    retries: 2
+    timeout_ms: 7000
+    retries: 0
 
   autonomy:
     primary: zen-bunny

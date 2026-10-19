@@ -49,8 +49,15 @@ class Initiator:
 
         set_kv(self.conn, "autonomy:initiative", json.dumps(data, ensure_ascii=False))
 
-    def may_write(self, phase: str, now: float | None = None) -> tuple[bool, str]:
-        """Условия, при которых первая реплика уместна. Порядок — от дешёвых к дорогим."""
+    def may_write(
+        self, phase: str, now: float | None = None, *, force: bool = False
+    ) -> tuple[bool, str]:
+        """Условия, при которых первая реплика уместна. Порядок — от дешёвых к дорогим.
+
+        force — это его личная просьба написать сейчас. Отмена кулдауна в этом
+        случае уместна: он позвал — значит, ждать нечего. Дневной лимит и тихие
+        часы остаются в силе даже так.
+        """
         from .sleep import SleepController
 
         now = now or time.time()
@@ -67,18 +74,26 @@ class Initiator:
             return False, "лимит на сегодня исчерпан"
 
         last_ts = float(state.get("last_ts", 0.0))
-        if last_ts and (now - last_ts) < int(self.config.autonomy.write_first_cooldown_minutes) * 60:
+        if not force and last_ts and (now - last_ts) < int(
+            self.config.autonomy.write_first_cooldown_minutes
+        ) * 60:
             return False, "рано, прошло мало времени"
 
         reason = self._reason_to_write(now)
         if not reason:
-            return False, "нет настоящего повода"
+            if not force:
+                return False, "нет настоящего повода"
+            # Его личная просьба — тоже настоящий повод.
+            reason = "он попросил написать"
         return True, reason
 
     def _reason_to_write(self, now: float) -> str:
         """Повод должен быть настоящим. Пустая строка — молчим."""
         last_user_ts = float(self._last_user_ts())
-        silent_hours = (now - last_user_ts) / 3600.0 if last_user_ts else 99.0
+        if not last_user_ts:
+            # Молчание никогда не измеряли: выдумывать «он молчал 99 часов» нельзя.
+            return ""
+        silent_hours = (now - last_user_ts) / 3600.0
         if silent_hours >= float(self.config.sleep.idle_hours_before_sleep):
             return f"он молчит уже {int(silent_hours)} ч"
 
@@ -175,10 +190,12 @@ class Initiator:
             return ""
         return (text or "").strip()[:400]
 
-    async def write(self, channel: str = "web", chat_id: str = "local") -> dict[str, Any]:
+    async def write(
+        self, channel: str = "web", chat_id: str = "local", *, force: bool = False
+    ) -> dict[str, Any]:
         """Основной вход: можно ли, о чём, и запись в чат. Возвращает, что вышло."""
         phase = self._current_phase()
-        allowed, reason = self.may_write(phase)
+        allowed, reason = self.may_write(phase, force=force)
         if not allowed:
             return {"wrote": False, "reason": reason}
 

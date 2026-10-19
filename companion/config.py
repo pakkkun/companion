@@ -146,6 +146,9 @@ class EmotionsConfig:
     # и так вязнет: лучше честная эвристика через минуту, чем точный ответ через две.
     appraisal_model: str = "auto"  # auto | always | never
     appraisal_slow_ms: int = 12000
+    # Сколько ходов после «вязкой» оценки не трогаем модель. Эвристика честная,
+    # а минута ожидания — нет.
+    appraisal_skip_turns: int = 5
 
 
 @dataclass(frozen=True)
@@ -187,6 +190,10 @@ class AutonomyConfig:
     # в который она давно не писала, сильнее желания почитать новости.
     project_pull_hours: float = 3.0
     diary_pull_hours: float = 4.0
+    # Заводить ли ей проекты при первом запуске. По умолчанию нет: проекты —
+    # это её собственная выдумка, и чистый лист должен оставаться чистым,
+    # пока она сама не придумает себе занятие.
+    starter_projects: bool = False
 
 
 @dataclass(frozen=True)
@@ -337,6 +344,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             calm_intensity_cap=float(emo_raw.get("calm_intensity_cap", 0.4)),
             appraisal_model=str(emo_raw.get("appraisal_model", "auto")),
             appraisal_slow_ms=int(emo_raw.get("appraisal_slow_ms", 12000)),
+            appraisal_skip_turns=int(emo_raw.get("appraisal_skip_turns", 5)),
         ),
         latency=LatencyConfig(**{**_sub(raw, "latency")}),
         llm=LLMConfig(**{**_sub(raw, "llm")}),
@@ -354,6 +362,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             write_first_absence_hours=float(
                 _sub(raw, "autonomy").get("write_first_absence_hours", 2.0)
             ),
+            project_pull_hours=float(_sub(raw, "autonomy").get("project_pull_hours", 3.0)),
+            diary_pull_hours=float(_sub(raw, "autonomy").get("diary_pull_hours", 4.0)),
+            starter_projects=bool(_sub(raw, "autonomy").get("starter_projects", False)),
         ),
         sleep=SleepConfig(**{**_sub(raw, "sleep")}),
         models=models,

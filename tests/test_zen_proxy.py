@@ -76,23 +76,37 @@ def test_role_timeouts_allow_the_slow_free_lane(cfg):
     """Бесплатный апстрим иногда отдаёт по 35–45 с на ответ.
 
     Если таймаут короче, каскад сбрасывает рабочую модель и валит диалог целиком —
-    это хуже, чем долгая пауза. Тест держит таймауты на уровне «терпимо».
+    это хуже, чем долгая пауза. Оценка эмоции — исключение: у неё есть честная
+    эвристика, поэтому она не должна задерживать ответ.
     """
-    for role in ("dialog", "appraisal", "autonomy", "summary"):
+    for role in ("dialog", "autonomy", "summary"):
         spec = cfg.role_models()[role]
         assert int(spec["timeout_ms"]) >= 30000, f"{role}: таймаут меньше медленной полосы"
     for role in ("dialog", "summary"):
         assert int(cfg.role_models()[role]["first_chunk_timeout_ms"]) >= 30000
+    appraisal = cfg.role_models()["appraisal"]
+    assert int(appraisal["timeout_ms"]) < 30000, "оценка эмоции обязана быть короткой"
 
 
 def test_slow_lane_is_measured_not_guessed(cfg):
     """Роутер обязан знать, что модель вязнет: на этом строится экономия вызовов."""
     router = Router(cfg)
     assert router.in_slow_lane(1000) is False  # ещё ничего не мерили
-    router.last_first_chunk_ms["dialog"] = 40_000
+    router.record_call("dialog", 40_000, True)
     assert router.in_slow_lane(12_000) is True
-    router.last_first_chunk_ms["dialog"] = 900
+    router.record_call("dialog", 900, True)
     assert router.in_slow_lane(12_000) is False
+
+
+def test_last_call_remembers_the_role(cfg):
+    """Решение про оценку эмоции смотрит на последний вызов своей роли."""
+    router = Router(cfg)
+    assert router.last_call("appraisal") is None
+    router.record_call("dialog", 900, True)
+    router.record_call("appraisal", 6_000, True)
+    assert router.last_call("appraisal") == (6_000, True)
+    router.record_call("appraisal", 7_000, False)
+    assert router.last_call("appraisal") == (7_000, False)
 
 
 async def test_slow_lane_switches_appraisal_to_heuristic(cfg):
@@ -100,23 +114,45 @@ async def test_slow_lane_switches_appraisal_to_heuristic(cfg):
     from companion.dialogue import Dialogue
 
     router = Router(cfg)
-    router.last_first_chunk_ms["dialog"] = 45_000
+    router.record_call("dialog", 45_000, True)
     dialogue = Dialogue.__new__(Dialogue)
     dialogue.config = cfg
     dialogue.router = router
+    dialogue._appraisal_turn = 1
+    dialogue._appraisal_skip_until = 0
     assert dialogue._use_appraisal_model() is False
 
-    router.last_first_chunk_ms["dialog"] = 800
+    router.record_call("dialog", 800, True)
     assert dialogue._use_appraisal_model() is True
 
     always = replace(cfg, emotions=replace(cfg.emotions, appraisal_model="always"))
     dialogue.config = always
-    router.last_first_chunk_ms["dialog"] = 45_000
+    router.record_call("dialog", 45_000, True)
     assert dialogue._use_appraisal_model() is True
 
     never = replace(cfg, emotions=replace(cfg.emotions, appraisal_model="never"))
     dialogue.config = never
-    router.last_first_chunk_ms["dialog"] = 800
+    router.record_call("dialog", 800, True)
+    assert dialogue._use_appraisal_model() is False
+
+
+async def test_slow_appraisal_is_not_retried_every_turn(cfg):
+    """Вязкая оценка эмоции не должна повторяться ход за ходом."""
+    from companion.dialogue import Dialogue
+
+    router = Router(cfg)
+    router.record_call("dialog", 800, True)
+    router.record_call("appraisal", 45_000, False)  # модель не ответила вовсе
+    dialogue = Dialogue.__new__(Dialogue)
+    dialogue.config = cfg
+    dialogue.router = router
+    dialogue._appraisal_turn = 1
+    dialogue._appraisal_skip_until = 0
+    assert dialogue._use_appraisal_model() is False
+    # Следующие ходы тоже обходятся без модели: эвристика честная, минута ожидания — нет.
+    dialogue._appraisal_turn = 2
+    assert dialogue._use_appraisal_model() is False
+    dialogue._appraisal_turn = 3
     assert dialogue._use_appraisal_model() is False
 
 

@@ -263,8 +263,10 @@ class DiscordCompanion:
             return
         if self._already_seen(channel_id, str(data.get("id") or "")):
             return
-        await self._process_incoming(channel_id, text)
+        # Запоминаем ДО обработки: если отправка сорвётся, она всё равно уже
+        # прочитала это сообщение, и перезапуск не должен начать переписку заново.
         self._remember_id(channel_id, str(data.get("id") or ""))
+        await self._process_incoming(channel_id, text)
 
     async def _handle_browser_message(self, data: dict[str, Any]) -> None:
         """Новое сообщение, прочитанное прямо из окна браузера."""
@@ -280,8 +282,9 @@ class DiscordCompanion:
             return
         if self._already_seen(channel_id, str(data.get("id") or "")):
             return
-        await self._process_incoming(channel_id, text)
+        # Как и в шлюзе: прочитано — значит прочитано, даже если ответ не ушёл.
         self._remember_id(channel_id, str(data.get("id") or ""))
+        await self._process_incoming(channel_id, text)
 
     # --- что она уже видела ---------------------------------------------------
 

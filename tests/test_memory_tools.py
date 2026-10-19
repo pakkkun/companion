@@ -256,7 +256,14 @@ def test_unavailable_model_is_reported_honestly():
     assert Dialogue._unavailable_text(TimeoutError("timed out")) != quota
 
 
-class _ToolObsessedRouter:
+class _StubRouter:
+    """Общее для заглушек роутера: диалог спрашивает, как быстро отвечала модель."""
+
+    def last_call(self, role: str) -> tuple[float, bool] | None:
+        return None
+
+
+class _ToolObsessedRouter(_StubRouter):
     """Модель, которая вместо ответа только и делает, что просит инструменты."""
 
     def __init__(self) -> None:
@@ -296,7 +303,7 @@ async def test_game_move_is_not_applied_twice(db: sqlite3.Connection):
     на доске был бы подменой, а партия поехала бы не туда."""
     from companion.tools import games
 
-    class MoveRouter:
+    class MoveRouter(_StubRouter):
         def chain(self, *args, **kwargs):
             return []
 
@@ -327,7 +334,7 @@ async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):
     """
     from companion.llm.client import LLMUnavailable
 
-    class DeadRouter:
+    class DeadRouter(_StubRouter):
         def chain(self, *args, **kwargs):
             return []
 
@@ -450,7 +457,7 @@ async def test_retract_is_an_emotional_event(db: sqlite3.Connection):
     store.add_fact(db, "он работает в офисе", subject="user")
     fact_id = db.execute("SELECT id FROM facts WHERE text LIKE '%офис%'").fetchone()["id"]
 
-    class RetractRouter:
+    class RetractRouter(_StubRouter):
         def __init__(self) -> None:
             self.calls = 0
 

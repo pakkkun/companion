@@ -90,6 +90,9 @@ class Dialogue:
         # Каналы могут рассказать, что с ними: «Discord пока не даёт писать».
         # Подменяется каналом, если он есть.
         self.channel_note: Any = None
+        # Счётчик ходов и «не трогать модель» для оценки эмоции.
+        self._appraisal_turn = 0
+        self._appraisal_skip_until = 0
 
     # --- контекст ------------------------------------------------------------
 
@@ -337,16 +340,29 @@ class Dialogue:
         Пока модель отвечает быстро — да: оценка от неё тоньше. Когда апстрим
         уходит в медную полосу, лишний вызов удваивает ожидание, и мы считаем
         эмоцию эвристикой. Режим настраивается: auto | always | never.
+
+        Решение помнит прошлый вызов: одна вязкая оценка — и на несколько ходов
+        подряд эмоция считается эвристикой, потому что ждать минуту ради нюанса
+        нельзя.
         """
         mode = self.config.emotions.appraisal_model
         if mode == "never":
             return False
         if mode == "always":
             return True
-        slow = self.router.in_slow_lane(self.config.emotions.appraisal_slow_ms)
-        if slow:
-            log.info("Модель вязнет — считаю эмоцию эвристикой, чтобы не тянуть ответ")
-        return not slow
+        slow_ms = self.config.emotions.appraisal_slow_ms
+        if self._appraisal_skip_until > self._appraisal_turn:
+            return False
+        last = self.router.last_call("appraisal")
+        if last is not None:
+            elapsed_ms, ok = last
+            if not ok or elapsed_ms > slow_ms:
+                self._appraisal_skip_until = (
+                    self._appraisal_turn + int(self.config.emotions.appraisal_skip_turns)
+                )
+                log.info("Модель вязнет — считаю эмоцию эвристикой, чтобы не тянуть ответ")
+                return False
+        return not self.router.in_slow_lane(slow_ms)
 
     def _episode_lines(self, limit: int = 3) -> list[str]:
         """Сводки её дней: короткая память о том, как прошла неделя."""
@@ -429,12 +445,25 @@ class Dialogue:
             return "у меня сломался ключ, я не могу говорить, пока его не починят"
         return "модель недоступна, я не смогла ответить"
 
-    async def handle(self, channel: str, chat_id: str, user_text: str) -> DialogueStream:
-        stream = DialogueStream()
+    async def handle(
+        self,
+        channel: str,
+        chat_id: str,
+        user_text: str,
+        stream: DialogueStream | None = None,
+    ) -> DialogueStream:
+        """Один ход диалога.
+
+        Поток можно принести с собой: веб-сервер создаёт его заранее и отдаёт
+        клиенту сразу, иначе пришлось бы ждать конца хода, чтобы начать
+        его показывать, и панель молчала бы минуту.
+        """
+        stream = stream or DialogueStream()
         user_text = (user_text or "").strip()
         if not user_text:
             await stream.fail("пустое сообщение")
             return stream
+        self._appraisal_turn += 1
 
         session = self.sessions.register_turn(
             channel, chat_id, datetime.now().isoformat(timespec="seconds")
@@ -514,7 +543,7 @@ class Dialogue:
         text = ""
         for attempt in range(MAX_TOOL_ROUNDS):
             try:
-                text = await self._stream_text(messages, conversation)
+                text = await self._stream_text(messages, conversation, stream)
             except LLMError as exc:
                 # Модель недоступна — это не повод ронять запрос: она честно говорит,
                 # что не смогла ответить, вместо выдуманной реплики.
@@ -622,12 +651,16 @@ class Dialogue:
             return False
         return bool(chain) and chain[0].transport == "opencode_cli"
 
-    async def _stream_text(self, messages: list[dict[str, Any]], conversation: str) -> str:
-        """Собирает ответ из потока. Стрим OpenCode приходит целиком и режется в клиенте."""
+    async def _stream_text(
+        self, messages: list[dict[str, Any]], conversation: str, stream: DialogueStream | None = None
+    ) -> str:
+        """Собирает ответ из потока. Куски уходят в поток событий — панель видит текст живым."""
         params = {"conversation": conversation}
         chunks: list[str] = []
         async for piece in self.router.stream("dialog", messages, params):
             chunks.append(piece)
+            if stream is not None and piece:
+                await stream.emit("token", text=piece)
         return "".join(chunks).strip()
 
 

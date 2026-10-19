@@ -38,11 +38,15 @@ class DialogueStream:
 
     def __init__(self) -> None:
         self.queue: asyncio.Queue[Event] = asyncio.Queue()
+        # Итоговая реплика: её нужно знать тому, кто доставит ход в канал,
+        # даже если клиент уже отвалился и не дослушал поток.
+        self.final_text: str = ""
 
     async def emit(self, event_type: str, **data: Any) -> None:
         await self.queue.put(Event(type=event_type, data=data))
 
     async def finish(self, **data: Any) -> None:
+        self.final_text = str(data.get("text") or "")
         await self.emit("done", **data)
 
     async def fail(self, reason: str) -> None:

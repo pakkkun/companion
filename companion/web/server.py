@@ -26,6 +26,7 @@ from ..autonomy.loop import AutonomyLoop
 from ..autonomy.projects import list_projects
 from ..autonomy.sleep import SleepController
 from ..config import AppConfig, load_config, load_env
+from ..core.bus import DialogueStream
 from ..core.persona import persona_summary
 from ..core.session import SessionRegistry
 from ..db.db import connect, init_db, set_kv
@@ -140,7 +141,15 @@ async def _discord_info_full(bot: Any) -> dict[str, Any]:
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
-    state: dict[str, Any] = {"conn": None, "dialogue": None, "router": None, "gateway": None}
+    state: dict[str, Any] = {
+        "conn": None,
+        "dialogue": None,
+        "router": None,
+        "gateway": None,
+        # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы сборщик
+        # мусора не убил реплику на середине.
+        "background": set(),
+    }
 
     from contextlib import asynccontextmanager
 
@@ -175,6 +184,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             autonomy=autonomy,
             dreamer=dreamer,
             initiator=initiator,
+            # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы
+            # сборщик мусора не убил реплику на середине.
+            background=set(),
         )
         autonomy.start()
         log.info(
@@ -213,27 +225,35 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # любая реплика будит её, после разговора она снова «свободна»
         lifecycle.on_message(text=request.text)
 
-        async def run_dialogue():
+        # Поток создаём заранее и отдаём клиенту сразу. Если ждать конца хода,
+        # чтобы начать его показывать, панель молчит всё время ответа: человек
+        # видит пустой пузырь и думает, что она не отвечает.
+        stream = DialogueStream()
+
+        async def run_dialogue() -> None:
             try:
-                return await dialogue.handle(request.channel, request.chat_id, request.text)
+                await dialogue.handle(
+                    request.channel, request.chat_id, request.text, stream=stream
+                )
             finally:
                 lifecycle.mark_idle()
+                # Реплика, адресованная Discord, должна дойти и до Discord, а не только
+                # до панели: панель — окно в тот же разговор, а не отдельная беседа.
+                # И это не зависит от клиента: если он отвалился, ход всё равно уходит.
+                bot = state.get("discord")
+                if bot is not None and request.channel == "discord" and stream.final_text:
+                    await bot.deliver(request.chat_id, stream.final_text)
 
-        # Диалог ждёт модель, а клиент может уйти в этот момент. Без щита отмена
-        # запроса убила бы handle() вместе с репликой — и она бы просто исчезла.
-        stream = await asyncio.shield(asyncio.create_task(run_dialogue(), name="dialog"))
+        task = asyncio.create_task(run_dialogue(), name="dialog")
+        # Ссылку держим сами: иначе задача может исчезнуть из сборщика мусора
+        # и реплика пропадёт на середине.
+        background: set[asyncio.Task[None]] = state["background"]
+        background.add(task)
+        task.add_done_callback(background.discard)
 
         async def event_source():
-            final_text = ""
             async for event in _iter_events(stream):
-                if event.type == "done":
-                    final_text = str(event.data.get("text") or "")
                 yield f"data: {json.dumps(event.to_dict(), ensure_ascii=False)}\n\n"
-            # Реплика, адресованная Discord, должна дойти и до Discord, а не только
-            # до панели: панель — окно в тот же разговор, а не отдельная беседа.
-            bot = state.get("discord")
-            if bot is not None and request.channel == "discord" and final_text:
-                await bot.deliver(request.chat_id, final_text)
 
         return StreamingResponse(
             event_source(),
@@ -283,6 +303,26 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not image:
             raise HTTPException(status_code=503, detail="окно не отвечает")
         return Response(content=image, media_type="image/png")
+
+    @app.get("/api/context")
+    async def api_context(channel: str = "web", chat_id: str = "local") -> dict[str, Any]:
+        """Живой контекст: что она увидит в промпте прямо сейчас.
+
+        Панель показывает не тот блок, который был в прошлом ходе, а свежий:
+        «он не появлялся три часа» — это счётчик, он меняется сам по себе, и
+        показывать ему надо живое значение, а не последнее отправленное.
+        """
+        dialogue: Dialogue = state["dialogue"]
+        conn: sqlite3.Connection = state["conn"]
+        state_emotion = dialogue.emotions.load(conn)
+        bundle = dialogue.build_context(channel, chat_id, state_emotion, "")
+        return {
+            "channel": channel,
+            "chat_id": chat_id,
+            "text": bundle.as_text(),
+            "absence": bundle.absence,
+            "emotion": state_emotion.as_dict(),
+        }
 
     @app.get("/api/state")
     async def api_state() -> dict[str, Any]:
@@ -463,10 +503,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return {"messages": store.recent_messages(conn, channel, chat_id, limit=limit)}
 
     @app.post("/api/write-first")
-    async def api_write_first() -> dict[str, Any]:
-        """Попросить её написать первой сейчас — с теми же правилами, что у тика."""
+    async def api_write_first(channel: str = "web", chat_id: str = "local") -> dict[str, Any]:
+        """Попросить её написать первой сейчас.
+
+        Это его личная просьба, поэтому кулдаун не держит: ждать нечего.
+        В Discord реплика не просто пишется в память — она реально уходит в беседу.
+        """
         initiator: Initiator = state["initiator"]
-        return await initiator.write()
+        result = await initiator.write(channel=channel, chat_id=chat_id, force=True)
+        if result.get("wrote") and channel == "discord":
+            bot = state.get("discord")
+            if bot is not None:
+                result["delivered"] = await bot.deliver(chat_id, str(result.get("text") or ""))
+        return result
 
     @app.post("/api/tick")
     async def api_tick() -> dict[str, Any]:

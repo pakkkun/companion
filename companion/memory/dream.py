@@ -31,6 +31,10 @@ class Dreamer:
 
         stats = self._day_stats()
         mood = self._day_mood()
+        if not stats["messages"] and not stats["activities"]:
+            # Дня не было: подводить нечего. Пустая сводка в промпте — это шум,
+            # а не память.
+            return {"ok": True, "skipped": True, "reason": "нечего подводить"}
         summary = await self._summarize(stats, mood)
 
         self.conn.execute(

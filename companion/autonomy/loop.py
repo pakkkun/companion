@@ -87,7 +87,8 @@ class AutonomyLoop:
         self.last_plan: dict[str, Any] = {}
         self._load_last_action()
         self.allowed = self._allowed_from_policy()
-        projects.ensure_starter_projects(conn)
+        if self.config.autonomy.starter_projects:
+            projects.ensure_starter_projects(conn)
 
     def _allowed_from_policy(self) -> set[str]:
         """Пересечение кода и политики.

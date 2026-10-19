@@ -229,13 +229,15 @@ async def test_curiosity_is_spent_after_writing(db, cfg):
     assert ctrl.state.curiosity_on == datetime.now().date().isoformat()
 
 
-async def test_tick_can_trigger_a_message(db, cfg):
+async def test_tick_can_trigger_a_message(db, cfg, monkeypatch):
     """Тик автономии умеет и написать первой, и сделать дело."""
     from companion.autonomy.loop import AutonomyLoop
     from companion.tools.builtin import register_all
     from companion.tools.gateway import ToolGateway
     from companion.tools.registry import Registry
 
+    # Дневник свежий: иначе долг перебьёт выбор модели, и тест проверял бы не то.
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
     add_activity(db)
     router = FakeRouter()
@@ -255,8 +257,6 @@ async def test_tick_can_trigger_a_message(db, cfg):
             return {"action": "играть", "detail": "крестики", "mood": "скука"}
 
     loop.router = Router()
-    # Проекты свежие: иначе долг перебьёт выбор модели, и тест проверял бы не то.
-    db.execute("UPDATE projects SET last_progress_ts = datetime('now')")
     result = await loop.tick(force=True)
     assert result["wrote_first"]["wrote"] is True
     assert result["acted"] is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -33,6 +34,16 @@ def db(tmp_path):
 @pytest.fixture()
 def cfg():
     return load_config(REPO_ROOT)
+
+
+@pytest.fixture(autouse=True)
+def fresh_diary(monkeypatch):
+    """Тесты не должны зависеть от настоящего дневника: он пуст и свежий.
+
+    Иначе пустой data/notes превращается в «долг» (надо записать первую мысль),
+    и тесты на другие вещи начинают падать в зависимости от состояния папки.
+    """
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
 
 
 class FakeRouter:
@@ -110,6 +121,19 @@ def test_starter_projects_created_once(db):
     assert projects.ensure_starter_projects(db) == 3
     assert projects.ensure_starter_projects(db) == 0
     assert len(projects.list_projects(db, only_active=True)) == 3
+
+
+def test_loop_leaves_projects_empty_by_default(db, cfg):
+    """Чистый лист остаётся чистым: проекты не заводятся сами по себе."""
+    make_loop(db, cfg)
+    assert projects.list_projects(db) == []
+
+
+def test_loop_seeds_projects_when_configured(db, cfg):
+    """Но если попросили в конфиге — заводятся."""
+    seeded = replace(cfg, autonomy=replace(cfg.autonomy, starter_projects=True))
+    make_loop(db, seeded)
+    assert len(projects.list_projects(db)) == 3
 
 
 def test_progress_appends_to_notes(db):
@@ -316,6 +340,7 @@ def _touch_all_projects(db) -> None:
 
 def test_duty_picks_the_project_that_stood(db, cfg, monkeypatch):
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+    projects.ensure_starter_projects(db)
     loop = make_loop(db, cfg)
     _touch_all_projects(db)
     db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
@@ -328,6 +353,7 @@ def test_duty_picks_the_project_that_stood(db, cfg, monkeypatch):
 
 def test_no_duty_when_nothing_stalled(db, cfg, monkeypatch):
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+    projects.ensure_starter_projects(db)
     loop = make_loop(db, cfg)
     _touch_all_projects(db)
     assert loop.duty() is None
@@ -347,6 +373,7 @@ async def test_duty_overrides_reading_news(db, cfg, monkeypatch):
     """Пока есть долг, «почитать новости» его не отменяет."""
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
     router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
+    projects.ensure_starter_projects(db)
     loop = make_loop(db, cfg, router)
     _touch_all_projects(db)
     db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
@@ -362,6 +389,7 @@ async def test_duty_works_on_the_project_it_names(db, cfg, monkeypatch):
     """Заметка и шаг должны быть про один и тот же проект."""
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
     router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
+    projects.ensure_starter_projects(db)
     loop = make_loop(db, cfg, router)
     _touch_all_projects(db)
     db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
@@ -487,8 +515,10 @@ async def test_dream_declines_importance_but_keeps_pinned(db, cfg):
     assert rows["он любит тишину"]["importance"] < 0.8
 
 
-async def test_dream_without_messages_still_writes_something(db, cfg):
+async def test_dream_skips_day_without_events(db, cfg):
+    """Пустому дню не нужна сводка: она ушла бы в промпт как «его история»."""
     dreamer = Dreamer(cfg, db, FakeRouter())
     result = await dreamer.run_once()
     assert result["ok"] is True
-    assert result["summary"]
+    assert result.get("skipped") is True
+    assert dreamer.episodes() == []
