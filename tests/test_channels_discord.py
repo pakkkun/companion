@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
@@ -20,6 +21,8 @@ from companion.channels.discord_api import (
 )
 from companion.config import load_config
 from companion.core.bus import DialogueStream
+from companion.db.db import connect, init_db
+from companion.memory import store
 
 CFG = load_config()
 
@@ -170,6 +173,70 @@ async def test_dead_token_is_named():
         await api.me()
     assert "токен" in str(err.value)
     await api.close()
+
+
+# --- доставка: честно и без настойчивости --------------------------------------
+
+
+class RestrictedApi(FakeApi):
+    """Discord отклоняет отправку личных сообщений."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts = 0
+
+    async def send_message(self, channel_id: str, content: str) -> dict:
+        self.attempts += 1
+        raise DiscordPrivateMessagesRestricted()
+
+
+class DialogueWithMemory(FakeDialogue):
+    """Диалог, у которого есть настоящая память — как у живого сервиса."""
+
+    def __init__(self, conn, events=None) -> None:  # noqa: ANN001
+        super().__init__(events)
+        self.conn = conn
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "discord.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_failed_delivery_is_marked_in_memory(db):
+    """Ответ не дошёл — панель не должна показывать его как доставленный."""
+    dialogue = DialogueWithMemory(db, [("done", {"text": "Я здесь"})])
+    bot = make_bot(dialogue, api=RestrictedApi())
+    store.save_message(db, channel="discord", chat_id="discord:42", role="her", text="Я здесь")
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    rows = store.recent_messages(db, "discord", "discord:42", limit=5)
+    meta = json.loads(rows[-1]["meta"] or "{}")
+    assert meta.get("delivery") == "failed"
+    assert "личных сообщений" in meta.get("delivery_reason", "")
+
+
+@pytest.mark.asyncio()
+async def test_restricted_account_is_not_hammered(db):
+    """После ограничения Discord она не долбит отправку: ждёт и пробует позже."""
+    api = RestrictedApi()
+    bot = make_bot(FakeDialogue(), api=api)
+    await bot._send("42", "первая попытка")
+    assert api.attempts == 1
+    await bot._send("42", "вторая попытка")
+    assert api.attempts == 1  # вторую даже не пробовали
+    assert bot.status()["restricted"] is True
+
+
+@pytest.mark.asyncio()
+async def test_status_reports_last_chat():
+    bot = make_bot()
+    assert bot.status()["chat_id"] == ""
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert bot.status()["chat_id"] == "discord:42"
 
 
 # --- приём сообщений ----------------------------------------------------------

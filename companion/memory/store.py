@@ -146,6 +146,37 @@ def mark_probe(conn: sqlite3.Connection, ids: list[int]) -> int:
     return marked
 
 
+def mark_delivery_failed(
+    conn: sqlite3.Connection, channel: str, chat_id: str, reason: str
+) -> int:
+    """Пометить последнюю её реплику как недоставленную.
+
+    Ответ может быть готов, но не дойти: Discord отклонил отправку. Панель
+    не должна показывать такое сообщение как доставленное — поэтому в
+    meta реплики появляется пометка, а сама реплика остаётся на месте.
+    """
+    row = conn.execute(
+        "SELECT id, meta FROM messages WHERE channel = ? AND chat_id = ? AND role = 'her' "
+        "ORDER BY id DESC LIMIT 1",
+        (channel, chat_id),
+    ).fetchone()
+    if row is None:
+        return 0
+    try:
+        meta = json.loads(row["meta"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["delivery"] = "failed"
+    meta["delivery_reason"] = reason[:200]
+    conn.execute(
+        "UPDATE messages SET meta = ? WHERE id = ?",
+        (json.dumps(meta, ensure_ascii=False), row["id"]),
+    )
+    return 1
+
+
 def add_fact(
     conn: sqlite3.Connection,
     text: str,

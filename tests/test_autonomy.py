@@ -252,7 +252,7 @@ class FakeInitiator:
 
     async def write(self, channel: str = "web", chat_id: str = "local") -> dict:
         self.calls.append((channel, chat_id))
-        return {"wrote": True}
+        return {"wrote": True, "text": "я тут"}
 
 
 async def test_initiative_defaults_to_web(db, cfg):
@@ -271,6 +271,22 @@ async def test_initiative_goes_where_he_was(db, cfg):
     loop.initiative_target = lambda: ("discord", "discord:42")
     await loop._maybe_write_first()
     assert initiator.calls == [("discord", "discord:42")]
+
+
+async def test_initiative_in_discord_is_actually_delivered(db, cfg):
+    """«Написала первой» значит, что реплику увидели, а не что она записалась в память."""
+    loop = make_loop(db, cfg)
+    loop.initiator = FakeInitiator()
+    loop.initiative_target = lambda: ("discord", "discord:42")
+    delivered: list[tuple[str, str]] = []
+
+    async def deliver(chat_id: str, text: str) -> bool:
+        delivered.append((chat_id, text))
+        return True
+
+    loop.deliver = deliver
+    await loop._maybe_write_first()
+    assert delivered == [("discord:42", "я тут")]
 
 
 async def test_broken_channel_target_does_not_break_the_tick(db, cfg):

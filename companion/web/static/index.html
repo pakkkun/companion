@@ -33,6 +33,12 @@
   <!-- ЧАТ -->
   <section id="tab-chat" class="panel active">
     <div class="chat-wrap">
+      <div class="chat-tabs">
+        <button class="chan active" data-chan="web">Веб</button>
+        <button class="chan" data-chan="discord" id="chan-discord" hidden>Дискорд</button>
+        <button class="chan" id="chan-open" hidden>открыть окно Discord</button>
+        <span id="chat-note" class="meta-line"></span>
+      </div>
       <div id="messages" class="messages"></div>
       <div id="thinking" class="thinking hidden"><span class="dots">печатает</span></div>
       <form id="chat-form" class="composer">

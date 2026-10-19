@@ -63,6 +63,20 @@ class PersonaConfig:
 
 
 @dataclass(frozen=True)
+class BrowserConfig:
+    """Окно браузера, в котором она живёт в Discord.
+
+    Настоящий веб-клиент Discord не придирается к автоматизации, а API
+    аккаунта — придирается. Окно видимое: вход и проверку проходит человек.
+    """
+
+    enabled: bool = False
+    profile_dir: str = "data/discord_profile"
+    executable_path: str = ""  # пусто — искать установленный Chrome
+    headless: bool = False
+
+
+@dataclass(frozen=True)
 class ChannelConfig:
     name: str
     enabled: bool = False
@@ -70,6 +84,7 @@ class ChannelConfig:
     # Кому можно писать в канал: пустой список — кому угодно, кто дотянется.
     # В личных каналах лучше ограничить себя одним id.
     allowed_user_ids: tuple[str, ...] = ()
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
 @dataclass(frozen=True)
@@ -237,6 +252,19 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
     )
 
     channels_raw = _sub(raw, "channels")
+
+    def _browser_cfg(name: str) -> BrowserConfig:
+        """Настройки окна браузера канала: пусто — значит окна нет."""
+        raw_browser = _sub(_sub(channels_raw, name), "browser")
+        return BrowserConfig(
+            enabled=bool(raw_browser.get("enabled", False)),
+            profile_dir=str(
+                _resolve(root, str(raw_browser.get("profile_dir", "data/discord_profile")))
+            ),
+            executable_path=str(raw_browser.get("executable_path", "")),
+            headless=bool(raw_browser.get("headless", False)),
+        )
+
     channels = {
         name: ChannelConfig(
             name=name,
@@ -245,6 +273,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             allowed_user_ids=tuple(
                 str(uid) for uid in (_sub(channels_raw, name).get("allowed_user_ids") or [])
             ),
+            browser=_browser_cfg(name),
         )
         for name in ("web", "telegram", "discord")
     }

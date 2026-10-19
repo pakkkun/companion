@@ -11,7 +11,7 @@ import asyncio
 import logging
 import random
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -78,6 +78,9 @@ class AutonomyLoop:
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
         # был, могут подменить цель (например, Discord).
         self.initiative_target: Callable[[], tuple[str, str] | None] | None = None
+        # Доставка реплики в канал: (chat_id, текст) -> доехало ли. Без неё
+        # инициатива осталась бы в памяти, но никто бы её не увидел.
+        self.deliver: Callable[[str, str], Awaitable[bool]] | None = None
         self._task: asyncio.Task | None = None
         self.last_action: dict[str, Any] = {}
         # План отдельно от сделанного: план — это «собиралась», а не «делала».
@@ -396,10 +399,18 @@ class AutonomyLoop:
             if target:
                 channel, chat_id = target
         try:
-            return await self.initiator.write(channel=channel, chat_id=chat_id)
+            result = await self.initiator.write(channel=channel, chat_id=chat_id)
         except Exception as exc:  # noqa: BLE001 - тик не должен падать из-за реплики
             log.warning("Инициатива упала: %s", exc)
             return {"wrote": False, "reason": "ошибка инициативы"}
+        # Реплика записана в память — но «написала первой» значит, что её увидели.
+        # В Discord её нужно ещё и отправить.
+        if result.get("wrote") and channel == "discord" and self.deliver is not None:
+            delivered = await self.deliver(chat_id, str(result.get("text") or ""))
+            result["delivered"] = delivered
+            if not delivered:
+                log.info("Инициативная реплика в Discord не доставлена")
+        return result
 
     async def _maybe_dream(self) -> None:
         """Раз в сутки, в своё время, она собирает день в сводку."""

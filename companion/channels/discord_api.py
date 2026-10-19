@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -183,6 +182,13 @@ class DiscordApi:
     async def close(self) -> None:
         await self._client.aclose()
 
+    def use_token(self, token: str) -> None:
+        """Сменить токен на ходу: веб-клиент выдаёт новый при каждом входе."""
+        if not token:
+            return
+        self._token = token
+        self._client.headers["Authorization"] = token
+
 
 class DiscordGateway:
     """Шлюз Discord: держит соединение и отдаёт события обработчику."""
@@ -202,9 +208,17 @@ class DiscordGateway:
         self._session_id: str | None = None
         self._resume_url: str | None = None
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
     # --- запуск --------------------------------------------------------------
+
+    def use_token(self, token: str) -> None:
+        """Сменить токен на ходу: вход в веб-клиенте отзывает старый."""
+        if token:
+            self._token = token
+            # Новый токен — надо переподключиться сразу, а не ждать конца паузы.
+            self._wake.set()
 
     async def start(self) -> None:
         self._stop.clear()
@@ -246,9 +260,19 @@ class DiscordGateway:
             await self._sleep(min(5 * fails, 60) if fails else 5)
 
     async def _sleep(self, seconds: float) -> None:
-        """Пауза, которую можно прервать остановкой канала."""
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        """Пауза, которую прерывает либо остановка канала, либо новый токен."""
+        stop_task = asyncio.create_task(self._stop.wait())
+        wake_task = asyncio.create_task(self._wake.wait())
+        try:
+            await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (stop_task, wake_task):
+                task.cancel()
+            self._wake.clear()
 
     # --- соединение ----------------------------------------------------------
 

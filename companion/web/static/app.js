@@ -53,12 +53,95 @@ function addMessage(role, text, meta) {
 /* История диалога: после перезагрузки страницы чат не должен выглядеть пустым */
 let historyLoaded = false;
 
+/* Два канала в одном окне. В Discord она отвечает сама и туда же пишет первой,
+   поэтому панель показывает ту же переписку — это окно в беседу, а не второй чат. */
+const WEB_TARGET = { channel: "web", chat_id: "local" };
+let chatTarget = WEB_TARGET;
+let discordChatId = "";
+let discordRestricted = false;
+let lastRenderedId = 0; // для зеркала Discord: что уже нарисовано
+
+function parseMeta(raw) {
+  if (!raw) return {};
+  try {
+    return typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    return {};
+  }
+}
+
+// Ответ может не дойти: Discord отклонил отправку. Панель не должна молчать об этом.
+function deliveryNote(meta) {
+  if (!meta || meta.delivery !== "failed") return "";
+  return `не доставлено: ${meta.delivery_reason || "причина неизвестна"}`;
+}
+
 async function loadHistory() {
+  if (chatTarget.channel === "discord") {
+    await renderDiscordHistory();
+    return;
+  }
   if (historyLoaded) return;
   const data = await api.get("/api/chat/history?limit=60");
   (data.messages || []).forEach((m) => addMessage(m.role, m.text, localTime(m.ts, true)));
   historyLoaded = true;
 }
+
+async function renderDiscordHistory() {
+  if (!discordChatId) return;
+  const data = await api.get(
+    `/api/chat/history?channel=discord&chat_id=${encodeURIComponent(discordChatId)}&limit=60`,
+  );
+  const rows = data.messages || [];
+  rows
+    .filter((m) => m.id > lastRenderedId)
+    .forEach((m) => {
+      const note = [localTime(m.ts, true), deliveryNote(parseMeta(m.meta))].filter(Boolean).join(" · ");
+      addMessage(m.role, m.text, note);
+    });
+  if (rows.length) lastRenderedId = rows[rows.length - 1].id;
+}
+
+function setChatTarget(target) {
+  chatTarget = target;
+  messages.innerHTML = "";
+  historyLoaded = false;
+  lastRenderedId = 0;
+  $$(".chan").forEach((b) => b.classList.toggle("active", b.dataset.chan === target.channel));
+  const isDiscord = target.channel === "discord";
+  $("#chat-input").disabled = isDiscord;
+  $("#chat-input").placeholder = isDiscord
+    ? "здесь окно в переписку — пиши ей в самом Discord"
+    : "напиши ей…";
+  $("#chat-note").textContent = isDiscord && discordRestricted ? "Discord ограничил отправку" : "";
+}
+
+$$(".chan").forEach((btn) =>
+  btn.addEventListener("click", () => {
+    if (btn.dataset.chan === "discord") {
+      if (!discordChatId) return;
+      setChatTarget({ channel: "discord", chat_id: discordChatId });
+    } else {
+      setChatTarget(WEB_TARGET);
+    }
+    loadHistory();
+  }),
+);
+
+// Окно Discord нужно, чтобы она писала сама и чтобы прошла проверку.
+$("#chan-open").addEventListener("click", async () => {
+  const btn = $("#chan-open");
+  btn.disabled = true;
+  btn.textContent = "открываю…";
+  try {
+    await api.post("/api/discord/browser", {});
+    btn.hidden = true;
+  } catch (err) {
+    btn.textContent = "не открылось";
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 $("#chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -74,7 +157,7 @@ $("#chat-form").addEventListener("submit", async (event) => {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, channel: "web", chat_id: "local" }),
+      body: JSON.stringify({ text, channel: chatTarget.channel, chat_id: chatTarget.chat_id }),
     });
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -181,6 +264,25 @@ function localTime(ts, withDate = false) {
 /* --- обновление панелей --- */
 async function refreshState() {
   const s = await api.get("/api/state");
+  const dc = s.discord || {};
+  const dcId = dc.chat_id || "";
+  if (dcId !== discordChatId) {
+    discordChatId = dcId;
+    // Беседа сменилась — перерисовываем зеркало под новую.
+    if (chatTarget.channel === "discord") setChatTarget({ channel: "discord", chat_id: dcId });
+  }
+  discordRestricted = !!dc.restricted;
+  $("#chan-discord").hidden = !discordChatId;
+  const browser = dc.browser || {};
+  // Окно браузера: в нём она пишет сама и в нём же проходит проверка Discord.
+  $("#chan-open").hidden = !!browser.running;
+  if (chatTarget.channel === "discord") {
+    $("#chat-note").textContent = discordRestricted
+      ? "Discord ограничил отправку"
+      : browser.logged_in
+        ? "пишет через окно браузера"
+        : "войди в аккаунт в окне браузера";
+  }
   await loadHistory();
   $("#who").textContent = `${s.persona.name}${s.persona.character_filled ? "" : " (характер не заполнен)"}`;
   $("#model").textContent = (s.models.chain || []).map((m) => m.id).join(" → ") || "нет моделей";

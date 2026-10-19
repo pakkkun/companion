@@ -32,6 +32,14 @@ channels:
     enabled: true
     # Токен её собственного аккаунта (не бота). Только в .env, никогда в git.
     token_env: DISCORD_USER_TOKEN
+    # Окно браузера: в нём она пишет через настоящий веб-клиент Discord.
+    # Discord не придирается к браузеру, а к API аккаунта — придирается.
+    # Окно видимое: вход в аккаунт и проверку проходит человек.
+    browser:
+      enabled: true
+      profile_dir: data/discord_profile
+      # executable_path: ""   # пусто — искать установленный Chrome
+      headless: false
     # Кому можно писать ей: список Discord id. Пусто — кому угодно, кто её нашёл.
     allowed_user_ids:
       - "1495427472257454110"   # notzer0puck

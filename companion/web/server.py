@@ -79,7 +79,16 @@ async def _start_discord(
     if not channel_cfg.enabled:
         return None
     token = os.environ.get(channel_cfg.token_env or "DISCORD_USER_TOKEN", "").strip()
-    if not token:
+    browser = None
+    if channel_cfg.browser.enabled:
+        from ..channels.discord_browser import DiscordBrowser
+
+        browser = DiscordBrowser(
+            profile_dir=Path(channel_cfg.browser.profile_dir),
+            executable_path=channel_cfg.browser.executable_path or None,
+            headless=channel_cfg.browser.headless,
+        )
+    if not token and browser is None:
         log.info("Discord: канал включён, но токен не найден (%s)", channel_cfg.token_env)
         return None
 
@@ -92,9 +101,25 @@ async def _start_discord(
         tools=gateway,
         lifecycle=lifecycle,
         allowed_user_ids=channel_cfg.allowed_user_ids,
+        browser=browser,
     )
     await bot.start()
     return bot
+
+
+def _discord_info(bot: Any) -> dict[str, Any]:
+    """Что панели знать о Discord-канале: есть ли беседа и не заблокирован ли он."""
+    if bot is None:
+        return {"available": False, "chat_id": "", "channel_id": "", "restricted": False}
+    return bot.status()
+
+
+async def _discord_info_full(bot: Any) -> dict[str, Any]:
+    """То же, но с состоянием окна браузера: видно, где он сейчас."""
+    info = _discord_info(bot)
+    if bot is not None and bot.browser is not None:
+        info["browser"] = await bot.browser.describe()
+    return info
 
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
@@ -146,6 +171,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if discord_bot is not None:
             # Если он только что был в Discord, она пишет первой туда же.
             autonomy.initiative_target = discord_bot.initiative_target
+            # И её инициативная реплика должна реально уйти в Discord, а не остаться
+            # в памяти: «написала первой» — это когда реплику увидели.
+            autonomy.deliver = discord_bot.deliver
+        state["discord"] = discord_bot
         try:
             yield
         finally:
@@ -177,8 +206,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         stream = await asyncio.shield(asyncio.create_task(run_dialogue(), name="dialog"))
 
         async def event_source():
+            final_text = ""
             async for event in _iter_events(stream):
+                if event.type == "done":
+                    final_text = str(event.data.get("text") or "")
                 yield f"data: {json.dumps(event.to_dict(), ensure_ascii=False)}\n\n"
+            # Реплика, адресованная Discord, должна дойти и до Discord, а не только
+            # до панели: панель — окно в тот же разговор, а не отдельная беседа.
+            bot = state.get("discord")
+            if bot is not None and request.channel == "discord" and final_text:
+                await bot.deliver(request.chat_id, final_text)
 
         return StreamingResponse(
             event_source(),
@@ -187,6 +224,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         )
 
     # --- состояние -----------------------------------------------------------
+
+    @app.post("/api/discord/browser")
+    async def api_open_discord_browser() -> dict[str, Any]:
+        """Открыть окно браузера с Discord: там он входит и решает проверку."""
+        bot = state.get("discord")
+        if bot is None or bot.browser is None:
+            raise HTTPException(status_code=400, detail="браузер Discord не включён")
+        if bot.browser.status().get("running"):
+            return {"running": True, "message": "окно уже открыто"}
+        try:
+            await bot.browser.start()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"не открылось: {exc}") from exc
+        return {"running": True, "message": "окно открыто"}
 
     @app.get("/api/state")
     async def api_state() -> dict[str, Any]:
@@ -226,6 +277,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "pending": len(gateway.pending_approvals()),
             },
             "channels": {name: ch.enabled for name, ch in cfg.channels.items()},
+            "discord": await _discord_info_full(state.get("discord")),
             "lifecycle": lifecycle.state.as_dict(),
             "privacy_strict": not bool(
                 (cfg.models.get("privacy") or {}).get("allow_non_zero_retention", False)

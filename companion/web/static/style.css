@@ -42,6 +42,13 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 
 #tab-chat { display: none; }
 #tab-chat.active { display: grid; grid-template-columns: 1fr 340px; gap: 16px; }
 .chat-wrap { background: var(--card); border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; height: calc(100vh - 150px); }
+.chat-tabs { display: flex; align-items: center; gap: 6px; padding: 8px 10px 0; }
+.chat-tabs .chan {
+  background: none; border: 1px solid transparent; border-bottom: none; color: var(--muted);
+  padding: 6px 12px; cursor: pointer; border-radius: 8px 8px 0 0; font-size: 13px;
+}
+.chat-tabs .chan.active { color: var(--text); background: var(--bg); border-color: var(--line); }
+.chat-tabs .meta-line { margin-left: 6px; }
 .messages { flex: 1; overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .msg { max-width: 76%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; }
 .msg.her { background: var(--accent-dim); align-self: flex-start; border-top-left-radius: 4px; }
