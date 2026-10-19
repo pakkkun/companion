@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,7 @@ CAPTCHA_FRAME = "iframe[src*='hcaptcha'], iframe[title*='captcha' i]"
 # сообщений: Discord показывает их как новые элементы списка, у каждого в
 # data-list-item-id лежит id сообщения, а рядом — автор, текст и время.
 # Всё, что было до «взведения», считается историей и не перескакивает в диалог.
-WATCH_SCRIPT = """
+WATCH_SCRIPT = r"""
 (() => {
     if (window.__companionWatch) return 'уже слежу';
     const PREFIX = 'chat-messages___chat-messages-';
@@ -49,6 +50,37 @@ WATCH_SCRIPT = """
     const readIds = (listId) => {
         const parts = listId.split('-');
         return {channel: parts[parts.length - 2] || '', message: parts[parts.length - 1] || ''};
+    };
+
+    const authorOf = (el) => {
+        // Discord рисует имя только у первого сообщения в группе: у следующих
+        // его нет, но ссылка на него остаётся в aria-labelledby. Без этого
+        // половина сообщений приходит с пустым автором.
+        const own = el.querySelector('[id^="message-username-"]');
+        if (own) {
+            const text = (own.innerText || own.textContent || '').trim();
+            if (text) return text;
+        }
+        const labelled = el.getAttribute('aria-labelledby') || '';
+        for (const ref of labelled.split(/\s+/)) {
+            if (!ref.startsWith('message-username-')) continue;
+            const node = document.getElementById(ref);
+            if (!node) continue;
+            const text = (node.innerText || node.textContent || '').trim();
+            if (text) return text;
+        }
+        // Запасной путь: ближайшее сообщение выше, у которого имя есть.
+        const item = el.closest('li') || el;
+        let above = item.previousElementSibling;
+        while (above) {
+            const name = above.querySelector('[id^="message-username-"]');
+            if (name) {
+                const text = (name.innerText || name.textContent || '').trim();
+                if (text) return text;
+            }
+            above = above.previousElementSibling;
+        }
+        return '';
     };
 
     const scan = () => {
@@ -66,13 +98,13 @@ WATCH_SCRIPT = """
             maxId = num;
             const content = el.querySelector('[id^="message-content-"]');
             const time = el.querySelector('time');
-            const author = el.querySelector('[class*="username"]');
+            const author = authorOf(el);
             const text = content ? (content.innerText || '').trim() : '';
             if (!text) return;
             const payload = {
                 id: ids.message,
                 channel_id: ids.channel,
-                author: author ? (author.innerText || '').trim() : '',
+                author: author,
                 content: text,
                 ts: time ? (time.getAttribute('datetime') || '') : '',
             };
@@ -127,12 +159,11 @@ _PAGE_PROBES = {
     ),
     "last_messages": (
         "() => Array.from(document.querySelectorAll("
-        "'[data-list-item-id^=\"chat-messages___chat-messages-\"]')).slice(-3).map((el) => {"
+        "'[data-list-item-id^=\"chat-messages___chat-messages-\"]')).slice(-6).map((el) => {"
         "const c = el.querySelector('[id^=\"message-content-\"]');"
+        "const u = el.querySelector('[id^=\"message-username-\"]');"
         "return {id: el.getAttribute('data-list-item-id'),"
-        " cls: el.className,"
-        " ccls: c ? c.className : '',"
-        " color: c ? getComputedStyle(c).color : '',"
+        " user: u ? (u.innerText || '').trim() : '',"
         " text: (c ? c.innerText : '').slice(0, 60)};})"
     ),
 }
@@ -167,6 +198,49 @@ def find_chrome() -> str:
     return ""
 
 
+# Невидимые символы, которыми Discord помечает пустое поле: для сверки это
+# то же самое, что пусто.
+_INVISIBLE = "\ufeff\u200b\u200c\u200d\u00a0"
+
+
+def _clean_field(text: str) -> str:
+    """Убирает невидимые символы и хвостовые пробелы из текста поля."""
+    for mark in _INVISIBLE:
+        text = text.replace(mark, "")
+    return text.strip()
+
+
+def _same_text(got: str, want: str) -> bool:
+    """Один и тот же ли текст, без оглядки на пробелы.
+
+    Discord может вставить свои невидимые пробелы или переносы, а человек их
+    не видит. Сравнивать без пробелов — иначе проверка ругается на верный
+    текст и сообщение не уходит вовсе.
+    """
+    return "".join(got.split()) == "".join(want.split())
+
+
+def _same_spacing(got: str, want: str) -> bool:
+    """Тот же текст, но и пробелы на месте."""
+    return " ".join(got.split()) == " ".join(want.split())
+
+
+def _describe_difference(got: str, want: str) -> str:
+    """Где именно разошлись тексты: с этого и видно, что набор сбился."""
+    flat_got = "".join(got.split())
+    flat_want = "".join(want.split())
+    for index, (left, right) in enumerate(zip(flat_got, flat_want, strict=False)):
+        if left != right:
+            return (
+                f"разница с {index}-го знака: в поле {left!r}, ждали {right!r}; "
+                f"в поле начало {flat_got[:60]!r}"
+            )
+    return (
+        f"в поле {len(flat_got)} знаков, ждали {len(flat_want)}; "
+        f"начало {flat_got[:60]!r}"
+    )
+
+
 class DiscordBrowser:
     """Видимый Chrome, в котором она живёт в Discord.
 
@@ -179,10 +253,21 @@ class DiscordBrowser:
         profile_dir: Path,
         executable_path: str | None = None,
         headless: bool = False,
+        typing_delay_ms: int = 70,
+        word_pause_ms: int = 400,
+        message_pause_seconds: float = 6.0,
     ) -> None:
         self.profile_dir = Path(profile_dir)
         self.executable_path = executable_path or find_chrome()
         self.headless = headless
+        # Ритм набора: медленный и с разбросом. Быстрый ровный набор Discord
+        # читает как автоматизацию, а аккаунт за это метит.
+        self.typing_delay_ms = max(1, int(typing_delay_ms))
+        self.word_pause_ms = max(0, int(word_pause_ms))
+        self.message_pause_seconds = max(0.0, float(message_pause_seconds))
+        # Поле ввода в окне одно на всех: два набора одновременно перепутали бы
+        # текст. Поэтому отправка — под замком.
+        self._send_lock = asyncio.Lock()
         self._playwright: Any = None
         self._context: Any = None
         self._page: Any = None
@@ -314,12 +399,16 @@ class DiscordBrowser:
         except Exception as exc:  # noqa: BLE001 - страница могла переехать
             log.debug("Discord: наблюдение за окном не поставилось: %s", exc)
 
-    async def arm_watch(self, max_wait_ms: int = 8000) -> None:
+    async def arm_watch(self, max_wait_ms: int = 15000) -> None:
         """Отмечает всё, что видно на экране, как историю.
 
         Сначала ждём, пока переписка перестанет меняться: значит, история
         доехала и её можно принять за прошлое. Дальше в диалог попадает
         только то, что пришло после.
+
+        Ждать надо именно непустую переписку: если взвести наблюдение, пока
+        сообщения ещё не отрисовались, вся история потом придёт как новые
+        сообщения — и она ответит на каждое.
         """
         page = self._page
         if page is None:
@@ -333,7 +422,7 @@ class DiscordBrowser:
                     "() => document.querySelectorAll("
                     "'[data-list-item-id^=\"chat-messages___chat-messages-\"]').length"
                 )
-                if count == last:
+                if count > 0 and count == last:
                     stable += 1
                     if stable >= 2:
                         break
@@ -406,6 +495,10 @@ class DiscordBrowser:
         Возвращает id отправленного сообщения — по нему потом можно поставить
         реакцию «принято» через обычный API.
         """
+        async with self._send_lock:
+            return await self._send(channel_id, chunks)
+
+    async def _send(self, channel_id: str, chunks: list[str]) -> dict[str, Any]:
         page = self._page
         if page is None:
             raise DiscordBrowserError("окно браузера не открыто")
@@ -425,12 +518,10 @@ class DiscordBrowser:
                 raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
             raise DiscordBrowserError("не нашлось поле ввода в беседе") from exc
 
-        composer = page.locator(COMPOSER).last
-        for chunk in chunks:
-            await composer.click()
-            # Настоящий набор с клавиатуры: Discord не отправляет то, что не
-            # «напечатали», — подстановка текста в поле для него пустая.
-            await page.keyboard.type(chunk, delay=8)
+        for index, chunk in enumerate(chunks):
+            await self._type_and_verify(page, chunk)
+            # Перед отправкой — пауза: человек не жмёт Enter мгновенно.
+            await self._pause(int(self.message_pause_seconds * 500))
             await page.keyboard.press("Enter")
             list_id = await self._wait_for_message(chunk)
             if not list_id:
@@ -443,12 +534,159 @@ class DiscordBrowser:
                 raise DiscordMessageNotDelivered(
                     "Discord не доставил сообщение: аккаунт ограничен"
                 )
+            sent = await self._sent_text(list_id)
+            if sent and not _same_text(sent, chunk):
+                log.warning(
+                    "Discord: отправленное отличается от задуманного: %s",
+                    _describe_difference(sent, chunk),
+                )
+            if index + 1 < len(chunks):
+                # Между частями одного сообщения — пауза, как у человека.
+                await asyncio.sleep(self.message_pause_seconds)
 
         last = page.locator(MESSAGE_ITEM).last
         list_id = str(await last.get_attribute("data-list-item-id") or "")
         # В списке id выглядит как chat-messages___chat-messages-<канал>-<сообщение>
         message_id = list_id.rsplit("-", 1)[-1] if list_id else ""
         return {"id": message_id, "chunks": list(chunks)}
+
+    async def _type_and_verify(self, page: Any, chunk: str, attempts: int = 2) -> None:
+        """Набирает текст и сверяет, что в поле он целый.
+
+        Discord хранит черновик: если набор оборвался (окно закрыли, сеть
+        отвалилась), текст остаётся в поле, и следующий набор ложится поверх
+        него — получается перепутанная реплика. Поэтому перед набором поле
+        чистим, а после — сверяем. Отправить перепутанное хуже, чем не
+        отправить вовсе.
+        """
+        for attempt in range(attempts + 1):
+            await self._clear_composer(page)
+            await self._type_text(page, chunk)
+            full = _clean_field(await self._composer_text(page))
+            visible = _clean_field(await self._composer_visible_text(page))
+            if _same_text(full, chunk) or _same_text(visible, chunk):
+                # Текст тот же. Но если пробелы съехали — реплика выйдет кривой.
+                if len(visible) >= len(chunk) and not _same_spacing(visible, chunk):
+                    log.warning(
+                        "Discord: в тексте съехали пробелы: %s",
+                        _describe_difference(visible, chunk),
+                    )
+                return
+            log.warning(
+                "Discord: в поле не то, что задумано (попытка %d из %d): %s",
+                attempt + 1,
+                attempts + 1,
+                _describe_difference(full, chunk),
+            )
+        raise DiscordBrowserError("текст в поле не совпал с задуманным — не отправляю")
+
+    async def _clear_composer(self, page: Any) -> None:
+        """Опустошает поле ввода: там может лежать чужой черновик."""
+        try:
+            composer = page.locator(COMPOSER).last
+            await composer.click(timeout=5000)
+            await page.keyboard.press("Control+A")
+            await page.keyboard.press("Delete")
+            await page.wait_for_timeout(200)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не получилось очистить поле ввода: %s", exc)
+            return
+        left = _clean_field(await self._composer_text(page)).strip()
+        if left:
+            log.warning("Discord: поле ввода не опустело: %r", left[:80])
+
+    async def _composer_text(self, page: Any) -> str:
+        """Что сейчас в поле ввода.
+
+        Именно textContent, а не innerText: innerText отдаёт только видимую
+        часть длинного текста, и сверка сломалось бы на длинных репликах.
+        """
+        try:
+            return str(
+                await page.evaluate(
+                    """(sel) => {
+                        const els = document.querySelectorAll(sel);
+                        const last = els[els.length - 1];
+                        return last ? (last.textContent || '') : '';
+                    }""",
+                    COMPOSER,
+                )
+                or ""
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не прочитала поле ввода: %s", exc)
+            return ""
+
+    async def _composer_visible_text(self, page: Any) -> str:
+        """Текст поля так, как его видно: с переносами строк.
+
+        innerText отдаёт переносы (Shift+Enter) и невидимые пробелы Discord
+        вместо обычных — по нему видно, съехал ли пробел.
+        """
+        try:
+            return str(
+                await page.evaluate(
+                    """(sel) => {
+                        const els = document.querySelectorAll(sel);
+                        const last = els[els.length - 1];
+                        return last ? (last.innerText || '') : '';
+                    }""",
+                    COMPOSER,
+                )
+                or ""
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не прочитала видимый текст поля: %s", exc)
+            return ""
+
+    async def _sent_text(self, list_id: str) -> str:
+        """Текст уже отправленного сообщения: что Discord показал в переписке."""
+        page = self._page
+        if page is None or not list_id:
+            return ""
+        try:
+            return str(
+                await page.evaluate(
+                    """(id) => {
+                        const el = document.querySelector('[data-list-item-id="' + id + '"]');
+                        if (!el) return '';
+                        const body = el.querySelector('[id^="message-content-"]');
+                        return body ? (body.innerText || '') : '';
+                    }""",
+                    list_id,
+                )
+                or ""
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не прочитала отправленное сообщение: %s", exc)
+            return ""
+
+    async def _type_text(self, page: Any, text: str) -> None:
+        """Печатает как человек: посимвольно, с паузами между словами.
+
+        Discord смотрит на ритм клавиш: ровный быстрый набор выглядит как
+        автоматизация, и аккаунт за это метит. Поэтому медленно и с разбросом.
+        """
+        delay = self.typing_delay_ms
+        for line_index, line in enumerate(text.split("\n")):
+            if line_index:
+                # Обычный Enter отправляет сообщение, поэтому перенос строки —
+                # это Shift+Enter.
+                await page.keyboard.press("Shift+Enter")
+                await self._pause(self.word_pause_ms)
+            words = line.split(" ")
+            for word_index, word in enumerate(words):
+                if word:
+                    await page.keyboard.type(word, delay=delay)
+                if word_index < len(words) - 1:
+                    await page.keyboard.press("Space")
+                    await self._pause(self.word_pause_ms)
+
+    async def _pause(self, base_ms: int) -> None:
+        """Пауза с разбросом: одинаковые интервалы выдают автоматизацию."""
+        if base_ms <= 0:
+            return
+        await asyncio.sleep(base_ms * random.uniform(0.5, 1.6) / 1000)
 
     async def _wait_for_message(self, chunk: str, timeout_ms: int = 20000) -> str:
         """Ждёт, пока отправленное сообщение появится в списке беседы.

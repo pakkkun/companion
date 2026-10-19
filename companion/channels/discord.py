@@ -49,6 +49,12 @@ RESTRICTED_COOLDOWN_SECONDS = 30 * 60
 NOT_DELIVERED_COOLDOWN_SECONDS = 6 * 3600
 # Где шёл разговор: переживает перезапуск, иначе после него панель забывает беседу.
 LAST_CHAT_KEY = "discord:last_chat"
+# До какого времени Discord не спрашиваем: переживает перезапуск, иначе
+# после рестарта она снова напишет в аккаунт, который Discord закрыл.
+RESTRICTED_UNTIL_KEY = "discord:restricted_until"
+# Какое сообщение в беседе она уже видела: переживает перезапуск, иначе
+# переписка после рестарта приходит заново и она отвечает на старое.
+LAST_ID_KEY = "discord:last_id"
 
 # Как назвать действие по-человечески, когда она просит подтверждение.
 TOOL_WORDS = {
@@ -122,6 +128,14 @@ class DiscordCompanion:
             str(name).strip().casefold() for name in allowed_user_names if str(name).strip()
         }
         self.self_name = self_name.strip()
+        # Пауза между её сообщениями: частые реплики Discord считает спамом.
+        channel_cfg = getattr(config, "channels", {}).get(CHANNEL_NAME)
+        self.min_send_interval_seconds = float(
+            getattr(channel_cfg, "min_send_interval_seconds", 0.0) or 0.0
+        )
+        self._last_sent_at = 0.0
+        # Отправки — строго по очереди: поле ввода в браузере одно на всех.
+        self._send_lock = asyncio.Lock()
         self.api = api or DiscordApi(token)
         self.connection = connection or DiscordGateway(token, self._handle_event)
         # Окно браузера: в нём она читает и пишет сама. Это основной путь:
@@ -138,6 +152,7 @@ class DiscordCompanion:
     async def start(self) -> None:
         """Входит под своим аккаунтом и поднимает шлюз (если есть токен)."""
         self._restore_last_chat()
+        self._restore_restriction()
         await self._start_browser()
         if not self.token:
             if self.browser is None:
@@ -246,7 +261,10 @@ class DiscordCompanion:
         channel_id = str(data.get("channel_id") or "")
         if not text or not channel_id:
             return
+        if self._already_seen(channel_id, str(data.get("id") or "")):
+            return
         await self._process_incoming(channel_id, text)
+        self._remember_id(channel_id, str(data.get("id") or ""))
 
     async def _handle_browser_message(self, data: dict[str, Any]) -> None:
         """Новое сообщение, прочитанное прямо из окна браузера."""
@@ -260,7 +278,53 @@ class DiscordCompanion:
         if not self._is_allowed_name(author):
             log.info("Discord: сообщение от постороннего (%s) — пропускаю", author or "?")
             return
+        if self._already_seen(channel_id, str(data.get("id") or "")):
+            return
         await self._process_incoming(channel_id, text)
+        self._remember_id(channel_id, str(data.get("id") or ""))
+
+    # --- что она уже видела ---------------------------------------------------
+
+    def _last_seen_id(self, channel_id: str) -> int:
+        """Номер последнего прочитанного сообщения в беседе."""
+        conn = getattr(self.dialogue, "conn", None)
+        if conn is None:
+            return 0
+        try:
+            return int(get_kv(conn, f"{LAST_ID_KEY}:{channel_id}", "0") or 0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не прочитала номер сообщения: %s", exc)
+            return 0
+
+    def _already_seen(self, channel_id: str, message_id: str) -> bool:
+        """Это сообщение она уже видела.
+
+        Идентификаторы Discord растут, поэтому всё, что не новее последнего
+        прочитанного, — переписка, которую она уже знает. Так история после
+        перезапуска не переигрывается заново.
+        """
+        try:
+            value = int(message_id)
+        except (TypeError, ValueError):
+            return False
+        return value > 0 and value <= self._last_seen_id(channel_id)
+
+    def _remember_id(self, channel_id: str, message_id: str) -> None:
+        """Запомнить, что это сообщение она уже прочитала."""
+        try:
+            value = int(message_id)
+        except (TypeError, ValueError):
+            return
+        if value <= self._last_seen_id(channel_id):
+            return
+        conn = getattr(self.dialogue, "conn", None)
+        if conn is None:
+            return
+        try:
+            with transaction(conn):
+                set_kv(conn, f"{LAST_ID_KEY}:{channel_id}", str(value))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не запомнила номер сообщения: %s", exc)
 
     async def _process_incoming(self, channel_id: str, text: str) -> None:
         """Общий путь входящего сообщения: диалог, ответ, доставка."""
@@ -394,7 +458,13 @@ class DiscordCompanion:
         if self.browser is not None:
             await self.browser.show_typing(channel_id)
 
-    async def _send(self, channel_id: str, text: str, chat_id: str | None = None) -> bool:
+    async def _send(
+        self,
+        channel_id: str,
+        text: str,
+        chat_id: str | None = None,
+        force: bool = False,
+    ) -> bool:
         """Отправить текст в канал. False — сообщение не дошло.
 
         Сначала — через окно браузера: это настоящий веб-клиент, и Discord к
@@ -405,8 +475,11 @@ class DiscordCompanion:
         капча (нужен человек в окне), ограничение аккаунта (нужно подтверждение)
         и просто ошибка сети. Панель не должна показывать недоставленное
         сообщение как доставленное.
+
+        force=True — проверка связи вручную: человек сам просит попробовать,
+        такую попытку можно сделать даже во время ожидания.
         """
-        if self._restricted_until > time.time():
+        if self._restricted_until > time.time() and not force:
             wait = int((self._restricted_until - time.time()) // 60) + 1
             log.info(
                 "Discord: отправка отложена — Discord ограничил аккаунт, ждём ещё %d мин",
@@ -414,43 +487,67 @@ class DiscordCompanion:
             )
             self._mark_not_delivered(chat_id, "Discord ограничил отправку, ждём")
             return False
+        if force and self._restricted_until > time.time():
+            log.info("Discord: проверка связи вручную, ограничение не действует")
 
         chunks = split_message(text)
-        if self.browser is not None and self.browser.logged_in:
-            if await self._send_via_browser(channel_id, chunks, chat_id):
-                return True
-            # Окно не справилось — пробуем обычным путём, вдруг Discord уже отпустил.
-        if not self.token:
-            # Пути через API нет: Discord считает такие запросы самостоятельной
-            # отправкой и метит аккаунт. Туда не стучимся вообще.
-            return False
+        await self._wait_send_slot()
+        # Поле ввода в браузере одно на всех: две отправки одновременно
+        # перепутали бы текст. Поэтому под замком.
+        async with self._send_lock:
+            # Любая попытка — это активность в аккаунте, даже неудачная.
+            self._last_sent_at = time.time()
+            if self.browser is not None and self.browser.logged_in:
+                if await self._send_via_browser(channel_id, chunks, chat_id):
+                    return True
+                # Окно не справилось — пробуем обычным путём, вдруг Discord уже отпустил.
+            if not self.token:
+                # Пути через API нет: Discord считает такие запросы самостоятельной
+                # отправкой и метит аккаунт. Туда не стучимся вообще.
+                return False
 
-        reason = ""
-        for chunk in chunks:
-            try:
-                await self.api.send_message(channel_id, chunk)
-            except DiscordCaptchaRequired:
-                # Discord не пускает запросы без браузерного отпечатка: честно говорим,
-                # что сообщение не дошло, и не делаем вид, что ответ состоялся.
-                log.error(
-                    "Discord: отправка отклонена — требуется капча (сообщение не доставлено)"
-                )
-                reason = "требуется капча"
-                break
-            except DiscordPrivateMessagesRestricted as exc:
-                log.error("Discord: %s", exc)
-                self._restricted_until = time.time() + RESTRICTED_COOLDOWN_SECONDS
-                reason = "Discord ограничил отправку личных сообщений"
-                break
-            except DiscordApiError as exc:
-                log.error("Discord: не отправила сообщение: %s", exc)
-                reason = str(exc)
-                break
+            reason = ""
+            for chunk in chunks:
+                try:
+                    await self.api.send_message(channel_id, chunk)
+                except DiscordCaptchaRequired:
+                    # Discord не пускает запросы без браузерного отпечатка: честно говорим,
+                    # что сообщение не дошло, и не делаем вид, что ответ состоялся.
+                    log.error(
+                        "Discord: отправка отклонена — требуется капча (сообщение не доставлено)"
+                    )
+                    reason = "требуется капча"
+                    break
+                except DiscordPrivateMessagesRestricted as exc:
+                    log.error("Discord: %s", exc)
+                    self._restrict_until(time.time() + RESTRICTED_COOLDOWN_SECONDS)
+                    reason = "Discord ограничил отправку личных сообщений"
+                    break
+                except DiscordApiError as exc:
+                    log.error("Discord: не отправила сообщение: %s", exc)
+                    reason = str(exc)
+                    break
 
-        if reason:
-            self._mark_not_delivered(chat_id, reason)
-            return False
-        return True
+            if reason:
+                self._mark_not_delivered(chat_id, reason)
+                return False
+            return True
+
+    async def _wait_send_slot(self) -> None:
+        """Держать паузу между её сообщениями: частые реплики — это спам.
+
+        Пауза не про «красиво»: Discord считает серию сообщений подряд
+        автоматизацией и метит аккаунт. Ответ в живой переписке и так
+        приходит после работы модели, так что пауза почти ничего не стоит.
+        """
+        interval = self.min_send_interval_seconds
+        if interval <= 0 or not self._last_sent_at:
+            return
+        wait = self._last_sent_at + interval - time.time()
+        if wait <= 0:
+            return
+        log.info("Discord: жду %.0f с перед следующим сообщением", wait)
+        await asyncio.sleep(wait)
 
     async def _send_via_browser(
         self, channel_id: str, chunks: list[str], chat_id: str | None
@@ -470,7 +567,7 @@ class DiscordCompanion:
             # Аккаунт ограничен: сообщение показано, но не отправлено. Ждём
             # долго и не стучимся — частые попытки Discord считает за спам.
             log.error("Discord: %s", exc)
-            self._restricted_until = time.time() + NOT_DELIVERED_COOLDOWN_SECONDS
+            self._restrict_until(time.time() + NOT_DELIVERED_COOLDOWN_SECONDS)
             self._mark_not_delivered(chat_id, "Discord ограничил аккаунт, ждёт")
             return ""
         except DiscordBrowserError as exc:
@@ -494,10 +591,10 @@ class DiscordCompanion:
         except Exception as exc:  # noqa: BLE001 - пометка не должна ронять канал
             log.warning("Discord: не смогла отметить недоставленное (%s): %s", type(exc).__name__, exc)
 
-    async def deliver(self, chat_id: str, text: str) -> bool:
+    async def deliver(self, chat_id: str, text: str, force: bool = False) -> bool:
         """Отправить реплику в беседу Discord: chat_id вида discord:<id>."""
         channel_id = chat_id.split(":", 1)[1] if ":" in chat_id else chat_id
-        return await self._send(channel_id, text, chat_id=chat_id)
+        return await self._send(channel_id, text, chat_id=chat_id, force=force)
 
     def active_chat_id(self) -> str:
         """Последняя беседа в Discord — её показывает панель."""
@@ -535,6 +632,39 @@ class DiscordCompanion:
         }
 
     # --- память о беседе ------------------------------------------------------
+
+    def _restore_restriction(self) -> None:
+        """Ограничение Discord переживает перезапуск.
+
+        Без этого после рестарта она снова стучится в аккаунт, который
+        Discord только что закрыл, — а это ровно то, за что ставят метку спама.
+        """
+        conn = getattr(self.dialogue, "conn", None)
+        if conn is None:
+            return
+        try:
+            until = float(get_kv(conn, RESTRICTED_UNTIL_KEY, "") or 0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не прочитала ограничение: %s", exc)
+            return
+        if until > time.time():
+            self._restricted_until = until
+            log.info(
+                "Discord: ограничение ещё держится, до %s не пишем",
+                time.strftime("%H:%M", time.localtime(until)),
+            )
+
+    def _restrict_until(self, until: float) -> None:
+        """Запомнить, до какого времени Discord не спрашиваем."""
+        self._restricted_until = until
+        conn = getattr(self.dialogue, "conn", None)
+        if conn is None:
+            return
+        try:
+            with transaction(conn):
+                set_kv(conn, RESTRICTED_UNTIL_KEY, str(int(until)))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не запомнила ограничение: %s", exc)
 
     def _restore_last_chat(self) -> None:
         """После перезапуска канал не должен забывать, где шёл разговор.
@@ -575,6 +705,8 @@ class DiscordCompanion:
                 details = f"\n{str(path)[:200]}"
         text = f"Нужно твоё подтверждение: {phrase}{details}\n✅ — разрешаю, ❌ — не надо."
         message_id = ""
+        await self._wait_send_slot()
+        self._last_sent_at = time.time()
         if self.browser is not None and self.browser.logged_in:
             message_id = await self._send_via_browser(
                 channel_id, [text], self.chat_id(channel_id)
@@ -587,7 +719,7 @@ class DiscordCompanion:
                 return
             except DiscordPrivateMessagesRestricted as exc:
                 log.error("Discord: %s", exc)
-                self._restricted_until = time.time() + RESTRICTED_COOLDOWN_SECONDS
+                self._restrict_until(time.time() + RESTRICTED_COOLDOWN_SECONDS)
                 return
             except DiscordApiError as exc:
                 log.error("Discord: не отправила запрос подтверждения: %s", exc)

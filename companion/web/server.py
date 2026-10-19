@@ -98,6 +98,9 @@ async def _start_discord(
             profile_dir=Path(channel_cfg.browser.profile_dir),
             executable_path=channel_cfg.browser.executable_path or None,
             headless=channel_cfg.browser.headless,
+            typing_delay_ms=channel_cfg.browser.typing_delay_ms,
+            word_pause_ms=channel_cfg.browser.word_pause_ms,
+            message_pause_seconds=channel_cfg.browser.message_pause_seconds,
         )
     if not token and browser is None:
         log.info("Discord: канал включён, но токен не найден (%s)", channel_cfg.token_env)
@@ -259,6 +262,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """Проверить доставку: отправить короткое сообщение в беседу Discord.
 
         Модель тут не нужна — проверяем именно канал: дошло сообщение или нет.
+        Это ручная проверка, поэтому ожидание ограничения её не держит.
         """
         bot = state.get("discord")
         if bot is None:
@@ -266,7 +270,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         chat_id = request.chat_id or bot.active_chat_id()
         if not chat_id:
             raise HTTPException(status_code=400, detail="ещё нет беседы в Discord")
-        delivered = await bot.deliver(chat_id, request.text)
+        delivered = await bot.deliver(chat_id, request.text, force=True)
         return {"delivered": delivered, "chat_id": chat_id}
 
     @app.get("/api/discord/screenshot")

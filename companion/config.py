@@ -74,6 +74,13 @@ class BrowserConfig:
     profile_dir: str = "data/discord_profile"
     executable_path: str = ""  # пусто — искать установленный Chrome
     headless: bool = False
+    # Набор текста: задержка между символами, мс. Быстрый ровный набор выглядит
+    # для Discord как автоматизация — печатаем медленно, как человек.
+    typing_delay_ms: int = 70
+    # Пауза между словами, мс. Разброс делает ритм живым, а не машинным.
+    word_pause_ms: int = 400
+    # Пауза между частями одного сообщения и перед отправкой, с.
+    message_pause_seconds: float = 6.0
 
 
 @dataclass(frozen=True)
@@ -93,6 +100,9 @@ class ChannelConfig:
     # Как она подписана в Discord: по этому имени её собственные сообщения
     # отличаются от чужих.
     self_name: str = ""
+    # Минимальный интервал между её сообщениями, с. Discord считает частые
+    # реплики в одну минуту спамом, даже если каждая по отдельности живая.
+    min_send_interval_seconds: float = 20.0
     browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
@@ -272,6 +282,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             executable_path=str(raw_browser.get("executable_path", "")),
             headless=bool(raw_browser.get("headless", False)),
+            typing_delay_ms=int(raw_browser.get("typing_delay_ms", 70)),
+            word_pause_ms=int(raw_browser.get("word_pause_ms", 400)),
+            message_pause_seconds=float(raw_browser.get("message_pause_seconds", 6.0)),
         )
 
     channels = {
@@ -287,6 +300,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
                 str(name_) for name_ in (_sub(channels_raw, name).get("allowed_user_names") or [])
             ),
             self_name=str(_sub(channels_raw, name).get("self_name", "")),
+            min_send_interval_seconds=float(
+                _sub(channels_raw, name).get("min_send_interval_seconds", 20.0)
+            ),
             browser=_browser_cfg(name),
         )
         for name in ("web", "telegram", "discord")

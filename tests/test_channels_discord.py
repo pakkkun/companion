@@ -140,6 +140,8 @@ def make_bot(dialogue: FakeDialogue | None = None, **kwargs) -> DiscordCompanion
     bot = DiscordCompanion(CFG, dialogue or FakeDialogue(), token="test-token", **kwargs)
     bot.api = api
     bot.connection = connection
+    # Паузу между сообщениями в тестах не ждём: она проверяется отдельно.
+    bot.min_send_interval_seconds = 0.0
     return bot
 
 
@@ -295,10 +297,11 @@ def browser_message(
     author: str = "notzer0puck",
     content: str = "привет",
     channel_id: str = "42",
+    message_id: str = "1561790000000000000",
 ) -> dict:
     """Сообщение, прочитанное из окна: там видно имя, а не id."""
     return {
-        "id": "1561790000000000000",
+        "id": message_id,
         "channel_id": channel_id,
         "author": author,
         "content": content,
@@ -349,6 +352,36 @@ async def test_stranger_from_window_is_ignored():
     await bot._handle_browser_message(browser_message(author="кто-то ещё"))
     assert bot.dialogue.calls == []
     assert browser.sent == []
+
+
+@pytest.mark.asyncio()
+async def test_seen_message_is_not_answered_twice(db):
+    """Одно и то же сообщение не должно уйти в диалог дважды.
+
+    Иначе переписка после перезапуска окна приходит заново, и она отвечает
+    на каждое старое сообщение.
+    """
+    dialogue = DialogueWithMemory(db, [("done", {"text": "Я здесь"})])
+    bot = make_bot(
+        dialogue,
+        browser=FakeBrowser(),
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(browser_message())
+    await bot._handle_browser_message(browser_message())
+    assert len(dialogue.calls) == 1
+
+
+@pytest.mark.asyncio()
+async def test_older_message_is_skipped(db):
+    """Всё, что не новее последнего прочитанного, — уже виденная переписка."""
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, browser=FakeBrowser(), allowed_user_names=("notzer0puck",))
+    bot._remember_id("42", "1561790000000000009")
+    assert bot._already_seen("42", "1561790000000000008")
+    assert not bot._already_seen("42", "1561790000000000010")
+    assert not bot._already_seen("43", "1561790000000000008")
 
 
 def test_allowed_names_check():
@@ -409,6 +442,50 @@ def test_channel_note_tells_her_about_restriction():
     note = bot.channel_note("discord", "discord:42")
     assert "не даёт" in note
     assert bot.channel_note("web", "local") == ""
+
+
+@pytest.mark.asyncio()
+async def test_restriction_survives_restart(db):
+    """После перезапуска она не должна снова ломиться в закрытый аккаунт."""
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue)
+    bot._restrict_until(time.time() + 3600)
+    # Перезапуск сервиса: новый канал, та же база.
+    fresh = make_bot(dialogue)
+    fresh._restore_restriction()
+    assert fresh.status()["restricted"] is True
+    assert await fresh._send("42", "привет") is False
+
+
+@pytest.mark.asyncio()
+async def test_manual_check_ignores_the_wait():
+    """Ручная проверка связи не ждёт: человек сам просит попробовать."""
+    bot = make_bot()
+    bot._restrict_until(time.time() + 3600)
+    assert await bot._send("42", "привет") is False
+    assert await bot._send("42", "привет", force=True) is True
+
+
+@pytest.mark.asyncio()
+async def test_pause_between_her_messages():
+    """Серия реплик подряд — это то, за что Discord метит аккаунт."""
+    bot = make_bot()
+    bot.min_send_interval_seconds = 0.5
+    bot._last_sent_at = time.time()
+    started = time.monotonic()
+    await bot._wait_send_slot()
+    assert time.monotonic() - started >= 0.4
+
+
+@pytest.mark.asyncio()
+async def test_no_pause_when_long_enough_passed():
+    """Пауза не должна задерживать обычную переписку."""
+    bot = make_bot()
+    bot.min_send_interval_seconds = 0.5
+    bot._last_sent_at = time.time() - 10
+    started = time.monotonic()
+    await bot._wait_send_slot()
+    assert time.monotonic() - started < 0.2
 
 
 # --- приём сообщений ----------------------------------------------------------
