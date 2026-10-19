@@ -137,6 +137,23 @@ class Dialogue:
             tools=self.tool_catalog(),
         )
 
+    def _use_appraisal_model(self) -> bool:
+        """Стоит ли тратить отдельный вызов модели на оценку эмоции.
+
+        Пока модель отвечает быстро — да: оценка от неё тоньше. Когда апстрим
+        уходит в медную полосу, лишний вызов удваивает ожидание, и мы считаем
+        эмоцию эвристикой. Режим настраивается: auto | always | never.
+        """
+        mode = self.config.emotions.appraisal_model
+        if mode == "never":
+            return False
+        if mode == "always":
+            return True
+        slow = self.router.in_slow_lane(self.config.emotions.appraisal_slow_ms)
+        if slow:
+            log.info("Модель вязнет — считаю эмоцию эвристикой, чтобы не тянуть ответ")
+        return not slow
+
     def _episode_lines(self, limit: int = 3) -> list[str]:
         """Сводки её дней: короткая память о том, как прошла неделя."""
         from .memory.dream import Dreamer
@@ -236,7 +253,10 @@ class Dialogue:
         # 1. оценка события и сдвиг состояния
         state = self.emotions.load(self.conn)
         appraisal = await self.appraiser.evaluate(
-            user_text, context=self._activity_line(), state_hint=state.describe()
+            user_text,
+            context=self._activity_line(),
+            state_hint=state.describe(),
+            use_model=self._use_appraisal_model(),
         )
         now = time.time()
         state = self.emotions.apply_event(

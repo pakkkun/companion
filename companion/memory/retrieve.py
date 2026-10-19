@@ -106,6 +106,63 @@ def score_fragment(row: dict[str, Any], now: datetime | None = None) -> float:
     return round(0.45 * relevance + 0.25 * importance + 0.30 * recency, 4)
 
 
+def search_activities(
+    conn: sqlite3.Connection, terms: list[str], limit: int = 5
+) -> list[dict[str, Any]]:
+    """Что она делала сама и что совпадает с вопросом.
+
+    Это её биография из журнала: без неё на вопрос «чем ты занималась» она
+    отвечает выдумкой, потому что больше неоткуда взяться.
+    """
+    if not terms:
+        return []
+    where = " OR ".join(["(target LIKE ? OR result LIKE ? OR note LIKE ?)"] * len(terms))
+    params: list[Any] = []
+    for term in terms:
+        like = f"%{term}%"
+        params += [like, like, like]
+    try:
+        return [
+            dict(row)
+            for row in conn.execute(
+                f"SELECT id, ts, kind, target, result, note FROM activities "
+                f"WHERE {where} ORDER BY ts DESC LIMIT ?",
+                [*params, limit],
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError:
+        return []
+
+
+def recent_activities(conn: sqlite3.Connection, limit: int = 3) -> list[dict[str, Any]]:
+    try:
+        return [
+            dict(row)
+            for row in conn.execute(
+                "SELECT id, ts, kind, target, result, note FROM activities "
+                "ORDER BY ts DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError:
+        return []
+
+
+def _activity_fragment(row: dict[str, Any]) -> MemoryFragment:
+    from ..autonomy.activities import describe_activity
+
+    stamp = str(row.get("ts") or "")[5:16].replace("-", ".")
+    return MemoryFragment(
+        kind="activity",
+        # Итог не обрезаем заранее: починка старых repr-строк идёт при разборе,
+    # и обрезка до него делает строку нечитаемой.
+        text=describe_activity(str(row.get("target") or ""), str(row.get("result") or ""), stamp),
+        score=score_fragment(row),
+        ts=str(row.get("ts") or ""),
+        source_id=row.get("id"),
+    )
+
+
 def retrieve(
     conn: sqlite3.Connection,
     query: str,
@@ -114,7 +171,7 @@ def retrieve(
     channel: str | None = None,
     chat_id: str | None = None,
 ) -> list[MemoryFragment]:
-    """Что она «помнит» по этому запросу: реплики + факты."""
+    """Что она «помнит» по этому запросу: реплики + факты + её собственные дела."""
     fragments: list[MemoryFragment] = []
 
     for row in search_messages(conn, query, limit=limit * 2):
@@ -156,6 +213,12 @@ def retrieve(
                     source_id=fact["id"],
                 )
             )
+
+    # её собственные дела: по совпадению с вопросом и просто последние.
+    # Второе нужно, чтобы на «а ты?» ей было что вспомнить, даже когда слово
+    # в журнале не встречается.
+    for row in [*search_activities(conn, terms, limit=5), *recent_activities(conn, limit=2)]:
+        fragments.append(_activity_fragment(row))
 
     # самые важные факты без запроса тоже полезны: это «кто я для тебя»
     pinned = conn.execute(

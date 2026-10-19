@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from companion.config import load_config
@@ -81,6 +83,55 @@ def test_role_timeouts_allow_the_slow_free_lane(cfg):
         assert int(spec["timeout_ms"]) >= 30000, f"{role}: таймаут меньше медленной полосы"
     for role in ("dialog", "summary"):
         assert int(cfg.role_models()[role]["first_chunk_timeout_ms"]) >= 30000
+
+
+def test_slow_lane_is_measured_not_guessed(cfg):
+    """Роутер обязан знать, что модель вязнет: на этом строится экономия вызовов."""
+    router = Router(cfg)
+    assert router.in_slow_lane(1000) is False  # ещё ничего не мерили
+    router.last_first_chunk_ms["dialog"] = 40_000
+    assert router.in_slow_lane(12_000) is True
+    router.last_first_chunk_ms["dialog"] = 900
+    assert router.in_slow_lane(12_000) is False
+
+
+async def test_slow_lane_switches_appraisal_to_heuristic(cfg):
+    """В медной полосе эмоция считается эвристикой: лишний вызов модели слишком дорог."""
+    from companion.dialogue import Dialogue
+
+    router = Router(cfg)
+    router.last_first_chunk_ms["dialog"] = 45_000
+    dialogue = Dialogue.__new__(Dialogue)
+    dialogue.config = cfg
+    dialogue.router = router
+    assert dialogue._use_appraisal_model() is False
+
+    router.last_first_chunk_ms["dialog"] = 800
+    assert dialogue._use_appraisal_model() is True
+
+    always = replace(cfg, emotions=replace(cfg.emotions, appraisal_model="always"))
+    dialogue.config = always
+    router.last_first_chunk_ms["dialog"] = 45_000
+    assert dialogue._use_appraisal_model() is True
+
+    never = replace(cfg, emotions=replace(cfg.emotions, appraisal_model="never"))
+    dialogue.config = never
+    router.last_first_chunk_ms["dialog"] = 800
+    assert dialogue._use_appraisal_model() is False
+
+
+async def test_heuristic_appraisal_does_not_call_the_model():
+    """Эвристика обязана быть настоящей заменой, а не ещё одним вызовом."""
+    from companion.emotions.appraisal import Appraiser
+
+    class ExplodingRouter:
+        async def structured(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            raise AssertionError("модель не должна вызываться")
+
+    appraisal = await Appraiser(ExplodingRouter()).evaluate("ты меня забыла?", use_model=False)
+    assert appraisal.source == "heuristic"
+    assert "модель занята" in appraisal.reason
+    assert appraisal.deltas  # состояние всё равно сдвигается
 
 
 def test_first_chunk_timeout_is_role_decided(cfg):

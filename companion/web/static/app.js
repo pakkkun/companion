@@ -4,6 +4,8 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// Внутренние имена слоёв памяти — на панели они должны быть человеческими.
+const KIND_WORDS = { message: "реплика", fact: "факт", activity: "её дела" };
 
 const api = {
   async get(path) {
@@ -233,7 +235,7 @@ async function refreshMemory(query) {
   ]);
   if (query) {
     $("#found").innerHTML = table(data.found, [
-      { label: "тип", key: "kind" },
+      { label: "тип", get: (r) => KIND_WORDS[r.kind] || r.kind },
       { label: "вес", key: "score" },
       { label: "текст", key: "text" },
     ]);

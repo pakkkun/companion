@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -85,6 +86,17 @@ class Router:
         self.config = config
         self.probes = probes or {}
         self.usage = Usage()
+        # Замеряем, сколько ждал первый кусок текста по каждой роли.
+        # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
+        # не только лог, но и вызывающий код.
+        self.last_first_chunk_ms: dict[str, float] = {}
+
+    def in_slow_lane(self, threshold_ms: int) -> bool:
+        """Стоит ли экономить на дополнительных вызовах прямо сейчас."""
+        recent = list(self.last_first_chunk_ms.values())[-3:]
+        if not recent:
+            return False
+        return sum(recent) / len(recent) > threshold_ms
 
     # --- Спецификации моделей -------------------------------------------------
 
@@ -191,6 +203,7 @@ class Router:
         chain = self.chain(role, personal=personal)
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
+        started = time.monotonic()
 
         for index, spec in enumerate(chain):
             role_spec = self.config.role_models()[role]
@@ -215,6 +228,7 @@ class Router:
                 continue
 
             self.usage.bump(role)
+            self.last_first_chunk_ms[role] = (time.monotonic() - started) * 1000
             log.info("Роль %s: ответ через %s", role, spec.id)
             yield first
             try:

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast
 import sqlite3
 from datetime import datetime
 from typing import Any
@@ -37,6 +38,34 @@ WEIGHTS = {
 READ_TOPICS = ("новости", "книги", "то, что он любит", "сны", "свои проекты")
 
 
+def summarize_result(value: Any, limit: int = 160) -> str:
+    """Человеческая строка вместо repr словаря.
+
+    Журнал читает и она, и панель. `{'source': 'tass', 'items': [...]}` — это
+    выгрузка; «tass: В Белгородской области…» — это её день.
+    """
+
+    def brief(item: Any, size: int = 40) -> str:
+        return " ".join(str(item).split())[:size]
+
+    if isinstance(value, dict):
+        bits: list[str] = []
+        for key, val in value.items():
+            if isinstance(val, list) and val:
+                bits.append(f"{key}: {', '.join(brief(v) for v in val[:2])}")
+            elif isinstance(val, str) and val:
+                bits.append(f"{key}: {brief(val)}")
+            elif isinstance(val, (int, float, bool)):
+                bits.append(f"{key}: {val}")
+        text = "; ".join(bits)
+    elif isinstance(value, list):
+        text = ", ".join(brief(v) for v in value[:3])
+    else:
+        text = str(value)
+    text = " ".join(text.split())
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
 async def do_activity(
     kind: str,
     gateway,  # noqa: ANN001 - ToolGateway
@@ -54,7 +83,7 @@ async def do_activity(
         conn,
         kind="self",
         target=kind,
-        result=str(result.value)[:200] if result.ok else f"не вышло: {result.reason}",
+        result=summarize_result(result.value) if result.ok else f"не вышло: {result.reason}",
         note="сама, без просьбы",
     )
     return result.to_dict()
@@ -81,6 +110,57 @@ def daily_note(conn: sqlite3.Connection, lines: list[str]) -> str:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(f"\n## {datetime.now():%d.%m %H:%M}\n" + "\n".join(f"- {line}" for line in lines) + "\n")
     return str(path)
+
+
+# Словарь занятий: в журнале лежат машинные имена, а в памяти и в реплике они
+# должны читаться как её жизнь, а не как выгрузка логов.
+ACTIVITY_WORDS = {
+    "games.play": "играла",
+    "web.read_news": "читала новости",
+    "web.find_books": "искала книги",
+    "notes.write": "записала мысль",
+    "machine.observe": "смотрела на машину",
+    "projects.progress": "двигала свой проект",
+    "self.reflect": "думала о себе",
+}
+
+
+def _readable_result(result: str, limit: int = 160) -> str:
+    """Починить старые строки журнала, где итог лежал python-repr.
+
+    Разбираем на лету при чтении: переписывать базу не нужно, а в памяти
+    и в панели всё равно должно читаться по-человечески.
+    """
+    text = result.strip()
+    if text[:1] not in "{[":
+        return result[:limit] + ("…" if len(result) > limit else "")
+    # Старые строки обрезаны на 200 символах, поэтому просто literal_eval не
+    # хватает: закрываем скобки и отбрасываем недописанный хвост по одному
+    # элементу, пока не разберётся.
+    candidate = text
+    for _ in range(8):
+        if candidate.count("'") % 2 == 1:
+            candidate += "'"  # недописанная строка в конце
+        open_sq = candidate.count("[") - candidate.count("]")
+        open_cur = candidate.count("{") - candidate.count("}")
+        candidate += "]" * open_sq + "}" * open_cur
+        try:
+            return summarize_result(ast.literal_eval(candidate), limit=limit)
+        except (ValueError, SyntaxError):
+            cut = candidate.rfind(", ")
+            if cut <= 0:
+                break
+            candidate = candidate[:cut]
+    return result[:limit] + ("…" if len(result) > limit else "")
+
+
+def describe_activity(target: str, result: str = "", when: str = "") -> str:
+    """Строка журнала по-человечески: «вчера читала новости: nplus1, хабр»."""
+    verb = ACTIVITY_WORDS.get(target, target or "была занята")
+    clean = _readable_result(result, limit=160) if result else ""
+    tail = f": {clean}" if clean else ""
+    stamp = f"[{when}] " if when else ""
+    return f"{stamp}{verb}{tail}"
 
 
 def recent_notes(lines: int = 6) -> list[str]:

@@ -88,6 +88,10 @@ class EmotionsConfig:
     sigmoid: dict[str, float] = field(default_factory=lambda: {"k": 4.0, "s0": 0.3, "i_max": 1.0})
     mirroring: float = 0.15
     rumination_chance: float = 0.15
+    # Оценка эмоций отдельным вызовом модели. "auto" отключает её, когда модель
+    # и так вязнет: лучше честная эвристика через минуту, чем точный ответ через две.
+    appraisal_model: str = "auto"  # auto | always | never
+    appraisal_slow_ms: int = 12000
 
 
 @dataclass(frozen=True)
@@ -236,6 +240,8 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             sigmoid={**_sub(emo_raw, "sigmoid")},
             mirroring=float(emo_raw.get("mirroring", 0.15)),
             rumination_chance=float(emo_raw.get("rumination_chance", 0.15)),
+            appraisal_model=str(emo_raw.get("appraisal_model", "auto")),
+            appraisal_slow_ms=int(emo_raw.get("appraisal_slow_ms", 12000)),
         ),
         latency=LatencyConfig(**{**_sub(raw, "latency")}),
         llm=LLMConfig(**{**_sub(raw, "llm")}),

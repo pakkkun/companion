@@ -92,9 +92,11 @@ class Appraiser:
         self.router = router
 
     async def evaluate(
-        self, user_text: str, *, context: str = "", state_hint: str = ""
+        self, user_text: str, *, context: str = "", state_hint: str = "", use_model: bool = True
     ) -> Appraisal:
         user_arousal, user_valence = _user_signal(user_text)
+        if not use_model:
+            return self._heuristic(user_text, user_arousal, user_valence, "модель занята")
         prompt = (
             "Оцени реплику собеседника с точки зрения ИИ-компаньона, которая с ним общается.\n"
             f"Контекст: {context or 'обычный разговор'}\n"
@@ -134,16 +136,26 @@ class Appraiser:
             )
         except Exception as exc:  # noqa: BLE001 - диалог не должен падать из-за оценки
             log.info("Оценка через модель не удалась (%s), беру эвристику", type(exc).__name__)
-            deltas, label, significance, reason = heuristic_deltas(user_text)
-            return Appraisal(
-                deltas=deltas,
-                label=label,
-                significance=significance,
-                reason=reason,
-                source="heuristic",
-                user_arousal=user_arousal,
-                user_valence=user_valence,
-            )
+            return self._heuristic(user_text, user_arousal, user_valence)
+
+    def _heuristic(
+        self, user_text: str, user_arousal: float, user_valence: float, note: str = ""
+    ) -> Appraisal:
+        """Оценка без модели: по словам и знакам препинания.
+
+        Хуже по нюансам, но честная: эмоция всё равно меняется по-настоящему,
+        просто грубее. И она не стоит лишних сорока секунд ожидания.
+        """
+        deltas, label, significance, reason = heuristic_deltas(user_text)
+        return Appraisal(
+            deltas=deltas,
+            label=label,
+            significance=significance,
+            reason=f"{reason} ({note})" if note else reason,
+            source="heuristic",
+            user_arousal=user_arousal,
+            user_valence=user_valence,
+        )
 
 
 def _num(value: Any, default: float = 0.0) -> float:

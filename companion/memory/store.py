@@ -63,7 +63,7 @@ def estimate_importance(text: str, role: str) -> float:
 class MemoryFragment:
     """Фрагмент памяти, который попадает в промпт."""
 
-    kind: str  # message | fact
+    kind: str  # message | fact | activity
     text: str
     score: float
     ts: str = ""
