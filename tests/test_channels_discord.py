@@ -8,10 +8,16 @@ from __future__ import annotations
 
 import time
 
+import httpx
 import pytest
 
 from companion.channels.discord import DiscordCompanion, split_message, tool_phrase
-from companion.channels.discord_api import DiscordApiError
+from companion.channels.discord_api import (
+    DiscordApi,
+    DiscordApiError,
+    DiscordCaptchaRequired,
+    DiscordPrivateMessagesRestricted,
+)
 from companion.config import load_config
 from companion.core.bus import DialogueStream
 
@@ -119,6 +125,51 @@ def test_split_message_cuts_long_word():
 def test_tool_phrase_is_human():
     assert tool_phrase("fs.write") == "записать файл"
     assert tool_phrase("что-то неизвестное") == "что-то неизвестное"
+
+
+# --- ошибки Discord ------------------------------------------------------------
+
+
+def api_with_response(response: httpx.Response) -> DiscordApi:
+    """API, который отвечает заранее заданным ответом."""
+    api = DiscordApi("test-token", rest_base="https://example.test")
+    api._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
+    return api
+
+
+@pytest.mark.asyncio()
+async def test_captcha_is_reported_honestly():
+    """Discord требует капчу — это не «ошибка отправки», а конкретная причина."""
+    api = api_with_response(
+        httpx.Response(
+            400,
+            json={"captcha_key": ["captcha-required"], "captcha_sitekey": "sitekey"},
+        )
+    )
+    with pytest.raises(DiscordCaptchaRequired):
+        await api.send_message("42", "привет")
+    await api.close()
+
+
+@pytest.mark.asyncio()
+async def test_private_messages_restriction_is_named():
+    """Код 340002 — ограничение аккаунта, а не «сообщение потерялось»."""
+    api = api_with_response(
+        httpx.Response(403, json={"message": "Send private messages restricted", "code": 340002})
+    )
+    with pytest.raises(DiscordPrivateMessagesRestricted):
+        await api.send_message("42", "привет")
+    await api.close()
+
+
+@pytest.mark.asyncio()
+async def test_dead_token_is_named():
+    """401 — это «токен отозван», а не загадочное «Discord отвечает 401»."""
+    api = api_with_response(httpx.Response(401, json={"message": "401: Unauthorized"}))
+    with pytest.raises(DiscordApiError) as err:
+        await api.me()
+    assert "токен" in str(err.value)
+    await api.close()
 
 
 # --- приём сообщений ----------------------------------------------------------

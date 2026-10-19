@@ -19,7 +19,13 @@ from typing import Any
 
 from ..config import AppConfig
 from ..dialogue import Dialogue
-from .discord_api import DiscordApi, DiscordApiError, DiscordGateway
+from .discord_api import (
+    DiscordApi,
+    DiscordApiError,
+    DiscordCaptchaRequired,
+    DiscordGateway,
+    DiscordPrivateMessagesRestricted,
+)
 
 log = logging.getLogger(__name__)
 
@@ -258,6 +264,16 @@ class DiscordCompanion:
         for chunk in split_message(text):
             try:
                 await self.api.send_message(channel_id, chunk)
+            except DiscordCaptchaRequired:
+                # Discord не пускает запросы без браузерного отпечатка: честно говорим,
+                # что сообщение не дошло, и не делаем вид, что ответ состоялся.
+                log.error(
+                    "Discord: отправка отклонена — требуется капча (сообщение не доставлено)"
+                )
+                return
+            except DiscordPrivateMessagesRestricted as exc:
+                log.error("Discord: %s", exc)
+                return
             except DiscordApiError as exc:
                 log.error("Discord: не отправила сообщение: %s", exc)
                 return
@@ -276,6 +292,9 @@ class DiscordCompanion:
                 channel_id,
                 f"Нужно твоё подтверждение: {phrase}{details}\n✅ — разрешаю, ❌ — не надо.",
             )
+        except DiscordCaptchaRequired:
+            log.error("Discord: запрос подтверждения не отправлен — требуется капча")
+            return
         except DiscordApiError as exc:
             log.error("Discord: не отправила запрос подтверждения: %s", exc)
             return
