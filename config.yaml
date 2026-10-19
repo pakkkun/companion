@@ -14,7 +14,7 @@ paths:
   screenshots_dir: data/screenshots
 
 persona:
-  name: "—she_"
+  name: "Ника"
   # Личность живёт в текстовых файлах: их правка = правка характера, поэтому версионируется в git
   instructions_file: instructions/main.md
   character_file: characters/main.md

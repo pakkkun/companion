@@ -199,7 +199,16 @@ def test_persona_loads_from_files():
     assert persona.instructions  # инструкции прочитались
     assert persona.examples  # банк реплик не пуст
     summary = persona_summary(persona)
-    assert summary["character_filled"] is False  # характер ещё заготовка
+    assert summary["character_filled"] is True  # характер заполнен, а не заготовка
+    assert "______" not in persona.character
+
+
+def test_character_requires_feminine_self_reference():
+    """Женский род о себе — не просьба, а часть личности: проверяем файлами."""
+    cfg = load_config(REPO_ROOT)
+    persona = load_persona(cfg)
+    text = f"{persona.instructions}\n{persona.character}".lower()
+    assert "женском роде" in text
 
 
 def test_examples_block_is_rendered():
