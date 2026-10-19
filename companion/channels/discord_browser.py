@@ -34,6 +34,75 @@ COMPOSER = (
 MESSAGE_ITEM = "[data-list-item-id]"
 CAPTCHA_FRAME = "iframe[src*='hcaptcha'], iframe[title*='captcha' i]"
 
+# Наблюдение за окном. Скрипт живёт в странице и следит за появлением новых
+# сообщений: Discord показывает их как новые элементы списка, у каждого в
+# data-list-item-id лежит id сообщения, а рядом — автор, текст и время.
+# Всё, что было до «взведения», считается историей и не перескакивает в диалог.
+WATCH_SCRIPT = """
+(() => {
+    if (window.__companionWatch) return 'уже слежу';
+    const PREFIX = 'chat-messages___chat-messages-';
+    const seen = new Set();
+    let armed = false;
+    let maxId = 0n;
+
+    const readIds = (listId) => {
+        const parts = listId.split('-');
+        return {channel: parts[parts.length - 2] || '', message: parts[parts.length - 1] || ''};
+    };
+
+    const scan = () => {
+        document.querySelectorAll('[data-list-item-id]').forEach((el) => {
+            const listId = el.getAttribute('data-list-item-id') || '';
+            if (!listId.startsWith(PREFIX)) return;
+            if (seen.has(listId)) return;
+            seen.add(listId);
+            const ids = readIds(listId);
+            let num = 0n;
+            try { num = BigInt(ids.message); } catch (e) { return; }
+            if (!armed) { if (num > maxId) maxId = num; return; }
+            // Старое сообщение: id в Discord растёт, значит порядок известен.
+            if (num <= maxId) return;
+            maxId = num;
+            const content = el.querySelector('[id^="message-content-"]');
+            const time = el.querySelector('time');
+            const author = el.querySelector('[class*="username"]');
+            const text = content ? (content.innerText || '').trim() : '';
+            if (!text) return;
+            const payload = {
+                id: ids.message,
+                channel_id: ids.channel,
+                author: author ? (author.innerText || '').trim() : '',
+                content: text,
+                ts: time ? (time.getAttribute('datetime') || '') : '',
+            };
+            try { window.__companionMessage(payload); } catch (e) { /* страница могла уйти */ }
+        });
+    };
+
+    window.__companionWatch = {
+        arm: () => {
+            // Всё, что уже на экране, — история. Дальше считаем только новое.
+            document.querySelectorAll('[data-list-item-id]').forEach((el) => {
+                const listId = el.getAttribute('data-list-item-id') || '';
+                if (!listId.startsWith(PREFIX)) return;
+                const ids = readIds(listId);
+                try {
+                    const num = BigInt(ids.message);
+                    if (num > maxId) maxId = num;
+                } catch (e) { /* не сообщение */ }
+            });
+            armed = true;
+            return true;
+        },
+    };
+
+    new MutationObserver(scan).observe(document.body, {childList: true, subtree: true});
+    setInterval(scan, 500);
+    return 'слежу';
+})()
+"""
+
 # Что страница расскажет о себе. Значения сессии не выгружаются: только длина
 # токена и имена ключей — этого хватает, чтобы понять, где он лежит.
 _PAGE_PROBES = {
@@ -203,6 +272,118 @@ class DiscordBrowser:
         self.last_error = "не вошла в аккаунт"
         return False
 
+    # --- чтение входящих из окна ------------------------------------------------
+
+    async def watch_messages(self, handler: Any) -> None:
+        """Включает наблюдение за новыми сообщениями прямо в окне.
+
+        handler получает словарь: id, channel_id, author, content, ts. Это
+        замена шлюзу: токен не нужен, а сообщения приходят из настоящего
+        веб-клиента.
+        """
+        page = self._page
+        if page is None:
+            return
+        try:
+            await page.expose_function("__companionMessage", handler)
+        except Exception as exc:  # noqa: BLE001 - уже навешано или страница ушла
+            log.debug("Discord: не получилось подписаться на окно: %s", exc)
+        await self.install_watch()
+
+    async def install_watch(self) -> None:
+        """Вешает наблюдение в страницу (после каждой перезагрузки — заново)."""
+        page = self._page
+        if page is None:
+            return
+        try:
+            await page.evaluate(WATCH_SCRIPT)
+        except Exception as exc:  # noqa: BLE001 - страница могла переехать
+            log.debug("Discord: наблюдение за окном не поставилось: %s", exc)
+
+    async def arm_watch(self, max_wait_ms: int = 8000) -> None:
+        """Отмечает всё, что видно на экране, как историю.
+
+        Сначала ждём, пока переписка перестанет меняться: значит, история
+        доехала и её можно принять за прошлое. Дальше в диалог попадает
+        только то, что пришло после.
+        """
+        page = self._page
+        if page is None:
+            return
+        try:
+            stable = 0
+            last = -1
+            waited = 0
+            while waited < max_wait_ms:
+                count = await page.evaluate(
+                    "() => document.querySelectorAll("
+                    "'[data-list-item-id^=\"chat-messages___chat-messages-\"]').length"
+                )
+                if count == last:
+                    stable += 1
+                    if stable >= 2:
+                        break
+                else:
+                    stable = 0
+                last = count
+                await page.wait_for_timeout(400)
+                waited += 400
+            await page.evaluate("() => window.__companionWatch && window.__companionWatch.arm()")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не получилось взвести наблюдение: %s", exc)
+
+    def current_channel_id(self) -> str:
+        """Какая беседа сейчас открыта в окне (по адресу)."""
+        page = self._page
+        if page is None:
+            return ""
+        try:
+            url = page.url
+        except Exception:  # noqa: BLE001
+            return ""
+        marker = "/channels/@me/"
+        if marker not in url:
+            return ""
+        tail = url.split(marker, 1)[1]
+        return tail.split("/", 1)[0].split("?", 1)[0]
+
+    async def open_chat(self, channel_id: str) -> bool:
+        """Открыть беседу в окне, если она ещё не открыта."""
+        page = self._page
+        if page is None:
+            return False
+        if self.current_channel_id() == str(channel_id):
+            return True
+        try:
+            await page.goto(CHAT_URL.format(channel_id=channel_id), wait_until="domcontentloaded")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не открылась беседа %s: %s", channel_id, exc)
+            return False
+        await self.install_watch()
+        await self.arm_watch()
+        return True
+
+    async def show_typing(self, channel_id: str) -> bool:
+        """Показать «печатает…» как человек: просто коснуться поля ввода.
+
+        Discord показывает индикатор по событиям ввода, поэтому настоящий
+        пробел с последующим удалением — ровно то, что делает человек.
+        """
+        page = self._page
+        if page is None or not self.logged_in:
+            return False
+        if self.current_channel_id() != str(channel_id):
+            return False  # не будем уводить окно в другую беседу
+        try:
+            composer = page.locator(COMPOSER).last
+            await composer.click(timeout=5000)
+            await page.keyboard.type(" ")
+            await page.keyboard.press("Backspace")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не показала «печатает…»: %s", exc)
+            return False
+
     # --- отправка -------------------------------------------------------------
 
     async def send(self, channel_id: str, chunks: list[str]) -> dict[str, Any]:
@@ -217,7 +398,12 @@ class DiscordBrowser:
         if not self.logged_in:
             raise DiscordBrowserError("в окне нет входа в аккаунт")
 
-        await page.goto(CHAT_URL.format(channel_id=channel_id), wait_until="domcontentloaded")
+        if self.current_channel_id() != str(channel_id):
+            await page.goto(CHAT_URL.format(channel_id=channel_id), wait_until="domcontentloaded")
+            await self.install_watch()
+            # История этой беседы — не новость. Взводим наблюдение до набора
+            # текста, чтобы то, что придёт во время ответа, она услышала.
+            await self.arm_watch()
         try:
             await page.wait_for_selector(COMPOSER, timeout=30000)
         except Exception as exc:  # noqa: BLE001
@@ -238,8 +424,10 @@ class DiscordBrowser:
                 raise DiscordBrowserError("сообщение не появилось в беседе")
 
         last = page.locator(MESSAGE_ITEM).last
-        message_id = await last.get_attribute("data-list-item-id")
-        return {"id": str(message_id or ""), "chunks": list(chunks)}
+        list_id = str(await last.get_attribute("data-list-item-id") or "")
+        # В списке id выглядит как chat-messages___chat-messages-<канал>-<сообщение>
+        message_id = list_id.rsplit("-", 1)[-1] if list_id else ""
+        return {"id": message_id, "chunks": list(chunks)}
 
     async def _wait_for_message(self, chunk: str, timeout_ms: int = 20000) -> bool:
         """Ждёт, пока отправленное сообщение появится в списке беседы.

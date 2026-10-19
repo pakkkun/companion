@@ -81,9 +81,18 @@ class ChannelConfig:
     name: str
     enabled: bool = False
     token_env: str | None = None
+    # Токен включай осознанно: Discord считает такие запросы самостоятельной
+    # отправкой и метит аккаунт как спам. Без токена канал живёт на окне
+    # браузера: там она читает и пишет сама.
+    use_token: bool = False
     # Кому можно писать в канал: пустой список — кому угодно, кто дотянется.
     # В личных каналах лучше ограничить себя одним id.
     allowed_user_ids: tuple[str, ...] = ()
+    # В окне видно только имя, а не id: кому можно отвечать по имени.
+    allowed_user_names: tuple[str, ...] = ()
+    # Как она подписана в Discord: по этому имени её собственные сообщения
+    # отличаются от чужих.
+    self_name: str = ""
     browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
@@ -270,9 +279,14 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             name=name,
             enabled=bool(_sub(channels_raw, name).get("enabled", False)),
             token_env=_sub(channels_raw, name).get("token_env"),
+            use_token=bool(_sub(channels_raw, name).get("use_token", False)),
             allowed_user_ids=tuple(
                 str(uid) for uid in (_sub(channels_raw, name).get("allowed_user_ids") or [])
             ),
+            allowed_user_names=tuple(
+                str(name_) for name_ in (_sub(channels_raw, name).get("allowed_user_names") or [])
+            ),
+            self_name=str(_sub(channels_raw, name).get("self_name", "")),
             browser=_browser_cfg(name),
         )
         for name in ("web", "telegram", "discord")

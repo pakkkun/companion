@@ -78,14 +78,18 @@ async def _start_discord(
     gateway: ToolGateway,
     lifecycle: SleepController,
 ) -> Any:
-    """Поднимает канал Discord, если он включён и токен есть в окружении.
+    """Поднимает канал Discord, если он включён.
 
-    Токен читается только из переменной окружения: в коде, конфиге и логах его нет.
+    Токен читается только из переменной окружения: в коде, конфиге и логах его
+    нет. И он необязателен: канал живёт на окне браузера, а токен нужен только
+    шлюзу и «печатает…».
     """
     channel_cfg = cfg.channel("discord")
     if not channel_cfg.enabled:
         return None
-    token = os.environ.get(channel_cfg.token_env or "DISCORD_USER_TOKEN", "").strip()
+    token = ""
+    if channel_cfg.use_token:
+        token = os.environ.get(channel_cfg.token_env or "DISCORD_USER_TOKEN", "").strip()
     browser = None
     if channel_cfg.browser.enabled:
         from ..channels.discord_browser import DiscordBrowser
@@ -108,6 +112,8 @@ async def _start_discord(
         tools=gateway,
         lifecycle=lifecycle,
         allowed_user_ids=channel_cfg.allowed_user_ids,
+        allowed_user_names=channel_cfg.allowed_user_names,
+        self_name=channel_cfg.self_name,
         browser=browser,
     )
     await bot.start()

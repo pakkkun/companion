@@ -100,6 +100,8 @@ class DiscordCompanion:
         api: DiscordApi | None = None,
         connection: DiscordGateway | None = None,
         browser: DiscordBrowser | None = None,
+        allowed_user_names: tuple[str, ...] = (),
+        self_name: str = "",
     ) -> None:
         self.config = config
         self.dialogue = dialogue
@@ -107,10 +109,15 @@ class DiscordCompanion:
         self.tools = tools
         self.lifecycle = lifecycle
         self.allowed_user_ids = {str(uid).strip() for uid in allowed_user_ids if str(uid).strip()}
+        # В окне видно имя, а не id: по нему же отсекаются чужие.
+        self.allowed_user_names = {
+            str(name).strip().casefold() for name in allowed_user_names if str(name).strip()
+        }
+        self.self_name = self_name.strip()
         self.api = api or DiscordApi(token)
         self.connection = connection or DiscordGateway(token, self._handle_event)
-        # Окно браузера: если оно есть, она пишет через настоящий веб-клиент,
-        # а токен берёт оттуда же — он всегда свежий.
+        # Окно браузера: в нём она читает и пишет сама. Это основной путь:
+        # токен тут не нужен, а Discord такие запросы метит как спам.
         self.browser = browser
         self._user_id = ""
         self._approvals: dict[str, int] = {}  # id сообщения -> id запроса подтверждения
@@ -121,11 +128,14 @@ class DiscordCompanion:
     # --- запуск и остановка --------------------------------------------------
 
     async def start(self) -> None:
-        """Входит под своим аккаунтом и поднимает шлюз."""
+        """Входит под своим аккаунтом и поднимает шлюз (если есть токен)."""
         self._restore_last_chat()
         await self._start_browser()
         if not self.token:
-            log.info("Discord: токен не задан — канал не запущен")
+            if self.browser is None:
+                log.info("Discord: токен не задан — канал не запущен")
+                return
+            log.info("Discord: работаю через окно браузера, токен не нужен")
             return
         try:
             me = await self.api.me()
@@ -146,10 +156,10 @@ class DiscordCompanion:
         await self.connection.start()
 
     async def _start_browser(self) -> None:
-        """Поднять окно браузера: в нём она пишет сама.
+        """Поднять окно браузера: в нём она читает и пишет сама.
 
-        Токен из окна — подарок, а не условие работы: если веб-клиент его не
-        отдаёт, она всё равно пишет через окно, а читает входящее по шлюзу.
+        Окно — основной путь: входящие она берёт прямо из страницы, а токен
+        (если он есть) нужен только шлюзу и «печатает…».
         """
         if self.browser is None:
             return
@@ -160,6 +170,11 @@ class DiscordCompanion:
             return
         if not started:
             return
+        await self.browser.watch_messages(self._handle_browser_message)
+        # Открываем ту беседу, где в последний раз говорили: окно должно
+        # смотреть на переписку, иначе она не видит входящих.
+        if self._last_chat:
+            await self.browser.open_chat(self._last_chat[0])
         # Ждём входа в фоне: сервис должен работать и без Discord.
         self._browser_task = asyncio.create_task(
             self._watch_browser(), name="discord-browser"
@@ -210,6 +225,7 @@ class DiscordCompanion:
             await self._handle_reaction(data)
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
+        """Сообщение от шлюза (по токену)."""
         author = data.get("author") or {}
         if author.get("bot"):
             return
@@ -222,14 +238,27 @@ class DiscordCompanion:
         channel_id = str(data.get("channel_id") or "")
         if not text or not channel_id:
             return
+        await self._process_incoming(channel_id, text)
+
+    async def _handle_browser_message(self, data: dict[str, Any]) -> None:
+        """Новое сообщение, прочитанное прямо из окна браузера."""
+        author = str(data.get("author") or "").strip()
+        text = str(data.get("content") or "").strip()
+        channel_id = str(data.get("channel_id") or "")
+        if not text or not channel_id:
+            return
+        if self.self_name and author.casefold() == self.self_name.casefold():
+            return  # это она сама
+        if not self._is_allowed_name(author):
+            log.info("Discord: сообщение от постороннего (%s) — пропускаю", author or "?")
+            return
+        await self._process_incoming(channel_id, text)
+
+    async def _process_incoming(self, channel_id: str, text: str) -> None:
+        """Общий путь входящего сообщения: диалог, ответ, доставка."""
         self._last_chat = (channel_id, time.time())
         self._remember_chat(channel_id)
-        log.info(
-            "Discord: сообщение от %s (id %s), канал %s",
-            author.get("global_name") or author.get("username") or "он",
-            author.get("id"),
-            channel_id,
-        )
+        log.info("Discord: новое сообщение, канал %s", channel_id)
 
         stop_word = (getattr(self.config.tools, "stop_word", "") or "").strip().lower()
         if stop_word and text.lower() == stop_word:
@@ -238,7 +267,7 @@ class DiscordCompanion:
 
         typing = asyncio.create_task(self._typing_loop(channel_id))
         try:
-            await self.api.start_typing(channel_id)
+            await self._start_typing(channel_id)
             reply, approval = await self._dialogue_reply(self.chat_id(channel_id), text)
         finally:
             typing.cancel()
@@ -291,6 +320,16 @@ class DiscordCompanion:
             return True
         return str(user_id) in self.allowed_user_ids
 
+    def _is_allowed_name(self, name: str) -> bool:
+        """В окне видно имя, а не id: сверяем по имени.
+
+        Если имена не заданы, а ids заданы — не пропускаем никого: пустить
+        чужое сообщение хуже, чем промолчать.
+        """
+        if not self.allowed_user_names:
+            return not self.allowed_user_ids
+        return name.strip().casefold() in self.allowed_user_names
+
     async def _dialogue_reply(
         self, chat_id: str, text: str
     ) -> tuple[str, dict[str, Any] | None]:
@@ -334,7 +373,18 @@ class DiscordCompanion:
         """Индикатор «печатает…»: Discord гасит его через 10 секунд, поэтому шлём снова."""
         while True:
             await asyncio.sleep(8)
-            await self.api.start_typing(channel_id)
+            await self._start_typing(channel_id)
+
+    async def _start_typing(self, channel_id: str) -> None:
+        """Показать «печатает…»: через API, если есть токен, иначе через окно."""
+        if self.token:
+            try:
+                await self.api.start_typing(channel_id)
+                return
+            except DiscordApiError as exc:
+                log.debug("Discord: индикатор через API не сработал: %s", exc)
+        if self.browser is not None:
+            await self.browser.show_typing(channel_id)
 
     async def _send(self, channel_id: str, text: str, chat_id: str | None = None) -> bool:
         """Отправить текст в канал. False — сообщение не дошло.
@@ -359,10 +409,13 @@ class DiscordCompanion:
 
         chunks = split_message(text)
         if self.browser is not None and self.browser.logged_in:
-            delivered = await self._send_via_browser(channel_id, chunks, chat_id)
-            if delivered:
+            if await self._send_via_browser(channel_id, chunks, chat_id):
                 return True
             # Окно не справилось — пробуем обычным путём, вдруг Discord уже отпустил.
+        if not self.token:
+            # Пути через API нет: Discord считает такие запросы самостоятельной
+            # отправкой и метит аккаунт. Туда не стучимся вообще.
+            return False
 
         reason = ""
         for chunk in chunks:
@@ -393,22 +446,25 @@ class DiscordCompanion:
 
     async def _send_via_browser(
         self, channel_id: str, chunks: list[str], chat_id: str | None
-    ) -> bool:
-        """Отправка через окно браузера: там настоящий веб-клиент."""
+    ) -> str:
+        """Отправка через окно браузера: там настоящий веб-клиент.
+
+        Возвращает id доставленного сообщения (пустая строка — не дошло).
+        """
         try:
             message = await self.browser.send(channel_id, chunks)
         except DiscordBrowserCaptcha as exc:
             # Проверку решает человек в окне: кодом это не обойти и не нужно.
             log.error("Discord: %s — реши её в открытом окне", exc)
             self._mark_not_delivered(chat_id, "требуется подтверждение в окне браузера")
-            return False
+            return ""
         except DiscordBrowserError as exc:
             log.error("Discord: окно браузера не справилось: %s", exc)
             self._mark_not_delivered(chat_id, f"окно браузера: {exc}")
-            return False
+            return ""
         message_id = str(message.get("id") or "")
         log.info("Discord: отправила через окно браузера (сообщение %s)", message_id or "—")
-        return True
+        return message_id
 
     def _mark_not_delivered(self, chat_id: str | None, reason: str) -> None:
         """Отметить в памяти, что реплика не дошла: молчать об этом нельзя."""
@@ -437,11 +493,13 @@ class DiscordCompanion:
     def status(self) -> dict[str, Any]:
         """Состояние канала для панели: куда она пишет и не заблокирован ли Discord."""
         channel_id = self._last_chat[0] if self._last_chat else ""
+        browser_ready = bool(self.browser is not None and self.browser.logged_in)
         return {
-            "available": bool(self._user_id),
+            "available": bool(self._user_id) or browser_ready,
             "chat_id": self.chat_id(channel_id) if channel_id else "",
             "channel_id": channel_id,
             "restricted": self._restricted_until > time.time(),
+            "source": "шлюз" if self.token else "окно браузера",
             "browser": self.browser.status() if self.browser is not None else {"running": False},
         }
 
@@ -484,25 +542,30 @@ class DiscordCompanion:
             path = args.get("path") or args.get("url") or args.get("command")
             if path:
                 details = f"\n{str(path)[:200]}"
-        try:
-            message = await self.api.send_message(
-                channel_id,
-                f"Нужно твоё подтверждение: {phrase}{details}\n✅ — разрешаю, ❌ — не надо.",
+        text = f"Нужно твоё подтверждение: {phrase}{details}\n✅ — разрешаю, ❌ — не надо."
+        message_id = ""
+        if self.browser is not None and self.browser.logged_in:
+            message_id = await self._send_via_browser(
+                channel_id, [text], self.chat_id(channel_id)
             )
-        except DiscordCaptchaRequired:
-            log.error("Discord: запрос подтверждения не отправлен — требуется капча")
-            return
-        except DiscordPrivateMessagesRestricted as exc:
-            log.error("Discord: %s", exc)
-            self._restricted_until = time.time() + RESTRICTED_COOLDOWN_SECONDS
-            return
-        except DiscordApiError as exc:
-            log.error("Discord: не отправила запрос подтверждения: %s", exc)
-            return
+        if not message_id:
+            try:
+                message = await self.api.send_message(channel_id, text)
+            except DiscordCaptchaRequired:
+                log.error("Discord: запрос подтверждения не отправлен — требуется капча")
+                return
+            except DiscordPrivateMessagesRestricted as exc:
+                log.error("Discord: %s", exc)
+                self._restricted_until = time.time() + RESTRICTED_COOLDOWN_SECONDS
+                return
+            except DiscordApiError as exc:
+                log.error("Discord: не отправила запрос подтверждения: %s", exc)
+                return
+            message_id = str(message.get("id") or "")
         approval_id = approval.get("approval_id")
-        if approval_id is None or not isinstance(message, dict):
+        if approval_id is None or not message_id:
             return
-        self._approvals[str(message.get("id"))] = int(approval_id)
+        self._approvals[message_id] = int(approval_id)
 
 
 __all__ = ["DiscordCompanion", "split_message", "tool_phrase", "MESSAGE_LIMIT"]

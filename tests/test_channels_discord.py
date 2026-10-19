@@ -85,6 +85,55 @@ class FakeDialogue:
         return stream
 
 
+class FakeBrowser:
+    """Окно браузера-заглушка: видно, что она туда отправила."""
+
+    def __init__(self, logged_in: bool = True) -> None:
+        self.logged_in = logged_in
+        self.sent: list[tuple[str, list[str]]] = []
+        self.opened: list[str] = []
+        self.typing: list[str] = []
+
+    async def start(self) -> bool:
+        return True
+
+    async def close(self) -> None:
+        return None
+
+    async def token(self) -> str:
+        return ""
+
+    async def check_login(self) -> bool:
+        return self.logged_in
+
+    async def wait_for_login(self, wait_seconds: float = 300.0) -> bool:
+        return self.logged_in
+
+    async def watch_messages(self, handler) -> None:
+        self.handler = handler
+
+    async def install_watch(self) -> None:
+        return None
+
+    async def arm_watch(self, settle_ms: int = 1200) -> None:
+        return None
+
+    async def open_chat(self, channel_id: str) -> bool:
+        self.opened.append(channel_id)
+        return True
+
+    async def show_typing(self, channel_id: str) -> bool:
+        self.typing.append(channel_id)
+        return True
+
+    async def send(self, channel_id: str, chunks: list[str]) -> dict:
+        self.sent.append((channel_id, list(chunks)))
+        return {"id": "9001", "chunks": list(chunks)}
+
+    def status(self) -> dict:
+        return {"running": True, "logged_in": self.logged_in}
+
+
 def make_bot(dialogue: FakeDialogue | None = None, **kwargs) -> DiscordCompanion:
     api = kwargs.pop("api", None) or FakeApi()
     connection = kwargs.pop("connection", None) or FakeConnection()
@@ -237,6 +286,90 @@ async def test_status_reports_last_chat():
     assert bot.status()["chat_id"] == ""
     await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
     assert bot.status()["chat_id"] == "discord:42"
+
+
+# --- чтение входящих из окна браузера -------------------------------------------
+
+
+def browser_message(
+    author: str = "notzer0puck",
+    content: str = "привет",
+    channel_id: str = "42",
+) -> dict:
+    """Сообщение, прочитанное из окна: там видно имя, а не id."""
+    return {
+        "id": "1561790000000000000",
+        "channel_id": channel_id,
+        "author": author,
+        "content": content,
+        "ts": "2026-10-19T20:00:00.000Z",
+    }
+
+
+@pytest.mark.asyncio()
+async def test_message_from_window_is_answered():
+    """Окно — источник входящих: сообщение от него доходит до диалога и ответа."""
+    browser = FakeBrowser()
+    bot = make_bot(
+        FakeDialogue([("done", {"text": "Я здесь"})]),
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(browser_message())
+    assert bot.dialogue.calls == [("discord", "discord:42", "привет")]
+    assert browser.sent == [("42", ["Я здесь"])]
+
+
+@pytest.mark.asyncio()
+async def test_own_message_from_window_is_ignored():
+    """Она не отвечает сама себе, даже если окно показало её сообщение."""
+    browser = FakeBrowser()
+    bot = make_bot(
+        FakeDialogue(),
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(browser_message(author="Zera"))
+    assert bot.dialogue.calls == []
+    assert browser.sent == []
+
+
+@pytest.mark.asyncio()
+async def test_stranger_from_window_is_ignored():
+    """В окне видно имя: чужие сообщения она не слушает."""
+    browser = FakeBrowser()
+    bot = make_bot(
+        FakeDialogue(),
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(browser_message(author="кто-то ещё"))
+    assert bot.dialogue.calls == []
+    assert browser.sent == []
+
+
+def test_allowed_names_check():
+    """Пустой список имён при заданных id — не пропускаем никого."""
+    bot = make_bot(allowed_user_ids=("7",))
+    assert bot._is_allowed_name("кто угодно") is False
+    bot = make_bot(allowed_user_names=("notzer0puck",))
+    assert bot._is_allowed_name("Notzer0puck") is True
+    assert bot._is_allowed_name("другой") is False
+
+
+@pytest.mark.asyncio()
+async def test_without_token_nothing_goes_to_api():
+    """Без токена путь через API закрыт: Discord считает его самостоятельной отправкой."""
+    browser = FakeBrowser()
+    api = FakeApi()
+    bot = make_bot(FakeDialogue(), browser=browser, api=api)
+    bot.token = ""
+    assert await bot._send("42", "привет") is True
+    assert browser.sent == [("42", ["привет"])]
+    assert api.sent == []
 
 
 # --- приём сообщений ----------------------------------------------------------
