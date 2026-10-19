@@ -198,6 +198,27 @@ class Initiator:
         except json.JSONDecodeError:
             return ""
 
+    def count_today(self) -> int:
+        """Сколько раз она уже написала первой сегодня."""
+        state = self._initiative_state()
+        if state.get("date") != datetime.now().date().isoformat():
+            return 0
+        return int(state.get("count", 0))
+
+    def next_possible(self) -> str:
+        """Когда она сможет написать первой снова — по-человечески."""
+        state = self._initiative_state()
+        per_day = int(self.config.autonomy.write_first_per_day)
+        cooldown = int(self.config.autonomy.write_first_cooldown_minutes)
+        if self.count_today() >= per_day:
+            return "завтра"
+        last_ts = float(state.get("last_ts", 0.0))
+        if last_ts:
+            ready = last_ts + cooldown * 60
+            if ready > time.time():
+                return datetime.fromtimestamp(ready).strftime("%H:%M")
+        return "сейчас"
+
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Её собственные реплики, написанные первой.
 

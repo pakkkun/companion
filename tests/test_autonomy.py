@@ -239,6 +239,47 @@ async def test_model_failure_falls_back_to_random_activity(db, cfg):
     assert "plan" in result
     assert result["plan"]["action"] in {"играть", "читать", "искать", "следить", "работать", "думать"}
 
+
+# --- честность «чем занялась» ---------------------------------------------------
+
+
+async def test_last_action_is_a_real_activity(db, cfg):
+    """«Чем занялась» — это факт из журнала, а не план модели."""
+    loop = make_loop(db, cfg, FakeRouter())
+    await loop.tick(force=True)
+    assert loop.last_action["target"] == "games.play"
+    assert loop.last_action["action"] == "играла"
+    assert "играла" in loop.last_action["detail"]
+
+
+async def test_plan_is_not_reported_as_done(db, cfg):
+    """Модель может захотеть чаю. Чая нет — значит, и в панели его быть не должно."""
+    router = FakeRouter({"action": "выпить чай", "detail": "чай", "mood": "спокойно"})
+    loop = make_loop(db, cfg, router)
+    result = await loop.tick(force=True)
+
+    assert result["acted"] is False
+    assert loop.last_action == {}, "не делала — значит, и записано быть нечего"
+    assert "чай" in loop.last_plan["action"]
+
+
+async def test_plan_does_not_erase_the_real_action(db, cfg):
+    loop = make_loop(db, cfg, FakeRouter())
+    await loop.tick(force=True)
+    done = loop.last_action["target"]
+
+    idle = make_loop(db, cfg, FakeRouter({"action": "чай", "detail": "чай", "mood": "скука"}))
+    await idle.tick(force=True)
+    assert idle.last_action["target"] == done
+
+
+async def test_last_action_is_known_after_restart(db, cfg):
+    """После перезапуска панель всё равно знает, чем она занималась."""
+    loop = make_loop(db, cfg, FakeRouter())
+    await loop.tick(force=True)
+    fresh = make_loop(db, cfg, FakeRouter())
+    assert fresh.last_action["target"] == "games.play"
+
 # --- сон как суточная сводка ----------------------------------------------------
 
 

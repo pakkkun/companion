@@ -149,9 +149,33 @@ function table(rows, cols) {
   if (!rows.length) return '<span class="pill">пусто</span>';
   const head = cols.map((c) => `<th>${esc(c.label)}</th>`).join("");
   const body = rows
-    .map((r) => `<tr>${cols.map((c) => `<td>${esc(typeof c.get === "function" ? c.get(r) : r[c.key])}</td>`).join("")}</tr>`)
+    .map(
+      (r) =>
+        `<tr>${cols
+          .map((c) => {
+            const value = typeof c.get === "function" ? c.get(r) : r[c.key];
+            // Кнопки приходят готовым HTML: их экранировать нельзя, иначе
+            // пользователь увидит разметку вместо кнопки.
+            return `<td>${c.raw ? value : esc(value)}</td>`;
+          })
+          .join("")}</tr>`,
+    )
     .join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+// В базе время в UTC, а человек думает в местном. Без перевода «время последнего
+// прогресса» на три часа отстаёт и выглядит как застывшее.
+function localTime(ts, withDate = false) {
+  if (!ts) return "—";
+  const s = String(ts).trim();
+  if (!s) return "—";
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) ? s.replace(" ", "T") + "Z" : s;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return s;
+  return withDate
+    ? date.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+    : date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 }
 
 /* --- обновление панелей --- */
@@ -188,17 +212,23 @@ async function refreshLife() {
   $("#life-initiative").innerHTML = kvTable({
     "пишет первой": init.enabled ? "да" : "нет",
     "почему сейчас": init.may_write ? `да — ${init.reason}` : `нет — ${init.reason}`,
+    "сегодня написала": `${init.count_today ?? 0} из ${init.per_day ?? "?"}`,
+    "следующая попытка": init.next_possible || "—",
     "её последние инициативы": (init.recent || []).map((r) => r.text).join(" / ") || "—",
   });
   const act = data.last_action || {};
   $("#life-action").innerHTML = Object.keys(act).length
     ? kvTable({
-        когда: act.ts,
-        решение: act.action,
-        чем: act.detail,
-        настроение: act.mood,
+        когда: localTime(act.ts, true),
+        чем: act.detail || act.action || "—",
+        настроение: act.mood || "—",
       })
-    : '<span class="pill">ещё ничего не выбирала</span>';
+    : '<span class="pill">ещё ничего не делала</span>';
+  // План — отдельно и честно: «собиралась» — это не «делала».
+  const plan = data.last_plan || {};
+  $("#life-plan").innerHTML = plan.detail
+    ? kvTable({ когда: localTime(plan.ts, true), собиралась: plan.detail, "но не вышло": "да" })
+    : '<span class="pill">планов не было</span>';
   $("#life-episodes").innerHTML = (data.episodes || []).length
     ? data.episodes
         .map(
@@ -212,11 +242,14 @@ async function refreshLife() {
   $("#life-projects").innerHTML = table(projects.projects, [
     { label: "проект", key: "title" },
     { label: "цель", key: "goal" },
-    { label: "когда последний раз", get: (r) => (r.last_progress_ts || "не начинала").slice(5, 16) },
+    { label: "когда последний раз", get: (r) => localTime(r.last_progress_ts, true) },
   ]);
   $("#life-diary").innerHTML = (data.diary || []).length
     ? data.diary.map((line) => `<div class="meta-line">${esc(line)}</div>`).join("")
     : '<span class="pill">дневник пока пуст</span>';
+  $("#life-diary-updated").textContent = data.diary_updated
+    ? `дневник обновлён ${localTime(data.diary_updated, true)}`
+    : "дневник ещё не заведён";
 }
 
 async function refreshMemory(query) {
@@ -225,11 +258,11 @@ async function refreshMemory(query) {
     { label: "факт", key: "text" },
     { label: "кто", key: "subject" },
     { label: "важн.", get: (r) => r.importance },
-    { label: "", get: (r) => `<button data-del="${r.id}">✕</button>` },
+    { label: "", raw: true, get: (r) => `<button data-del="${r.id}" title="перекрыть факт">✕</button>` },
   ]);
   $("#profile").innerHTML = data.profile && Object.keys(data.profile).length ? kvTable(data.profile) : '<span class="pill">пусто</span>';
   $("#recent").innerHTML = table(data.recent.slice().reverse(), [
-    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "когда", get: (r) => localTime(r.ts, true) },
     { label: "роль", key: "role" },
     { label: "текст", key: "text" },
   ]);
@@ -285,13 +318,13 @@ function drawChart(history) {
 async function refreshActivity() {
   const data = await api.get("/api/activity");
   $("#activities").innerHTML = table(data.activities, [
-    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "когда", get: (r) => localTime(r.ts, true) },
     { label: "что", key: "kind" },
     { label: "цель", key: "target" },
     { label: "итог", key: "result" },
   ]);
   $("#games").innerHTML = table(data.games, [
-    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "когда", get: (r) => localTime(r.ts, true) },
     { label: "игра", key: "game" },
     { label: "счёт", key: "score" },
     { label: "итог", key: "result" },
@@ -319,7 +352,7 @@ async function refreshMachine() {
   $("#machine-history").innerHTML = table(
     data.history.map((h) => ({ ts: h.ts, payload: h.payload })),
     [
-      { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+      { label: "когда", get: (r) => localTime(r.ts, true) },
       { label: "наблюдение", key: "payload" },
     ],
   );
@@ -348,11 +381,11 @@ async function refreshTools() {
   $$("[data-ap]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       await api.post(`/api/approvals/${btn.dataset.ap}`, { approved: btn.classList.contains("yes") });
-      refreshTools();
+      refreshTab("tools");
     }),
   );
   $("#audit").innerHTML = table(data.audit, [
-    { label: "когда", get: (r) => (r.ts || "").slice(5, 16) },
+    { label: "когда", get: (r) => localTime(r.ts, true) },
     { label: "инструмент", key: "tool" },
     { label: "итог", key: "outcome" },
     { label: "детали", key: "result_summary" },
@@ -378,14 +411,59 @@ const REFRESHERS = {
   tools: refreshTools,
   settings: refreshSettings,
 };
+const TAB_NAMES = {
+  chat: "чат",
+  life: "жизнь",
+  memory: "память",
+  emotions: "эмоции",
+  activity: "активности",
+  machine: "машина",
+  tools: "инструменты",
+  settings: "настройки",
+};
+const POLL_MS = 4000;
+const busy = new Set();
+let pollTimer = null;
 
-function refreshTab(name) {
-  return REFRESHERS[name]?.();
+function setStatus(text, isError) {
+  const el = $("#refresh-status");
+  if (!el) return;
+  el.textContent = text;
+  el.className = isError ? "badge warn" : "meta";
 }
+
+// Обновление вкладки — строго по одному запросу. Пока идёт текущий, второй не
+// стартует: иначе медленный ответ может переписать свежий, и вкладка выглядит
+// «застывшей», хотя данные приходили.
+async function refreshTab(name) {
+  if (!name || !REFRESHERS[name] || busy.has(name)) return;
+  busy.add(name);
+  try {
+    await REFRESHERS[name]();
+    setStatus(`обновлено ${new Date().toLocaleTimeString("ru-RU")} · ${TAB_NAMES[name] || name}`, false);
+  } catch (err) {
+    // Прежние данные остаются на месте: пустой экран врёт больше, чем устаревший.
+    setStatus(
+      `не обновилось: ${TAB_NAMES[name] || name} — ${err && err.message ? err.message : err}`,
+      true,
+    );
+  } finally {
+    busy.delete(name);
+  }
+}
+
 function refreshAll() {
-  refreshState();
+  refreshTab("chat");
   const active = $$(".tab").find((t) => t.classList.contains("active"))?.dataset.tab;
   if (active && active !== "chat") refreshTab(active);
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => {
+    if (!document.hidden) refreshAll();
+    schedulePoll();
+  }, POLL_MS);
 }
 
 $("#memory-search").addEventListener("click", () => refreshMemory($("#memory-query").value.trim()));
@@ -424,8 +502,8 @@ $("#life-write").addEventListener("click", async () => {
 });
 
 refreshAll();
-setInterval(() => {
-  const active = $$(".tab").find((t) => t.classList.contains("active"))?.dataset.tab;
-  refreshState();
-  if (active && active !== "chat") refreshTab(active);
-}, 4000);
+schedulePoll();
+// Вернулись на вкладку — сразу свежие данные, не дожидаясь следующего тика.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshAll();
+});

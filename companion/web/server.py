@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from ..autonomy.activities import recent_notes
+from ..autonomy.activities import notes_updated_at, recent_notes
 from ..autonomy.initiative import Initiator
 from ..autonomy.loop import AutonomyLoop
 from ..autonomy.projects import list_projects
@@ -293,6 +293,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return {
             "state": lifecycle.state.as_dict(),
             "last_action": autonomy.last_action,
+            "last_plan": autonomy.last_plan,
             "budget_left": autonomy.budget_left(),
             "enabled": cfg.autonomy.enabled,
             "quiet_hours": list(cfg.autonomy.quiet_hours),
@@ -300,11 +301,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "woke": woke,
             "episodes": dreamer.episodes(limit=14),
             "diary": recent_notes(lines=8),
+            "diary_updated": notes_updated_at(),
             "initiative": {
                 "enabled": cfg.autonomy.write_first,
                 "may_write": may_write,
                 "reason": write_reason,
                 "recent": initiator.recent(limit=5),
+                "count_today": initiator.count_today(),
+                "per_day": int(cfg.autonomy.write_first_per_day),
+                "cooldown_minutes": int(cfg.autonomy.write_first_cooldown_minutes),
+                "next_possible": initiator.next_possible(),
             },
         }
 

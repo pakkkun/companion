@@ -112,6 +112,20 @@ def daily_note(conn: sqlite3.Connection, lines: list[str]) -> str:
     return str(path)
 
 
+def notes_updated_at() -> str:
+    """Когда дневник обновлялся последний раз — чтобы было видно, что он живой."""
+    from ..config import load_config
+
+    notes_dir = load_config().paths.data_dir / "notes"
+    if not notes_dir.exists():
+        return ""
+    files = list(notes_dir.glob("*.md"))
+    if not files:
+        return ""
+    newest = max(path.stat().st_mtime for path in files)
+    return datetime.fromtimestamp(newest).isoformat(timespec="seconds")
+
+
 # Словарь занятий: в журнале лежат машинные имена, а в памяти и в реплике они
 # должны читаться как её жизнь, а не как выгрузка логов.
 ACTIVITY_WORDS = {

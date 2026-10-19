@@ -15,7 +15,14 @@ from datetime import datetime
 from typing import Any
 
 from . import projects
-from .activities import READ_TOPICS, SELF_ACTIVITY, do_activity, weighted_choice
+from .activities import (
+    ACTIVITY_WORDS,
+    READ_TOPICS,
+    SELF_ACTIVITY,
+    describe_activity,
+    do_activity,
+    weighted_choice,
+)
 from .sleep import Phase, SleepController
 
 log = logging.getLogger(__name__)
@@ -67,6 +74,9 @@ class AutonomyLoop:
         self.initiator = initiator
         self._task: asyncio.Task | None = None
         self.last_action: dict[str, Any] = {}
+        # План отдельно от сделанного: план — это «собиралась», а не «делала».
+        self.last_plan: dict[str, Any] = {}
+        self._load_last_action()
         self.allowed = self._allowed_from_policy()
         projects.ensure_starter_projects(conn)
 
@@ -181,9 +191,16 @@ class AutonomyLoop:
             return {**lifecycle, "acted": False, "reason": "тихие часы"}
 
         plan = await self.decide()
-        action = str(plan.get("action", "ничего")).lower()
+        action = str(plan.get("action", "ничего")).lower().strip()
         detail = str(plan.get("detail", ""))[:200]
         tool = ACTION_TO_TOOL.get(action, "")
+        if not tool and action:
+            # Модель может ответить «почитать что-нибудь» или «выпить чай».
+            # Первое — это действие, второе — нет: умеем мы не всё.
+            for known, known_tool in ACTION_TO_TOOL.items():
+                if known and known in action and known_tool:
+                    tool = known_tool
+                    break
         if tool and tool not in self.allowed:
             tool = ""
             plan = {**plan, "action": "ничего", "detail": f"{action} запрещено политикой"}
@@ -192,7 +209,12 @@ class AutonomyLoop:
             result.update(
                 {**lifecycle, "acted": False, "reason": "решила ничего не делать", "plan": plan}
             )
-            self.last_action = {"ts": datetime.now().isoformat(timespec="seconds"), **plan}
+            # План — это план. В «чем занялась сама» он не попадает.
+            self.last_plan = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "action": action,
+                "detail": detail,
+            }
             return result
 
         args = self._args_for(tool, detail)
@@ -208,9 +230,48 @@ class AutonomyLoop:
                 "result": tool_result,
             }
         )
-        self.last_action = {"ts": datetime.now().isoformat(timespec="seconds"), **plan}
+        self._remember_action(tool_result)
+        self.last_plan = {}
         log.info("Автономия: %s (%s) -> %s", action, tool, str(tool_result)[:80])
         return result
+
+    def _load_last_action(self) -> None:
+        """После перезапуска панель всё равно должна знать, чем она занималась.
+
+        Берём из журнала: там только то, что действительно было.
+        """
+        row = self.conn.execute(
+            "SELECT ts, target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return
+        self.last_action = {
+            "ts": str(row["ts"]),
+            "action": ACTIVITY_WORDS.get(row["target"], row["target"]),
+            "detail": describe_activity(row["target"], row["result"]),
+            "target": row["target"],
+        }
+
+    def _remember_action(self, tool_result: dict[str, Any]) -> None:
+        """Запомнить только то, что действительно произошло.
+
+        Слово «чем занялась» требует факта. Поэтому берём строку из журнала
+        активностей, а не план модели: иначе в панели появляется чай, который
+        никто не заваривал.
+        """
+        if not tool_result.get("ok"):
+            return
+        row = self.conn.execute(
+            "SELECT ts, target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return
+        self.last_action = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "action": ACTIVITY_WORDS.get(row["target"], row["target"]),
+            "detail": describe_activity(row["target"], row["result"]),
+            "target": row["target"],
+        }
 
     async def _maybe_write_first(self) -> dict[str, Any]:
         """Попытка написать первой по делу. Правила живут в инициативе."""
