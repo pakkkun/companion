@@ -496,7 +496,31 @@ class DiscordBrowser:
         реакцию «принято» через обычный API.
         """
         async with self._send_lock:
-            return await self._send(channel_id, chunks)
+            try:
+                return await self._send(channel_id, chunks)
+            except DiscordBrowserError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # Окно могли закрыть посреди набора. Это не «ошибка отправки»,
+                # а «писать нечем» — так и и говорим, иначе панель решит,
+                # будто реплика ушла.
+                self._note_window_gone(exc)
+                raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
+
+    def _note_window_gone(self, exc: Exception) -> bool:
+        """Окно закрыли или оно упало: дальше писать нечем.
+
+        Сервис продолжает работать, но Discord для неё замолкает, пока окно
+        не откроют заново.
+        """
+        text = str(exc).lower()
+        if "closed" not in text and "target page" not in text:
+            return False
+        self._page = None
+        self.logged_in = False
+        self.last_error = "окно браузера закрыто"
+        log.error("Discord: окно браузера закрыто — писать пока нечем")
+        return True
 
     async def _send(self, channel_id: str, chunks: list[str]) -> dict[str, Any]:
         page = self._page
@@ -516,6 +540,8 @@ class DiscordBrowser:
         except Exception as exc:  # noqa: BLE001
             if await self._captcha_visible():
                 raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
+            if self._note_window_gone(exc):
+                raise DiscordBrowserError("окно браузера закрыто") from exc
             raise DiscordBrowserError("не нашлось поле ввода в беседе") from exc
 
         for index, chunk in enumerate(chunks):
@@ -774,7 +800,7 @@ class DiscordBrowser:
     def status(self) -> dict[str, Any]:
         """Состояние окна для панели."""
         return {
-            "running": self._context is not None,
+            "running": self._context is not None and self._page is not None,
             "logged_in": self.logged_in,
             "error": self.last_error,
             "profile": str(self.profile_dir),

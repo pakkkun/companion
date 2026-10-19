@@ -299,9 +299,11 @@ async function refreshState() {
   if (chatTarget.channel === "discord") {
     $("#chat-note").textContent = discordRestricted
       ? "Discord ограничил отправку"
-      : browser.logged_in
-        ? "пишет через окно браузера"
-        : "войди в аккаунт в окне браузера";
+      : !browser.running
+        ? "окно Discord закрыто — открой его"
+        : browser.logged_in
+          ? "пишет через окно браузера"
+          : "войди в аккаунт в окне браузера";
   }
   await loadHistory();
   $("#who").textContent = `${s.persona.name}${s.persona.character_filled ? "" : " (характер не заполнен)"}`;

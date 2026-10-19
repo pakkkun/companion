@@ -77,8 +77,32 @@ class FakePage:
         return None
 
 
+class ClosedPage(FakePage):
+    """Страница, которой уже нет: окно закрыли посреди набора."""
+
+    url = "https://discord.com/channels/@me/100/1"
+
+    async def wait_for_selector(self, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("Target page, context or browser has been closed")
+
+
 def make_browser(tmp_path: Path, **kwargs) -> DiscordBrowser:
     return DiscordBrowser(profile_dir=tmp_path, **kwargs)
+
+
+@pytest.mark.asyncio()
+async def test_closed_window_is_not_silent(tmp_path):
+    """Окно закрыли посреди отправки: это «писать нечем», а не «сообщение ушло»."""
+    from companion.channels.discord_browser import DiscordBrowserError
+
+    browser = make_browser(tmp_path, typing_delay_ms=1, word_pause_ms=0)
+    browser._page = ClosedPage()
+    browser.logged_in = True
+    with pytest.raises(DiscordBrowserError):
+        await browser.send("100", ["Привет"])
+    # Панель должна видеть, что окна нет, а не думать, что всё в порядке.
+    assert browser.status()["running"] is False
+    assert "закрыто" in browser.status()["error"]
 
 
 @pytest.mark.asyncio()

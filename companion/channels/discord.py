@@ -574,6 +574,10 @@ class DiscordCompanion:
             log.error("Discord: окно браузера не справилось: %s", exc)
             self._mark_not_delivered(chat_id, f"окно браузера: {exc}")
             return ""
+        except Exception as exc:  # noqa: BLE001 - окно могли закрыть посреди набора
+            log.error("Discord: не отправила: %s", exc)
+            self._mark_not_delivered(chat_id, "окно браузера не справилось")
+            return ""
         message_id = str(message.get("id") or "")
         log.info("Discord: отправила через окно браузера (сообщение %s)", message_id or "—")
         return message_id
@@ -609,14 +613,32 @@ class DiscordCompanion:
         удивляться, что её реплики пропадают.
         """
         if channel != CHANNEL_NAME:
-            return ""
+            return self._window_note()
         if self._restricted_until > time.time():
             hours = int((self._restricted_until - time.time()) // 3600) + 1
             return (
                 "Твой Discord пока не даёт тебе писать: аккаунт ограничен, "
                 f"жди ещё около {hours} ч и не стучись туда."
             )
-        return ""
+        return self._window_note()
+
+    def _window_note(self) -> str:
+        """Окно закрыли — писать в Discord нечем, и она обязана об этом знать.
+
+        Это касается любого канала: спрашивают её в панели, а ответ в Discord
+        всё равно не уйдёт. Молчать об этом нельзя — лучше сказать прямо.
+        """
+        if self.browser is None:
+            return ""
+        state = self.browser.status()
+        if state.get("running", True):
+            return ""
+        reason = str(state.get("error") or "").strip()
+        detail = f" ({reason})" if reason else ""
+        return (
+            f"Окно Discord сейчас закрыто{detail}, поэтому написать в него нечем. "
+            "Скажи об этом тому, кто ждёт ответа, и не выдумывай, что сообщение дошло."
+        )
 
     def status(self) -> dict[str, Any]:
         """Состояние канала для панели: куда она пишет и не заблокирован ли Discord."""

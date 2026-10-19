@@ -134,10 +134,18 @@ class FakeBrowser:
         return {"running": True, "logged_in": self.logged_in}
 
 
+class ClosedWindowBrowser(FakeBrowser):
+    """Окно закрыли посреди отправки: страницы больше нет."""
+
+    async def send(self, channel_id: str, chunks: list[str]) -> dict:
+        raise RuntimeError("Target page, context or browser has been closed")
+
+
 def make_bot(dialogue: FakeDialogue | None = None, **kwargs) -> DiscordCompanion:
     api = kwargs.pop("api", None) or FakeApi()
     connection = kwargs.pop("connection", None) or FakeConnection()
-    bot = DiscordCompanion(CFG, dialogue or FakeDialogue(), token="test-token", **kwargs)
+    token = kwargs.pop("token", "test-token")
+    bot = DiscordCompanion(CFG, dialogue or FakeDialogue(), token=token, **kwargs)
     bot.api = api
     bot.connection = connection
     # Паузу между сообщениями в тестах не ждём: она проверяется отдельно.
@@ -442,6 +450,29 @@ def test_channel_note_tells_her_about_restriction():
     note = bot.channel_note("discord", "discord:42")
     assert "не даёт" in note
     assert bot.channel_note("web", "local") == ""
+
+
+@pytest.mark.asyncio()
+async def test_closed_window_marks_message_as_not_delivered(db):
+    """Окно закрыли посреди отправки: реплика не дошла, и панель это знает."""
+    dialogue = DialogueWithMemory(db, [("done", {"text": "Я здесь"})])
+    bot = make_bot(dialogue, browser=ClosedWindowBrowser(), token="")
+    store.save_message(db, channel="discord", chat_id="discord:42", role="her", text="Я здесь")
+
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    rows = store.recent_messages(db, "discord", "discord:42", limit=5)
+    meta = json.loads(rows[-1]["meta"] or "{}")
+    assert meta.get("delivery") == "failed"
+
+
+def test_closed_window_is_told_out_loud():
+    """Окно закрыли — она знает, что в Discord не напишет, и говорит об этом."""
+    bot = make_bot(browser=FakeBrowser())
+    bot.browser.status = lambda: {"running": False, "error": "окно браузера закрыто"}
+    note = bot.channel_note("discord", "discord:42")
+    assert "окно" in note.lower()
+    # И в панели тоже: спрашивают её там, а ответ в Discord всё равно не уйдёт.
+    assert "окно" in bot.channel_note("web", "local").lower()
 
 
 @pytest.mark.asyncio()
