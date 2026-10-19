@@ -1,0 +1,97 @@
+version: 1
+
+service:
+  host: 127.0.0.1          # наружу не слушаем: безопасность на уровне сети
+  port: 8770
+  log_level: INFO
+  timezone: local          # local | IANA-имя, например Europe/Moscow
+
+paths:
+  data_dir: data
+  prompts_dir: prompts
+  db_file: data/companion.db
+  logs_dir: data/logs
+  screenshots_dir: data/screenshots
+
+persona:
+  name: "—she_"
+  # Личность живёт в текстовых файлах: их правка = правка характера, поэтому версионируется в git
+  instructions_file: instructions/main.md
+  character_file: characters/main.md
+  scene_file: scenes/default.md
+  examples_file: examples.jsonl
+  history_window: 40          # столько реплик уходит в окно диалога
+
+channels:
+  web:
+    enabled: true
+  telegram:
+    enabled: false
+    token_env: TELEGRAM_BOT_TOKEN
+  discord:
+    enabled: false
+    token_env: DISCORD_BOT_TOKEN
+
+memory:
+  retrieval_items: 8          # сколько фрагментов памяти подмешивается в промпт
+  min_similarity: 0.35        # порог релевантности для векторного поиска
+  fact_extract_every: 6       # каждые N ходов дёргать извлечение фактов
+  daily_summary_at: "04:30"   # время «сна»: суточная сводка и затухание
+  importance_decay_per_day: 0.95
+  keep_recent_days: 400
+
+emotions:
+  # Базовая линия — не ноль, а «спокойное состояние персонажа»
+  baseline:
+    pleasure: 0.10
+    arousal: 0.00
+    dominance: 0.10
+  # Время жизни эмоций (минуты): злость и тревога держатся дольше радости
+  decay_tau_minutes:
+    joy: 90
+    interest: 25
+    relief: 30
+    warmth: 240
+    anxiety: 720
+    sadness: 900
+    grudge: 100000   # обида не затухает сама — только событием
+    anger: 360
+    shame: 600
+    irritation: 120
+    boredom: 480
+  # Сиглоид отклика: мелочь не вызывает вспышку, крупное событие — крутую реакцию
+  sigmoid:
+    k: 4.0
+    s0: 0.30
+    i_max: 1.0
+  mirroring: 0.15              # насколько тон собеседника сдвигает её состояние
+  rumination_chance: 0.15      # шанс вернуться к старой сильной эмоции
+
+latency:
+  base_delay_ms: 900           # базовая задержка «печатает…»
+  per_input_char_ms: 12        # длинное сообщение → она дольше «читает»
+  arousal_weight: 0.35         # чем выше активация, тем быстрее отвечает
+  max_delay_ms: 6000
+
+llm:
+  models_file: models.yaml
+  privacy_require_zero_retention: true
+  request_timeout_ms: 25000
+  max_tool_iterations: 3
+
+tools:
+  policy_file: tools_policy.yaml
+  audit_enabled: true
+  stop_word: "стоп"            # команда аварийного тормоза в любом канале
+
+autonomy:
+  enabled: false               # включаем в Ф7, до этого тик выключен
+  tick_seconds: 180
+  hourly_call_budget: 20
+  quiet_hours: ["01:00", "08:00"]
+
+sleep:
+  idle_hours_before_sleep: 8   # сколько часов тишины до сна
+  wake_on_message: true
+  wake_on_user_return: true
+  curiosity_per_day: 1         # сколько раз в сутки может проснуться сама

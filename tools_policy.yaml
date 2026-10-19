@@ -1,0 +1,87 @@
+version: 1
+
+# Политика инструментов живёт здесь, а не в промпте личности:
+# компаньон не может её ослабить, даже если очень захочет.
+# Ослабление — только через явное согласие пользователя при редактировании этого файла.
+
+filesystem:
+  # Разрешённые корни. Пусто = доступ к файлам выключен полностью.
+  sandbox_roots: []
+  # Дополнительные корни для чтения (например, папка с её «работами»)
+  read_only_roots: []
+  # Пути, запрещённые всегда, независимо от песочницы
+  forbidden:
+    - "C:/Windows"
+    - "C:/Program Files"
+    - "C:/Program Files (x86)"
+    - "C:/ProgramData"
+    - "C:/Users/All Users"
+  forbidden_patterns:
+    - "*/.git/*"
+    - "*/AppData/Roaming/Microsoft/Windows/*"
+  # Удаление идёт в корзину проекта, а не в никуда
+  trash_dir: data/trash
+  allow_delete: false
+  max_file_bytes: 52428800      # 50 МБ на файл
+
+approval:
+  # Действия, которые всегда требуют подтверждения пользователя — даже в обиде
+  always_require_confirmation:
+    - fs.delete
+    - fs.move_outside_sandbox
+    - shell.exec
+    - shell.power
+    - system.settings
+    - registry.write
+    - net.send_on_behalf
+    - browser.login
+  confirmation_timeout_sec: 300
+  # Подтверждение нельзя выдать «на будущее» и нельзя выдать самой себе
+  reusable: false
+
+rate_limits:
+  per_minute:
+    shell.exec: 5
+    fs.write: 30
+    browser.navigate: 20
+  per_hour:
+    shell.exec: 60
+
+audit:
+  enabled: true
+  # Журнал аудита не редактируется инструментами, доступных на запись у него нет
+  immutable: true
+  keep_days: 180
+
+machine_observation:
+  # Сенсоры только на чтение
+  allowed:
+    - active_window_title
+    - idle_seconds
+    - cpu
+    - ram
+    - gpu
+    - battery
+    - disk_free
+    - network
+    - watched_processes
+  # Эти требуют явного запроса в диалоге
+  on_request_only:
+    - clipboard_read
+    - screenshot
+    - recent_files
+  watched_processes: []
+  poll_seconds: 30
+
+autonomy:
+  # Что она может делать сама без присмотра
+  allowed_self_activity:
+    - games.play
+    - web.read
+    - web.search
+    - files.write_sandbox
+    - notes.write
+  forbidden_self_activity:
+    - shell.exec
+    - net.send_on_behalf
+    - system.settings

@@ -1,0 +1,246 @@
+"""Загрузка конфигурации.
+
+Три файла, каждый со своей зоной ответственности:
+  config.yaml       — пути, каналы, память, эмоции, латентность, автономия
+  models.yaml       — роли, модели, каскад, бюджеты, приватность
+  tools_policy.yaml — песочница файлов, подтверждения, лимиты
+
+Правило: значения живут в YAML, а не «зашиты» в коде. Код только читает и валидирует.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"Не найден файл конфигурации: {path}")
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Ожидался словарь в {path}")
+    return data
+
+
+def _sub(data: dict[str, Any], key: str) -> dict[str, Any]:
+    value = data.get(key) or {}
+    return value if isinstance(value, dict) else {}
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    host: str = "127.0.0.1"
+    port: int = 8770
+    log_level: str = "INFO"
+    timezone: str = "local"
+
+
+@dataclass(frozen=True)
+class PathsConfig:
+    root: Path
+    data_dir: Path
+    prompts_dir: Path
+    db_file: Path
+    logs_dir: Path
+    screenshots_dir: Path
+
+
+@dataclass(frozen=True)
+class PersonaConfig:
+    name: str = "companion"
+    instructions_file: str = "instructions/main.md"
+    character_file: str = "characters/main.md"
+    scene_file: str = "scenes/default.md"
+    examples_file: str = "examples.jsonl"
+    history_window: int = 40
+
+
+@dataclass(frozen=True)
+class ChannelConfig:
+    name: str
+    enabled: bool = False
+    token_env: str | None = None
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    retrieval_items: int = 8
+    min_similarity: float = 0.35
+    fact_extract_every: int = 6
+    daily_summary_at: str = "04:30"
+    importance_decay_per_day: float = 0.95
+    keep_recent_days: int = 400
+
+
+@dataclass(frozen=True)
+class EmotionsConfig:
+    baseline: dict[str, float] = field(
+        default_factory=lambda: {"pleasure": 0.1, "arousal": 0.0, "dominance": 0.1}
+    )
+    decay_tau_minutes: dict[str, float] = field(default_factory=dict)
+    sigmoid: dict[str, float] = field(default_factory=lambda: {"k": 4.0, "s0": 0.3, "i_max": 1.0})
+    mirroring: float = 0.15
+    rumination_chance: float = 0.15
+
+
+@dataclass(frozen=True)
+class LatencyConfig:
+    base_delay_ms: int = 900
+    per_input_char_ms: int = 12
+    arousal_weight: float = 0.35
+    max_delay_ms: int = 6000
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    models_file: str = "models.yaml"
+    privacy_require_zero_retention: bool = True
+    request_timeout_ms: int = 25000
+    max_tool_iterations: int = 3
+
+
+@dataclass(frozen=True)
+class ToolsConfig:
+    policy_file: str = "tools_policy.yaml"
+    audit_enabled: bool = True
+    stop_word: str = "стоп"
+
+
+@dataclass(frozen=True)
+class AutonomyConfig:
+    enabled: bool = False
+    tick_seconds: int = 180
+    hourly_call_budget: int = 20
+    quiet_hours: tuple[str, str] = ("01:00", "08:00")
+
+
+@dataclass(frozen=True)
+class SleepConfig:
+    idle_hours_before_sleep: float = 8.0
+    wake_on_message: bool = True
+    wake_on_user_return: bool = True
+    curiosity_per_day: int = 1
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    root: Path
+    service: ServiceConfig
+    paths: PathsConfig
+    persona: PersonaConfig
+    channels: dict[str, ChannelConfig]
+    memory: MemoryConfig
+    emotions: EmotionsConfig
+    latency: LatencyConfig
+    llm: LLMConfig
+    tools: ToolsConfig
+    autonomy: AutonomyConfig
+    sleep: SleepConfig
+    models: dict[str, Any]
+    tool_policy: dict[str, Any]
+
+    def channel(self, name: str) -> ChannelConfig:
+        return self.channels.get(name, ChannelConfig(name=name))
+
+    def role_models(self) -> dict[str, dict[str, Any]]:
+        """Роли -> {primary, fallbacks} из models.yaml. Основа роутера."""
+        return _sub(self.models, "roles")
+
+    def model_alias(self, name: str) -> dict[str, Any]:
+        models = _sub(self.models, "models")
+        if name not in models:
+            raise KeyError(f"Модель '{name}' не описана в models.yaml")
+        return models[name]
+
+    def base_url(self) -> str:
+        provider = _sub(self.models, "providers")
+        opencode = _sub(provider, "opencode")
+        return str(opencode.get("base_url", "https://opencode.ai/inference/openai/v1"))
+
+
+def _resolve(root: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else (root / path)
+
+
+def load_env(root: Path = REPO_ROOT) -> None:
+    """Минимальный загрузчик .env: переменные окружения имеют приоритет."""
+    env_path = root / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def load_config(root: Path = REPO_ROOT) -> AppConfig:
+    raw = _load_yaml(root / "config.yaml")
+    models = _load_yaml(root / "models.yaml")
+    tool_policy = _load_yaml(root / "tools_policy.yaml")
+
+    paths_raw = _sub(raw, "paths")
+    paths = PathsConfig(
+        root=root,
+        data_dir=_resolve(root, str(paths_raw.get("data_dir", "data"))),
+        prompts_dir=_resolve(root, str(paths_raw.get("prompts_dir", "prompts"))),
+        db_file=_resolve(root, str(paths_raw.get("db_file", "data/companion.db"))),
+        logs_dir=_resolve(root, str(paths_raw.get("logs_dir", "data/logs"))),
+        screenshots_dir=_resolve(root, str(paths_raw.get("screenshots_dir", "data/screenshots"))),
+    )
+
+    channels_raw = _sub(raw, "channels")
+    channels = {
+        name: ChannelConfig(
+            name=name,
+            enabled=bool(_sub(channels_raw, name).get("enabled", False)),
+            token_env=_sub(channels_raw, name).get("token_env"),
+        )
+        for name in ("web", "telegram", "discord")
+    }
+
+    emo_raw = _sub(raw, "emotions")
+    quiet = _sub(raw, "autonomy").get("quiet_hours") or ["01:00", "08:00"]
+
+    cfg = AppConfig(
+        root=root,
+        service=ServiceConfig(**{**_sub(raw, "service")}),
+        paths=paths,
+        persona=PersonaConfig(**{**_sub(raw, "persona")}),
+        channels=channels,
+        memory=MemoryConfig(**{**_sub(raw, "memory")}),
+        emotions=EmotionsConfig(
+            baseline={
+                **_sub(emo_raw, "baseline"),
+            },
+            decay_tau_minutes={**_sub(emo_raw, "decay_tau_minutes")},
+            sigmoid={**_sub(emo_raw, "sigmoid")},
+            mirroring=float(emo_raw.get("mirroring", 0.15)),
+            rumination_chance=float(emo_raw.get("rumination_chance", 0.15)),
+        ),
+        latency=LatencyConfig(**{**_sub(raw, "latency")}),
+        llm=LLMConfig(**{**_sub(raw, "llm")}),
+        tools=ToolsConfig(**{**_sub(raw, "tools")}),
+        autonomy=AutonomyConfig(
+            enabled=bool(_sub(raw, "autonomy").get("enabled", False)),
+            tick_seconds=int(_sub(raw, "autonomy").get("tick_seconds", 180)),
+            hourly_call_budget=int(_sub(raw, "autonomy").get("hourly_call_budget", 20)),
+            quiet_hours=(quiet[0], quiet[1]),
+        ),
+        sleep=SleepConfig(**{**_sub(raw, "sleep")}),
+        models=models,
+        tool_policy=tool_policy,
+    )
+    return cfg

@@ -1,0 +1,194 @@
+-- Схема базы данных компаньона.
+-- Личные данные живут здесь и НИКОГДА не коммитятся: файл БД в .gitignore.
+
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+-- Версия схемы для будущих миграций
+CREATE TABLE IF NOT EXISTS schema_version (
+    version     INTEGER PRIMARY KEY,
+    applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ---------------------------------------------------------------------------
+-- Диалог
+-- ---------------------------------------------------------------------------
+-- role: user | her | system | tool
+-- PAD — состояние в момент реплики (pleasure/arousal/dominance в диапазоне -1..1)
+CREATE TABLE IF NOT EXISTS messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            TEXT    NOT NULL,
+    channel       TEXT    NOT NULL,
+    chat_id       TEXT    NOT NULL,
+    persona_id    TEXT    NOT NULL DEFAULT 'her',
+    role          TEXT    NOT NULL,
+    text          TEXT    NOT NULL,
+    pad_p         REAL,
+    pad_a         REAL,
+    pad_d         REAL,
+    emotion       TEXT,
+    mood_intensity REAL,
+    meta          TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_ts        ON messages(ts);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(channel, chat_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_role      ON messages(role);
+
+-- Полнотекстовый индекс для поиска по словам (FTS5). Если сборка sqlite без FTS5 —
+-- db.init_db логирует предупреждение и память работает только на векторном поиске.
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    text,
+    content='messages',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+-- ---------------------------------------------------------------------------
+-- Семантическая память: факты о пользователе и об отношениях
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS facts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts                TEXT    NOT NULL,
+    subject           TEXT    NOT NULL,          -- user | her | relationship | project
+    text              TEXT    NOT NULL,
+    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    confidence        REAL    NOT NULL DEFAULT 0.7,
+    importance        REAL    NOT NULL DEFAULT 0.5,
+    pinned            INTEGER NOT NULL DEFAULT 0,   -- не затухает
+    superseded_by     INTEGER REFERENCES facts(id) ON DELETE SET NULL,
+    expires_at        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject, ts);
+
+-- Профиль — короткие пары ключ/значение (имя, обращение, часовой пояс...)
+CREATE TABLE IF NOT EXISTS profile (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Дневные сводки («сон»)
+CREATE TABLE IF NOT EXISTS episodes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    day        TEXT NOT NULL UNIQUE,
+    summary    TEXT NOT NULL,
+    mood_delta TEXT,
+    topics     TEXT
+);
+
+-- ---------------------------------------------------------------------------
+-- Реальная активность: её биография (ничего не выдумывается)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS activities (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     TEXT NOT NULL,
+    kind   TEXT NOT NULL,     -- game | web.read | web.search | notes | project | machine
+    target TEXT,
+    result TEXT,
+    note   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_activities_ts   ON activities(ts);
+CREATE INDEX IF NOT EXISTS idx_activities_kind ON activities(kind, ts);
+
+CREATE TABLE IF NOT EXISTS game_sessions (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       TEXT NOT NULL,
+    game     TEXT NOT NULL,
+    opponent TEXT,
+    score    TEXT,
+    result   TEXT,           -- win | lose | draw | abort
+    moves    INTEGER,
+    log      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_games_ts ON game_sessions(ts);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    title            TEXT NOT NULL,
+    goal             TEXT,
+    status           TEXT NOT NULL DEFAULT 'active',   -- active | paused | done | dropped
+    created_at       TEXT NOT NULL,
+    last_progress_ts TEXT,
+    notes            TEXT
+);
+
+-- ---------------------------------------------------------------------------
+-- Наблюдения за машиной (только чтение со стороны компаньона)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS machine_observations (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts      TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_machine_obs_ts ON machine_observations(ts, kind);
+
+-- ---------------------------------------------------------------------------
+-- Инструменты и безопасность
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS tool_audit (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts             TEXT NOT NULL,
+    tool           TEXT NOT NULL,
+    args           TEXT,
+    result_summary TEXT,
+    approved       INTEGER,        -- NULL = не требовалось, 1 = да, 0 = отказ
+    outcome        TEXT NOT NULL,   -- ok | denied | timeout | error
+    channel        TEXT,
+    message_id     INTEGER REFERENCES messages(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_audit_ts ON tool_audit(ts);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    tool        TEXT NOT NULL,
+    args        TEXT,
+    status      TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | denied | expired
+    resolved_at TEXT,
+    resolved_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, ts);
+
+-- ---------------------------------------------------------------------------
+-- Служебное
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,
+    value      TEXT,
+    updated_at TEXT NOT NULL
+);
+
+-- Результаты проб возможностей моделей (см. docs/model-routing.md)
+CREATE TABLE IF NOT EXISTS model_probe (
+    model_alias TEXT PRIMARY KEY,
+    model_id    TEXT NOT NULL,
+    probed_at   TEXT NOT NULL,
+    ok          INTEGER NOT NULL,
+    details     TEXT
+);
+
+-- ---------------------------------------------------------------------------
+-- Векторная память (подключается опционально через sqlite-vec, Ф2)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS memory_vectors (
+    id       INTEGER PRIMARY KEY,     -- = messages.id или facts.id
+    kind     TEXT NOT NULL,           -- message | fact
+    dim      INTEGER NOT NULL,
+    vector   BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_vectors_kind ON memory_vectors(kind, id);

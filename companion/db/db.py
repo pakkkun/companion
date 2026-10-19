@@ -1,0 +1,131 @@
+"""Слой доступа к БД: подключение, инициализация схемы, транзакции.
+
+Одна база — один файл в data/. WAL-режим, чтобы чтение не блокировало запись.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+SCHEMA_VERSION = 1
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """Открыть БД с настройками, нужными для одного процесса-сервиса."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        db_path,
+        # isolation_level=None -> управляем транзакциями сами через transaction()
+        isolation_level=None,
+        check_same_thread=False,
+        timeout=15.0,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 15000")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    """Применить схему. Идемпотентно: можно вызывать на каждом старте."""
+    schema = SCHEMA_PATH.read_text(encoding="utf-8")
+
+    # FTS5 может быть недоступен в сборке sqlite — память должна работать и без него,
+    # поэтому падение на virtual table не должно ронять старт сервиса.
+    try:
+        conn.executescript(schema)
+    except sqlite3.OperationalError as exc:
+        if "fts5" not in str(exc).lower():
+            raise
+        log.warning("FTS5 недоступен в этой сборке sqlite, полнотекстовый поиск отключён: %s", exc)
+        fallback = "\n".join(line for line in schema.splitlines() if "messages_fts" not in line)
+        conn.executescript(fallback)
+
+    conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+    log.info("Схема БД готова (версия %s)", SCHEMA_VERSION)
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Атомарный блок записи; при исключении — откат."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+# --- Небольшие хелперы, чтобы не таскать cursor по всему коду ------------------
+
+
+def fetch_all(conn: sqlite3.Connection, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
+    return conn.execute(sql, params).fetchall()
+
+
+def fetch_one(conn: sqlite3.Connection, sql: str, params: tuple | dict = ()) -> sqlite3.Row | None:
+    return conn.execute(sql, params).fetchone()
+
+
+def get_kv(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = fetch_one(conn, "SELECT value FROM kv WHERE key = ?", (key,))
+    return row["value"] if row else default
+
+
+def set_kv(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?, ?, datetime('now')) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, value),
+    )
+
+
+def record_message(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    chat_id: str,
+    role: str,
+    text: str,
+    persona_id: str = "her",
+    pad: tuple[float, float, float] | None = None,
+    emotion: str | None = None,
+    mood_intensity: float | None = None,
+    meta: dict | None = None,
+) -> int:
+    """Записать реплику. pad — состояние в момент реплики, чтобы чувства были согласованы во времени."""
+    import json
+
+    p, a, d = pad if pad else (None, None, None)
+    cur = conn.execute(
+        """
+        INSERT INTO messages(ts, channel, chat_id, persona_id, role, text,
+                             pad_p, pad_a, pad_d, emotion, mood_intensity, meta)
+        VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            channel,
+            chat_id,
+            persona_id,
+            role,
+            text,
+            p,
+            a,
+            d,
+            emotion,
+            mood_intensity,
+            json.dumps(meta, ensure_ascii=False) if meta else None,
+        ),
+    )
+    return int(cur.lastrowid or 0)
