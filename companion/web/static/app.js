@@ -214,7 +214,7 @@ async function refreshLife() {
     "почему сейчас": init.may_write ? `да — ${init.reason}` : `нет — ${init.reason}`,
     "сегодня написала": `${init.count_today ?? 0} из ${init.per_day ?? "?"}`,
     "следующая попытка": init.next_possible || "—",
-    "её последние инициативы": (init.recent || []).map((r) => r.text).join(" / ") || "—",
+    "её последние инициативы": (init.recent || []).map((r) => `${localTime(r.ts, true)} — ${r.text}`).join(" / ") || "—",
   });
   const act = data.last_action || {};
   $("#life-action").innerHTML = Object.keys(act).length

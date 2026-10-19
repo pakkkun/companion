@@ -165,11 +165,13 @@ class Router:
                 continue
             if personal and self._personal_requires_zero_retention:
                 if not model_spec.is_personal_safe:
-                    log.info("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
+                    # Уровень отладки: панель спрашивает каскад каждые несколько
+                    # секунд, и на INFO это превращается в поток одинаковых строк.
+                    log.debug("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
                     continue
             probe = self.probes.get(alias)
             if probe is not None and not probe.ok and self._probe_is_current(probe, model_spec):
-                log.info("Роль %s: пропускаю '%s' — не прошла пробу", role, alias)
+                log.debug("Роль %s: пропускаю '%s' — не прошла пробу", role, alias)
                 continue
             out.append(model_spec)
         if not out:
