@@ -81,3 +81,30 @@ def daily_note(conn: sqlite3.Connection, lines: list[str]) -> str:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(f"\n## {datetime.now():%d.%m %H:%M}\n" + "\n".join(f"- {line}" for line in lines) + "\n")
     return str(path)
+
+
+def recent_notes(lines: int = 6) -> list[str]:
+    """Последние строки её дневника — то, что она реально записала.
+
+    Читаем файлы, а не базу: дневник это обычные файлы, их можно открыть и почитать
+    глазами, и он остаётся понятным человеку.
+    """
+    from ..config import load_config
+
+    notes_dir = load_config().paths.data_dir / "notes"
+    if not notes_dir.exists():
+        return []
+    files = sorted(notes_dir.glob("*.md"), reverse=True)
+    out: list[str] = []
+    for path in files:
+        try:
+            content = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for raw in content.splitlines():
+            line = raw.strip()
+            if line.startswith("- "):
+                out.append(f"{path.stem}: {line[2:].strip()}")
+        if len(out) >= lines:
+            break
+    return out[-lines:][::-1]

@@ -212,6 +212,9 @@ async function refreshLife() {
     { label: "цель", key: "goal" },
     { label: "когда последний раз", get: (r) => (r.last_progress_ts || "не начинала").slice(5, 16) },
   ]);
+  $("#life-diary").innerHTML = (data.diary || []).length
+    ? data.diary.map((line) => `<div class="meta-line">${esc(line)}</div>`).join("")
+    : '<span class="pill">дневник пока пуст</span>';
 }
 
 async function refreshMemory(query) {

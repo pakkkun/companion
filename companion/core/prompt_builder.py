@@ -31,6 +31,8 @@ class ContextBundle:
     machine: str = ""
     activity: str = ""
     absence: str = ""
+    diary: list[str] = field(default_factory=list)
+    episodes: list[str] = field(default_factory=list)
     tools: str = ""
 
     def as_text(self) -> str:
@@ -44,6 +46,16 @@ class ContextBundle:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+        # Её собственная биография. Без этого блока она легко выдумывает прошлое:
+        # не из вредности, а просто потому, что не помнит.
+        if self.episodes:
+            lines.append("Что было в последние дни:")
+            lines += [f"- {item}" for item in self.episodes]
+        if self.diary:
+            lines.append("Твой дневник, по-настоящему записанное:")
+            lines += [f"- {item}" for item in self.diary]
+        else:
+            lines.append("Твой дневник пока пуст. Если спросят, чем ты занималась, — так и скажи: ничем.")
         if self.style:
             lines.append(f"Как сейчас звучишь: {self.style}")
         if self.memories:
@@ -70,6 +82,8 @@ class ContextBundle:
             "machine": self.machine,
             "activity": self.activity,
             "absence": self.absence,
+            "diary": self.diary,
+            "episodes": self.episodes,
             "tools": self.tools,
             "text": self.as_text(),
         }

@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from ..autonomy.activities import recent_notes
 from ..autonomy.initiative import Initiator
 from ..autonomy.loop import AutonomyLoop
 from ..autonomy.projects import list_projects
@@ -284,6 +285,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "idle_seconds": snapshot.get("idle_seconds"),
             "woke": woke,
             "episodes": dreamer.episodes(limit=14),
+            "diary": recent_notes(lines=8),
             "initiative": {
                 "enabled": cfg.autonomy.write_first,
                 "may_write": may_write,

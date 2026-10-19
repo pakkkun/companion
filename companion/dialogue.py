@@ -19,6 +19,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from .autonomy.activities import recent_notes
 from .config import AppConfig
 from .core.bus import DialogueStream
 from .core.persona import Persona, load_persona
@@ -131,8 +132,21 @@ class Dialogue:
             machine=self._machine_line(),
             activity=self._activity_line(),
             absence=describe_absence(absence_seconds),
+            diary=recent_notes(),
+            episodes=self._episode_lines(),
             tools=self.tool_catalog(),
         )
+
+    def _episode_lines(self, limit: int = 3) -> list[str]:
+        """Сводки её дней: короткая память о том, как прошла неделя."""
+        from .memory.dream import Dreamer
+
+        out: list[str] = []
+        for episode in reversed(Dreamer(self.config, self.conn, None).episodes(limit=limit)):
+            summary = (episode.get("summary") or "").strip()
+            if summary:
+                out.append(f"{episode.get('day', '')}: {summary[:160]}")
+        return out
 
     async def maybe_extract_facts(self, channel: str, chat_id: str) -> list[dict[str, Any]]:
         """Раз в N ходов вычитываем последние реплики и достаём факты о человеке."""

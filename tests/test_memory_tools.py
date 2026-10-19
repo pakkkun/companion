@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from companion.config import load_config
 from companion.core.persona import load_persona, persona_summary
+from companion.core.prompt_builder import ContextBundle
 from companion.db.db import connect, init_db
 from companion.dialogue import Dialogue
 from companion.emotions.core import EmotionState
@@ -174,6 +177,49 @@ def test_anti_repeat_trims_overused_tail():
     recent = ["ну ладно, я поняла"] * 8
     cleaned = anti_repeat("ну ладно, я поняла", recent)
     assert len(cleaned) < len("ну ладно, я поняла")
+
+
+def test_empty_diary_forbids_inventing_a_day():
+    """Пустой дневник должен читаться как запрет, а не как приглашение придумать."""
+    bundle = ContextBundle(diary=[], episodes=[])
+    text = bundle.as_text()
+    assert "дневник пока пуст" in text
+    assert "ничем" in text
+
+
+def test_diary_and_episodes_reach_the_prompt():
+    """Она обязана помнить, чем занималась сама, иначе биография — выдумка."""
+    bundle = ContextBundle(
+        diary=["2026-10: - проиграла партию"],
+        episodes=["2026-10-18: День: 12 реплик, 4 моих дел."],
+    )
+    text = bundle.as_text()
+    assert "проиграла партию" in text
+    assert "2026-10-18" in text
+    assert bundle.to_dict()["diary"] == ["2026-10: - проиграла партию"]
+
+
+def test_recent_notes_reads_the_diary_files(tmp_path, monkeypatch):
+    import companion.config as config_mod
+    from companion.autonomy import activities
+
+    monkeypatch.setattr(config_mod, "load_config", lambda *a, **k: _Cfg(tmp_path))
+    assert activities.recent_notes() == []
+
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "2026-10.md").write_text(
+        "## 19.10 12:00\n- сыграла партию\n- прочитала новости\n", encoding="utf-8"
+    )
+    found = activities.recent_notes(lines=2)
+    assert found == ["2026-10: прочитала новости", "2026-10: сыграла партию"]
+
+
+class _Cfg:
+    """Минимальный конфиг для чтения дневника: нужен только путь к данным."""
+
+    def __init__(self, root: Path) -> None:
+        self.paths = SimpleNamespace(data_dir=root, root=root)
 
 
 def test_limit_length_caps_sentences():
