@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import sqlite3
@@ -27,6 +26,7 @@ from .client import (
     ModelSpec,
     build_client,
 )
+from .images import data_uri as image_data_uri
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +201,18 @@ class Router:
             raise LLMError(f"Для роли '{role}' не осталось доступных моделей")
         return out
 
+    def supports_vision(self, role: str, *, personal: bool = True) -> bool:
+        """Умеет ли роль смотреть картинки.
+
+        Нужно, чтобы решать, показывать ли картинку самой модели или отдать ей
+        чужое описание: модель без зрения изображение проигнорирует.
+        """
+        try:
+            chain = self.chain(role, personal=personal)
+        except (LLMError, KeyError):
+            return False
+        return any(spec.supports_vision for spec in chain)
+
     # --- Бюджеты --------------------------------------------------------------
 
     def _check_budget(self, role: str) -> None:
@@ -222,10 +234,19 @@ class Router:
         params: dict[str, Any] | None = None,
         *,
         personal: bool = True,
+        require_vision: bool = False,
     ) -> AsyncIterator[str]:
-        """Поток текста с каскадом: если первая модель не пошла — берём следующую."""
+        """Поток текста с каскадом: если первая модель не пошла — берём следующую.
+
+        require_vision — ход с картинкой: модель без зрения молча проигнорировала
+        бы изображение и ответила наугад, поэтому такие модели из цепочки уходят.
+        """
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
+        if require_vision:
+            chain = [spec for spec in chain if spec.supports_vision]
+            if not chain:
+                raise LLMError(f"Для роли '{role}' нет модели со зрением")
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
@@ -275,9 +296,14 @@ class Router:
         params: dict[str, Any] | None = None,
         *,
         personal: bool = True,
+        require_vision: bool = False,
     ) -> str:
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
+        if require_vision:
+            chain = [spec for spec in chain if spec.supports_vision]
+            if not chain:
+                raise LLMError(f"Для роли '{role}' нет модели со зрением")
         role_spec = self.config.role_models()[role]
         timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
 
@@ -362,7 +388,7 @@ class Router:
             raise LLMError(f"Для роли '{role}' нет модели со зрением")
         role_spec = self.config.role_models()[role]
         timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
-        data_uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        data_uri = image_data_uri(image)
         messages: list[dict[str, Any]] = [
             {
                 "role": "user",

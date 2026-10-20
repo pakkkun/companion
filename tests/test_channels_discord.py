@@ -101,6 +101,8 @@ class FakeDialogue:
         self.mentions: list[str] = []
         # Кто написал: по этому видно, может ли она решить промолчать.
         self.authors: list[str] = []
+        # Картинка из сообщения: она должна увидеть её сама.
+        self.pictures: list[dict | None] = []
 
     async def handle(
         self,
@@ -110,10 +112,12 @@ class FakeDialogue:
         *,
         mention: str = "",
         author_id: str = "",
+        picture: dict | None = None,
     ) -> DialogueStream:
         self.calls.append((channel, chat_id, text))
         self.mentions.append(mention)
         self.authors.append(author_id)
+        self.pictures.append(picture)
         stream = DialogueStream()
         for kind, data in self.events:
             await stream.emit(kind, **data)
@@ -439,6 +443,17 @@ def browser_message(
     }
 
 
+def fake_picture(description: str = "бинго-лист") -> dict:
+    """Разгляденная картинка: слова о ней и сама картинка."""
+    return {
+        "label": "image.png",
+        "note": f"[картинка image.png: {description}]",
+        "mark": "[картинка image.png]",
+        "data": b"\x89PNG\r\n\x1a\n" + b"\x00" * 8,
+        "path": "data/attachments/image.png",
+    }
+
+
 @pytest.mark.asyncio()
 async def test_picture_without_words_reaches_the_dialogue(monkeypatch):
     """Картинка без слов — тоже сообщение.
@@ -450,7 +465,7 @@ async def test_picture_without_words_reaches_the_dialogue(monkeypatch):
 
     async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
         seen.append(list(items))
-        return "[картинка image.png: бинго-лист]"
+        return [fake_picture()]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
     browser = FakeBrowser()
@@ -466,16 +481,23 @@ async def test_picture_without_words_reaches_the_dialogue(monkeypatch):
 
     assert seen, "картинку должны были разглядеть"
     assert bot.dialogue.calls, "сообщение с картинкой должно дойти до диалога"
-    assert "бинго-лист" in bot.dialogue.calls[0][2], "она должна видеть, что на картинке"
+    picture = bot.dialogue.pictures[0]
+    assert picture is not None, "картинка должна дойти до неё целиком"
+    assert picture["data"], "она должна увидеть картинку своими глазами"
+    assert "бинго-лист" in picture["note"]
     assert browser.sent == [("42", ["Вижу"])]
 
 
 @pytest.mark.asyncio()
-async def test_picture_note_is_added_to_the_text(monkeypatch):
-    """К тексту сообщения добавляется то, что на картинке."""
+async def test_picture_comes_to_the_dialogue_with_the_picture(monkeypatch):
+    """К тексту картинка не приклеивается словами: она уходит в модель сама.
+
+    Описание остаётся в истории разговора, а в сообщении, которое читает
+    модель, — короткая пометка и сама картинка.
+    """
 
     async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
-        return "[картинка image.png: бинго-лист]"
+        return [fake_picture()]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
     bot = make_bot(
@@ -490,7 +512,10 @@ async def test_picture_note_is_added_to_the_text(monkeypatch):
 
     text = bot.dialogue.calls[0][2]
     assert "посмотри" in text
-    assert "бинго-лист" in text
+    picture = bot.dialogue.pictures[0]
+    assert picture is not None
+    assert picture["mark"] == "[картинка image.png]"
+    assert picture["data"]
 
 
 @pytest.mark.asyncio()
@@ -498,7 +523,15 @@ async def test_silent_picture_model_does_not_stop_the_dialogue(monkeypatch):
     """Если модель не разглядела картинку — разговор всё равно идёт."""
 
     async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
-        return "[картинка image.png: не разглядела]"
+        return [
+            {
+                "label": "image.png",
+                "note": "[картинка image.png: не разглядела]",
+                "mark": "[картинка image.png]",
+                "data": b"",
+                "path": "",
+            }
+        ]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
     bot = make_bot(
@@ -538,7 +571,7 @@ async def test_picture_from_api_poll_is_not_dropped(monkeypatch):
     """
 
     async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
-        return "[картинка image.png: бинго-лист]"
+        return [fake_picture()]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
     api = FakeApi()
@@ -565,7 +598,9 @@ async def test_picture_from_api_poll_is_not_dropped(monkeypatch):
     )
     await bot._read_new_messages("42")
     assert bot.dialogue.calls, "сообщение с картинкой не должно теряться"
-    assert "бинго-лист" in bot.dialogue.calls[0][2]
+    picture = bot.dialogue.pictures[0]
+    assert picture is not None
+    assert picture["data"], "картинка должна дойти до неё целиком"
 
 
 @pytest.mark.asyncio()
@@ -1179,6 +1214,56 @@ async def test_mention_in_guild_channel_is_answered_there(db):
     # Ответ уходит в серверный канал, а не в личку.
     assert browser.sent_to == [("g1", "c1", ["Привет"])]
     assert browser.sent == []
+
+
+@pytest.mark.asyncio()
+async def test_picture_above_the_mention_reaches_her(db, monkeypatch):
+    """Картинка выше призыва — тоже к ней.
+
+    В серверном канале картинка и призыв — разные сообщения: «посмотри
+    картинку» без самой картинки она разглядеть не могла, только гадала по
+    слову «вложение».
+    """
+
+    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+        return [fake_picture()]
+
+    monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
+    api = guild_api()
+    api.recent = {
+        "c1": [
+            {
+                "id": "149",
+                "channel_id": "c1",
+                "content": "",
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+                "attachments": [
+                    {
+                        "url": "https://cdn.discordapp.com/attachments/42/77/image.png",
+                        "filename": "image.png",
+                        "content_type": "image/png",
+                    }
+                ],
+            },
+            {
+                "id": "150",
+                "channel_id": "c1",
+                "content": "<@42> посмотри картинку",
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+            },
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, browser=FakeBrowser(), allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    set_kv(db, "discord:last_id:c1", "148")
+    await bot._check_guilds()
+
+    assert len(dialogue.calls) == 1
+    picture = dialogue.pictures[0]
+    assert picture is not None, "картинка выше призыва должна дойти до неё"
+    assert picture["data"], "она должна увидеть картинку своими глазами"
 
 
 @pytest.mark.asyncio()

@@ -26,6 +26,7 @@ class FakeDialogue:
         *,
         mention: str = "",
         author_id: str = "",
+        picture: dict | None = None,
     ):  # noqa: ANN201
         from companion.core.bus import DialogueStream
 

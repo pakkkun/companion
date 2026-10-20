@@ -45,6 +45,7 @@ from .emotions.expression import (
     style_for,
 )
 from .llm.client import LLMError
+from .llm.images import data_uri as image_data_uri
 from .llm.router import Router
 from .machine import sensors
 from .memory.extract import FactExtractor
@@ -543,6 +544,7 @@ class Dialogue:
         *,
         mention: str = "",
         author_id: str = "",
+        picture: dict[str, Any] | None = None,
     ) -> DialogueStream:
         """Один ход диалога.
 
@@ -552,10 +554,12 @@ class Dialogue:
 
         mention — если к ней обратились, тут то, что было в беседе до призыва.
         author_id — кто написал: по нему видно, можно ли ей решить промолчать.
+        picture — картинка из сообщения: она смотрит её сама, а не читает
+        чужое описание.
         """
         stream = stream or DialogueStream()
         user_text = (user_text or "").strip()
-        if not user_text:
+        if not user_text and not picture:
             await stream.fail("пустое сообщение")
             return stream
         # Мысль начинается вместе с оценкой эмоции: обе зовут модель, и ждать
@@ -570,11 +574,32 @@ class Dialogue:
                 mention=mention,
                 author_id=author_id,
                 think_task=think_task,
+                picture=picture,
             )
         finally:
             # Мысль, о которой никто не спросил, не должна висеть в фоне.
             if think_task is not None and not think_task.done():
                 think_task.cancel()
+
+    def _picture_parts(
+        self, picture: dict[str, Any] | None
+    ) -> tuple[str, str, str]:
+        """Картинка из сообщения: (что читает модель, что в истории, сама картинка).
+
+        Модель со зрением смотрит картинку сама: ей хватит короткой пометки.
+        Модель без зрения получит описание — иначе она просто не поймёт, о чём
+        речь. В историю идёт полное описание: там картинки уже нет, и без
+        него она не вспомнит, что было на ней.
+        """
+        if not picture:
+            return "", "", ""
+        note = str(picture.get("note") or "").strip()
+        mark = str(picture.get("mark") or "").strip()
+        data = picture.get("data") or b""
+        image = ""
+        if data and self.router.supports_vision("dialog"):
+            image = image_data_uri(bytes(data))
+        return (mark if image else note), note, image
 
     async def _turn(
         self,
@@ -586,6 +611,7 @@ class Dialogue:
         mention: str = "",
         author_id: str = "",
         think_task: Any = None,
+        picture: dict[str, Any] | None = None,
     ) -> DialogueStream:
         """Тело хода: от оценки эмоции до реплики."""
         self._appraisal_turn += 1
@@ -595,8 +621,14 @@ class Dialogue:
         )
         conversation = session.conversation or f"{channel}:{chat_id}"
 
+        model_note, note, image = self._picture_parts(picture)
+        # То, что модель читает: её слова плюс пометка о картинке.
+        model_text = f"{user_text}\n{model_note}".strip() if model_note else user_text
+        # То, что остаётся в истории: с полным описанием картинки.
+        history_text = f"{user_text}\n{note}".strip() if note else user_text
+
         with transaction(self.conn):
-            save_message(self.conn, channel=channel, chat_id=chat_id, role="user", text=user_text)
+            save_message(self.conn, channel=channel, chat_id=chat_id, role="user", text=history_text)
 
         # 0. партия с человеком: ход считает код, а не модель
         game_note, move_done = await self._maybe_play_move(chat_id, user_text)
@@ -606,7 +638,7 @@ class Dialogue:
         # 1. оценка события и сдвиг состояния
         state = self.emotions.load(self.conn)
         appraisal = await self.appraiser.evaluate(
-            user_text,
+            model_text,
             context=self._activity_line(),
             state_hint=state.describe(),
             use_model=self._use_appraisal_model(),
@@ -641,7 +673,7 @@ class Dialogue:
             channel,
             chat_id,
             state,
-            user_text,
+            model_text,
             game=game_note,
             his=his_line,
             prefs=prefs_line,
@@ -672,14 +704,21 @@ class Dialogue:
 
         use_opencode = self._prefers_opencode()
         if use_opencode:
-            prompt = build_prompt_text(self.system_prompt, context, user_text)
+            # Транспорт OpenCode отдаёт одно сообщение: картинку в него не
+            # положить, поэтому модель читает описание.
+            prompt = build_prompt_text(self.system_prompt, context, history_text)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": prompt},
             ]
+            image = ""
         else:
             messages = build_messages(
-                self.system_prompt, context, user_text, self.config.persona.history_window
+                self.system_prompt,
+                context,
+                model_text,
+                self.config.persona.history_window,
+                image=image,
             )
 
         # 3. модель (текст -> инструмент -> текст, но не бесконечно)
@@ -687,7 +726,9 @@ class Dialogue:
         text = ""
         for attempt in range(MAX_TOOL_ROUNDS):
             try:
-                text = await self._stream_text(messages, conversation, stream)
+                text = await self._stream_text(
+                    messages, conversation, stream, require_vision=bool(image)
+                )
             except LLMError as exc:
                 # Модель недоступна — это не повод ронять запрос: она честно говорит,
                 # что не смогла ответить, вместо выдуманной реплики.
@@ -815,12 +856,18 @@ class Dialogue:
         return bool(chain) and chain[0].transport == "opencode_cli"
 
     async def _stream_text(
-        self, messages: list[dict[str, Any]], conversation: str, stream: DialogueStream | None = None
+        self,
+        messages: list[dict[str, Any]],
+        conversation: str,
+        stream: DialogueStream | None = None,
+        require_vision: bool = False,
     ) -> str:
         """Собирает ответ из потока. Куски уходят в поток событий — панель видит текст живым."""
         params = {"conversation": conversation}
         chunks: list[str] = []
-        async for piece in self.router.stream("dialog", messages, params):
+        async for piece in self.router.stream(
+            "dialog", messages, params, require_vision=require_vision
+        ):
             chunks.append(piece)
             if stream is not None and piece:
                 await stream.emit("token", text=piece)

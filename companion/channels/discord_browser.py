@@ -138,7 +138,9 @@ WATCH_SCRIPT = r"""
     };
 
     // Что было до этого сообщения: без этого не понять, к кому вообще
-    // обратились. Берём соседей выше, новые в конец.
+    // обратились. Берём соседей выше, новые в конец. Картинки — тоже: в
+    // серверном канале «посмотри картинку» и сама картинка — разные
+    // сообщения, и без неё она не поймёт, о какой речь.
     const contextBefore = (el, limit) => {
         const out = [];
         let node = el.previousElementSibling;
@@ -147,11 +149,13 @@ WATCH_SCRIPT = r"""
             if (listId.startsWith(PREFIX)) {
                 const body = node.querySelector('[id^="message-content-"]');
                 const text = body ? (body.innerText || '').trim() : '';
-                if (text) {
+                const images = imagesOf(node);
+                if (text || images.length) {
                     const time = node.querySelector('time');
                     out.push({
                         author: authorOf(node),
                         content: text.slice(0, 400),
+                        images: images,
                         ts: time ? (time.getAttribute('datetime') || '') : '',
                     });
                 }
@@ -371,16 +375,29 @@ MESSAGES_JS = r"""
     return '';
   };
   const out = [];
+  // Картинки в сообщении: у вложений адрес содержит /attachments/, а
+  // аватарки и эмодзи живут по другим путям.
+  const imagesOf = (el) => {
+    const found = [];
+    el.querySelectorAll('img').forEach((img) => {
+      const src = img.getAttribute('src') || '';
+      if (!src.startsWith('https://cdn.discordapp.com/attachments/')) return;
+      if (!found.includes(src)) found.push(src);
+    });
+    return found;
+  };
   document.querySelectorAll('[data-list-item-id^="chat-messages___chat-messages-"]')
     .forEach((el) => {
       const body = el.querySelector('[id^="message-content-"]');
-      if (!body) return;
-      const text = (body.innerText || '').trim();
-      if (!text) return;
+      const text = body ? (body.innerText || '').trim() : '';
+      const images = imagesOf(el);
+      // Сообщение без слов, но с картинкой — тоже сообщение.
+      if (!text && !images.length) return;
       const time = el.querySelector('time');
       out.push({
         author: nameOf(el),
         text: text,
+        images: images,
         ts: time ? (time.getAttribute('datetime') || '') : '',
       });
     });

@@ -135,7 +135,7 @@ async def test_failed_download_is_not_a_crash():
 
 @pytest.mark.asyncio
 async def test_picture_is_described_in_words(monkeypatch, tmp_path):
-    """Картинка превращается в текст: его она и читает в разговоре."""
+    """Картинка превращается в текст: он остаётся в истории разговора."""
     monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
 
     async def fake_fetch(url, **kwargs):  # noqa: ANN001, ANN202
@@ -154,11 +154,42 @@ async def test_picture_is_described_in_words(monkeypatch, tmp_path):
             ]
         }
     )
-    note = await att.describe_attachments(router, items)
-    assert "бинго-лист" in note
+    pictures = await att.describe_attachments(router, items)
+    assert len(pictures) == 1
+    assert "бинго-лист" in pictures[0]["note"]
     assert router.seen == [PNG]
     # Картинка осталась на диске: её можно посмотреть и позже.
     assert list((tmp_path / "attachments").glob("*"))
+
+
+@pytest.mark.asyncio
+async def test_picture_comes_to_the_model_itself(monkeypatch, tmp_path):
+    """Картинка уходит в модель целиком: она смотрит сама, а не читает пересказ."""
+    monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
+
+    async def fake_fetch(url, **kwargs):  # noqa: ANN001, ANN202
+        return PNG, "image/png"
+
+    monkeypatch.setattr(att, "fetch_image", fake_fetch)
+    items = att.from_message(
+        {
+            "attachments": [
+                {
+                    "url": "https://cdn.discordapp.com/attachments/1/2/image.png",
+                    "filename": "image.png",
+                    "content_type": "image/png",
+                }
+            ]
+        }
+    )
+    pictures = await att.describe_attachments(FakeRouter(), items)
+    picture = att.as_picture(pictures)
+    assert picture is not None
+    # Модель получает саму картинку, а не только слова о ней.
+    assert picture["data"] == PNG
+    # Короткая пометка — чтобы она знала, что перед ней картинка.
+    assert picture["mark"] == "[картинка image.png]"
+    assert "бинго-лист" in picture["note"]
 
 
 @pytest.mark.asyncio
@@ -175,8 +206,10 @@ async def test_unknown_file_is_mentioned_by_name():
             ]
         }
     )
-    note = await att.describe_attachments(FakeRouter(), items)
-    assert "plan.pdf" in note
+    pictures = await att.describe_attachments(FakeRouter(), items)
+    assert "plan.pdf" in pictures[0]["note"]
+    # Не картинка — показывать модели нечего.
+    assert pictures[0]["data"] == b""
 
 
 @pytest.mark.asyncio
@@ -200,8 +233,10 @@ async def test_silent_model_leaves_no_invention(monkeypatch, tmp_path):
             ]
         }
     )
-    note = await att.describe_attachments(router, items)
-    assert "не разглядела" in note
+    pictures = await att.describe_attachments(router, items)
+    assert "не разглядела" in pictures[0]["note"]
+    # Сама картинка при этом есть: её модель всё равно увидит глазами.
+    assert pictures[0]["data"] == PNG
 
 
 @pytest.mark.asyncio

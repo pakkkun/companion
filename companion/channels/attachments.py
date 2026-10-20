@@ -49,7 +49,9 @@ DESCRIBE_ASK = (
     "Опиши эту картинку по-русски: что на ней изображено, какой текст на ней "
     "написан (перепиши важное дословно) и что это значит. Отвечай обычным "
     "текстом, без разметки и заголовков. Если это таблица, список или документ — "
-    "перепиши пункты. Не выдумывай того, чего на картинке нет."
+    "перепиши пункты. Не выдумывай того, чего на картинке нет. Если текст "
+    "мелкий или размытый и прочитать его не вышло — так и напиши «неразборчиво», "
+    "вместо того чтобы догадываться."
 )
 
 # Сколько места описание занимает в разговоре: длинный пересказ всё равно
@@ -229,42 +231,98 @@ async def describe_image(router: Any, data: bytes, *, ask: str = "") -> str:
 
 async def describe_attachments(
     router: Any, attachments: list[Attachment], *, ask: str = ""
-) -> str:
-    """Вложения — текстом: строки вида «[картинка: описание]».
+) -> list[dict[str, Any]]:
+    """Вложения — готовыми картинками и словами о них.
+
+    Каждая картинка возвращается словарём:
+      label — имя файла,
+      note — полная строка для истории («[картинка image.png: описание]»),
+      mark — короткая пометка для модели («[картинка image.png]»): сама
+      картинка уходит в модель, и подробный пересказ ей не нужен,
+      data — байты картинки (пусто, если её не удалось забрать),
+      path — куда сохранили, чтобы можно было посмотреть и позже.
 
     Не-картинки тоже упоминаются: она должна знать, что файл прислали, даже
     если открыть его нечем.
     """
-    if not attachments:
-        return ""
-    lines: list[str] = []
+    out: list[dict[str, Any]] = []
     for item in attachments:
         if not item.is_image:
-            lines.append(f"[файл {item.label}: не открываю, знаю только имя]")
+            out.append(
+                {
+                    "label": item.label,
+                    "note": f"[файл {item.label}: не открываю, знаю только имя]",
+                    "mark": f"[файл {item.label}]",
+                    "data": b"",
+                    "path": "",
+                }
+            )
             continue
         fetched = await fetch_image(item.url)
         if fetched is None:
-            lines.append(f"[картинка {item.label}: не получилось забрать]")
+            out.append(
+                {
+                    "label": item.label,
+                    "note": f"[картинка {item.label}: не получилось забрать]",
+                    "mark": f"[картинка {item.label}]",
+                    "data": b"",
+                    "path": "",
+                }
+            )
             continue
         data, _kind = fetched
         saved = save_image(data, item.label)
         description = await describe_image(router, data, ask=ask)
         if not description:
-            lines.append(f"[картинка {item.label}: не разглядела]")
+            out.append(
+                {
+                    "label": item.label,
+                    "note": f"[картинка {item.label}: не разглядела]",
+                    "mark": f"[картинка {item.label}]",
+                    "data": data,
+                    "path": saved,
+                }
+            )
             continue
-        line = f"[картинка {item.label}: {description}]"
+        note = f"[картинка {item.label}: {description}]"
         if saved:
             # Путь оставляем: к этой картинке можно вернуться и рассмотреть
             # её ещё раз через `image.look`.
-            line += f" (файл: {saved})"
-        lines.append(line)
-    return "\n".join(lines)
+            note += f" (файл: {saved})"
+        out.append(
+            {
+                "label": item.label,
+                "note": note,
+                "mark": f"[картинка {item.label}]",
+                "data": data,
+                "path": saved,
+                "description": description,
+            }
+        )
+    return out
+
+
+def as_picture(pictures: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Собрать из картинок то, что диалог умеет принять."""
+    if not pictures:
+        return None
+    data = b""
+    for item in pictures:
+        if item.get("data"):
+            data = item["data"]
+            break
+    return {
+        "note": "\n".join(str(item.get("note") or "") for item in pictures).strip(),
+        "mark": "\n".join(str(item.get("mark") or "") for item in pictures).strip(),
+        "data": data,
+    }
 
 
 __all__ = [
     "Attachment",
     "DESCRIBE_ASK",
     "MAX_IMAGE_BYTES",
+    "as_picture",
     "describe_attachments",
     "describe_image",
     "fetch_image",

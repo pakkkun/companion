@@ -25,6 +25,7 @@ from ..dialogue import Dialogue
 from ..memory import store
 from .attachments import (
     Attachment,
+    as_picture,
     describe_attachments,
     from_dom,
     from_message,
@@ -61,6 +62,9 @@ PENDING_LIMIT = 5
 PENDING_RETRY_SECONDS = 30.0
 # Сколько ждать, пока модель разглядит присланную картинку.
 ATTACHMENT_WAIT_SECONDS = 60.0
+# Насколько далеко в переписке искать картинку, о которой её позвали.
+# Картинка из позапрошлой недели — это не то, о чём её звали.
+PICTURE_ABOVE_LIMIT = 12
 # Где шёл разговор: переживает перезапуск, иначе после него панель забывает беседу.
 LAST_CHAT_KEY = "discord:last_chat"
 # До какого времени Discord не спрашиваем: переживает перезапуск, иначе
@@ -240,7 +244,7 @@ class DiscordCompanion:
         # что ей прислали. Описание идёт параллельно ожиданию тишины.
         self._incoming_attachments: dict[str, list[Attachment]] = {}
         self._attachment_task: dict[str, asyncio.Task[None]] = {}
-        self._attachment_note: dict[str, str] = {}
+        self._attachment_pictures: dict[str, list[dict[str, Any]]] = {}
 
     # --- запуск и остановка --------------------------------------------------
 
@@ -539,7 +543,7 @@ class DiscordCompanion:
         # случившийся совсем недавно, — уже к ней.
         first_sight = self._last_seen_id(channel_id) <= 0
         # Контекст накапливается по ходу: что было до тега — это часть пачки.
-        context: list[dict[str, str]] = []
+        context: list[dict[str, Any]] = []
         for message in ordered:
             message_id = str(message.get("id") or "")
             author = message.get("author") or {}
@@ -574,6 +578,7 @@ class DiscordCompanion:
                             mention=self._mention_note(context[-8:]),
                             author_id=author_id,
                             attachments=attachments,
+                            context_attachments=self._picture_above(context),
                         )
                     elif only_mentions:
                         # Серверный канал: без призыва это чужая болтовня,
@@ -601,8 +606,26 @@ class DiscordCompanion:
                             author.get("global_name") or author.get("username") or "кто-то"
                         ),
                         "content": content,
+                        "attachments": attachments,
                     }
                 )
+
+    @staticmethod
+    def _picture_above(context: list[dict[str, Any]]) -> list[Attachment]:
+        """Картинка из переписки выше призыва.
+
+        В серверном канале картинка и призыв — разные сообщения: «посмотри
+        картинку» без самой картинки она разглядеть не могла, только
+        догадывалась по слову «вложение». Теперь картинка доходит до неё.
+
+        Ищем недалеко от призыва: картинка из позапрошлой недели — это не то,
+        о чём её звали. Если не нашлось, она поднимет переписку сама.
+        """
+        for item in reversed(context[-PICTURE_ABOVE_LIMIT:]):
+            for attachment in item.get("attachments") or []:
+                if attachment.is_image:
+                    return [attachment]
+        return []
 
     @staticmethod
     def _is_recent(message: dict[str, Any], grace_seconds: float) -> bool:
@@ -773,9 +796,24 @@ class DiscordCompanion:
                 self._readable(text),
                 mention=self._mention_note(data.get("before") or []),
                 attachments=attachments,
+                context_attachments=self._picture_above_browser(data.get("before") or []),
             )
             return
         await self._process_incoming(channel_id, text, attachments=attachments)
+
+    @staticmethod
+    def _picture_above_browser(before: Any) -> list[Attachment]:
+        """Картинка из переписки выше призыва — окно Discord.
+
+        Как и в канале по API: картинка и призыв — разные сообщения, и без неё
+        она только гадала бы, о какой картинке речь.
+        """
+        items = [item for item in (before or []) if isinstance(item, dict)]
+        for item in reversed(items):
+            for attachment in from_dom(item):
+                if attachment.is_image:
+                    return [attachment]
+        return []
 
     @staticmethod
     def _mention_note(before: Any) -> str:
@@ -790,7 +828,13 @@ class DiscordCompanion:
             lines.append("Что было до тега:")
             for item in items:
                 who = str(item.get("author") or "").strip() or "кто-то"
-                lines.append(f"- {who}: {str(item.get('content') or '').strip()}")
+                content = str(item.get("content") or "").strip()
+                names = ", ".join(att.label for att in from_dom(item) if att.is_image)
+                if names:
+                    # Картинка видна в контексте как вложение: иначе строка
+                    # выглядит пустой, и она не поймёт, о чём речь.
+                    content = f"{content} (вложение: {names})".strip()
+                lines.append(f"- {who}: {content}")
         return "\n".join(lines)
 
     async def read_above(self, limit: int = 10, channel_id: str = "") -> dict[str, Any]:
@@ -864,6 +908,7 @@ class DiscordCompanion:
         mention: str = "",
         author_id: str = "",
         attachments: list[Attachment] | None = None,
+        context_attachments: list[Attachment] | None = None,
     ) -> None:
         """Входящее сообщение: копим и отвечаем, когда он закончит писать.
 
@@ -875,6 +920,9 @@ class DiscordCompanion:
         mention — если к ней обратились, тут то, что было в беседе до призыва.
         author_id — кто написал: главный собеседник или нет.
         attachments — картинки из сообщения: их надо разглядеть.
+        context_attachments — картинки из переписки выше: в серверном канале
+        картинка и призыв — разные сообщения, и без неё она не поняла бы,
+        о какой картинке речь.
         """
         self._last_chat = (channel_id, time.time())
         self._remember_chat(channel_id)
@@ -886,17 +934,18 @@ class DiscordCompanion:
             self._incoming_author[channel_id] = author_id
         if attachments:
             self._note_attachments(channel_id, attachments)
+        if context_attachments:
+            self._note_attachments(channel_id, context_attachments)
         if self.bundle_wait_seconds <= 0:
             # Без ожидания тишины отвечаем сразу: так проверяют сам диалог.
             texts = self._incoming.pop(channel_id, [])
-            note = await self._attachment_note_for(channel_id)
-            if note:
-                texts.append(note)
+            picture = await self._attachment_picture_for(channel_id)
             await self._answer(
                 channel_id,
                 texts,
                 self._incoming_mention.pop(channel_id, ""),
                 self._incoming_author.pop(channel_id, ""),
+                picture=picture,
             )
             return
         task = self._incoming_task.get(channel_id)
@@ -930,20 +979,23 @@ class DiscordCompanion:
                 self._incoming_attachments.pop(channel_id, None)
                 return
             try:
-                note = await describe_attachments(getattr(self.dialogue, "router", None), items)
+                pictures = await describe_attachments(getattr(self.dialogue, "router", None), items)
             except Exception as exc:  # noqa: BLE001 - картинка не та, беда не наша
                 log.info("Discord: вложения не разглядели: %s", exc)
-                note = ""
-            if note:
-                previous = self._attachment_note.get(channel_id, "")
-                self._attachment_note[channel_id] = f"{previous}\n{note}".strip()
+                pictures = []
+            if pictures:
+                self._attachment_pictures.setdefault(channel_id, []).extend(pictures)
             # Убираем то, что разглядели: всё остальное пришло позже.
             self._incoming_attachments[channel_id] = [
                 item for item in (self._incoming_attachments.get(channel_id) or []) if item not in items
             ]
 
-    async def _attachment_note_for(self, channel_id: str) -> str:
-        """Дождаться описания картинок: отвечать, не разглядев их, — значит врать."""
+    async def _attachment_picture_for(self, channel_id: str) -> dict[str, Any] | None:
+        """Дождаться описания картинок: отвечать, не разглядев их, — значит врать.
+
+        Возвращает картинку целиком: и слова о ней, и саму картинку — модель
+        должна увидеть её своими глазами, а не читать чужой пересказ.
+        """
         task = self._attachment_task.get(channel_id)
         if task is not None and not task.done():
             try:
@@ -952,9 +1004,9 @@ class DiscordCompanion:
                 raise
             except Exception:  # noqa: BLE001 - не разглядели, ответим без этого
                 pass
-        note = self._attachment_note.pop(channel_id, "")
+        pictures = self._attachment_pictures.pop(channel_id, [])
         self._attachment_task.pop(channel_id, None)
-        return note
+        return as_picture(pictures)
 
     async def _reply_to_incoming(self, channel_id: str) -> None:
         """Дождаться тишины и ответить на всё, что пришло подряд."""
@@ -968,12 +1020,10 @@ class DiscordCompanion:
         self._incoming_task.pop(channel_id, None)
         if not texts:
             return
-        note = await self._attachment_note_for(channel_id)
-        if note:
-            texts.append(note)
+        picture = await self._attachment_picture_for(channel_id)
         if len(texts) > 1:
             log.info("Discord: отвечаю на %d сообщений подряд, канал %s", len(texts), channel_id)
-        await self._answer(channel_id, texts, mention, author_id)
+        await self._answer(channel_id, texts, mention, author_id, picture=picture)
 
     async def _answer(
         self,
@@ -981,6 +1031,7 @@ class DiscordCompanion:
         texts: list[str],
         mention: str = "",
         author_id: str = "",
+        picture: dict[str, Any] | None = None,
     ) -> None:
         """Диалог, ответ, доставка."""
         text = "\n".join(texts)
@@ -993,7 +1044,7 @@ class DiscordCompanion:
         try:
             await self._start_typing(channel_id)
             reply, approval = await self._dialogue_reply(
-                self.chat_id(channel_id), text, mention, author_id
+                self.chat_id(channel_id), text, mention, author_id, picture=picture
             )
         finally:
             typing.cancel()
@@ -1061,14 +1112,19 @@ class DiscordCompanion:
         return name.strip().casefold() in self.allowed_user_names
 
     async def _dialogue_reply(
-        self, chat_id: str, text: str, mention: str = "", author_id: str = ""
+        self,
+        chat_id: str,
+        text: str,
+        mention: str = "",
+        author_id: str = "",
+        picture: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
         """Гоняет общий диалог и возвращает реплику и возможный запрос подтверждения."""
         if self.lifecycle is not None:
             self.lifecycle.on_message(text=text)
         try:
             stream = await self.dialogue.handle(
-                CHANNEL_NAME, chat_id, text, mention=mention, author_id=author_id
+                CHANNEL_NAME, chat_id, text, mention=mention, author_id=author_id, picture=picture
             )
         except Exception as exc:  # noqa: BLE001 - канал не должен ронять сервис
             log.error("Discord: диалог упал (%s): %s", type(exc).__name__, exc)
@@ -1487,10 +1543,15 @@ class DiscordCompanion:
         for message in messages:
             author = str(message.get("author") or "").strip()
             text = str(message.get("text") or "").strip()
-            if not text:
+            # Адреса картинок: без них она в канале картинку не увидит.
+            images = [str(url) for url in (message.get("images") or []) if str(url).strip()]
+            if not text and not images:
                 continue
             # Системные сообщения автора не имеют: «X вступил на сервер».
-            items.append(f"{author}: {text}" if author else text)
+            line = f"{author}: {text}" if author else text
+            if images:
+                line = f"{line} (картинка: {', '.join(images)})".strip()
+            items.append(line)
         return {"source": title, "items": items}
 
     async def write_server_channel(

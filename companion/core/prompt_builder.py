@@ -141,14 +141,34 @@ def build_system_prompt(persona: Persona) -> str:
 
 
 def build_messages(
-    system_prompt: str, context: ContextBundle, user_text: str, history_limit: int = 20
+    system_prompt: str,
+    context: ContextBundle,
+    user_text: str,
+    history_limit: int = 20,
+    image: str = "",
 ) -> list[dict[str, Any]]:
-    """Полный список сообщений для обычных API (Gemini/Groq/OpenRouter)."""
+    """Полный список сообщений для обычных API (Gemini/Groq/OpenRouter).
+
+    image — картинка как data-uri: она уходит в модель вместе с текстом, и та
+    видит её своими глазами, а не читает чужое описание.
+    """
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for item in context.history[-history_limit:]:
         role = "assistant" if item.get("role") == "her" else "user"
         messages.append({"role": role, "content": item.get("text", "")})
-    messages.append({"role": "user", "content": f"{context.as_text()}\n\nОн пишет: {user_text}"})
+    text = f"{context.as_text()}\n\nОн пишет: {user_text}"
+    if image:
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": image}},
+                ],
+            }
+        )
+        return messages
+    messages.append({"role": "user", "content": text})
     return messages
 
 
