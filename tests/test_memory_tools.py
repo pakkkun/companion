@@ -175,6 +175,20 @@ def test_parse_tool_call_ignores_plain_text():
     assert Dialogue.parse_tool_call('{"не": "инструмент"}') is None
 
 
+def test_parse_tool_call_in_a_foreign_format():
+    """Модель иногда отвечает в чужом формате — вызов всё равно должен найтись."""
+    call = Dialogue.parse_tool_call(
+        'мусор {"name": "discord.send_file", "arguments": {"path": "a.png"}} конец'
+    )
+    assert call == ("discord.send_file", {"path": "a.png"})
+
+
+def test_parse_tool_call_takes_the_first_real_call():
+    """Чужой JSON в ответе не должен съедать наш вызов инструмента."""
+    call = Dialogue.parse_tool_call('{"note": "просто слова"} {"tool": "clock.now", "args": {}}')
+    assert call == ("clock.now", {})
+
+
 # --- выражение -------------------------------------------------------------
 
 

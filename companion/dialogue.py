@@ -65,7 +65,6 @@ from .tools.gateway import ToolGateway
 
 log = logging.getLogger(__name__)
 
-TOOL_CALL_PATTERN = re.compile(r"\{.*\}", re.DOTALL)
 # Сколько раз подряд она может просить действие, прежде чем мы всё-таки
 # потребовать от неё слова. Без предела она способна зациклиться.
 MAX_TOOL_ROUNDS = 3
@@ -73,6 +72,30 @@ TOOL_SCHEMA_HINT = (
     "Если тебе нужно действие, верни ТОЛЬКО JSON: "
     '{"tool": "имя", "args": {...}}. Иначе просто ответь текстом.'
 )
+# Чужой формат вызова инструмента: модель иногда отвечает им вместо нашего
+# JSON. Пользователю такое видеть нельзя, а выполнять такой вызов мы не умеем.
+NATIVE_TOOL_MARKERS = re.compile(r"\]<\][\u200b\u200c\u200d]?minimax[\u200b\u200c\u200d]?\[<", re.I)
+
+
+def _json_objects(text: str) -> list[dict[str, Any]]:
+    """Все JSON-объекты в тексте, от большего к меньшему.
+
+    Ищем по каждой открывающей скобке: один жадный regex на весь текст
+    забирал в ответ чужой JSON — и вызов инструмента терялся.
+    """
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    index = text.find("{")
+    while index != -1:
+        try:
+            value, end = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            index = text.find("{", index + 1)
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+        index = text.find("{", index + max(1, end))
+    return found
 
 
 class Dialogue:
@@ -490,22 +513,26 @@ class Dialogue:
 
     @staticmethod
     def parse_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
-        match = TOOL_CALL_PATTERN.search(text or "")
-        if not match:
-            return None
-        try:
-            data = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(data, dict):
-            return None
-        name = data.get("tool")
-        if not isinstance(name, str) or not name:
-            return None
-        args = data.get("args") or {}
-        if not isinstance(args, dict):
-            args = {}
-        return name, args
+        """Ищет вызов инструмента в тексте.
+
+        Наш формат — {"tool": "имя", "args": {...}}. Модель иногда отвечает
+        в чужом ({"name": ..., "arguments": {...}}): принимаем и его, иначе
+        она считает, что позвала действие, а действие не происходит.
+        """
+        for data in _json_objects(text or ""):
+            name = data.get("tool") or data.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            args = (
+                data.get("args")
+                or data.get("arguments")
+                or data.get("parameters")
+                or {}
+            )
+            if not isinstance(args, dict):
+                args = {}
+            return name, args
+        return None
 
     def tool_catalog(self) -> str:
         """Каталог действий в промпте: без него она имитирует действия словами."""
@@ -824,7 +851,7 @@ class Dialogue:
                 {"role": "user", "content": self._tool_hint(tool_notes, strict=last_round)},
             ]
 
-        if self.parse_tool_call(text):
+        if self.parse_tool_call(text) or NATIVE_TOOL_MARKERS.search(text or ""):
             # Служебный мусор не показываем: вместо него — честная фраза.
             log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
             text = self._no_words_text()
