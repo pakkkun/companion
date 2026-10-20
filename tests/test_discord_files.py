@@ -12,13 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from companion.channels.outgoing import (
+from companion.config import load_config
+from companion.tools.builtin import register_all
+from companion.tools.files import (
+    attach_roots,
     mentioned_files,
     resolve_sendable,
     save_download,
 )
-from companion.config import load_config
-from companion.tools.builtin import register_all
 from companion.tools.registry import Registry
 
 CFG = load_config()
@@ -33,11 +34,18 @@ def _root(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _roots(root: Path) -> list[Path]:
+    """Папки для отправки — как в политике."""
+    return attach_roots(root, CFG.tool_policy)
+
+
 def test_her_own_screenshot_can_be_sent(tmp_path: Path):
     root = _root(tmp_path)
     shot = root / "data" / "screenshots" / "shot.png"
     shot.write_bytes(b"\x89PNG\r\n\x1a\n")
-    target, reason = resolve_sendable("data/screenshots/shot.png", root=root, max_bytes=1024)
+    target, reason = resolve_sendable(
+        "data/screenshots/shot.png", root=root, max_bytes=1024, roots=_roots(root)
+    )
     assert target == shot.resolve()
     assert reason == ""
 
@@ -47,7 +55,11 @@ def test_a_file_of_his_named_by_him_can_be_sent(tmp_path: Path):
     outside = tmp_path / "picture.png"
     outside.write_bytes(b"\x89PNG\r\n\x1a\n")
     target, reason = resolve_sendable(
-        str(outside), root=root, max_bytes=1024, allowed={outside.resolve()}
+        str(outside),
+        root=root,
+        max_bytes=1024,
+        roots=_roots(root),
+        allowed={outside.resolve()},
     )
     assert target == outside.resolve()
     assert reason == ""
@@ -57,14 +69,18 @@ def test_a_file_nobody_mentioned_is_not_sent(tmp_path: Path):
     root = _root(tmp_path)
     outside = tmp_path / "secret.txt"
     outside.write_text("пароль", encoding="utf-8")
-    target, reason = resolve_sendable(str(outside), root=root, max_bytes=1024)
+    target, reason = resolve_sendable(
+        str(outside), root=root, max_bytes=1024, roots=_roots(root)
+    )
     assert target is None
     assert "не называл" in reason
 
 
 def test_a_missing_file_is_not_sent(tmp_path: Path):
     root = _root(tmp_path)
-    target, reason = resolve_sendable("data/screenshots/nope.png", root=root, max_bytes=1024)
+    target, reason = resolve_sendable(
+        "data/screenshots/nope.png", root=root, max_bytes=1024, roots=_roots(root)
+    )
     assert target is None
     assert reason == "файла нет"
 
@@ -74,10 +90,19 @@ def test_a_heavy_file_is_not_sent(tmp_path: Path):
     shot = root / "data" / "screenshots" / "big.png"
     shot.write_bytes(b"0" * 100)
     target, reason = resolve_sendable(
-        "data/screenshots/big.png", root=root, max_bytes=10
+        "data/screenshots/big.png", root=root, max_bytes=10, roots=_roots(root)
     )
     assert target is None
     assert "слишком большой" in reason
+
+
+def test_the_roots_of_sending_are_in_the_policy():
+    """Папки для отправки перечислены в политике, а не спрятаны в коде."""
+    fs = CFG.tool_policy.get("filesystem") or {}
+    assert "data/screenshots" in (fs.get("attach_roots") or [])
+    assert "data/downloads" in (fs.get("attach_roots") or [])
+    # Песочница файлов при этом осталась выключенной.
+    assert fs.get("sandbox_roots") == []
 
 
 # --- правила: файлы, которые он назвал -----------------------------------------
@@ -196,6 +221,84 @@ def test_sending_files_is_not_allowed_on_her_own(registry):
 async def test_web_download_refuses_a_file_address(registry):
     result = await registry.get("web.download").handler(url="file:///C:/Windows/system.ini")
     assert result["ok"] is False
+
+
+# --- шлюз: решение о файле принимает он ------------------------------------------
+
+
+@pytest.fixture()
+def db(tmp_path):
+    from companion.db.db import connect, init_db
+
+    conn = connect(tmp_path / "files.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def gateway(db, tmp_path):
+    """Шлюз с настоящей политикой, но с корнем в tmp."""
+    from companion.tools.gateway import ToolGateway
+
+    return ToolGateway(
+        register_all(Registry()),
+        CFG.tool_policy,
+        db,
+        audit_enabled=False,
+        root=_root(tmp_path),
+    )
+
+
+def test_the_gateway_allows_her_own_file(gateway, tmp_path):
+    shot = tmp_path / "data" / "screenshots" / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    allowed, reason = gateway.check_attach_path(str(shot))
+    assert allowed is True
+    assert reason == ""
+
+
+def test_the_gateway_refuses_a_file_of_his_own(gateway, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("пароль", encoding="utf-8")
+    allowed, reason = gateway.check_attach_path(str(secret))
+    assert allowed is False
+    assert "не называл" in reason
+
+
+def test_the_gateway_allows_the_file_he_named(gateway, db, tmp_path):
+    picture = tmp_path / "Desktop" / "кот.png"
+    picture.parent.mkdir(parents=True, exist_ok=True)
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n")
+    db.execute(
+        "INSERT INTO messages (ts, channel, chat_id, role, text) "
+        "VALUES (datetime('now'), 'discord', '1', ?, ?)",
+        ("user", f"скинь мне {picture}"),
+    )
+    allowed, reason = gateway.check_attach_path(str(picture))
+    assert allowed is True
+    assert reason == ""
+
+
+def test_the_gateway_refuses_a_forbidden_place(gateway):
+    """Запрещённые системные пути не отправляются даже по его просьбе."""
+    allowed, reason = gateway.check_attach_path("C:/Windows/system.ini")
+    assert allowed is False
+    assert "запрещён" in reason
+
+
+def test_the_gateway_keeps_the_sandbox_empty(gateway):
+    """Песочница файлов не тронулась: отправка — отдельное правило."""
+    assert gateway.sandbox_roots == []
+    assert gateway.attach_roots
+
+
+async def test_the_gateway_stops_a_foreign_file_before_the_tool(gateway, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("пароль", encoding="utf-8")
+    result = await gateway.execute("discord.send_file", {"path": str(secret)}, ctx={})
+    assert result.ok is False
+    assert "не называл" in result.reason
 
 
 async def test_capture_can_cut_a_piece_of_the_screen(registry, monkeypatch, tmp_path):

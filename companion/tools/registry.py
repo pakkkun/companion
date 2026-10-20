@@ -19,6 +19,10 @@ READ = "read"
 WRITE = "write"
 DESTRUCTIVE = "destructive"
 
+# Область файла у инструмента: песочница (по умолчанию) или отправка.
+SANDBOX = "sandbox"
+ATTACH = "attach"
+
 
 @dataclass
 class Tool:
@@ -30,6 +34,9 @@ class Tool:
     needs_approval: bool = False
     cooldown_s: float = 0.0
     tags: list[str] = field(default_factory=list)
+    # Как шлюз смотрит на файл в аргументах: песочница (fs.*) или правило
+    # отправки (свои папки и названные им файлы).
+    file_scope: str = SANDBOX
 
     def spec(self) -> dict[str, Any]:
         return {"name": self.name, "description": self.description, "arguments": self.schema}
@@ -58,6 +65,7 @@ class Registry:
         needs_approval: bool = False,
         cooldown_s: float = 0.0,
         tags: list[str] | None = None,
+        file_scope: str = SANDBOX,
     ) -> Callable[[Handler], Handler]:
         """Декоратор для регистрации инструментов в модулях builtins."""
 
@@ -72,6 +80,7 @@ class Registry:
                     needs_approval=needs_approval,
                     cooldown_s=cooldown_s,
                     tags=tags or [],
+                    file_scope=file_scope,
                 )
             )
             return func

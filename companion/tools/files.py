@@ -1,9 +1,12 @@
-"""Что она может отправить, а что — нет.
+"""Правила для файлов, которые она отправляет.
 
 Отправка файла — это вынос данных с компьютера вовне, поэтому список
 разрешённого узкий: её собственные рабочие файлы (снимки экрана, присланные
-картинки, скачанное из интернета) и те файлы, которые он назвал своими
-словами. Всё остальное — мимо, даже если файл существует.
+картинки, скачанное) и те файлы, которые он назвал своими словами. Всё
+остальное — мимо, даже если файл существует.
+
+Правила живут здесь, а не в промпте: личность их не видит и не может
+ослабить. Список папок — в политике (`tools_policy.yaml` → `filesystem`).
 """
 
 from __future__ import annotations
@@ -14,14 +17,6 @@ from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
-
-# Папки с её собственными файлами. Всё, что она сняла, получила или
-# скачала, живёт здесь — и отсюда она отправлять вправе.
-SENDABLE_DIRS = (
-    "data/screenshots",
-    "data/attachments",
-    "data/downloads",
-)
 
 # Путь в сообщении: «C:\Users\...\pic.png» или «data/screenshots/shot.png».
 _PATH_RE = re.compile(
@@ -34,9 +29,11 @@ _PATH_RE = re.compile(
 MENTION_WINDOW = 30
 
 
-def sendable_roots(root: Path) -> list[Path]:
-    """Папки, из которых отправлять можно."""
-    return [(Path(root) / name).resolve() for name in SENDABLE_DIRS]
+def attach_roots(root: Path, policy: dict[str, Any]) -> list[Path]:
+    """Папки, из которых файлы отправлять можно: из политики."""
+    fs = (policy or {}).get("filesystem") or {}
+    names = fs.get("attach_roots") or []
+    return [(Path(root) / str(name)).resolve() for name in names]
 
 
 def mentioned_files(conn: Any, root: Path, limit: int = MENTION_WINDOW) -> set[Path]:
@@ -77,6 +74,7 @@ def resolve_sendable(
     *,
     root: Path,
     max_bytes: int,
+    roots: list[Path],
     allowed: set[Path] | None = None,
 ) -> tuple[Path | None, str]:
     """Можно ли отправить этот файл. Возвращает путь и причину отказа.
@@ -106,7 +104,6 @@ def resolve_sendable(
         return None, "файл пустой"
     if max_bytes and size > max_bytes:
         return None, f"файл слишком большой ({size // 1024} КБ)"
-    roots = sendable_roots(base)
     inside = any(resolved == folder or folder in resolved.parents for folder in roots)
     if not inside and resolved not in (allowed or set()):
         return None, "это не её файл и ты его не называл"
@@ -118,7 +115,7 @@ def save_download(data: bytes, filename: str, root: Path) -> str:
 
     Имя файла из сети не доверяем: оставляем только безопасные символы.
     """
-    from .attachments import _SAFE_NAME
+    from ..channels.attachments import _SAFE_NAME
 
     try:
         folder = Path(root) / "data" / "downloads"
@@ -139,9 +136,8 @@ def save_download(data: bytes, filename: str, root: Path) -> str:
 
 __all__ = [
     "MENTION_WINDOW",
-    "SENDABLE_DIRS",
+    "attach_roots",
     "mentioned_files",
     "resolve_sendable",
     "save_download",
-    "sendable_roots",
 ]

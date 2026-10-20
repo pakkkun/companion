@@ -10,12 +10,14 @@ import logging
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..config import load_limits
 from ..machine.control import check_action, needs_confirmation
 from ..text import clamp
-from .registry import DESTRUCTIVE, READ, WRITE, Registry, Tool, validate_args
+from .files import attach_roots, mentioned_files
+from .registry import ATTACH, DESTRUCTIVE, READ, WRITE, Registry, Tool, validate_args
 
 log = logging.getLogger(__name__)
 
@@ -45,11 +47,13 @@ class ToolGateway:
         policy: dict[str, Any],
         conn: sqlite3.Connection,
         audit_enabled: bool = True,
+        root: Path | None = None,
     ) -> None:
         self.registry = registry
         self.policy = policy
         self.conn = conn
         self.audit_enabled = audit_enabled
+        self.root: Path = Path(root) if root is not None else Path.cwd()
         self._last_call: dict[str, float] = {}
 
         approval = policy.get("approval") or {}
@@ -64,6 +68,9 @@ class ToolGateway:
         ]
         self.allow_delete: bool = bool(fs.get("allow_delete", False))
         self.max_file_bytes: int = int(fs.get("max_file_bytes", 50 * 1024 * 1024))
+        # Папки, из которых файлы отправлять можно: это не песочница для
+        # чтения и записи, а отдельный, узкий список для отправки.
+        self.attach_roots: list[Path] = attach_roots(self.root, policy)
 
         limits = policy.get("rate_limits") or {}
         self.per_minute: dict[str, int] = {
@@ -96,6 +103,35 @@ class ToolGateway:
             except ValueError:
                 continue
         return False, "путь вне песочницы"
+
+    def check_attach_path(self, path: str) -> tuple[bool, str]:
+        """Файл, который можно отправить: её собственный или названный им.
+
+        Это отдельное правило, а не песочница: читать и писать файлы по-прежнему
+        нельзя, а вот приложить один файл к сообщению — можно. Список папок —
+        в политике (`filesystem.attach_roots`), а «названные им» проверяются по
+        его последним сообщениям.
+        """
+        lowered = path.lower().replace("\\", "/")
+        for forbidden in self.forbidden:
+            if lowered.startswith(forbidden.lower()):
+                return False, f"путь запрещён политикой: {forbidden}"
+        for pattern in self.forbidden_patterns:
+            if pattern.strip("*") and pattern.strip("*") in lowered:
+                return False, "путь попадает под запрещённый шаблон"
+        if not self.attach_roots:
+            return False, "отправка файлов выключена политикой"
+        try:
+            resolved = Path(path).resolve()
+        except OSError:
+            return False, "не поняла путь"
+        for folder in self.attach_roots:
+            if resolved == folder or folder in resolved.parents:
+                return True, ""
+        named = mentioned_files(self.conn, self.root)
+        if resolved in named:
+            return True, ""
+        return False, "это не её файл и ты его не называл"
 
     def _rate_ok(self, tool: Tool) -> tuple[bool, str]:
         now = time.time()
@@ -192,7 +228,10 @@ class ToolGateway:
         if tool.name.startswith("fs.") or "path" in tool.schema.get("properties", {}):
             path = str(args.get("path", ""))
             if path:
-                allowed, reason = self.check_path(path)
+                if tool.file_scope == ATTACH:
+                    allowed, reason = self.check_attach_path(path)
+                else:
+                    allowed, reason = self.check_path(path)
                 if not allowed:
                     self._audit(name, args, "denied", summary=reason)
                     return ToolResult(ok=False, reason=reason)

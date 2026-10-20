@@ -45,6 +45,15 @@ _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 # Куда складывать то, что она посмотрела. Вне git: это личное.
 ATTACHMENT_DIR = "data/attachments"
 
+# Папки с её собственными картинками: вложения и снимки экрана. Их она
+# может пересматривать — это то же самое, что смотреть экран заново.
+SCREENSHOT_DIR = "data/screenshots"
+
+
+def image_dirs() -> tuple[str, ...]:
+    """Папки, из которых можно перечитать картинку."""
+    return (ATTACHMENT_DIR, SCREENSHOT_DIR)
+
 DESCRIBE_ASK = (
     "Опиши эту картинку по-русски: что на ней изображено, какой текст на ней "
     "написан (перепиши важное дословно) и что это значит. Отвечай обычным "
@@ -185,14 +194,14 @@ def save_image(data: bytes, filename: str = "image.png") -> str:
 def read_saved_image(path: str) -> tuple[bytes, str] | None:
     """Прочитать сохранённую картинку.
 
-    Только из папки с вложениями: путь не должен превращаться в способ
-    прочитать что угодно на диске.
+    Только из папок с её собственными картинками: вложения и снимки экрана.
+    Путь не должен превращаться в способ прочитать что угодно на диске.
     """
     import mimetypes
     from pathlib import Path
 
     try:
-        root = Path(ATTACHMENT_DIR).resolve()
+        roots = [Path(folder).resolve() for folder in image_dirs()]
         target = Path(path)
         if not target.is_absolute():
             # Путь из сообщения вида «data/attachments/image.png».
@@ -200,7 +209,7 @@ def read_saved_image(path: str) -> tuple[bytes, str] | None:
         target = target.resolve()
     except OSError:
         return None
-    if root not in target.parents or not target.exists():
+    if not any(root in target.parents for root in roots) or not target.exists():
         return None
     try:
         data = target.read_bytes()

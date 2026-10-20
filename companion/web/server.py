@@ -201,7 +201,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         registry = register_all(Registry())
         gateway = ToolGateway(
-            registry, cfg.tool_policy, conn, audit_enabled=cfg.tools.audit_enabled
+            registry,
+            cfg.tool_policy,
+            conn,
+            audit_enabled=cfg.tools.audit_enabled,
+            root=cfg.root,
         )
 
         dialogue = Dialogue(cfg, conn, router)

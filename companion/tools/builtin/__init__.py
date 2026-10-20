@@ -15,7 +15,7 @@ from ...browser import CARDS_JS
 from ...config import load_limits
 from ...machine.screen import READ_SCREEN_RULES
 from ...text import clamp
-from ..registry import READ, WRITE, Registry
+from ..registry import ATTACH, READ, WRITE, Registry
 
 log = logging.getLogger(__name__)
 
@@ -597,8 +597,8 @@ def _register_web(registry: Registry) -> None:
     async def web_download(
         url: str, name: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...channels.outgoing import save_download
         from ...config import load_config
+        from ..files import save_download
 
         address = str(url or "").strip()
         if not address.startswith(("http://", "https://")):
@@ -939,6 +939,7 @@ def _register_discord(registry: Registry) -> None:
             "required": ["path"],
         },
         policy=WRITE,
+        file_scope=ATTACH,
     )
     async def discord_send_file(
         path: str = "",
@@ -950,8 +951,8 @@ def _register_discord(registry: Registry) -> None:
         ctx: Any = None,
         **_: Any,
     ) -> dict[str, Any]:
-        from ...channels.outgoing import mentioned_files, resolve_sendable
         from ...config import load_config
+        from ..files import attach_roots, mentioned_files, resolve_sendable
 
         bot = _bot(ctx)
         if bot is None:
@@ -960,8 +961,13 @@ def _register_discord(registry: Registry) -> None:
         max_bytes = int(config.channel("discord").max_file_mb) * 1024 * 1024
         # Отправлять можно свои файлы и те, что он назвал своими словами.
         allowed = mentioned_files(conn, config.root)
+        roots = attach_roots(config.root, config.tool_policy)
         target, reason = resolve_sendable(
-            path, root=config.root, max_bytes=max_bytes, allowed=allowed
+            path,
+            root=config.root,
+            max_bytes=max_bytes,
+            roots=roots,
+            allowed=allowed,
         )
         if target is None:
             return {"ok": False, "reason": reason}
@@ -1324,7 +1330,10 @@ def _register_screen(registry: Registry) -> None:
             "properties": {
                 "window": {
                     "type": "string",
-                    "description": "окно, которое снять (например, «Discord»)",
+                    "description": (
+                        "окно, которое снять (например, «Discord»); "
+                        "«весь экран» — значит снимок всего рабочего стола"
+                    ),
                 },
                 "x": {"type": "integer", "description": "левая граница обрезки на экране"},
                 "y": {"type": "integer", "description": "верхняя граница обрезки"},
@@ -1353,6 +1362,9 @@ def _register_screen(registry: Registry) -> None:
         region: tuple[int, int, int, int] | None = None
         title = ""
         want = str(window or "").strip()
+        if want.casefold() in WHOLE_SCREEN_WORDS:
+            # «Весь экран» — это не имя окна: значит, снимок всего рабочего стола.
+            want = ""
         if want:
             found = find_window(want)
             if found is None:
