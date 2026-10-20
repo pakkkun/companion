@@ -1711,6 +1711,7 @@ class DiscordBrowser:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._note_window_gone(exc)
+                log.error("Discord: не отправила файл: %s", exc, exc_info=True)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
 
     async def _send_file(
@@ -1799,8 +1800,9 @@ class DiscordBrowser:
         """Положить файл прямо в поле выбора файла, если оно есть на странице."""
         try:
             inputs = page.locator("input[type=file]")
-            # count() в Playwright — обычный метод, не ожидание.
-            count = inputs.count()
+            # count() в async-API Playwright — ожидание: без await вернётся
+            # coroutine, и любое сравнение с числом упадёт.
+            count = await inputs.count()
         except Exception:  # noqa: BLE001 - страница могла закрыться
             return False
         for index in range(min(count, 4)):

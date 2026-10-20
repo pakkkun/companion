@@ -62,7 +62,9 @@ class FakeLocator:
         self._items = items or []
         self.last = self
 
-    def count(self) -> int:
+    async def count(self) -> int:
+        # В async-API Playwright count() — ожидание. Если фейк сделать
+        # синхронным, он перестанет ловить ошибку «посчитали не то».
         return len(self._items)
 
     def nth(self, index: int):

@@ -1635,7 +1635,7 @@ class DiscordCompanion:
         try:
             message = await self.browser.send_file(channel_id, path, text)
         except DiscordBrowserError as exc:
-            log.error("Discord: не отправила файл: %s", exc)
+            log.error("Discord: не отправила файл: %s", exc, exc_info=True)
             return {"ok": False, "reason": str(exc)}
         return {
             "ok": True,
