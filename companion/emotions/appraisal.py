@@ -31,7 +31,20 @@ APPRAISAL_SCHEMA: dict[str, Any] = {
         "valence": {"type": "number", "description": "-1..1, pleasant or not"},
         "arousal": {"type": "number", "description": "-1..1, calm or excited"},
         "dominance": {"type": "number", "description": "-1..1, feeling in control"},
-        "reason": {"type": "string", "description": "повод своими словами, по-русски"},
+        "reason": {
+            "type": "string",
+            "description": (
+                "повод короткой фразой, до 8 слов, по-человечески: что именно "
+                "произошло. Не разбор и не анализ, а короткая заметка"
+            ),
+        },
+        "rumination": {
+            "type": "string",
+            "description": (
+                "что именно не отпускает: фраза до 6 слов. Если ничего не "
+                "не отпускает — пустая строка"
+            ),
+        },
         "his_emotion": {
             "type": "string",
             "description": f"что чувствует он, а не компаньон: {', '.join(PERSON_LABELS)}",
@@ -49,7 +62,6 @@ APPRAISAL_SCHEMA: dict[str, Any] = {
         "reason",
     ],
 }
-
 _AROUSAL_WORDS = ("!", "?", "wow", "ого", "бля", "круто", "ура")
 _LATENCY_HINTS = ("думаю", "секунду", "щас")
 
@@ -65,6 +77,9 @@ class Appraisal:
     user_valence: float = 0.0
     his_label: str = ""
     his_intensity: float = 0.0
+    # Короткая фраза «что не отпускает». Отдельно от повода: повод живёт один
+    # ход, а неотступная мысль — это то, к чему она возвращается.
+    rumination: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +90,7 @@ class Appraisal:
             "source": self.source,
             "his_label": self.his_label,
             "his_intensity": self.his_intensity,
+            "rumination": self.rumination,
         }
 
 
@@ -113,7 +129,10 @@ class Appraiser:
             "Оцени реплику собеседника с точки зрения ИИ-компаньона, которая с ним общается.\n"
             f"Контекст: {context or 'обычный разговор'}\n"
             f"Состояние компаньона сейчас: {state_hint or 'спокойно'}\n"
-            f"Реплика: {user_text}"
+            f"Реплика: {user_text}\n"
+            "Повод пиши коротко, до 8 слов: это заметка о том, что произошло, "
+            "а не разбор. Если в состоянии уже назван повод — придумай другой, "
+            "не повторяй прошлый."
         )
         try:
             data = await self.router.structured(
@@ -137,8 +156,11 @@ class Appraiser:
             )
             significance = max(0.0, min(1.0, _num(data.get("significance"), 0.3)))
             # «Повод» показывается в чате целиком: обрезанная фраза читается
-            # как поломка, а не как объяснение.
+            # как поломка, а не как объяснение. Но он должен быть коротким:
+            # длинный разбор она потом проговаривала снова и снова.
             reason = clamp(str(data.get("reason", "")), load_limits().emotion_reason)
+            # Что не отпускает: своя короткая фраза, иначе повод.
+            rumination = clamp(str(data.get("rumination", "")), 80).strip()
             # Что чувствует он, а не компаньон: если модель промолчала, читаем сами.
             his_label = str(data.get("his_emotion", "")).strip()
             if his_label not in PERSON_LABELS:
@@ -161,6 +183,7 @@ class Appraiser:
                 user_valence=user_valence,
                 his_label=his_label,
                 his_intensity=his_intensity,
+                rumination=rumination,
             )
         except Exception as exc:  # noqa: BLE001 - диалог не должен падать из-за оценки
             log.info("Оценка через модель не удалась (%s), беру эвристику", type(exc).__name__)

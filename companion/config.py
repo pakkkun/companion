@@ -77,14 +77,14 @@ class BrowserConfig:
     headless: bool = False
     # Набор текста: средняя задержка между символами, мс. Быстрый ровный набор выглядит
     # для Discord как автоматизация — печатаем медленно, как человек.
-    typing_delay_ms: int = 70
+    typing_delay_ms: int = 49
     # Во сколько раз набор быстрее этой задержки. Пауза между символами при этом
     # остаётся разной: человек печатает неровно, и ровный ритм выдаёт бота.
     typing_speed_factor: float = 1.5
     # Разброс паузы между символами: доля от средней (0.7 — примерно от 30% до 170%).
     typing_jitter: float = 0.7
     # Пауза между словами, мс. Разброс делает ритм живым, а не машинным.
-    word_pause_ms: int = 400
+    word_pause_ms: int = 280
     # Пауза между частями одного сообщения и перед отправкой, с.
     message_pause_seconds: float = 6.0
 
@@ -167,10 +167,11 @@ class LimitsConfig:
     новостей обрезались на середине фразы.
     """
 
-    # «Повод» эмоции: что она почувствовала и почему.
-    emotion_reason: int = 800
+    # «Повод» эмоции: короткая фраза о том, что произошло. Длинный разбор
+    # она проговаривала снова и снова — это и было «одними и теми же поводами».
+    emotion_reason: int = 120
     # «Повод» в истории эмоций: реплика, на которую отреагировала.
-    emotion_context: int = 800
+    emotion_context: int = 400
     # Итог занятия в журнале жизни.
     activity_result: int = 3000
     # Строка «чем занималась» в промпте.
@@ -421,10 +422,10 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             executable_path=str(raw_browser.get("executable_path", "")),
             headless=bool(raw_browser.get("headless", False)),
-            typing_delay_ms=int(raw_browser.get("typing_delay_ms", 70)),
+            typing_delay_ms=int(raw_browser.get("typing_delay_ms", 49)),
             typing_speed_factor=float(raw_browser.get("typing_speed_factor", 1.5)),
             typing_jitter=float(raw_browser.get("typing_jitter", 0.7)),
-            word_pause_ms=int(raw_browser.get("word_pause_ms", 400)),
+            word_pause_ms=int(raw_browser.get("word_pause_ms", 280)),
             message_pause_seconds=float(raw_browser.get("message_pause_seconds", 6.0)),
         )
 

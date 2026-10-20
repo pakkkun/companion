@@ -54,7 +54,12 @@ def compute_delay(state: EmotionState, user_text: str, latency_cfg) -> int:
 
 
 def style_for(state: EmotionState, channel: str) -> str:
-    """Короткие указания по стилю, которые действительно меняют тон."""
+    """Короткие указания по стилю, которые действительно меняют тон.
+
+    Две части: метка говорит, КАК выражать, сила — СКОЛЬКО. Раньше сила почти
+    ни на что не влияла, и одинаково «заметное» и «очень сильное» чувство
+    звучали одинаково ровно.
+    """
     hints: list[str] = []
     label = state.label
     if label == "радость":
@@ -77,10 +82,18 @@ def style_for(state: EmotionState, channel: str) -> str:
         hints.append("тише и медленнее, без шуток")
     elif label == "стыд":
         hints.append("уклоняйся от прямого ответа, можно свести к шутке")
+    elif label == "предвкушение":
+        hints.append("с нетерпением, будто ждёшь, что дальше")
 
     intensity = state.intensity
     if intensity < 0.15:
-        hints.append("эмоция еле заметна — не подчёркивай её словами")
+        hints.append("чувство еле заметно — не подчёркивай его словами")
+    elif intensity < 0.4:
+        hints.append("чувствуется слегка — не раздувай, но и не прячь совсем")
+    elif intensity < 0.65:
+        hints.append("чувствуется заметно — пусть это видно в тоне и в выборе слов")
+    else:
+        hints.append("чувствуется сильно — не сглаживай и не прячь, дай это почувствовать")
     if channel == "telegram":
         hints.append("формат телеграфа: короткие абзацы, без заголовков")
     elif channel == "discord":
@@ -137,10 +150,18 @@ def anti_repeat(text: str, recent: list[str], threshold: int = 6) -> str:
 
 
 def limit_length(text: str, state: EmotionState) -> str:
-    """Обрезает слишком длинные реплики: человек столько не пишет в чате."""
+    """Обрезает слишком длинные реплики: человек столько не пишет в чате.
+
+    Длина зависит и от метки, и от силы чувства: то, что сильно задело,
+    требует места, а еле заметное — одной фразы.
+    """
     max_sentences = {"скука": 2, "раздражение": 2, "злость": 3, "обида": 3, "тревога": 4}.get(
         state.label, 6
     )
+    if state.intensity >= 0.6:
+        max_sentences += 2
+    elif state.intensity < 0.2:
+        max_sentences = max(1, max_sentences - 2)
     parts = re.split(r"(?<=[.!?…])\s+", text.strip())
     if len(parts) <= max_sentences:
         return text.strip()

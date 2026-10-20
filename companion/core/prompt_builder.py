@@ -56,7 +56,9 @@ class ContextBundle:
             lines.append(self.place)
         lines.append(f"Ты сейчас: {self.emotion.describe()}")
         if self.absence:
-            lines.append(f"Он не появлялся: {self.absence}")
+            # «Чем занят — неизвестно» — чтобы молчание не превращалось в
+            # придуманную историю: раньше она дописывала «пока ты был в ванной».
+            lines.append(f"Он не появлялся: {self.absence} (чем занят — неизвестно)")
         if self.machine:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.activity:

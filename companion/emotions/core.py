@@ -77,8 +77,10 @@ class EmotionState:
 
     def describe(self) -> str:
         """Описание состояния словами — именно оно попадает в промпт."""
-        parts = [f"настроение: {self.label} ({self.intensity_label()})"]
-        if self.reason:
+        parts = [f"настроение: {self.label}, чувствуется {self.intensity_label()}"]
+        # Повод показываем, только когда чувство заметно: мелкий повод в промпте
+        # только провоцировал её возвращаться к нему раз за разом.
+        if self.reason and self.intensity >= 0.2:
             parts.append(f"повод: {self.reason}")
         if self.rumination:
             parts.append(f"не отпускает: {self.rumination}")
@@ -220,11 +222,14 @@ class EmotionCore:
         significance: float,
         reason: str,
         now: float,
+        phrase: str = "",
     ) -> EmotionState:
         """Событие сдвигает состояние — со скоростью, а не по щелчку.
 
         Малое событие почти не видно — это и делает её живой. А крупное не может
         перекрашивать всё разом: сколько шкалы уйдёт, решает бюджет шага.
+
+        phrase — короткая фраза «что не отпускает». Если её нет, берётся повод.
         """
         # минуты от последнего события — до decay, он обновляет метку времени
         elapsed_min = max(0.0, (now - state.updated_at) / 60.0)
@@ -274,14 +279,19 @@ class EmotionCore:
             # Сила тоже сходится к силе события, а не только растёт. Иначе после
             # одной сильной реплики она навсегда остаётся «очень сильно».
             state.intensity = _clamp(state.intensity + (intensity - state.intensity) * alpha)
-            if state.label == "спокойно":
-                # «Спокойно (сильно)» — внутреннее противоречие в промпте
-                state.intensity = min(state.intensity, self.calm_intensity_cap)
             state.updated_at = now
+
+        # «Спокойно (сильно)» — внутреннее противоречие в промпте. Правило
+        # действует всегда, а не только когда событие сильное: иначе слабый
+        # ход оставлял состояние с сильной эмоцией под спокойной меткой.
+        if state.label == "спокойно":
+            state.intensity = min(state.intensity, self.calm_intensity_cap)
 
         # руминация: сильная эмоция может не отпустить и вернуться позже
         if significance >= 0.6 and random.random() < self.rumination_chance:
-            state.rumination = reason or label
+            # Своя короткая фраза, а не разбор события: «не отпускает» должно
+            # быть названием темы, а не пересказом диалога.
+            state.rumination = phrase or reason or label
             state.rumination_at = now
             # Новая тема — новый незакрытый гештальт, к ней можно вернуться.
             state.rumination_fired = False
@@ -366,6 +376,15 @@ class EmotionCore:
         )
 
 
+def _pick(options: tuple[str, ...]) -> str:
+    """Выбрать одну формулировку из нескольких.
+
+    Один и тот же повод из хода в ход читался как заевшая пластинка: в промпте
+    он появлялся одинаковым, и она возвращалась к нему снова.
+    """
+    return random.choice(options)
+
+
 def heuristic_deltas(text: str) -> tuple[tuple[float, float, float], str, float, str]:
     """Грубая эвристика на случай, если модель оценки недоступна.
 
@@ -396,24 +415,24 @@ def heuristic_deltas(text: str) -> tuple[tuple[float, float, float], str, float,
     )
     teasing = ("ха-ха", "лол", "ржу", "шучу", "хохочу", "смеял", "уморил", "ржач")
     if any(word in lowered for word in grief):
-        return (-0.55, -0.2, -0.3), "грусть", 0.65, "ему тяжело"
+        return (-0.55, -0.2, -0.3), "грусть", 0.65, _pick(("ему тяжело", "у него плохо", "его что-то задело"))
     if any(word in lowered for word in anxiety):
-        return (-0.3, 0.6, -0.4), "тревога", 0.6, "он волнуется"
+        return (-0.3, 0.6, -0.4), "тревога", 0.6, _pick(("он волнуется", "он нервничает", "у него тревога"))
     if any(word in lowered for word in insult):
-        return (-0.45, 0.4, -0.1), "раздражение", 0.55, "он грубит"
+        return (-0.45, 0.4, -0.1), "раздражение", 0.55, _pick(("он грубит", "он задел", "он сказал резко"))
     if any(word in lowered for word in greeting):
         # приветствие — тёплое, но мелкое событие: состояние не перекрашиваем
-        return (0.15, 0.10, 0.05), "спокойно", 0.15, "он поздоровался"
+        return (0.15, 0.10, 0.05), "спокойно", 0.15, _pick(("он поздоровался", "привет от него", "он заглянул"))
     if any(word in lowered for word in affection):
-        return (0.5, -0.1, 0.1), "тепло", 0.55, "он выразил теплоту"
+        return (0.5, -0.1, 0.1), "тепло", 0.55, _pick(("он выразил теплоту", "он был мил", "он сказал что-то приятное"))
     if any(word in lowered for word in positive):
-        return (0.35, 0.25, 0.15), "радость", 0.45, "он сказал что-то приятное"
+        return (0.35, 0.25, 0.15), "радость", 0.45, _pick(("он сказал что-то приятное", "он похвалил", "он порадовал"))
     if any(word in lowered for word in fatigue):
-        return (0.0, -0.15, 0.05), "спокойно", 0.3, "он устал"
+        return (0.0, -0.15, 0.05), "спокойно", 0.3, _pick(("он устал", "он выдохся", "он не спал"))
     if any(word in lowered for word in boredom):
-        return (-0.1, -0.4, -0.1), "скука", 0.35, "ему скучно"
+        return (-0.1, -0.4, -0.1), "скука", 0.35, _pick(("ему скучно", "ему нечем заняться", "он скучает"))
     if any(word in lowered for word in teasing):
-        return (0.25, 0.35, 0.1), "интерес", 0.35, "он пошутил"
+        return (0.25, 0.35, 0.1), "интерес", 0.35, _pick(("он пошутил", "он рассмешил", "он шутил"))
     if len(text.strip()) < 3:
-        return (0.0, 0.05, 0.0), "спокойно", 0.1, "почти ничего не сказал"
-    return (0.0, 0.1, 0.0), "спокойно", 0.2, "обычная реплика"
+        return (0.0, 0.05, 0.0), "спокойно", 0.1, _pick(("почти ничего не сказал", "почти пусто", "он коротко"))
+    return (0.0, 0.1, 0.0), "спокойно", 0.2, _pick(("обычная реплика", "ничего особенного", "он ни о чём", "просто реплика"))

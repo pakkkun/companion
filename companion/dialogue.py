@@ -651,6 +651,7 @@ class Dialogue:
             appraisal.significance,
             appraisal.reason,
             now,
+            phrase=appraisal.rumination,
         )
         state = self.emotions.mirror(state, appraisal.user_arousal, appraisal.user_valence, now)
         state = self.emotions.maybe_ruminate(state, now)
