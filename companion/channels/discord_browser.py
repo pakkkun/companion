@@ -1202,7 +1202,9 @@ class DiscordBrowser:
             return messages[-limit:]
         return messages
 
-    async def read_above(self, limit: int = 10, channel_id: str = "") -> list[dict[str, Any]]:
+    async def read_above(
+        self, limit: int = 10, channel_id: str = "", guild_id: str = ""
+    ) -> list[dict[str, Any]]:
         """Подняться по переписке выше и прочитать, что там было.
 
         Когда её тегнули, а что было до тега — непонятно, она поднимает
@@ -1210,10 +1212,16 @@ class DiscordBrowser:
         вообще обратились.
         """
         page = self._page
-        if channel_id:
+        watched = self._watched.get(str(channel_id)) if channel_id else None
+        if watched is not None:
             # Читать надо там, где висит беседа с тегом: в другой вкладке
             # переписки может не быть вовсе.
-            page = self._watched.get(str(channel_id)) or page
+            page = watched
+        elif guild_id and channel_id:
+            # Серверный канал: своей вкладки у него нет, открываем и читаем
+            # там, а в личной переписке ничего не трогаем.
+            if await self.open_server_channel(guild_id, channel_id):
+                page = await self.free_page()
         if page is None:
             page = await self.free_page()
         if page is None:

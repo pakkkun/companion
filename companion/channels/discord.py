@@ -16,6 +16,7 @@ import contextlib
 import logging
 import re
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from ..config import AppConfig
@@ -186,6 +187,10 @@ class DiscordCompanion:
         self.bundle_wait_seconds = float(
             getattr(channel_cfg, "bundle_wait_seconds", 4.0) or 4.0
         )
+        # Насколько свежим считается призыв в канале, который она видит впервые.
+        self.mention_grace_seconds = float(
+            getattr(channel_cfg, "mention_grace_seconds", 900.0) or 900.0
+        )
         self._last_sent_at = 0.0
         # Отправки — строго по очереди: поле ввода в браузере одно на всех.
         self._send_lock = asyncio.Lock()
@@ -212,6 +217,9 @@ class DiscordCompanion:
         self._incoming_task: dict[str, asyncio.Task[None]] = {}
         # Если к ней обратились — что было в беседе до призыва.
         self._incoming_mention: dict[str, str] = {}
+        # Канал -> сервер: в серверном канале адрес канала другой, и отвечать
+        # туда надо по-настоящему, а не в личку.
+        self._channel_guild: dict[str, str] = {}
 
     # --- запуск и остановка --------------------------------------------------
 
@@ -368,15 +376,16 @@ class DiscordCompanion:
         )
 
     async def _poll_dms(self) -> None:
-        """Раз в минуту спрашивать: где в личках появилось новое."""
+        """Раз в минуту спрашивать: где в личках и на серверах появилось новое."""
         while True:
-            await asyncio.sleep(self.poll_interval_seconds)
             try:
                 await self._check_dms()
+                await self._check_guilds()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - опрос не должен ронять сервис
-                log.debug("Discord: не проверил личные беседы: %s", exc)
+                log.debug("Discord: не проверил беседы: %s", exc)
+            await asyncio.sleep(self.poll_interval_seconds)
 
     async def _check_dms(self) -> None:
         """Забрать новое из всех личных бесед."""
@@ -401,8 +410,72 @@ class DiscordCompanion:
                 continue
             await self._read_new_messages(channel_id)
 
-    async def _read_new_messages(self, channel_id: str) -> None:
-        """Забрать из беседы то, что она ещё не читала."""
+    async def _check_guilds(self) -> None:
+        """Серверные каналы: ловим только призывы.
+
+        Серверные сообщения сами по себе в беседу не идут, но если позвали —
+        это уже к ней, и она отвечает там же.
+        """
+        if not (self.read_token or self.token):
+            return
+        for channel in await self._guild_channels():
+            channel_id = str(channel.get("id") or "")
+            last_message_id = str(channel.get("last_message_id") or "")
+            if not channel_id or not last_message_id:
+                continue
+            guild_id = str(channel.get("guild_id") or "")
+            if guild_id:
+                self._channel_guild[channel_id] = guild_id
+            known = self._last_seen_id(channel_id)
+            if known <= 0:
+                # Канал, который она ещё не читала: всё, что там было, — это
+                # история. Но призыв, случившийся только что, пропускать нельзя.
+                await self._read_new_messages(
+                    channel_id,
+                    only_mentions=True,
+                    grace_seconds=self.mention_grace_seconds,
+                )
+                continue
+            try:
+                if int(last_message_id) <= known:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            await self._read_new_messages(channel_id, only_mentions=True)
+
+    async def _guild_channels(self) -> list[dict[str, Any]]:
+        """Серверные каналы, где она состоит: спрашиваем у Discord.
+
+        Список каналов меняется редко, но спрашивать приходится каждый раз:
+        номер последнего сообщения — это и есть признак нового.
+        """
+        channels: list[dict[str, Any]] = []
+        for guild in await self.api.guilds():
+            guild_id = str(guild.get("id") or "")
+            if not guild_id:
+                continue
+            try:
+                found = await self.api.guild_channels(guild_id)
+            except DiscordApiError as exc:
+                log.debug("Discord: не прочитала каналы сервера: %s", exc)
+                continue
+            channels.extend(found)
+        return channels
+
+    async def _read_new_messages(
+        self,
+        channel_id: str,
+        only_mentions: bool = False,
+        grace_seconds: float = 0.0,
+    ) -> None:
+        """Забрать из беседы то, что она ещё не читала.
+
+        only_mentions=True — режим серверного канала: там в беседу идёт
+        только призыв по имени, остальное — чужая болтовня.
+
+        grace_seconds — насколько свежим считается призыв в канале, который
+        она видит впервые: всё, что было раньше, — это история.
+        """
         # Забираем щедро: между опросами могло набежать много сообщений, а
         # пропущенные она уже не увидит никогда.
         messages = await self.api.recent_messages(channel_id, limit=50)
@@ -411,6 +484,9 @@ class DiscordCompanion:
             (msg for msg in messages if isinstance(msg, dict)),
             key=lambda msg: _message_number(msg),
         )
+        # Канал, который она видит впервые, — это история целиком. Призыв,
+        # случившийся совсем недавно, — уже к ней.
+        first_sight = self._last_seen_id(channel_id) <= 0
         # Контекст накапливается по ходу: что было до тега — это часть пачки.
         context: list[dict[str, str]] = []
         for message in ordered:
@@ -425,14 +501,28 @@ class DiscordCompanion:
                 # сообщения тоже — иначе опрос всё время перечитывал бы их.
                 self._remember_id(channel_id, message_id)
                 if text and not is_own and not author.get("bot"):
-                    if mentioned:
+                    if mentioned and first_sight and not self._is_recent(
+                        message, grace_seconds
+                    ):
+                        # Старый призыв: это история, а не разговор.
+                        log.info(
+                            "Discord: старое упоминание в канале %s — не отвечаю",
+                            channel_id,
+                        )
+                    elif mentioned:
                         # К ней обратились: даже от незнакомца, даже в серверном
                         # канале. Это ровно то, о чём она должна узнать.
                         self._mention_channel = channel_id
                         log.info("Discord: позвали в беседе %s — отвечаю", channel_id)
                         await self._process_incoming(
-                            channel_id, text, mention=self._mention_note(context[-8:])
+                            channel_id,
+                            self._readable(text),
+                            mention=self._mention_note(context[-8:]),
                         )
+                    elif only_mentions:
+                        # Серверный канал: без призыва это чужая болтовня,
+                        # в беседу она не идёт.
+                        pass
                     elif self._is_allowed(author_id):
                         await self._process_incoming(channel_id, text)
                     else:
@@ -449,6 +539,40 @@ class DiscordCompanion:
                         "content": text,
                     }
                 )
+
+    @staticmethod
+    def _is_recent(message: dict[str, Any], grace_seconds: float) -> bool:
+        """Свежее ли это сообщение.
+
+        Призыв, который случился полчаса назад, — уже не призыв: на него не
+        отвечают, как на старые сообщения.
+        """
+        if grace_seconds <= 0:
+            return False
+        stamp = str(message.get("timestamp") or "").strip()
+        if not stamp:
+            return False
+        try:
+            when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        age = (datetime.now(UTC) - when).total_seconds()
+        return 0 <= age <= grace_seconds
+
+    def _readable(self, text: str) -> str:
+        """Текст так, как его видит человек, а не как его отдаёт Discord.
+
+        Discord отдаёт упоминание как «<@id>» — для модели это просто число,
+        и она не понимает, что к ней обратились.
+        """
+        if not text or not self._user_id:
+            return text
+        name = self.self_name or self._username or "Zera"
+        text = text.replace(f"<@!{self._user_id}>", f"@{name}")
+        text = text.replace(f"<@{self._user_id}>", f"@{name}")
+        return text.strip()
 
     def _is_mention(self, text: str) -> bool:
         """Упомянули ли её в тексте.
@@ -568,7 +692,9 @@ class DiscordCompanion:
             self._mention_channel = channel_id
             log.info("Discord: позвали в беседе %s — отвечаю", channel_id)
             await self._process_incoming(
-                channel_id, text, mention=self._mention_note(data.get("before") or [])
+                channel_id,
+                self._readable(text),
+                mention=self._mention_note(data.get("before") or []),
             )
             return
         await self._process_incoming(channel_id, text)
@@ -598,7 +724,11 @@ class DiscordCompanion:
             return {"ok": False, "reason": "окно браузера не открыто"}
         where = str(channel_id or "").strip() or self._mention_channel
         try:
-            messages = await self.browser.read_above(limit=limit, channel_id=where)
+            messages = await self.browser.read_above(
+                limit=limit,
+                channel_id=where,
+                guild_id=self._channel_guild.get(where, ""),
+            )
         except Exception as exc:  # noqa: BLE001 - окно могло закрыться
             log.info("Discord: не подняла переписку: %s", exc)
             return {"ok": False, "reason": "не подняла переписку"}
@@ -927,8 +1057,13 @@ class DiscordCompanion:
 
         Возвращает id доставленного сообщения (пустая строка — не дошло).
         """
+        guild_id = self._channel_guild.get(channel_id, "")
         try:
-            message = await self.browser.send(channel_id, chunks)
+            if guild_id:
+                # Серверный канал: адрес другой, вкладка навигации.
+                message = await self.browser.send_to(guild_id, channel_id, chunks)
+            else:
+                message = await self.browser.send(channel_id, chunks)
         except DiscordBrowserCaptcha as exc:
             # Проверку решает человек в окне: кодом это не обойти и не нужно.
             log.error("Discord: %s — реши её в открытом окне", exc)

@@ -53,6 +53,9 @@ DEFAULT_INTENTS = (
 
 EventHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 
+# Каналы сервера, где пишут: текстовый, анонсы и ветки. Голос и форумы — мимо.
+GUILD_CHANNEL_TYPES = frozenset({0, 5, 10, 11})
+
 # Отпечаток веб-клиента. Discord проверяет, что запрос похож на настоящий
 # браузерный, и без этого требует капчу (captcha-required) на отправке.
 _BROWSER_PROPS = {
@@ -210,6 +213,51 @@ class DiscordApi:
         if not isinstance(data, list):
             return []
         return [item for item in data if isinstance(item, dict)]
+
+    async def guilds(self) -> list[dict[str, Any]]:
+        """Серверы, где она состоит."""
+        data = await self._get("/users/@me/guilds")
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            guild_id = str(item.get("id") or "")
+            if guild_id:
+                out.append({"id": guild_id, "name": str(item.get("name") or "")})
+        return out
+
+    async def guild_channels(self, guild_id: str) -> list[dict[str, Any]]:
+        """Каналы сервера, где можно говорить: id, имя и номер последнего сообщения.
+
+        Голосовые и форумы пропускаем: там не пишут, и упоминаний не бывает.
+        """
+        data = await self._get(f"/guilds/{guild_id}/channels")
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            channel_id = str(item.get("id") or "")
+            if not channel_id:
+                continue
+            try:
+                channel_type = int(item.get("type"))
+            except (TypeError, ValueError):
+                channel_type = -1
+            if channel_type not in GUILD_CHANNEL_TYPES:
+                continue
+            out.append(
+                {
+                    "id": channel_id,
+                    "guild_id": guild_id,
+                    "name": str(item.get("name") or ""),
+                    "last_message_id": str(item.get("last_message_id") or ""),
+                }
+            )
+        return out
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -440,6 +488,7 @@ def _is_auth_error(exc: BaseException) -> bool:
 
 __all__ = [
     "DEFAULT_INTENTS",
+    "GUILD_CHANNEL_TYPES",
     "DiscordApi",
     "DiscordApiError",
     "DiscordCaptchaRequired",

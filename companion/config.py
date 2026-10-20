@@ -124,6 +124,9 @@ class ChannelConfig:
     # Минимальный интервал между её сообщениями, с. Discord считает частые
     # реплики в одну минуту спамом, даже если каждая по отдельности живая.
     min_send_interval_seconds: float = 20.0
+    # Насколько свежим считается призыв в канале, который она видит впервые.
+    # Всё, что было до этого, — история: на старое «@Zera» отвечать нельзя.
+    mention_grace_seconds: float = 900.0
     browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
@@ -419,6 +422,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             min_send_interval_seconds=float(
                 _sub(channels_raw, name).get("min_send_interval_seconds", 20.0)
+            ),
+            mention_grace_seconds=float(
+                _sub(channels_raw, name).get("mention_grace_seconds", 900.0)
             ),
             browser=_browser_cfg(name),
         )

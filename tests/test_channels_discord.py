@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -40,6 +41,9 @@ class FakeApi:
         self.messages: list[dict] = []
         # Личные беседы: id -> номер последнего сообщения.
         self.dm_channels_data: list[dict] = []
+        # Серверы и их каналы: где она состоит.
+        self.guilds_data: list[dict] = []
+        self.guild_channels_data: dict[str, list[dict]] = {}
         # Сообщения бесед: id -> список сообщений (новые сначала).
         self.recent: dict[str, list[dict]] = {}
 
@@ -62,6 +66,12 @@ class FakeApi:
 
     async def dm_channels(self) -> list[dict]:
         return list(self.dm_channels_data)
+
+    async def guilds(self) -> list[dict]:
+        return list(self.guilds_data)
+
+    async def guild_channels(self, guild_id: str) -> list[dict]:
+        return list(self.guild_channels_data.get(guild_id, []))
 
     async def recent_messages(self, channel_id: str, limit: int = 20) -> list[dict]:
         return list(self.recent.get(channel_id, []))
@@ -114,6 +124,10 @@ class FakeBrowser:
         self.mention_names: list[str] = []
         # Как её просили читать выше.
         self.above_reads: list[tuple[int, str]] = []
+        # В каком сервере читать выше: серверный канал открывается отдельно.
+        self.above_guilds: list[str] = []
+        # Куда писали в серверный канал: сервер, канал, текст.
+        self.sent_to: list[tuple[str, str, list[str]]] = []
 
     async def start(self) -> bool:
         return True
@@ -161,12 +175,19 @@ class FakeBrowser:
         self.sent.append((channel_id, list(chunks)))
         return {"id": "9001", "chunks": list(chunks)}
 
+    async def send_to(self, guild_id: str, channel_id: str, chunks: list[str]) -> dict:
+        self.sent_to.append((guild_id, channel_id, list(chunks)))
+        return {"id": "9002", "chunks": list(chunks)}
+
     async def set_mentions(self, ids=(), names=()) -> None:
         self.mention_ids = list(ids)
         self.mention_names = list(names)
 
-    async def read_above(self, limit: int = 10, channel_id: str = "") -> list[dict]:
+    async def read_above(
+        self, limit: int = 10, channel_id: str = "", guild_id: str = ""
+    ) -> list[dict]:
         self.above_reads.append((limit, channel_id))
+        self.above_guilds.append(guild_id)
         return [{"author": "он", "text": "то, что было выше"}]
 
     def status(self) -> dict:
@@ -272,6 +293,45 @@ async def test_dead_token_is_named():
     with pytest.raises(DiscordApiError) as err:
         await api.me()
     assert "токен" in str(err.value)
+    await api.close()
+
+
+@pytest.mark.asyncio()
+async def test_guild_channels_keep_only_where_people_write():
+    """Список каналов сервера: только текстовые, с номером последнего сообщения.
+
+    Номер последнего сообщения — это признак нового, по нему опрос понимает,
+    что канал пора перечитать.
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/guilds"):
+            return httpx.Response(200, json=[{"id": "g1", "name": "Сервер"}])
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": "c1",
+                    "name": "основной",
+                    "type": 0,
+                    "last_message_id": "150",
+                },
+                {"id": "v1", "name": "Голосовая", "type": 2},
+            ],
+        )
+
+    api = DiscordApi("test-token", rest_base="https://example.test")
+    api._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    guilds = await api.guilds()
+    assert guilds == [{"id": "g1", "name": "Сервер"}]
+    channels = await api.guild_channels("g1")
+    assert channels == [
+        {
+            "id": "c1",
+            "guild_id": "g1",
+            "name": "основной",
+            "last_message_id": "150",
+        }
+    ]
     await api.close()
 
 
@@ -879,10 +939,180 @@ async def test_mention_in_polled_chat_carries_context(db):
     set_kv(db, "discord:last_id:99", "148")
     await bot._check_dms()
     assert len(dialogue.calls) == 1
-    assert dialogue.calls[0][2] == "<@42> ты тут?"
+    assert dialogue.calls[0][2] == "@Zera ты тут?"
     note = dialogue.mentions[0]
     assert "Тебя позвали" in note
     assert "кто-нибудь тут?" in note
+
+
+# --- серверные каналы ----------------------------------------------------------
+
+
+def fresh_stamp(minutes_ago: int = 1) -> str:
+    """Метка времени сообщения: как её отдаёт Discord."""
+    when = datetime.now(UTC) - timedelta(minutes=minutes_ago)
+    return when.isoformat().replace("+00:00", "Z")
+
+
+def old_stamp(days_ago: int = 3) -> str:
+    """Метка времени давнего сообщения."""
+    when = datetime.now(UTC) - timedelta(days=days_ago)
+    return when.isoformat().replace("+00:00", "Z")
+
+
+def guild_api() -> FakeApi:
+    """REST-заглушка с одним сервером и одним каналом в нём."""
+    api = FakeApi()
+    api.guilds_data = [{"id": "g1", "name": "Сервер"}]
+    api.guild_channels_data = {
+        "g1": [{"id": "c1", "guild_id": "g1", "name": "основной", "last_message_id": "150"}]
+    }
+    return api
+
+
+@pytest.mark.asyncio()
+async def test_mention_in_guild_channel_is_answered_there(db):
+    """Позвали на сервере — отвечает там же, а не в личку.
+
+    Серверные сообщения в беседу не идут, но призыв — это адрес ей, и ответ
+    должен уйти туда, откуда позвали.
+    """
+    api = guild_api()
+    api.recent = {
+        "c1": [
+            {
+                "id": "150",
+                "channel_id": "c1",
+                "content": "<@42> ты тут?",
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+            }
+        ]
+    }
+    browser = FakeBrowser()
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, browser=browser, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    set_kv(db, "discord:last_id:c1", "149")
+    await bot._check_guilds()
+    assert len(dialogue.calls) == 1
+    assert dialogue.calls[0][2] == "@Zera ты тут?"
+    # Ответ уходит в серверный канал, а не в личку.
+    assert browser.sent_to == [("g1", "c1", ["Привет"])]
+    assert browser.sent == []
+
+
+@pytest.mark.asyncio()
+async def test_plain_guild_message_stays_out_of_chat(db):
+    """Обычная болтовня в серверном канале в беседу не превращается."""
+    api = guild_api()
+    api.recent = {
+        "c1": [
+            {
+                "id": "150",
+                "channel_id": "c1",
+                "content": "кто-нибудь тут?",
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    set_kv(db, "discord:last_id:c1", "149")
+    await bot._check_guilds()
+    assert dialogue.calls == []
+    # Но прочитанным оно считается: второй раз перебирать не надо.
+    assert get_kv(db, "discord:last_id:c1", "0") == "150"
+
+
+@pytest.mark.asyncio()
+async def test_guild_channel_seen_first_time_is_only_history(db):
+    """Канал, который она видит впервые, — это история, а не призыв.
+
+    Иначе она отвечала бы на всё, что в сервере было написано за недели.
+    """
+    api = guild_api()
+    api.recent = {
+        "c1": [
+            {
+                "id": "150",
+                "channel_id": "c1",
+                "content": "<@42> ты тут?",
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    await bot._check_guilds()
+    assert dialogue.calls == []
+    assert get_kv(db, "discord:last_id:c1", "0") == "150"
+
+
+@pytest.mark.asyncio()
+async def test_fresh_mention_in_new_guild_channel_is_answered(db):
+    """Позвали только что — это уже к ней, даже если канал она видит впервые.
+
+    Иначе призыв, случившийся, пока она была не в сети, потерялся бы.
+    """
+    api = guild_api()
+    api.recent = {
+        "c1": [
+            {
+                "id": "150",
+                "channel_id": "c1",
+                "content": "<@42> ты тут?",
+                "timestamp": fresh_stamp(),
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    await bot._check_guilds()
+    assert len(dialogue.calls) == 1
+    assert dialogue.calls[0][2] == "@Zera ты тут?"
+
+
+@pytest.mark.asyncio()
+async def test_old_mention_in_new_guild_channel_is_history(db):
+    """Старый призыв — это история: на него не отвечают."""
+    api = guild_api()
+    api.recent = {
+        "c1": [
+            {
+                "id": "150",
+                "channel_id": "c1",
+                "content": "<@42> ты тут?",
+                "timestamp": old_stamp(),
+                "author": {"id": "9", "bot": False, "username": "кто-то"},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    await bot._check_guilds()
+    assert dialogue.calls == []
+
+
+@pytest.mark.asyncio()
+async def test_read_above_in_guild_channel_opens_that_channel(db):
+    """Читать выше в серверном канале — там, а не в личной переписке."""
+    browser = FakeBrowser()
+    bot = make_bot(FakeDialogue(), browser=browser, self_name="Zera")
+    bot._channel_guild["77"] = "g1"
+    bot._mention_channel = "77"
+    await bot.read_above(limit=5)
+    assert browser.above_reads == [(5, "77")]
+    assert browser.above_guilds == ["g1"]
 
 
 @pytest.mark.asyncio()
@@ -922,6 +1152,15 @@ def test_mention_is_recognised_by_id_and_by_name():
     assert bot._is_mention("@zera")
     assert not bot._is_mention("@Zeratov привет")
     assert not bot._is_mention("просто текст")
+
+
+def test_mention_reads_like_a_person_wrote_it():
+    """Тег для модели — это «@Zera», а не «<@1561779228293333156>»."""
+    bot = make_bot(self_name="Zera")
+    bot._user_id = "1561779228293333156"
+    assert bot._readable("<@1561779228293333156> ты тут?") == "@Zera ты тут?"
+    assert bot._readable("<@!1561779228293333156>") == "@Zera"
+    assert bot._readable("просто текст") == "просто текст"
 
 
 # --- куда она пишет первой ------------------------------------------------------
