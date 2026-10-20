@@ -99,12 +99,21 @@ class FakeDialogue:
         self.calls: list[tuple[str, str, str]] = []
         # Что пришло к ней «о позыве»: контекст до тега.
         self.mentions: list[str] = []
+        # Кто написал: по этому видно, может ли она решить промолчать.
+        self.authors: list[str] = []
 
     async def handle(
-        self, channel: str, chat_id: str, text: str, *, mention: str = ""
+        self,
+        channel: str,
+        chat_id: str,
+        text: str,
+        *,
+        mention: str = "",
+        author_id: str = "",
     ) -> DialogueStream:
         self.calls.append((channel, chat_id, text))
         self.mentions.append(mention)
+        self.authors.append(author_id)
         stream = DialogueStream()
         for kind, data in self.events:
             await stream.emit(kind, **data)

@@ -168,23 +168,47 @@ class LimitsConfig:
     """
 
     # «Повод» эмоции: что она почувствовала и почему.
-    emotion_reason: int = 600
+    emotion_reason: int = 800
     # «Повод» в истории эмоций: реплика, на которую отреагировала.
-    emotion_context: int = 600
+    emotion_context: int = 800
     # Итог занятия в журнале жизни.
-    activity_result: int = 2000
+    activity_result: int = 3000
     # Строка «чем занималась» в промпте.
-    activity_line: int = 1500
+    activity_line: int = 2500
     # Сводка дня в дневнике.
-    episode_summary: int = 600
+    episode_summary: int = 800
     # Что показывают модели после действия: новости целиком, а не обрывок.
-    tool_note: int = 1200
+    tool_note: int = 2000
     # Один заголовок новости и сколько заголовков брать.
     news_item: int = 240
     news_items: int = 6
     # Аргументы и итог действия в журнале аудита.
     audit_args: int = 1200
     audit_summary: int = 1000
+
+
+@dataclass(frozen=True)
+class SoloConfig:
+    """Одиночный чат: где она думает вслух.
+
+    Думать перед ответом — отдельный вызов модели, поэтому у размышления свой
+    бюджет и свой таймаут: зависшая мысль не должна задерживать ответ.
+    """
+
+    enabled: bool = True
+    # Думать перед ответом на сообщение.
+    think_before_reply: bool = True
+    # Сколько ждать её размышления, прежде чем ответить без него.
+    think_timeout_seconds: float = 25.0
+    # Сколько её последних мыслей подмешивать в промпт.
+    thoughts_in_prompt: int = 3
+    # Может ли она снимать экран и смотреть на него.
+    look_at_screen: bool = True
+    # Как часто она думает сама с собой, минут. Мысль на каждый тик съедала бы
+    # бюджет часа и превращалась бы в поток одинаковых записей.
+    self_think_minutes: float = 45.0
+    # Сколько мыслей показывать в панели.
+    panel_limit: int = 40
 
 
 @dataclass(frozen=True)
@@ -310,6 +334,7 @@ class AppConfig:
     llm: LLMConfig
     tools: ToolsConfig
     autonomy: AutonomyConfig
+    solo: SoloConfig
     sleep: SleepConfig
     models: dict[str, Any]
     tool_policy: dict[str, Any]
@@ -508,6 +533,17 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             project_pull_hours=float(_sub(raw, "autonomy").get("project_pull_hours", 3.0)),
             diary_pull_hours=float(_sub(raw, "autonomy").get("diary_pull_hours", 4.0)),
             starter_projects=bool(_sub(raw, "autonomy").get("starter_projects", False)),
+        ),
+        solo=SoloConfig(
+            enabled=bool(_sub(raw, "solo").get("enabled", True)),
+            think_before_reply=bool(_sub(raw, "solo").get("think_before_reply", True)),
+            think_timeout_seconds=float(
+                _sub(raw, "solo").get("think_timeout_seconds", 25.0)
+            ),
+            thoughts_in_prompt=int(_sub(raw, "solo").get("thoughts_in_prompt", 3)),
+            look_at_screen=bool(_sub(raw, "solo").get("look_at_screen", True)),
+            self_think_minutes=float(_sub(raw, "solo").get("self_think_minutes", 45.0)),
+            panel_limit=int(_sub(raw, "solo").get("panel_limit", 40)),
         ),
         sleep=SleepConfig(**{**_sub(raw, "sleep")}),
         models=models,

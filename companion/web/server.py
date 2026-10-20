@@ -17,7 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel
 
 from ..autonomy.activities import notes_updated_at, recent_notes
@@ -36,6 +42,7 @@ from ..llm.router import Router
 from ..machine import sensors
 from ..memory import store
 from ..memory.dream import Dreamer
+from ..solo import recent_thoughts
 from ..tools.builtin import register_all
 from ..tools.gateway import ToolGateway
 from ..tools.registry import Registry
@@ -44,6 +51,24 @@ from ..version import __version__
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Панель после обновления не должна остаться на старой версии из кэша браузера.
+_NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
+
+
+def _panel_version() -> str:
+    """Отпечаток файлов панели: меняется вместе с ними.
+
+    Ссылка на скрипт с этим отпечатком заставляет браузер взять новую версию
+    даже тогда, когда старая лежит в кэше.
+    """
+    stamp = 0
+    for name in ("index.html", "app.js", "style.css"):
+        try:
+            stamp = max(stamp, int((STATIC_DIR / name).stat().st_mtime))
+        except OSError:
+            continue
+    return str(stamp)
 
 
 class ChatRequest(BaseModel):
@@ -601,6 +626,65 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         ]
         return {"snapshot": data, "history": recent}
 
+    # --- одиночный чат --------------------------------------------------------
+
+    @app.get("/api/solo")
+    async def api_solo(limit: int = 0) -> dict[str, Any]:
+        """Её одиночный чат: мысли, которые она оставила себе."""
+        conn: sqlite3.Connection = state["conn"]
+        count = limit or cfg.solo.panel_limit
+        return {"thoughts": recent_thoughts(conn, limit=max(1, int(count)))}
+
+    @app.post("/api/solo/think")
+    async def api_solo_think(topic: str = "", look: bool = False) -> dict[str, Any]:
+        """Попросить её подумать: мысль появится в одиночном чате.
+
+        look — пусть заодно посмотрит на экран и скажет, что там.
+        """
+        dialogue: Dialogue = state["dialogue"]
+        if not cfg.solo.enabled:
+            return {"ok": False, "reason": "одиночный чат выключен"}
+        context = ""
+        image = ""
+        if look and cfg.solo.look_at_screen:
+            seen = await dialogue.solo.look_at_screen()
+            context = str(seen.get("description") or "")
+            image = str(seen.get("image") or "")
+            if not seen.get("ok"):
+                log.info("Снимок экрана не получился: %s", seen.get("reason", ""))
+        result = await dialogue.solo.think(
+            topic=topic or "О чём он сейчас думает, чем занят и что ему нужно от тебя",
+            context=context,
+            source="own",
+            image=image,
+        )
+        return result
+
+    @app.get("/api/solo/image/{thought_id}")
+    async def api_solo_image(thought_id: int) -> Any:
+        """Снимок экрана из одиночного чата.
+
+        Отдаём только файлы из папки со снимками: путь из базы не должен
+        превращаться в способ прочитать что угодно на диске.
+        """
+        conn: sqlite3.Connection = state["conn"]
+        row = conn.execute(
+            "SELECT image FROM solo_thoughts WHERE id = ?", (int(thought_id),)
+        ).fetchone()
+        if row is None or not row["image"]:
+            raise HTTPException(status_code=404, detail="у этой мысли нет снимка")
+        path = Path(row["image"])
+        if not path.is_absolute():
+            path = cfg.root / path
+        try:
+            resolved = path.resolve()
+            root = (cfg.paths.data_dir / "screenshots").resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="снимок недоступен") from exc
+        if root not in resolved.parents or not resolved.exists():
+            raise HTTPException(status_code=404, detail="снимок недоступен")
+        return FileResponse(resolved, media_type="image/png")
+
     # --- инструменты ---------------------------------------------------------
 
     @app.get("/api/tools")
@@ -672,15 +756,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     # --- статика -------------------------------------------------------------
 
     @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    async def index() -> HTMLResponse:
+        # Панель не должна остаться на старой версии: после обновления
+        # браузер обязан спросить сервер, а не отдать старый файл из кэша.
+        # Версия в ссылках на скрипты и стили — по времени их изменения.
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace("__PANEL_VERSION__", _panel_version())
+        return HTMLResponse(html, headers=_NO_CACHE)
 
     @app.get("/static/{filename}")
     async def static_file(filename: str) -> FileResponse:
         path = (STATIC_DIR / filename).resolve()
         if not path.is_file() or STATIC_DIR.resolve() not in path.parents:
             raise HTTPException(status_code=404, detail="not found")
-        return FileResponse(path)
+        return FileResponse(path, headers=_NO_CACHE)
 
     return app
 

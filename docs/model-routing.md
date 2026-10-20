@@ -27,6 +27,7 @@ describe_image(bytes, prompt) -> текст (только для vision-роли
 | **appraisal** (эмоции) | оценка события → PAD-сдвиг, метка, интенсивность | **валидный JSON по схеме**, быстро, дёшево, контекст 8–16K | да |
 | **autonomy** | решения в простое: играть/читать/браузер/спать | **валидный JSON по схеме**, очень быстро | да |
 | **summary** («сон») | суточные сводки, извлечение фактов | большой контекст, следование формату, терпимость к длинному вводу | нет |
+| **thinking** | одиночный чат: мысль перед ответом и её решение (отвечать или промолчать) | **валидный JSON по схеме**, живой русский текст | нет |
 | **vision** | скриншоты/картинки: что на экране | **ввод изображений** | опц. |
 | **quality** | «режим качества»: конфликт, обида, длинные пересказы, по прямой просьбе | максимум качества, можно платно | опц. |
 | **fallback_local** | последний рубеж, если все облачные умерли | локальный GGUF (Ollama/koboldcpp) | опц. |
@@ -147,14 +148,22 @@ roles:
     fallbacks: [space-bunny]
     params: { temperature: 0.3 }
 
+  thinking:                               # одиночный чат: мысль и её решение
+    primary: space-bunny
+    fallbacks: [glm-5.3-flash]
+    requires: [structured]
+    params: { temperature: 0.7 }
+    timeout_ms: 60000
+    retries: 1
+
   quality:                                # включается флагом «подумай получше»
     primary: haiku
     fallbacks: [space-bunny]
     allow_cost: true
 
 budgets:
-  per_hour: { dialog: 60, appraisal: 400, autonomy: 120, summary: 20 }
-  per_day:  { dialog: 800 }
+  per_hour: { dialog: 60, appraisal: 400, autonomy: 120, summary: 20, thinking: 40 }
+  per_day:  { dialog: 800, thinking: 300 }
 privacy:
   personal_channels: [telegram, discord, web]
   allow_non_zero_retention: false        # личное — только zero-retention

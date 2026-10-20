@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import sqlite3
@@ -341,8 +342,59 @@ class Router:
             f"{last_error}{_failure_hint(failed)}"
         )
 
-    # --- Пробы ----------------------------------------------------------------
+    async def describe_image(
+        self,
+        role: str,
+        image: bytes,
+        prompt: str,
+        params: dict[str, Any] | None = None,
+    ) -> str:
+        """Описать картинку моделью со зрением.
 
+        Модель без зрения молча проигнорировала бы картинку и выдумала
+        описание — поэтому в цепочку берутся только те, кто зрение имеет.
+        Роль vision: по умолчанию это zero-retention модель, потому что на
+        картинке может быть личное.
+        """
+        self._check_budget(role)
+        chain = [spec for spec in self.chain(role, personal=True) if spec.supports_vision]
+        if not chain:
+            raise LLMError(f"Для роли '{role}' нет модели со зрением")
+        role_spec = self.config.role_models()[role]
+        timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+        data_uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            }
+        ]
+
+        last_error: Exception | None = None
+        failed: list[ModelSpec] = []
+        started = time.monotonic()
+        for spec in chain:
+            client = build_client(spec, _api_key(spec), timeout_ms)
+            try:
+                text = await client.complete(messages, _params(spec, role_spec, params))
+            except (LLMError, OSError) as exc:
+                last_error = exc
+                failed.append(spec)
+                self.record_call(role, (time.monotonic() - started) * 1000, False)
+                log.info("Роль %s: модель %s не разглядела картинку (%s)", role, spec.id, exc)
+                continue
+            self.usage.bump(role)
+            self.record_call(role, (time.monotonic() - started) * 1000, True)
+            return text
+        raise LLMUnavailable(
+            f"Ни одна модель роли '{role}' не разглядела картинку: "
+            f"{last_error}{_failure_hint(failed)}"
+        )
+
+    # --- Пробы ----------------------------------------------------------------
     def load_probes(self, conn: sqlite3.Connection) -> None:
         rows = conn.execute("SELECT * FROM model_probe").fetchall()
         self.probes = {row["model_alias"]: ProbeResult.from_row(row) for row in rows}

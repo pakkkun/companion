@@ -164,6 +164,27 @@ CREATE TABLE IF NOT EXISTS approvals (
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, ts);
 
 -- ---------------------------------------------------------------------------
+-- Одиночный чат: её собственные мысли
+-- ---------------------------------------------------------------------------
+-- Здесь то, что она думает наедине с собой: что поняла из сообщения, отвечать
+-- ли, где и когда писать. Читает это только он (в панели) и она сама.
+-- verdict: answer | skip — её решение по конкретному сообщению
+-- image: путь к скриншоту, если она в этот момент смотрела на экран
+CREATE TABLE IF NOT EXISTS solo_thoughts (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT    NOT NULL,
+    topic     TEXT    NOT NULL DEFAULT '',
+    text      TEXT    NOT NULL,
+    verdict   TEXT    NOT NULL DEFAULT '',
+    place     TEXT    NOT NULL DEFAULT '',
+    source    TEXT    NOT NULL DEFAULT '',
+    channel   TEXT    NOT NULL DEFAULT '',
+    chat_id   TEXT    NOT NULL DEFAULT '',
+    image     TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_solo_thoughts_ts ON solo_thoughts(ts);
+
+-- ---------------------------------------------------------------------------
 -- Служебное
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS kv (

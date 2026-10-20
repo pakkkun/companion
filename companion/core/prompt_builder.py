@@ -41,6 +41,10 @@ class ContextBundle:
     # К ней обратились: что было в беседе до призыва. Это контекст разговора,
     # а не слова, которые ей сказали.
     mention: str = ""
+    # Её собственные размышления: о чём она подумала перед этим ответом.
+    thought: str = ""
+    # Чем она думала недавно — чтобы не повторяться и не забывать.
+    thoughts: list[str] = field(default_factory=list)
 
     def as_text(self) -> str:
         now = self.now
@@ -57,6 +61,11 @@ class ContextBundle:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+        if self.thought:
+            lines.append(f"Ты только что подумала: {self.thought}")
+        if self.thoughts:
+            lines.append("О чём ты думала недавно:")
+            lines += [f"- {item}" for item in self.thoughts]
         if self.game:
             lines.append(f"Партия в крестики-нолики: {self.game}")
             lines.append("Говори о партии коротко и по-человечески, не перечисляй клетки.")
@@ -107,6 +116,8 @@ class ContextBundle:
             "his": self.his,
             "preferences": self.preferences,
             "mention": self.mention,
+            "thought": self.thought,
+            "thoughts": self.thoughts,
             "text": self.as_text(),
         }
 

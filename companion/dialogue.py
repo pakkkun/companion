@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -57,6 +58,8 @@ from .memory.store import (
     record_game,
     save_message,
 )
+from .solo import VERDICT_SKIP, SoloChat, thought_texts
+from .text import clamp
 from .tools.gateway import ToolGateway
 
 log = logging.getLogger(__name__)
@@ -84,6 +87,7 @@ class Dialogue:
         self.emotions = EmotionCore(config.emotions)
         self.appraiser = Appraiser(router)
         self.extractor = FactExtractor(router)
+        self.solo = SoloChat(config, conn, router)
         self.sessions = SessionRegistry(conn)
         self.registry = None  # заполняется в setup_tools
         self.gateway: ToolGateway | None = None
@@ -127,7 +131,7 @@ class Dialogue:
         if not rows:
             return ""
         bits = [describe_activity(row.get("target") or "", row.get("result") or "") for row in rows]
-        return "; ".join(bits)[: self.config.limits.activity_line]
+        return clamp("; ".join(bits), self.config.limits.activity_line)
 
     def _absence_seconds(self, channel: str, chat_id: str) -> float:
         """Как давно он молчал.
@@ -152,6 +156,7 @@ class Dialogue:
         his: str = "",
         prefs: str = "",
         mention: str = "",
+        thought: str = "",
     ) -> ContextBundle:
         self._refresh_persona()
         memories = retrieve(
@@ -192,7 +197,69 @@ class Dialogue:
             preferences=prefs,
             place=note,
             mention=mention,
+            thought=thought,
+            thoughts=thought_texts(
+                self.conn, limit=self.config.solo.thoughts_in_prompt
+            ),
         )
+
+    # --- одиночный чат --------------------------------------------------------
+
+    def _start_thinking(self, channel: str, chat_id: str, user_text: str) -> Any:
+        """Подумать о сообщении — параллельно оценке эмоции.
+
+        Мысль — тоже вызов модели, поэтому запускаем её вместе с оценкой и
+        подбираем результат, когда он будет готов. Если мысль не нужна или не
+        включена — задачи нет, и ход идёт как раньше.
+        """
+        if not self.config.solo.enabled or not self.config.solo.think_before_reply:
+            return None
+        try:
+            return asyncio.create_task(
+                self.solo.think(
+                    topic=f"Он написал: {user_text}",
+                    context=self._machine_line(),
+                    source="message",
+                    channel=channel,
+                    chat_id=chat_id,
+                ),
+                name="solo-think",
+            )
+        except RuntimeError as exc:
+            log.info("Мысль не запустилась: %s", exc)
+            return None
+
+    async def _await_thinking(self, task: Any) -> dict[str, Any]:
+        """Дождаться мысли. Не дождалась — отвечаем без неё."""
+        if task is None:
+            return {}
+        try:
+            result = await asyncio.wait_for(
+                task, timeout=float(self.config.solo.think_timeout_seconds)
+            )
+        except TimeoutError:
+            log.info("Мысль не успела — отвечаю без неё")
+            return {}
+        except asyncio.CancelledError:
+            return {}
+        except Exception as exc:  # noqa: BLE001 - мысль не должна ронять разговор
+            log.info("Мысль не удалась (%s): %s", type(exc).__name__, exc)
+            return {}
+        return result if isinstance(result, dict) and result.get("ok") else {}
+
+    def _may_skip(self, author_id: str) -> bool:
+        """Можно ли ей решить промолчать.
+
+        Главному собеседнику она отвечает всегда: молчание, которое никто не
+        объяснил, обижает сильнее ответа. Всем остальным её решение действует —
+        это её право, а не её каприз.
+        """
+        if not author_id:
+            return False
+        primary = self.config.channel("discord").primary_user_id
+        if primary and author_id == primary:
+            return False
+        return True
 
     async def _maybe_play_move(self, chat_id: str, user_text: str) -> tuple[str, bool]:
         """Если идёт партия и он назвал клетку — считаем ход сами.
@@ -389,7 +456,8 @@ class Dialogue:
             summary = (episode.get("summary") or "").strip()
             if summary:
                 out.append(
-                    f"{episode.get('day', '')}: {summary[: self.config.limits.episode_summary]}"
+                    f"{episode.get('day', '')}: "
+                    f"{clamp(summary, self.config.limits.episode_summary)}"
                 )
         return out
 
@@ -474,6 +542,7 @@ class Dialogue:
         stream: DialogueStream | None = None,
         *,
         mention: str = "",
+        author_id: str = "",
     ) -> DialogueStream:
         """Один ход диалога.
 
@@ -482,12 +551,43 @@ class Dialogue:
         его показывать, и панель молчала бы минуту.
 
         mention — если к ней обратились, тут то, что было в беседе до призыва.
+        author_id — кто написал: по нему видно, можно ли ей решить промолчать.
         """
         stream = stream or DialogueStream()
         user_text = (user_text or "").strip()
         if not user_text:
             await stream.fail("пустое сообщение")
             return stream
+        # Мысль начинается вместе с оценкой эмоции: обе зовут модель, и ждать
+        # их по очереди — значит удвоить паузу перед ответом.
+        think_task = self._start_thinking(channel, chat_id, user_text)
+        try:
+            return await self._turn(
+                channel,
+                chat_id,
+                user_text,
+                stream,
+                mention=mention,
+                author_id=author_id,
+                think_task=think_task,
+            )
+        finally:
+            # Мысль, о которой никто не спросил, не должна висеть в фоне.
+            if think_task is not None and not think_task.done():
+                think_task.cancel()
+
+    async def _turn(
+        self,
+        channel: str,
+        chat_id: str,
+        user_text: str,
+        stream: DialogueStream,
+        *,
+        mention: str = "",
+        author_id: str = "",
+        think_task: Any = None,
+    ) -> DialogueStream:
+        """Тело хода: от оценки эмоции до реплики."""
         self._appraisal_turn += 1
 
         session = self.sessions.register_turn(
@@ -524,7 +624,7 @@ class Dialogue:
         state = self.emotions.maybe_ruminate(state, now)
         self.emotions.save(self.conn, state)
         self.emotions.log(
-            self.conn, state, context=user_text[: self.config.limits.emotion_context]
+            self.conn, state, context=clamp(user_text, self.config.limits.emotion_context)
         )
         await stream.emit(
             "state",
@@ -553,6 +653,22 @@ class Dialogue:
         await stream.emit("delay", ms=delay)
         if delay:
             await asyncio_sleep(delay / 1000)
+
+        # Мысль: ждём её только если она ещё не готова. Она идёт параллельно
+        # с оценкой, поэтому обычно к этому моменту уже есть.
+        thought = await self._await_thinking(think_task)
+        if thought:
+            context.thought = str(thought.get("thought") or "")
+            # Мысль только что прозвучала — в списке недавних она лишняя.
+            context.thoughts = [item for item in context.thoughts if item != context.thought]
+            await stream.emit("thought", thought=thought)
+            await stream.emit("context", context=context.to_dict())
+            if thought.get("verdict") == VERDICT_SKIP and self._may_skip(author_id):
+                # Она решила промолчать. Её решение — не для главного
+                # собеседника: с ним молчание обижает сильнее ответа.
+                log.info("Она решила промолчать: %s", context.thought[:120])
+                await stream.finish(text="")
+                return stream
 
         use_opencode = self._prefers_opencode()
         if use_opencode:
@@ -650,7 +766,7 @@ class Dialogue:
             # обрывался на середине — модель потом говорила о нём наугад.
             tool_notes.append(
                 f"{name}: "
-                f"{json.dumps(result.to_dict(), ensure_ascii=False)[: self.config.limits.tool_note]}"
+                f"{clamp(json.dumps(result.to_dict(), ensure_ascii=False), self.config.limits.tool_note)}"
             )
             if result.needs_approval:
                 text = ""
@@ -708,8 +824,6 @@ class Dialogue:
 
 
 async def asyncio_sleep(seconds: float) -> None:
-    import asyncio
-
     await asyncio.sleep(seconds)
 
 

@@ -167,11 +167,24 @@ roles:
     retries: 1
 
   vision:
-    primary: gemini-flash
-    fallbacks: [space-bunny]
+    # Экран — это личное: сначала zero-retention модель, у которой есть зрение.
+    # Gemini (free_tier) может улучшать свои модели на диалогах, поэтому он
+    # только в самом конце.
+    primary: zen-bunny
+    fallbacks: [space-bunny, gemini-flash]
     requires: [vision]
     params: { temperature: 0.3 }
-    timeout_ms: 30000
+    timeout_ms: 60000
+    retries: 1
+
+  thinking:
+    # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
+    # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
+    primary: zen-bunny
+    fallbacks: [zen-beam, zen-deepseek, space-bunny]
+    requires: [structured]
+    params: { temperature: 0.7 }
+    timeout_ms: 60000
     retries: 1
 
   quality:
@@ -185,8 +198,11 @@ budgets:
     appraisal: 400
     autonomy: 120
     summary: 20
+    thinking: 40
+    vision: 12
   per_day:
     dialog: 800
+    thinking: 300
 
 privacy:
   personal_channels: [telegram, discord, web]

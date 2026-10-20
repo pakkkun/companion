@@ -86,3 +86,9 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 .actions { display: flex; gap: 6px; margin-top: 6px; }
 .actions button { background: #232833; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
 .actions .yes { border-color: var(--good); } .actions .no { border-color: var(--bad); }
+
+/* одиночный чат */
+.solo-thought { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.solo-thought:last-child { border-bottom: none; }
+.solo-thought .meta-line { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.solo-shot { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; }

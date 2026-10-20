@@ -46,7 +46,7 @@ build-backend = "setuptools.build_meta"
 include = ["companion*"]
 
 [tool.setuptools.package-data]
-companion = ["db/*.sql", "prompts/*"]
+companion = ["db/*.sql", "prompts/*", "machine/*.ps1"]
 
 [tool.ruff]
 line-length = 100

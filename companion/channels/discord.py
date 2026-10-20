@@ -217,6 +217,8 @@ class DiscordCompanion:
         self._incoming_task: dict[str, asyncio.Task[None]] = {}
         # Если к ней обратились — что было в беседе до призыва.
         self._incoming_mention: dict[str, str] = {}
+        # Кто написал: по этому id видно, может ли она решить промолчать.
+        self._incoming_author: dict[str, str] = {}
         # Канал -> сервер: в серверном канале адрес канала другой, и отвечать
         # туда надо по-настоящему, а не в личку.
         self._channel_guild: dict[str, str] = {}
@@ -518,13 +520,14 @@ class DiscordCompanion:
                             channel_id,
                             self._readable(text),
                             mention=self._mention_note(context[-8:]),
+                            author_id=author_id,
                         )
                     elif only_mentions:
                         # Серверный канал: без призыва это чужая болтовня,
                         # в беседу она не идёт.
                         pass
                     elif self._is_allowed(author_id):
-                        await self._process_incoming(channel_id, text)
+                        await self._process_incoming(channel_id, text, author_id=author_id)
                     else:
                         log.info(
                             "Discord: сообщение от постороннего (id %s) — пропускаю",
@@ -662,7 +665,7 @@ class DiscordCompanion:
         # Запоминаем ДО обработки: если отправка сорвётся, она всё равно уже
         # прочитала это сообщение, и перезапуск не должен начать переписку заново.
         self._remember_id(channel_id, str(data.get("id") or ""))
-        await self._process_incoming(channel_id, text)
+        await self._process_incoming(channel_id, text, author_id=str(author.get("id") or ""))
 
     async def _handle_browser_message(self, data: dict[str, Any]) -> None:
         """Новое сообщение, прочитанное прямо из окна браузера."""
@@ -779,7 +782,13 @@ class DiscordCompanion:
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не запомнила номер сообщения: %s", exc)
 
-    async def _process_incoming(self, channel_id: str, text: str, mention: str = "") -> None:
+    async def _process_incoming(
+        self,
+        channel_id: str,
+        text: str,
+        mention: str = "",
+        author_id: str = "",
+    ) -> None:
         """Входящее сообщение: копим и отвечаем, когда он закончит писать.
 
         Человек пишет несколькими сообщениями («ты там за книгами?» — «нет» —
@@ -788,6 +797,7 @@ class DiscordCompanion:
         ждём тишины и отвечаем один раз на всю пачку.
 
         mention — если к ней обратились, тут то, что было в беседе до призыва.
+        author_id — кто написал: главный собеседник или нет.
         """
         self._last_chat = (channel_id, time.time())
         self._remember_chat(channel_id)
@@ -795,10 +805,17 @@ class DiscordCompanion:
         self._incoming.setdefault(channel_id, []).append(text)
         if mention:
             self._incoming_mention[channel_id] = mention
+        if author_id:
+            self._incoming_author[channel_id] = author_id
         if self.bundle_wait_seconds <= 0:
             # Без ожидания тишины отвечаем сразу: так проверяют сам диалог.
             texts = self._incoming.pop(channel_id, [])
-            await self._answer(channel_id, texts, self._incoming_mention.pop(channel_id, ""))
+            await self._answer(
+                channel_id,
+                texts,
+                self._incoming_mention.pop(channel_id, ""),
+                self._incoming_author.pop(channel_id, ""),
+            )
             return
         task = self._incoming_task.get(channel_id)
         if task is not None and not task.done():
@@ -815,14 +832,21 @@ class DiscordCompanion:
             raise
         texts = self._incoming.pop(channel_id, [])
         mention = self._incoming_mention.pop(channel_id, "")
+        author_id = self._incoming_author.pop(channel_id, "")
         self._incoming_task.pop(channel_id, None)
         if not texts:
             return
         if len(texts) > 1:
             log.info("Discord: отвечаю на %d сообщений подряд, канал %s", len(texts), channel_id)
-        await self._answer(channel_id, texts, mention)
+        await self._answer(channel_id, texts, mention, author_id)
 
-    async def _answer(self, channel_id: str, texts: list[str], mention: str = "") -> None:
+    async def _answer(
+        self,
+        channel_id: str,
+        texts: list[str],
+        mention: str = "",
+        author_id: str = "",
+    ) -> None:
         """Диалог, ответ, доставка."""
         text = "\n".join(texts)
         stop_word = (getattr(self.config.tools, "stop_word", "") or "").strip().lower()
@@ -834,7 +858,7 @@ class DiscordCompanion:
         try:
             await self._start_typing(channel_id)
             reply, approval = await self._dialogue_reply(
-                self.chat_id(channel_id), text, mention
+                self.chat_id(channel_id), text, mention, author_id
             )
         finally:
             typing.cancel()
@@ -902,14 +926,14 @@ class DiscordCompanion:
         return name.strip().casefold() in self.allowed_user_names
 
     async def _dialogue_reply(
-        self, chat_id: str, text: str, mention: str = ""
+        self, chat_id: str, text: str, mention: str = "", author_id: str = ""
     ) -> tuple[str, dict[str, Any] | None]:
         """Гоняет общий диалог и возвращает реплику и возможный запрос подтверждения."""
         if self.lifecycle is not None:
             self.lifecycle.on_message(text=text)
         try:
             stream = await self.dialogue.handle(
-                CHANNEL_NAME, chat_id, text, mention=mention
+                CHANNEL_NAME, chat_id, text, mention=mention, author_id=author_id
             )
         except Exception as exc:  # noqa: BLE001 - канал не должен ронять сервис
             log.error("Discord: диалог упал (%s): %s", type(exc).__name__, exc)

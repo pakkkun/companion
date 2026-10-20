@@ -65,10 +65,13 @@ machine_observation:
     - disk_free
     - network
     - watched_processes
+    # Снимок экрана: по прямой просьбе и в её одиночном чате — так просил
+    # пользователь. Картинку видят только zero-retention модели, а сам файл
+    # лежит в data/screenshots (вне git).
+    - screenshot
   # Эти требуют явного запроса в диалоге
   on_request_only:
     - clipboard_read
-    - screenshot
     - recent_files
   watched_processes: []
   poll_seconds: 30

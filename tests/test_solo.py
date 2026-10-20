@@ -1,0 +1,299 @@
+"""Одиночный чат: её собственные мысли.
+
+Проверяем то, что важно: мысль не выдумывается при отказе модели, решение
+«промолчать» не действует на главного собеседника, а снимок экрана берётся
+только если это разрешено политикой.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import replace
+
+import pytest
+
+from companion.config import load_config
+from companion.db.db import connect, init_db
+from companion.dialogue import Dialogue
+from companion.solo import (
+    VERDICT_ANSWER,
+    VERDICT_SKIP,
+    SoloChat,
+    last_thought,
+    recent_thoughts,
+    save_thought,
+    screenshot_allowed,
+    thought_texts,
+)
+from companion.tools.builtin import register_all
+from companion.tools.registry import Registry
+
+REPO_ROOT = load_config().root
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "s.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def cfg():
+    return load_config(REPO_ROOT)
+
+
+class FakeRouter:
+    """Роутер, который отвечает заранее придуманной мыслью."""
+
+    def __init__(self, payload: dict | None = None) -> None:
+        self.payload = payload or {
+            "thought": "он снова не спит. наверное, опять залип в свою работу",
+            "verdict": VERDICT_ANSWER,
+            "place": "в личку, когда он отвлечётся",
+        }
+        self.calls: list[str] = []
+
+    async def structured(self, role: str, messages, schema=None, params=None):  # noqa: ANN001
+        self.calls.append(role)
+        return dict(self.payload)
+
+
+class BrokenRouter:
+    async def structured(self, role: str, messages, schema=None, params=None):  # noqa: ANN001
+        raise RuntimeError("квота кончилась")
+
+
+# --- хранение ------------------------------------------------------------------
+
+
+def test_thought_is_stored_and_read_back(db):
+    save_thought(db, "думаю о том, что он опять не спит", topic="он", source="own")
+    thoughts = recent_thoughts(db)
+    assert len(thoughts) == 1
+    assert "не спит" in thoughts[0]["text"]
+    assert thoughts[0]["topic"] == "он"
+
+
+def test_recent_thoughts_are_newest_first(db):
+    save_thought(db, "первая")
+    save_thought(db, "вторая")
+    thoughts = recent_thoughts(db)
+    assert [t["text"] for t in thoughts] == ["вторая", "первая"]
+    assert last_thought(db)["text"] == "вторая"
+
+
+def test_empty_thought_is_not_stored(db):
+    assert save_thought(db, "   ") == 0
+    assert recent_thoughts(db) == []
+
+
+def test_long_thought_is_clipped_at_a_word_boundary(db):
+    """Обрезанная мысль должна читаться как мысль, а не как обрывок."""
+    save_thought(db, "слово " * 500)
+    text = last_thought(db)["text"]
+    assert len(text) < 2000
+    assert text.endswith("…")
+
+
+def test_verdict_outside_the_list_is_not_stored(db):
+    """Модель может выдумать вердикт: в базу такое попадать не должно."""
+    save_thought(db, "что-то", verdict="выдумка")
+    assert last_thought(db)["verdict"] == ""
+
+
+def test_thought_texts_are_oldest_first(db):
+    save_thought(db, "сначала")
+    save_thought(db, "потом")
+    assert thought_texts(db, limit=2) == ["сначала", "потом"]
+
+
+# --- мысль ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_think_saves_the_thought_and_the_verdict(db, cfg):
+    router = FakeRouter()
+    solo = SoloChat(cfg, db, router)
+    result = await solo.think(topic="Он написал: привет", context="он за компьютером")
+    assert result["ok"] is True
+    assert result["verdict"] == VERDICT_ANSWER
+    assert router.calls == ["thinking"]
+    stored = last_thought(db)
+    assert stored["verdict"] == VERDICT_ANSWER
+    assert stored["source"] == "own"
+
+
+@pytest.mark.asyncio
+async def test_think_does_not_invent_a_thought_when_the_model_fails(db, cfg):
+    """Модель не ответила — мысли нет. Выдумывать свои размышления нельзя."""
+    solo = SoloChat(cfg, db, BrokenRouter())
+    result = await solo.think(topic="Он написал: привет")
+    assert result["ok"] is False
+    assert recent_thoughts(db) == []
+
+
+@pytest.mark.asyncio
+async def test_think_keeps_the_skip_verdict(db, cfg):
+    """Её решение «промолчать» — это решение, а не сбой."""
+    router = FakeRouter({"thought": "я пока не буду отвечать", "verdict": VERDICT_SKIP, "place": ""})
+    solo = SoloChat(cfg, db, router)
+    result = await solo.think(topic="Он написал: ты тут?")
+    assert result["verdict"] == VERDICT_SKIP
+    assert last_thought(db)["verdict"] == VERDICT_SKIP
+
+
+@pytest.mark.asyncio
+async def test_think_normalizes_an_unknown_verdict(db, cfg):
+    router = FakeRouter({"thought": "молчу", "verdict": "как-то", "place": ""})
+    solo = SoloChat(cfg, db, router)
+    result = await solo.think(topic="что-то")
+    assert result["verdict"] == VERDICT_ANSWER
+
+
+@pytest.mark.asyncio
+async def test_note_writes_without_the_model(db, cfg):
+    solo = SoloChat(cfg, db, FakeRouter())
+    result = solo.note("просто заметка", topic="о работе")
+    assert result["ok"] is True
+    assert last_thought(db)["text"] == "просто заметка"
+
+
+# --- политика ------------------------------------------------------------------
+
+
+def test_screenshot_follows_the_policy(cfg):
+    assert screenshot_allowed(cfg) is True
+
+
+def test_screenshot_can_be_forbidden_by_policy(cfg):
+    narrow = replace(
+        cfg,
+        tool_policy={
+            **cfg.tool_policy,
+            "machine_observation": {"allowed": ["active_window_title"]},
+        },
+    )
+    assert screenshot_allowed(narrow) is False
+
+
+@pytest.mark.asyncio
+async def test_no_screenshot_when_the_policy_forbids_it(db, cfg):
+    narrow = replace(
+        cfg,
+        tool_policy={
+            **cfg.tool_policy,
+            "machine_observation": {"allowed": []},
+        },
+    )
+    solo = SoloChat(narrow, db, FakeRouter())
+    result = await solo.look_at_screen()
+    assert result["ok"] is False
+    assert "политикой" in result["reason"]
+
+
+# --- решение промолчать --------------------------------------------------------
+
+
+def _dialogue(db: sqlite3.Connection, cfg):  # noqa: ANN202 - собираем диалог
+    return Dialogue(cfg, db, None)  # type: ignore[arg-type]
+
+
+def test_primary_user_is_never_skipped(db, cfg):
+    """Главному она отвечает всегда: молчание без объяснения обижает."""
+    dialogue = _dialogue(db, cfg)
+    primary = cfg.channel("discord").primary_user_id
+    assert primary
+    assert dialogue._may_skip(primary) is False
+
+
+def test_other_users_may_be_skipped(db, cfg):
+    dialogue = _dialogue(db, cfg)
+    assert dialogue._may_skip("1538386690299920438") is True
+
+
+def test_unknown_author_is_not_skipped(db, cfg):
+    """Автор неизвестен — молчать нельзя: лучше лишняя реплика, чем тишина."""
+    dialogue = _dialogue(db, cfg)
+    assert dialogue._may_skip("") is False
+
+
+# --- инструменты ----------------------------------------------------------------
+
+
+def test_solo_and_screen_tools_are_registered():
+    registry = register_all(Registry())
+    names = {tool.name for tool in registry.all()}
+    assert "solo.think" in names
+    assert "solo.read" in names
+    assert "screen.look" in names
+    assert "screen.capture" in names
+    assert "apps.windows" in names
+
+
+@pytest.mark.asyncio
+async def test_solo_think_tool_writes_to_the_chat(db):
+    registry = register_all(Registry())
+    tool = registry.get("solo.think")
+    assert tool is not None
+    result = await tool.handler(text="мысль из разговора", topic="о нём", conn=db)
+    assert result["ok"] is True
+    assert last_thought(db)["text"] == "мысль из разговора"
+
+
+@pytest.mark.asyncio
+async def test_solo_read_tool_returns_thoughts(db):
+    save_thought(db, "первая мысль")
+    registry = register_all(Registry())
+    tool = registry.get("solo.read")
+    assert tool is not None
+    result = await tool.handler(limit=5, conn=db)
+    assert result[0]["text"] == "первая мысль"
+
+
+class VisionRouter:
+    """Роутер, который умеет смотреть на картинку."""
+
+    def __init__(self) -> None:
+        self.seen: list[bytes] = []
+
+    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
+        self.seen.append(image)
+        return "на экране Discord и GIMP"
+
+
+@pytest.mark.asyncio
+async def test_screen_look_tool_describes_the_screen(db, monkeypatch, tmp_path):
+    """Инструмент смотрит на экран и возвращает то, что разглядела."""
+    import companion.machine.screen as screen_module
+
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    monkeypatch.setattr(screen_module, "capture_screen", lambda dest, **kwargs: shot)
+
+    registry = register_all(Registry())
+    tool = registry.get("screen.look")
+    assert tool is not None
+    router = VisionRouter()
+    result = await tool.handler(question="что открыто?", conn=db, ctx={"router": router})
+    assert result["ok"] is True
+    assert result["description"] == "на экране Discord и GIMP"
+    assert router.seen == [b"\x89PNG\r\n\x1a\n"]
+
+
+@pytest.mark.asyncio
+async def test_apps_windows_tool_lists_titles(db, monkeypatch):
+    import companion.machine.screen as screen_module
+
+    monkeypatch.setattr(
+        screen_module,
+        "list_windows",
+        lambda limit=20: [{"title": "Discord", "class": "Chrome_WidgetWin_1", "hwnd": 1}],
+    )
+    registry = register_all(Registry())
+    tool = registry.get("apps.windows")
+    assert tool is not None
+    result = await tool.handler(conn=db)
+    assert result["windows"] == ["Discord"]

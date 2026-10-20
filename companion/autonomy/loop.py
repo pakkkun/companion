@@ -11,10 +11,14 @@ import asyncio
 import logging
 import random
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from ..db.db import get_kv, set_kv
+from ..machine import sensors
+from ..solo import SoloChat, last_thought
 from . import projects
 from .activities import (
     ACTIVITY_WORDS,
@@ -35,6 +39,9 @@ log = logging.getLogger(__name__)
 # Сколько символов её плана показывать целиком: обрезанный план в панели
 # выглядит как ошибка, а не как «там дальше ещё что-то».
 PLAN_DETAIL_LIMIT = 400
+
+# Когда она последний раз думала сама с собой.
+SELF_THINK_KEY = "solo:last_self_think"
 
 DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -100,6 +107,8 @@ class AutonomyLoop:
         self.discord: Any = None
         # Внимание к нему: смотрит на компьютер и решает, что с увиденным делать.
         self.noticer = Noticer(config, conn, router)
+        # Одиночный чат: там она думает вслух, сама с собой.
+        self.solo = SoloChat(config, conn, router)
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
         # был, могут подменить цель (например, Discord).
         self.initiative_target: Callable[[], tuple[str, str] | None] | None = None
@@ -308,8 +317,15 @@ class AutonomyLoop:
         )
         around = bool(self.presence.get("around"))
         wrote = await self._maybe_write_first(force=force, around=around)
+        # Мысль про себя — отдельным шагом: она не мешает ни разговору,
+        # ни инициативе, ни бюджету дел.
+        thought = await self._maybe_think(force=force, around=around)
 
-        lifecycle = {**self.lifecycle.tick(around=around), "wrote_first": wrote}
+        lifecycle = {
+            **self.lifecycle.tick(around=around),
+            "wrote_first": wrote,
+            "thought": thought.get("thought", False),
+        }
         phase = lifecycle["phase"]
 
         if phase == Phase.AWAKE.value:
@@ -441,6 +457,71 @@ class AutonomyLoop:
             "detail": describe_activity(row["target"], row["result"]),
             "target": row["target"],
         }
+
+    async def _maybe_think(self, *, force: bool = False, around: bool = True) -> dict[str, Any]:
+        """Помыслить про себя: записать мысль в одиночный чат.
+
+        Это не ответ и не сообщение ему: просто её собственная мысль. Поэтому
+        она идёт отдельным шагом, не мешает разговору и не требует повода.
+
+        Частота ограничена: мысль на каждый тик съедала бы бюджет часа и
+        превращалась бы в поток одинаковых записей.
+        """
+        if not self.config.solo.enabled:
+            return {"thought": False, "reason": "одиночный чат выключен"}
+        gap = float(self.config.solo.self_think_minutes) * 60.0
+        last = get_kv(self.conn, SELF_THINK_KEY, "")
+        if last and not force:
+            try:
+                since = time.time() - float(last)
+            except ValueError:
+                since = gap
+            if since < gap:
+                return {"thought": False, "reason": "недавно думала"}
+        if not around and not force:
+            # Его нет рядом: она отдыхает, а не размышляет о нём.
+            return {"thought": False, "reason": "он отошёл"}
+
+        topic, context = self._think_topic()
+        try:
+            result = await self.solo.think(topic=topic, context=context, source="own")
+        except Exception as exc:  # noqa: BLE001 - мысль не должна ронять тик
+            log.info("Автономия: мысль не сложилась (%s): %s", type(exc).__name__, exc)
+            return {"thought": False, "reason": "модель не ответила"}
+        if not result.get("ok"):
+            return {"thought": False, "reason": str(result.get("reason") or "не получилось")}
+        set_kv(self.conn, SELF_THINK_KEY, str(time.time()))
+        log.info("Автономия: подумала про себя — %s", str(result.get("thought", ""))[:120])
+        return {"thought": True, **result}
+
+    def _think_topic(self) -> tuple[str, str]:
+        """О чём ей думать и что она об этом знает.
+
+        Только то, что правда: что видно на его компьютере, чем она сама
+        занималась и о чём думала в прошлый раз.
+        """
+        parts: list[str] = []
+        try:
+            machine = sensors.snapshot(
+                self.config.tool_policy.get("machine_observation")
+            ).get("summary")
+        except Exception:  # noqa: BLE001 - сенсор не должен ломать мысль
+            machine = ""
+        if machine:
+            parts.append(f"На его компьютере: {machine}")
+        activity = describe_activity(
+            str(self.last_action.get("target") or ""), str(self.last_action.get("detail") or "")
+        )
+        if activity:
+            parts.append(f"Чем ты занималась последней: {activity}")
+        last = last_thought(self.conn)
+        if last:
+            parts.append(f"Ты уже думала: {str(last.get('text') or '')[:200]}")
+        topic = (
+            "Подумать о нём: чем он занят, что ему нужно от тебя и не пора ли тебе "
+            "самой что-то сказать."
+        )
+        return topic, "; ".join(parts)
 
     async def _maybe_write_first(self, *, force: bool = False, around: bool = True) -> dict[str, Any]:
         """Попытка написать первой по делу. Правила живут в инициативе.

@@ -12,6 +12,7 @@ from typing import Any
 
 from ...browser import CARDS_JS
 from ...config import load_limits
+from ...text import clamp
 from ..registry import READ, WRITE, Registry
 
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
@@ -36,6 +37,8 @@ def register_all(registry: Registry) -> Registry:
     _register_discord(registry)
     _register_notes(registry)
     _register_machine(registry)
+    _register_solo(registry)
+    _register_screen(registry)
     return registry
 
 
@@ -85,7 +88,7 @@ def _register_memory(registry: Registry) -> None:
         from ...memory.store import add_fact, record_activity
 
         fact_id = add_fact(conn, text, subject=subject)
-        record_activity(conn, "notes", target="memory", result=text[:activity_result_limit()], note="запомнила сама")
+        record_activity(conn, "notes", target="memory", result=clamp(text, activity_result_limit()), note="запомнила сама")
         return {"fact_id": fact_id, "saved": text}
 
     @registry.tool(
@@ -196,8 +199,8 @@ def _register_empathy(registry: Registry) -> None:
                 conn,
                 "notes",
                 target="empathy",
-                result=summary[:activity_result_limit()],
-                note=(source or "текст")[:60],
+                result=clamp(summary, activity_result_limit()),
+                note=clamp(source or "текст", 60),
             )
         dominant = max(people, key=lambda person: person.intensity, default=None)
         return {
@@ -909,7 +912,7 @@ def _register_notes(registry: Registry) -> None:
             "SELECT target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 12"
         ).fetchall()
         journal = "\n".join(
-            f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {str(row['result'])[:activity_result_limit()]}"
+            f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {clamp(str(row['result']), activity_result_limit())}"
             for row in journal_rows
         ) or "пока ничего"
         text = await router.complete(
@@ -939,7 +942,7 @@ def _register_notes(registry: Registry) -> None:
         )
 
         daily_note(conn, [f"мысль: {text}"])
-        record_activity(conn, "self", target="self.reflect", result=text[:activity_result_limit()])
+        record_activity(conn, "self", target="self.reflect", result=clamp(text, activity_result_limit()))
         return {"ok": True, "thought": text}
 
 
@@ -967,6 +970,128 @@ def _register_machine(registry: Registry) -> None:
 
         record_activity(conn, "machine", target="observe", result=str(data.get("summary", "")))
         return data
+
+
+# --- одиночный чат -----------------------------------------------------------
+
+
+def _register_solo(registry: Registry) -> None:
+    @registry.tool(
+        "solo.think",
+        "Оставить мысль в своём одиночном чате: то, что она думает наедине с собой",
+        {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "мысль от первого лица"},
+                "topic": {"type": "string", "description": "о чём мысль"},
+                "place": {"type": "string", "description": "где и когда она собирается писать"},
+            },
+            "required": ["text"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def solo_think(
+        text: str,
+        topic: str = "",
+        place: str = "",
+        conn: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...solo import save_thought
+
+        thought_id = save_thought(
+            conn, text, topic=topic, place=place, source="dialog", channel="dialog"
+        )
+        return {"ok": True, "id": thought_id, "text": text}
+
+    @registry.tool(
+        "solo.read",
+        "Прочитать свои последние мысли из одиночного чата",
+        {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "description": "сколько мыслей"}},
+        },
+        policy=READ,
+    )
+    async def solo_read(limit: int = 5, conn: Any = None, **_: Any) -> list[dict[str, Any]]:
+        from ...solo import recent_thoughts
+
+        return recent_thoughts(conn, limit=max(1, int(limit)))
+
+
+# --- экран и окна -----------------------------------------------------------
+
+
+def _register_screen(registry: Registry) -> None:
+    @registry.tool(
+        "screen.look",
+        "Посмотреть на экран своими глазами и сказать, что там происходит",
+        {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "что именно её интересует на экране",
+                }
+            },
+        },
+        policy=READ,
+        cooldown_s=10.0,
+    )
+    async def screen_look(
+        question: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...machine.screen import capture_screen
+        from ...solo import SCREENSHOT_DIR
+
+        router = (ctx or {}).get("router")
+        if router is None:
+            return {"ok": False, "reason": "нечем смотреть"}
+        path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
+        if path is None:
+            return {"ok": False, "reason": "снимок не получился"}
+        ask = question or (
+            "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
+            "что видно в них и на что это похоже. Не выдумывай того, чего не видно."
+        )
+        try:
+            description = await router.describe_image("vision", path.read_bytes(), ask)
+        except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
+            return {"ok": True, "image": str(path), "description": "", "reason": str(exc)}
+        return {"ok": True, "image": str(path), "description": (description or "").strip()}
+
+    @registry.tool(
+        "screen.capture",
+        "Сделать снимок экрана и сохранить его в файл",
+        {"type": "object", "properties": {}},
+        policy=READ,
+        cooldown_s=15.0,
+    )
+    async def screen_capture(conn: Any = None, **_: Any) -> dict[str, Any]:
+        from ...machine.screen import capture_screen
+        from ...solo import SCREENSHOT_DIR
+
+        path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
+        if path is None:
+            return {"ok": False, "reason": "снимок не получился"}
+        return {"ok": True, "image": str(path)}
+
+    @registry.tool(
+        "apps.windows",
+        "Посмотреть, какие окна сейчас открыты на компьютере",
+        {"type": "object", "properties": {}},
+        policy=READ,
+    )
+    async def apps_windows(conn: Any = None, **_: Any) -> dict[str, Any]:
+        from ...machine.screen import list_windows
+
+        windows = list_windows(limit=20)
+        return {
+            "ok": True,
+            "count": len(windows),
+            "windows": [item["title"] for item in windows],
+        }
 
 
 __all__ = ["register_all"]

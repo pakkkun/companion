@@ -19,7 +19,13 @@ CFG = load_config()
 
 class FakeDialogue:
     async def handle(
-        self, channel: str, chat_id: str, text: str, *, mention: str = ""
+        self,
+        channel: str,
+        chat_id: str,
+        text: str,
+        *,
+        mention: str = "",
+        author_id: str = "",
     ):  # noqa: ANN201
         from companion.core.bus import DialogueStream
 

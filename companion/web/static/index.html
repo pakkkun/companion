@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Companion</title>
-<link rel="stylesheet" href="/static/style.css" />
+<link rel="stylesheet" href="/static/style.css?v=__PANEL_VERSION__" />
 </head>
 <body>
 <header>
@@ -21,6 +21,7 @@
 <nav>
   <button class="tab active" data-tab="chat">Чат</button>
   <button class="tab" data-tab="life">Жизнь</button>
+  <button class="tab" data-tab="solo">Размышления</button>
   <button class="tab" data-tab="memory">Память</button>
   <button class="tab" data-tab="emotions">Эмоции</button>
   <button class="tab" data-tab="activity">Активности</button>
@@ -90,6 +91,22 @@
         <h3>Её дневник</h3>
         <div id="life-diary" class="card small scroll"></div>
         <div id="life-diary-updated" class="meta-line">—</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- РАЗМЫШЛЕНИЯ -->
+  <section id="tab-solo" class="panel">
+    <div class="row">
+      <button id="solo-think">подумать сейчас</button>
+      <button id="solo-look">подумать, посмотрев на экран</button>
+      <input id="solo-topic" placeholder="о чём подумать (необязательно)" />
+      <span class="pill" id="solo-status">—</span>
+    </div>
+    <div class="grid">
+      <div>
+        <h3>Её мысли (она одна с собой)</h3>
+        <div id="solo-thoughts" class="card scroll"></div>
       </div>
     </div>
   </section>
@@ -195,6 +212,6 @@
   </section>
 </main>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=__PANEL_VERSION__"></script>
 </body>
 </html>

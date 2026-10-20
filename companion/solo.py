@@ -1,0 +1,286 @@
+"""Одиночный чат: место, где она думает вслух.
+
+Обычный диалог — это ответы ему. Здесь — её собственные мысли: что она поняла
+из сообщения, отвечать ли, где и когда писать. Читает этот чат только он
+(в панели) и она сама.
+
+Два пути сюда:
+  - `SoloChat.think` — она сама думает о теме и записывает мысль вместе со
+    своим решением: отвечать или промолчать;
+  - инструмент `solo.think` — она может оставить мысль прямо посреди разговора.
+
+Мысли — не выдумка и не отчёт: то, что она написала, лежит в БД и видно
+через панель, поэтому «я подумала» всегда можно проверить.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .text import clamp
+
+log = logging.getLogger(__name__)
+
+# Её решение по конкретному сообщению.
+VERDICT_ANSWER = "answer"
+VERDICT_SKIP = "skip"
+VERDICTS = (VERDICT_ANSWER, VERDICT_SKIP)
+
+# Мысль не должна превращаться в простыню: это заметка, а не пересказ дня.
+MAX_THOUGHT = 1200
+MAX_TOPIC = 200
+MAX_PLACE = 200
+
+THOUGHT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "thought": {"type": "string", "description": "мысль от первого лица, 1-3 предложения"},
+        "verdict": {"type": "string", "enum": list(VERDICTS)},
+        "place": {"type": "string", "description": "где и когда она собирается писать"},
+    },
+    "required": ["thought", "verdict", "place"],
+}
+
+# Куда складываются снимки экрана: они личные, поэтому вне git.
+SCREENSHOT_DIR = Path("data/screenshots")
+
+
+def screenshot_allowed(config) -> bool:  # noqa: ANN001 - AppConfig
+    """Разрешён ли снимок экрана политикой.
+
+    Политика — единственное место, где решается, можно ли смотреть на экран.
+    Даже если она захочет сама, без разрешения снимка не будет.
+    """
+    observation = (config.tool_policy.get("machine_observation") or {})
+    allowed = set(observation.get("allowed") or [])
+    return "screenshot" in allowed
+
+
+def save_thought(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    topic: str = "",
+    verdict: str = "",
+    place: str = "",
+    source: str = "",
+    channel: str = "",
+    chat_id: str = "",
+    image: str = "",
+) -> int:
+    """Записать мысль в одиночный чат."""
+    clean = (text or "").strip()
+    if not clean:
+        return 0
+    cur = conn.execute(
+        "INSERT INTO solo_thoughts(ts, topic, text, verdict, place, source, channel, chat_id, image) "
+        "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            clamp(topic, MAX_TOPIC, tail=""),
+            clamp(clean, MAX_THOUGHT),
+            verdict if verdict in VERDICTS else "",
+            clamp(place, MAX_PLACE, tail=""),
+            source,
+            channel,
+            chat_id,
+            image,
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def recent_thoughts(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+    """Последние мысли: от новых к старым."""
+    rows = conn.execute(
+        "SELECT id, ts, topic, text, verdict, place, source, channel, chat_id, image "
+        "FROM solo_thoughts ORDER BY id DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def last_thought(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM solo_thoughts ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(row) if row else None
+
+
+def thought_texts(conn: sqlite3.Connection, limit: int = 3) -> list[str]:
+    """Её последние мысли списком — для промпта.
+
+    Без этого она повторяет одно и то же: у неё нет ощущения, что о том же
+    она уже думала.
+    """
+    rows = recent_thoughts(conn, limit)
+    return [clamp(str(row.get("text") or ""), 300) for row in reversed(rows)]
+
+
+class SoloChat:
+    """Её одиночный чат: мысли, решения и то, что она видела на экране."""
+
+    def __init__(self, config, conn: sqlite3.Connection, router) -> None:  # noqa: ANN001
+        self.config = config
+        self.conn = conn
+        self.router = router
+
+    # --- запись ---------------------------------------------------------------
+
+    def note(
+        self,
+        text: str,
+        *,
+        topic: str = "",
+        verdict: str = "",
+        place: str = "",
+        source: str = "own",
+        channel: str = "",
+        chat_id: str = "",
+        image: str = "",
+    ) -> dict[str, Any]:
+        """Оставить мысль в одиночном чате. Без модели — просто запись."""
+        clean = (text or "").strip()
+        if not clean:
+            return {"ok": False, "reason": "пусто"}
+        thought_id = save_thought(
+            self.conn,
+            clean,
+            topic=topic,
+            verdict=verdict,
+            place=place,
+            source=source,
+            channel=channel,
+            chat_id=chat_id,
+            image=image,
+        )
+        log.info("Одиночный чат: %s", clean[:140])
+        return {"ok": True, "id": thought_id, "text": clean}
+
+    # --- мысль ----------------------------------------------------------------
+
+    async def think(
+        self,
+        *,
+        topic: str,
+        context: str = "",
+        source: str = "own",
+        channel: str = "",
+        chat_id: str = "",
+        image: str = "",
+    ) -> dict[str, Any]:
+        """Подумать о теме и записать мысль вместе со своим решением.
+
+        Возвращает мысль, решение (отвечать или промолчать) и то, где и когда
+        она собирается писать. Если модель не ответила — мысли не будет: выдумывать
+        её размышления нельзя.
+        """
+        prompt = self._think_prompt(topic, context)
+        try:
+            data = await self.router.structured(
+                "thinking",
+                [
+                    {"role": "system", "content": self._think_system()},
+                    {"role": "user", "content": prompt},
+                ],
+                THOUGHT_SCHEMA,
+            )
+        except Exception as exc:  # noqa: BLE001 - мысль не должна ронять разговор
+            log.info("Мысль не сложилась (%s): %s", type(exc).__name__, exc)
+            return {"ok": False, "reason": "модель не ответила"}
+
+        thought = str(data.get("thought") or "").strip()
+        if not thought:
+            return {"ok": False, "reason": "модель промолчала"}
+        verdict = str(data.get("verdict") or VERDICT_ANSWER).strip().lower()
+        if verdict not in VERDICTS:
+            verdict = VERDICT_ANSWER
+        place = str(data.get("place") or "").strip()
+
+        saved = self.note(
+            thought,
+            topic=topic,
+            verdict=verdict,
+            place=place,
+            source=source,
+            channel=channel,
+            chat_id=chat_id,
+            image=image,
+        )
+        return {
+            "ok": True,
+            "id": saved.get("id", 0),
+            "thought": thought,
+            "verdict": verdict,
+            "place": place,
+        }
+
+    def _think_system(self) -> str:
+        from .core.persona import load_persona
+        from .core.prompt_builder import build_system_prompt
+
+        return (
+            build_system_prompt(load_persona(self.config))
+            + "\n\nСейчас ты одна, в своём одиночном чате. Тебя никто не спрашивает, "
+            "и отвечать сейчас никому не нужно: это твои собственные мысли вслух. "
+            "Пиши от первого лица женского рода, по-русски, коротко и живо."
+        )
+
+    def _think_prompt(self, topic: str, context: str) -> str:
+        lines = [f"О чём думаешь: {topic}"]
+        if context:
+            lines.append(f"Что известно: {context}")
+        lines.append(f"Сейчас {datetime.now():%H:%M}.")
+        lines.append("")
+        lines.append(
+            "Подумай вслух: 1–3 предложения своими словами, как она думает наедине с собой. "
+            "Отдельно реши, стоит ли отвечать на это сообщение: answer — да, стоит, "
+            "skip — промолчать, ответ не нужен. Отдельно скажи, где и когда собираешься "
+            "писать, если писать. Не выдумывай события: опирайся только на то, что перечислено."
+        )
+        return "\n".join(lines)
+
+    # --- взгляд на экран ------------------------------------------------------
+
+    async def look_at_screen(self, *, question: str = "") -> dict[str, Any]:
+        """Сделать снимок экрана и посмотреть на него глазами модели.
+
+        Снимок уходит только zero-retention модели: на экране может быть личное.
+        Если политика запрещает снимки — их не будет, даже если она Very хочет.
+        """
+        from .machine.screen import capture_screen
+
+        if not screenshot_allowed(self.config):
+            return {"ok": False, "reason": "снимки экрана запрещены политикой"}
+        path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
+        if path is None:
+            return {"ok": False, "reason": "снимок не получился"}
+        image = path.read_bytes()
+        ask = question or (
+            "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
+            "что видно в них и на что это похоже. Не выдумывай того, чего не видно."
+        )
+        try:
+            description = await self.router.describe_image("vision", image, ask)
+        except Exception as exc:  # noqa: BLE001 - снимок без описания всё равно полезен
+            log.info("Не удалось разглядеть снимок (%s): %s", type(exc).__name__, exc)
+            return {"ok": False, "reason": "модель не разглядела снимок", "image": str(path)}
+        return {
+            "ok": True,
+            "image": str(path),
+            "description": (description or "").strip(),
+        }
+
+
+__all__ = [
+    "SoloChat",
+    "VERDICT_ANSWER",
+    "VERDICT_SKIP",
+    "VERDICTS",
+    "last_thought",
+    "recent_thoughts",
+    "save_thought",
+    "screenshot_allowed",
+    "thought_texts",
+]

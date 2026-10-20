@@ -268,6 +268,8 @@ class _ToolObsessedRouter(_StubRouter):
 
     def __init__(self) -> None:
         self.calls = 0
+        # Размышление — отдельный вызов модели, к кругам инструментов он не относится.
+        self.thinking_calls = 0
 
     def chain(self, *args, **kwargs):
         return []
@@ -279,7 +281,10 @@ class _ToolObsessedRouter(_StubRouter):
         self.calls += 1
         yield '{"tool": "clock.now", "args": {}}'
 
-    async def structured(self, *args, **kwargs):
+    async def structured(self, role: str, *args, **kwargs):
+        if role == "thinking":
+            self.thinking_calls += 1
+            return {"thought": "опять инструменты", "verdict": "answer", "place": ""}
         self.calls += 1
         return {"label": "спокойно", "deltas": [0, 0, 0], "significance": 0.2, "reason": ""}
 
@@ -296,6 +301,7 @@ async def test_tool_call_never_reaches_the_user(db: sqlite3.Connection):
     assert said
     assert all("{" not in text for text in said), f"в реплику попал служебный JSON: {said}"
     assert router.calls <= MAX_TOOL_ROUNDS + 1, "она не должна бесконечно просить инструменты"
+    assert router.thinking_calls <= 1, "мысль перед ответом — одна, а не по кругу"
 
 
 async def test_game_move_is_not_applied_twice(db: sqlite3.Connection):

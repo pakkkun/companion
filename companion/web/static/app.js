@@ -219,6 +219,9 @@ $("#chat-form").addEventListener("submit", async (event) => {
           // Текст приходит кусками: показываем его сразу, как она пишет.
           acc += evt.text || "";
           bubble.querySelector("div").textContent = acc;
+        } else if (evt.type === "thought") {
+          // Её мысль перед ответом: видна сразу, не дожидаясь реплики.
+          $("#thinking").innerHTML = `<span class="dots">подумала: ${esc(evt.thought?.thought || "")}</span>`;
         } else if (evt.type === "done") {
           acc = evt.text || acc;
           bubble.querySelector("div").innerHTML = esc(acc);
@@ -410,6 +413,31 @@ async function refreshLife() {
     : "дневник ещё не заведён";
 }
 
+async function refreshSolo() {
+  const data = await api.get("/api/solo");
+  const thoughts = data.thoughts || [];
+  $("#solo-thoughts").innerHTML = thoughts.length
+    ? thoughts
+        .map((t) => {
+          const bits = [localTime(t.ts, true)];
+          if (t.topic) bits.push(t.topic);
+          if (t.verdict) bits.push(t.verdict === "skip" ? "решила промолчать" : "решила ответить");
+          if (t.place) bits.push(`писать: ${t.place}`);
+          const shot = t.image
+            ? `<div><img src="/api/solo/image/${t.id}" alt="снимок экрана" class="solo-shot" /></div>`
+            : "";
+          return (
+            `<div class="solo-thought">` +
+            `<div class="meta-line">${esc(bits.join(" · "))}</div>` +
+            `<div>${esc(t.text)}</div>` +
+            shot +
+            `</div>`
+          );
+        })
+        .join("")
+    : '<span class="pill">она пока ни о чём не думала</span>';
+}
+
 async function refreshMemory(query) {
   const data = await api.get(`/api/memory${query ? `?q=${encodeURIComponent(query)}` : ""}`);
   $("#facts").innerHTML = table(data.facts, [
@@ -562,6 +590,7 @@ async function refreshSettings() {
 const REFRESHERS = {
   chat: refreshState,
   life: refreshLife,
+  solo: refreshSolo,
   memory: refreshMemory,
   emotions: refreshEmotions,
   activity: refreshActivity,
@@ -572,6 +601,7 @@ const REFRESHERS = {
 const TAB_NAMES = {
   chat: "чат",
   life: "жизнь",
+  solo: "размышления",
   memory: "память",
   emotions: "эмоции",
   activity: "активности",
@@ -626,6 +656,29 @@ function schedulePoll() {
 
 $("#memory-search").addEventListener("click", () => refreshMemory($("#memory-query").value.trim()));
 $("#memory-all").addEventListener("click", () => refreshMemory());
+
+// Кнопки одиночного чата: «подумать» и «подумать, посмотрев на экран».
+async function soloThink(look) {
+  const btn = look ? $("#solo-look") : $("#solo-think");
+  const status = $("#solo-status");
+  btn.disabled = true;
+  status.textContent = "думает…";
+  try {
+    const topic = $("#solo-topic").value.trim();
+    const res = await api.post(
+      `/api/solo/think?topic=${encodeURIComponent(topic)}&look=${look ? "true" : "false"}`,
+      {},
+    );
+    status.textContent = res.ok ? "подумала" : res.reason || "не получилось";
+    refreshSolo();
+  } catch (err) {
+    status.textContent = "не получилось";
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("#solo-think").addEventListener("click", () => soloThink(false));
+$("#solo-look").addEventListener("click", () => soloThink(true));
 
 $("#life-tick").addEventListener("click", async () => {
   const btn = $("#life-tick");
