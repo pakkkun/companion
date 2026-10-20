@@ -1129,8 +1129,8 @@ def _register_screen(registry: Registry) -> None:
             screen["size"] = [region[2], region[3]] if region else []
             screen["note"] = (
                 "Снимок только этого окна, в натуральную величину. Точки на нём "
-                "считаются от левого верхнего угла окна: нажимать через "
-                f"input.click с window=«{window_title}»."
+                "считаются от левого верхнего угла окна: нажимай через "
+                f"input.click с window=«{window_title}» — так надёжнее."
             )
         try:
             description = await router.describe_image("vision", path.read_bytes(), ask)

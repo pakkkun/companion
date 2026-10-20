@@ -7,7 +7,48 @@
 
 from __future__ import annotations
 
+import companion.machine.input as input_module
 import companion.machine.screen as screen_module
+
+
+class _FakeUser32:
+    """Заглушка виндовых вызовов: запоминает, куда поставили курсор."""
+
+    def __init__(self) -> None:
+        self.point: tuple[int, int] | None = None
+
+    def SetCursorPos(self, x, y) -> bool:  # noqa: N802 - имя как в Windows
+        self.point = (int(x), int(y))
+        return True
+
+
+def _prepare_click(monkeypatch) -> _FakeUser32:
+    fake = _FakeUser32()
+    monkeypatch.setattr(input_module, "user32", fake)
+    monkeypatch.setattr(input_module, "IS_WINDOWS", True)
+    monkeypatch.setattr(input_module, "_send", lambda *data: 2)
+    monkeypatch.setattr(input_module.time, "sleep", lambda seconds: None)
+    return fake
+
+
+def test_click_after_a_window_capture_lands_in_that_window(monkeypatch):
+    """Клик по снимку окна попадает в окно, даже если окно не назвали."""
+    fake = _prepare_click(monkeypatch)
+    monkeypatch.setattr(screen_module, "capture_origin", lambda: (150, 0))
+    result = input_module.click(10, 20)
+    assert result["ok"] is True
+    assert fake.point == (160, 20)
+
+
+def test_click_after_a_full_capture_uses_the_screen(monkeypatch):
+    """После снимка всего экрана координаты — от угла экрана."""
+    fake = _prepare_click(monkeypatch)
+    monkeypatch.setattr(screen_module, "capture_origin", lambda: None)
+    monkeypatch.setattr(screen_module, "virtual_screen", lambda: (0, 0, 3456, 1080))
+    monkeypatch.setattr(screen_module, "capture_scale", lambda: 1.0)
+    result = input_module.click(10, 20)
+    assert result["ok"] is True
+    assert fake.point == (10, 20)
 
 
 def test_find_window_picks_the_shortest_match(monkeypatch):

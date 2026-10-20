@@ -32,10 +32,20 @@ _MIN_TITLE = 2
 # пиксели экрана.
 _capture_scale: float = 1.0
 
+# Откуда начинаются координаты последнего снимка, если он снят не всего
+# экрана, а одного окна. Тогда клик без указания окна всё равно попадёт туда,
+# куда она ткнула на картинке.
+_capture_origin: tuple[int, int] | None = None
+
 
 def capture_scale() -> float:
     """Множитель «пиксель снимка -> пиксель экрана»."""
     return _capture_scale
+
+
+def capture_origin() -> tuple[int, int] | None:
+    """Смещение координат последнего снимка. None — снимок всего экрана."""
+    return _capture_origin
 
 
 def virtual_screen() -> tuple[int, int, int, int]:
@@ -102,6 +112,7 @@ def capture_screen(
     Скрипт лежит рядом с модулем: одна и та же логика нужна и сервису, и
     ручной проверке из консоли.
     """
+    global _capture_scale, _capture_origin
     if not IS_WINDOWS:
         return None
     dest = Path(dest)
@@ -149,9 +160,10 @@ def capture_screen(
         return None
     if region:
         # Снимок куска экрана: его пиксели — пиксели экрана, без уменьшения.
-        global _capture_scale
         _capture_scale = 1.0
+        _capture_origin = (int(region[0]), int(region[1]))
     else:
+        _capture_origin = None
         _remember_scale(dest)
     return dest
 

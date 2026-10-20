@@ -451,7 +451,8 @@ def click(
     Координаты — как на последнем снимке экрана: картинку уменьшают, а клик
     должен попасть туда же. С окном (`window`) координаты считаются от его
     левого верхнего угла — так надёжнее: экран мог сдвинуться, а окно стоит
-    на месте.
+    на месте. Без окна берётся тот снимок, который она смотрела последним:
+    если это было одно окно, клик попадёт в него, а не в угол экрана.
     """
     if not IS_WINDOWS or user32 is None:
         return {"ok": False, "reason": "это не Windows"}
@@ -464,14 +465,20 @@ def click(
         point_x += left
         point_y += top
     elif space != "screen":
-        from .screen import capture_scale, virtual_screen
+        from .screen import capture_origin, capture_scale, virtual_screen
 
-        origin_x, origin_y, virtual_width, _ = virtual_screen()
-        scale = capture_scale()
-        if virtual_width <= 0 or scale <= 0:
-            return {"ok": False, "reason": "нет снимка экрана: координаты не с чем сверить"}
-        point_x = origin_x + int(round(point_x * scale))
-        point_y = origin_y + int(round(point_y * scale))
+        origin = capture_origin()
+        if origin is not None:
+            # Последний снимок — одно окно: клик идёт от его угла.
+            point_x += origin[0]
+            point_y += origin[1]
+        else:
+            origin_x, origin_y, virtual_width, _ = virtual_screen()
+            scale = capture_scale()
+            if virtual_width <= 0 or scale <= 0:
+                return {"ok": False, "reason": "нет снимка экрана: координаты не с чем сверить"}
+            point_x = origin_x + int(round(point_x * scale))
+            point_y = origin_y + int(round(point_y * scale))
     if not user32.SetCursorPos(point_x, point_y):
         return {"ok": False, "reason": "курсор не двигается"}
     time.sleep(0.05)
