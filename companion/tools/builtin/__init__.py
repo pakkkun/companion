@@ -69,7 +69,9 @@ def _register_clock(registry: Registry) -> None:
 def _register_memory(registry: Registry) -> None:
     @registry.tool(
         "memory.remember",
-        "Запомнить факт о пользователе или об отношениях",
+        "Запомнить факт о пользователе или об отношениях. importance — насколько это "
+        "важно: от 0.6 и выше она помнит это всегда, от 0.3 до 0.6 — находит по "
+        "запросу, ниже 0.3 — вовсе не хранит.",
         {
             "type": "object",
             "properties": {
@@ -78,23 +80,32 @@ def _register_memory(registry: Registry) -> None:
                     "type": "string",
                     "description": "user | her | relationship | project",
                 },
+                "importance": {
+                    "type": "number",
+                    "description": "0..1, насколько факт важен",
+                },
             },
             "required": ["text"],
         },
         policy=WRITE,
     )
     async def memory_remember(
-        text: str, subject: str = "user", conn: Any = None, **_: Any
+        text: str,
+        subject: str = "user",
+        importance: float = 0.6,
+        conn: Any = None,
+        **_: Any,
     ) -> dict[str, Any]:
         from ...memory.store import add_fact, record_activity
 
-        fact_id = add_fact(conn, text, subject=subject)
+        fact_id = add_fact(conn, text, subject=subject, importance=max(0.0, min(1.0, importance)))
         record_activity(conn, "notes", target="memory", result=clamp(text, activity_result_limit()), note="запомнила сама")
-        return {"fact_id": fact_id, "saved": text}
+        return {"fact_id": fact_id, "saved": text, "importance": importance}
 
     @registry.tool(
         "memory.recall",
-        "Найти в памяти то, что она помнит по запросу",
+        "Найти в памяти то, что она помнит по запросу. Находит и то, что она помнит "
+        "всегда, и маловажное — то, что лежит ниже и в промпте не лежит.",
         {
             "type": "object",
             "properties": {
@@ -131,32 +142,28 @@ def _register_memory(registry: Registry) -> None:
     async def memory_retract(
         fact_id: int, reason: str = "", conn: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...memory.store import add_fact, record_activity
+        from ...memory.store import record_activity, retract_fact
 
         row = conn.execute(
-            "SELECT id, text, importance, pinned, superseded_by FROM facts WHERE id = ?",
+            "SELECT id, text, importance, pinned, superseded_by, retracted FROM facts WHERE id = ?",
             (int(fact_id),),
         ).fetchone()
         if row is None:
             return {"ok": False, "error": "нет такого факта"}
-        if row["superseded_by"]:
+        if row["retracted"] or row["superseded_by"]:
             return {"ok": False, "error": "факт уже перекрыт"}
         if row["pinned"]:
             return {"ok": False, "error": "закреплённый факт перекрывать нельзя"}
-        why = f": {reason}" if reason.strip() else ""
-        correction = add_fact(
-            conn,
-            f"факт «{row['text']}» перекрыт как ложный{why}",
-            subject="correction",
-        )
-        conn.execute("UPDATE facts SET superseded_by = ? WHERE id = ?", (correction, row["id"]))
+        # Пометку «перекрыт» отдельной записью больше не делаем: такие
+        # пометки копились в памяти, и она сама их пересказывала. Теперь
+        # достаточно самого факта с флагом retracted.
+        retract_fact(conn, int(fact_id))
         record_activity(
             conn, "notes", target="facts", result=f"перекрыла факт #{row['id']}", note="перекрыла сама"
         )
         return {
             "ok": True,
             "fact_id": row["id"],
-            "correction_id": correction,
             "importance": float(row["importance"] or 0.6),
         }
 

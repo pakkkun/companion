@@ -431,13 +431,16 @@ async def test_memory_retract_supersedes_without_deleting(db: sqlite3.Connection
     )
 
     assert result.value["ok"] is True
-    row = db.execute("SELECT superseded_by FROM facts WHERE id = ?", (fact_id,)).fetchone()
-    assert row["superseded_by"] is not None, "факт должен быть помечен перекрытым"
+    row = db.execute(
+        "SELECT superseded_by, retracted FROM facts WHERE id = ?", (fact_id,)
+    ).fetchone()
+    assert row["retracted"] == 1, "факт должен быть помечен перекрытым"
     assert db.execute("SELECT COUNT(*) AS c FROM facts WHERE id = ?", (fact_id,)).fetchone()["c"] == 1
     facts_found = [f for f in retrieve(db, "кошка", limit=5) if f.kind == "fact"]
-    assert not any("перекрыт" not in fragment.text for fragment in facts_found), (
-        "оригинал исчез, остаётся только отметка о правке"
-    )
+    assert not facts_found, "перекрытый факт не должен попадать в память"
+    assert db.execute(
+        "SELECT COUNT(*) AS c FROM facts WHERE subject = 'correction'"
+    ).fetchone()["c"] == 0, "пометки о перекрытии больше не копятся"
 
 
 @pytest.mark.asyncio()
@@ -451,8 +454,11 @@ async def test_memory_retract_refuses_pinned(db: sqlite3.Connection):
 
     assert result.value["ok"] is False
     assert "закрепл" in result.value["error"]
-    row = db.execute("SELECT superseded_by FROM facts WHERE id = ?", (fact_id,)).fetchone()
+    row = db.execute(
+        "SELECT superseded_by, retracted FROM facts WHERE id = ?", (fact_id,)
+    ).fetchone()
     assert row["superseded_by"] is None
+    assert row["retracted"] == 0
 
 
 @pytest.mark.asyncio()
@@ -496,5 +502,7 @@ async def test_retract_is_an_emotional_event(db: sqlite3.Connection):
     state = EmotionCore(load_config(REPO_ROOT).emotions).load(db)
     assert state.label == "стыд", "перекрытие ложного должно её задеть"
     assert "ложный" in state.reason or "неправд" in state.reason
-    row = db.execute("SELECT superseded_by FROM facts WHERE id = ?", (fact_id,)).fetchone()
-    assert row["superseded_by"] is not None, "факт перекрыт настоящим инструментом"
+    row = db.execute(
+        "SELECT superseded_by, retracted FROM facts WHERE id = ?", (fact_id,)
+    ).fetchone()
+    assert row["retracted"] == 1, "факт перекрыт настоящим инструментом"

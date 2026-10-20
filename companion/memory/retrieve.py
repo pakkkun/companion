@@ -11,6 +11,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from ..config import MemoryTiers, load_memory
 from ..core.clock import local_stamp, seconds_since
 from .store import MemoryFragment, not_probe_sql
 
@@ -163,6 +164,30 @@ def _activity_fragment(row: dict[str, Any]) -> MemoryFragment:
     )
 
 
+def _fact_fragment(fact: Any, score: float) -> MemoryFragment:
+    return MemoryFragment(
+        kind="fact",
+        text=f"[{fact['subject']}] {fact['text']}",
+        score=score,
+        ts=str(fact["ts"] or ""),
+        source_id=fact["id"],
+    )
+
+
+def _always_facts(conn: sqlite3.Connection, tiers: MemoryTiers) -> list[MemoryFragment]:
+    """Факты, которые она помнит всегда: они в промпте независимо от запроса."""
+    rows = conn.execute(
+        """
+        SELECT id, ts, text, subject, importance FROM facts
+        WHERE superseded_by IS NULL AND subject != 'correction' AND retracted = 0
+          AND (pinned = 1 OR importance >= ?)
+        ORDER BY pinned DESC, importance DESC, id DESC LIMIT ?
+        """,
+        (tiers.always, tiers.always_items),
+    ).fetchall()
+    return [_fact_fragment(fact, 0.95) for fact in rows]
+
+
 def retrieve(
     conn: sqlite3.Connection,
     query: str,
@@ -170,8 +195,15 @@ def retrieve(
     limit: int = 8,
     channel: str | None = None,
     chat_id: str | None = None,
+    tiers: MemoryTiers | None = None,
 ) -> list[MemoryFragment]:
-    """Что она «помнит» по этому запросу: реплики + факты + её собственные дела."""
+    """Что она «помнит» по этому запросу: реплики + факты + её собственные дела.
+
+    Факты приходят по ярусам: «помнит всегда» стоят в промпте независимо от
+    запроса, маловажные — только если запрос их нашёл, а мусор (ниже порога
+    забывания) не попадает в память вовсе.
+    """
+    tiers = tiers or load_memory().tiers()
     fragments: list[MemoryFragment] = []
 
     for row in search_messages(conn, query, limit=limit * 2):
@@ -201,20 +233,15 @@ def retrieve(
             """
             SELECT id, ts, text, subject, importance, confidence
             FROM facts
-            WHERE superseded_by IS NULL AND (text LIKE ? OR subject LIKE ?)
+            WHERE superseded_by IS NULL AND subject != 'correction' AND retracted = 0
+              AND importance >= ? AND (text LIKE ? OR subject LIKE ?)
             ORDER BY pinned DESC, importance DESC LIMIT ?
             """,
-            (like, like, limit),
+            (tiers.forget, like, like, limit),
         ).fetchall()
         for fact in facts:
             fragments.append(
-                MemoryFragment(
-                    kind="fact",
-                    text=f"[{fact['subject']}] {fact['text']}",
-                    score=round(0.5 + 0.3 * float(fact["importance"] or 0.5), 3),
-                    ts=str(fact["ts"]),
-                    source_id=fact["id"],
-                )
+                _fact_fragment(fact, round(0.5 + 0.3 * float(fact["importance"] or 0.5), 3))
             )
 
     # её собственные дела: по совпадению с вопросом и просто последние.
@@ -222,45 +249,6 @@ def retrieve(
     # в журнале не встречается.
     for row in [*search_activities(conn, terms, limit=5), *recent_activities(conn, limit=2)]:
         fragments.append(_activity_fragment(row))
-
-    # самые важные факты без запроса тоже полезны: это «кто я для тебя»
-    pinned = conn.execute(
-        """
-        SELECT id, ts, text, subject, importance FROM facts
-        WHERE pinned = 1 AND superseded_by IS NULL ORDER BY id DESC LIMIT 5
-        """
-    ).fetchall()
-    for fact in pinned:
-        fragments.append(
-            MemoryFragment(
-                kind="fact",
-                text=f"[{fact['subject']}] {fact['text']}",
-                score=0.95,
-                ts=str(fact["ts"]),
-                source_id=fact["id"],
-            )
-        )
-
-    # Если по запросу ничего не нашлось, подкладываем базовый профиль:
-    # иначе она ответит «ничего не помню», хотя факты уже есть.
-    if not fragments:
-        base = conn.execute(
-            """
-            SELECT id, ts, text, subject, importance FROM facts
-            WHERE superseded_by IS NULL
-            ORDER BY pinned DESC, importance DESC, id DESC LIMIT 3
-            """
-        ).fetchall()
-        for fact in base:
-            fragments.append(
-                MemoryFragment(
-                    kind="fact",
-                    text=f"[{fact['subject']}] {fact['text']}",
-                    score=0.7,
-                    ts=str(fact["ts"]),
-                    source_id=fact["id"],
-                )
-            )
 
     fragments.sort(key=lambda f: f.score, reverse=True)
 
@@ -275,4 +263,12 @@ def retrieve(
         unique.append(fragment)
         if len(unique) >= limit:
             break
-    return unique
+
+    # «Помнит всегда» идёт первым и не вытесняется находками: это её база,
+    # а не ответ на текущий вопрос.
+    always_fragments = _always_facts(conn, tiers)
+    always_seen = {fragment.text[:80] for fragment in always_fragments}
+    return [
+        *always_fragments,
+        *[fragment for fragment in unique if fragment.text[:80] not in always_seen],
+    ]

@@ -75,6 +75,13 @@ def main(argv: list[str] | None = None) -> int:
     p_reset.add_argument("--yes", action="store_true", help="без этого вопроса не будет")
     p_reset.set_defaults(func=_reset)
 
+    p_audit = sub.add_parser(
+        "memory-audit", help="разобрать накопленную память: дубли, важность, «кто»"
+    )
+    p_audit.add_argument("--dry-run", action="store_true", help="только показать план")
+    p_audit.add_argument("--yes", action="store_true", help="без этого вопроса не будет")
+    p_audit.set_defaults(func=_memory_audit)
+
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
@@ -113,6 +120,101 @@ def _reset(args: argparse.Namespace) -> int:
     if report["notes"]:
         print(f"  дневник: убрано файлов {len(report['notes'])}")
     return 0
+
+
+def _memory_audit(args: argparse.Namespace) -> int:
+    """Разбор накопленной памяти: дубли, важность, «кто», выдумки."""
+    import asyncio
+
+    from .db.db import connect, init_db
+    from .llm.router import Router
+    from .memory.audit import MemoryAuditor, apply_decisions, plan
+    from .memory.store import list_facts
+
+    load_env()
+    cfg = load_config()
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        # Сначала убираем старые пометки «перекрыт»: это не факты, а записи
+        # о работе с памятью. Раньше они копились и она сама их пересказывала.
+        from .memory.dream import Dreamer
+
+        dreamer = Dreamer(cfg, conn, router=None)
+        corrections = dreamer._purge_corrections()
+        if corrections:
+            print(f"Убрано старых пометок о перекрытии: {corrections}")
+
+        facts = list_facts(conn, limit=2000)
+        tiers = cfg.memory.tiers()
+        print(f"Фактов в памяти: {len(facts)}")
+        if not facts:
+            print("Нечего разбирать.")
+            return 0
+
+        dupe_plan = plan(facts)
+        duplicates = dupe_plan["duplicate_ids"]
+        print(f"Дублей найдено: {len(duplicates)}")
+        for fact_id in sorted(duplicates):
+            print(f"  дубль #{fact_id}: {dupe_plan['texts'].get(str(fact_id), '')}")
+
+        survivors = [f for f in facts if int(f["id"]) not in duplicates]
+        router = Router(cfg)
+        router.load_probes(conn)
+        auditor = MemoryAuditor(router, tiers)
+        decisions = asyncio.run(auditor.audit(survivors))
+        print(f"Решений получено: {len(decisions)} из {len(survivors)}")
+
+        # Смысловые дубли: слова разные, смысл один — их видно только глазами.
+        semantic = asyncio.run(auditor.find_duplicates(survivors))
+        for group in semantic:
+            keeper = int(group["keeper"])
+            if keeper in duplicates:
+                # Хранитель уже убран как лексический дубль — группу пропускаем.
+                continue
+            for fact_id in group["duplicates"]:
+                if fact_id not in duplicates:
+                    print(f"  дубль #{fact_id}: оставляем #{keeper}")
+                    duplicates.add(fact_id)
+
+        if args.dry_run:
+            print("\nПлан (ничего не применено):")
+            for fact in survivors:
+                decision = decisions.get(int(fact["id"]))
+                if not decision:
+                    continue
+                mark = "удалить" if decision["action"] == "drop" else "оставить"
+                print(
+                    f"  #{fact['id']} {mark} важность {decision['importance']:.2f} "
+                    f"кто={decision['subject']} — {decision['reason']}"
+                )
+            return 0
+
+        if not args.yes:
+            print("\nЭто удалит лишние, выдуманные и ошибочные факты, остальные переоценит.")
+            answer = input("Точно? (yes/no) ").strip().lower()
+            if answer not in {"yes", "y", "да"}:
+                print("Не трогаю.")
+                return 1
+
+        report = apply_decisions(
+            conn,
+            facts,
+            decisions,
+            duplicate_ids=duplicates,
+            tiers=tiers,
+        )
+        print("\nГотово.")
+        print(f"  оставлено : {report['kept']}")
+        print(f"  удалено   : {report['dropped']}")
+        print(f"  переоценено: {report['rescaled']}")
+        for fact_id, reason in sorted(report["reasons"].items()):
+            print(f"  #{fact_id}: {reason}")
+        return 0
+    finally:
+        conn.close()
 
 
 def _probe(args: argparse.Namespace) -> int:

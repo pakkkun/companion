@@ -166,6 +166,7 @@ class Dialogue:
             limit=self.config.memory.retrieval_items,
             channel=channel,
             chat_id=chat_id,
+            tiers=self.config.memory.tiers(),
         )
         history = [
             {"role": row["role"], "text": row["text"], "ts": row["ts"]}

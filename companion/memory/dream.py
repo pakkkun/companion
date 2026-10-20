@@ -43,11 +43,22 @@ class Dreamer:
         )
         self._decay_importance()
         self._prune_old()
+        forgotten = self._forget_low()
+        corrections = self._purge_corrections()
+        retracted = self._purge_retracted()
 
         from ..memory.store import record_activity
 
         record_activity(self.conn, "self", target="sleep", result="поспала и собрала день")
-        log.info("Сон: сводка за %s готова (%d реплик)", today, stats["messages"])
+        log.info(
+            "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, пометок убрано: %d, "
+            "перекрытых убрано: %d",
+            today,
+            stats["messages"],
+            forgotten,
+            corrections,
+            retracted,
+        )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
 
     # --- сбор данных ---------------------------------------------------------
@@ -134,11 +145,38 @@ class Dreamer:
     # --- уборка --------------------------------------------------------------
 
     def _decay_importance(self) -> None:
-        """Важное не глохнет совсем, но и не живёт вечно."""
+        """Важное не глохнет совсем, но и не живёт вечно.
+
+        Ярусы при этом держатся: то, что она помнит всегда, остаётся в своём
+        ярусе — тускнеет, но из «помню всегда» не выходит. Маловажное сползает
+        вниз и рано или поздно падает в мусор, который уборка удаляет.
+        """
         factor = float(self.config.memory.importance_decay_per_day)
+        always = float(self.config.memory.always_threshold)
+        # Помнит всегда: тускнеет, но из яруса не выходит.
         self.conn.execute(
-            "UPDATE facts SET importance = ROUND(importance * ?, 3) WHERE pinned = 0", (factor,)
+            "UPDATE facts SET importance = ROUND(MAX(importance * ?, ?), 3) "
+            "WHERE pinned = 0 AND importance >= ?",
+            (factor, always, always),
         )
+        # Остальное тускнеет как раньше и имеет право упасть ниже порога.
+        self.conn.execute(
+            "UPDATE facts SET importance = ROUND(importance * ?, 3) "
+            "WHERE pinned = 0 AND importance < ?",
+            (factor, always),
+        )
+
+    def _forget_low(self) -> int:
+        """Мусор удаляется: ниже порога забывания факт не хранится.
+
+        Возвращает, сколько фактов выброшено.
+        """
+        forget = float(self.config.memory.forget_threshold)
+        cur = self.conn.execute(
+            "DELETE FROM facts WHERE pinned = 0 AND importance < ?",
+            (forget,),
+        )
+        return int(cur.rowcount or 0)
 
     def _prune_old(self) -> None:
         """Старое забывается, но не выбрасывается молча."""
@@ -149,6 +187,35 @@ class Dreamer:
             "UPDATE facts SET importance = 0.05 WHERE ts < ? AND pinned = 0 AND importance > 0.05",
             (cutoff,),
         )
+
+    def _purge_corrections(self) -> int:
+        """Старые пометки «перекрыт» — это запись о работе с памятью, а не факт.
+
+        Их больше не создают, но в базе они накопились. Удаляем, а факты,
+        которые они перекрывали, помечаем перекрытыми: иначе удаление пометки
+        вернуло бы их в память.
+        """
+        corrections = [
+            int(row["id"])
+            for row in self.conn.execute(
+                "SELECT id FROM facts WHERE subject = 'correction'"
+            ).fetchall()
+        ]
+        for correction_id in corrections:
+            self.conn.execute(
+                "UPDATE facts SET retracted = 1, pinned = 0 WHERE superseded_by = ?",
+                (correction_id,),
+            )
+        cur = self.conn.execute("DELETE FROM facts WHERE subject = 'correction'")
+        return int(cur.rowcount or 0)
+
+    def _purge_retracted(self, keep_days: int = 7) -> int:
+        """Перекрытые факты: в памяти их нет, а в базе им незачем лежать вечно."""
+        cutoff = db_ts(datetime.now(UTC) - timedelta(days=keep_days))
+        cur = self.conn.execute(
+            "DELETE FROM facts WHERE retracted = 1 AND ts < ?", (cutoff,)
+        )
+        return int(cur.rowcount or 0)
 
     def episodes(self, limit: int = 30) -> list[dict[str, Any]]:
         return [

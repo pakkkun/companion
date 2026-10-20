@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ..config import load_memory
 from .store import add_fact, record_activity
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,41 @@ FACTS_SCHEMA: dict[str, Any] = {
 _MIN_LENGTH = 8
 _MAX_LENGTH = 200
 
+# Слова, по которым видно, что это состояние экрана, а не факт о человеке.
+# Экран меняется каждую минуту: «у него открыт Discord» через час — неправда,
+# и такая «правда» потом всплывает в разговоре.
+_TRANSIENT_MARKERS = (
+    "на экране",
+    "окно открыто",
+    "окно «",
+    "открыт редактор",
+    "запущена игра",
+    "запущено приложение",
+    "вкладка",
+    "работает над файлом",
+    "проверяет работу инструмент",
+    "проверяет инструмент",
+    "тестирует инструмент",
+    "тестирует работу",
+)
+
+RUBRIC = """Что записывать: устойчивые факты о нём — как его зовут, чем он занят, где живёт,
+увлечения, близкие люди, обещания и договорённости, черты характера, важное в его жизни.
+
+Что не записывать:
+- то, что сейчас на экране (какая программа или игра открыта, имена файлов и папок,
+  названия каналов и окон) — это моменты, а не факты;
+- разборы и выводы («это конкретное действие для показа», «видимо, общается с друзьями»):
+  факт — это простое утверждение, без объяснений;
+- то, что он проверял инструменты или повторял просьбы;
+- всё, что касается её самой: как она выглядит, чем занимается, что чувствует.
+
+Оценка важности:
+- 0.0–0.3 — не записывать совсем: мимолётная деталь, состояние экрана, разовый интерес;
+- 0.3–0.6 — мелочь, может пригодиться: привычка, что он любит, чем занят по мелочи;
+- 0.6–1.0 — то, что меняет её отношение к нему: обещания, характер, важные события
+  его жизни, то, как он с ней общается. Ставь честно: высокая оценка здесь редка."""
+
 
 class FactExtractor:
     def __init__(self, router) -> None:  # noqa: ANN001 - Router
@@ -52,6 +88,7 @@ class FactExtractor:
         transcript = "\n".join(
             f"{'Он' if item['role'] == 'user' else 'Она'}: {item['text']}" for item in messages
         )
+        known = _known_facts(conn)
         try:
             data = await self.router.structured(
                 "autonomy",
@@ -60,15 +97,14 @@ class FactExtractor:
                         "role": "system",
                         "content": (
                             "Ты вытаскиваешь из разговора факты о человеке, которые пригодятся "
-                            "в будущем: имя, привычки, предпочтения, важные события, обещания. "
-                            "Только факты о нём. Строки «Он:» — его слова, строки «Она:» — её "
-                            "собственные: не записывай то, что она говорит о себе (о том, какая "
-                            "она, что она делает, чем она увлекается) — это не факты о нём. "
+                            "в будущем. Только факты о нём. Строки «Он:» — его слова, строки "
+                            "«Она:» — её собственные: из её реплик берутся только факты о нём. "
                             "subject — о ком факт: user, если факт про него (в том числе если "
                             "он это сказал о себе), relationship, если про то, как вы с ним, "
-                            "her — только про неё саму. Не пиши мелочей и не повторяй то, что и "
-                            "так очевидно из последней реплики. Если фактов нет — верни пустой "
-                            "список."
+                            "her — только про неё саму."
+                            f"\n\n{RUBRIC}"
+                            + (f"\n\nУже записанные факты — не повторяй их: {known}" if known else "")
+                            + "\n\nЕсли фактов нет — верни пустой список."
                         ),
                     },
                     {"role": "user", "content": f"Разговор:\n{transcript}"},
@@ -79,6 +115,7 @@ class FactExtractor:
             log.info("Извлечение фактов не удалось: %s", type(exc).__name__)
             return []
 
+        tiers = load_memory().tiers()
         saved: list[dict[str, Any]] = []
         for item in (data.get("facts") or [])[:8]:
             if not isinstance(item, dict):
@@ -88,8 +125,33 @@ class FactExtractor:
                 continue
             subject = str(item.get("subject", "user")).strip() or "user"
             importance = max(0.0, min(1.0, float(item.get("importance", 0.6) or 0.6)))
+            if _is_transient(text):
+                # Состояние экрана — не факт о человеке. Модель иногда тянет
+                # такое в «важное», а через час это уже неправда.
+                log.debug("Факт отброшен: это состояние экрана, а не факт — %s", text[:60])
+                continue
+            if tiers.tier(importance) == "low":
+                # Мусор: в памяти ему не место.
+                log.debug("Факт отброшен: важность ниже порога забывания — %s", text[:60])
+                continue
             fact_id = add_fact(conn, text, subject=subject, importance=importance)
             saved.append({"id": fact_id, "text": text, "subject": subject})
         if saved:
             record_activity(conn, "notes", target="facts", result=f"запомнила {len(saved)}")
         return saved
+
+
+def _is_transient(text: str) -> bool:
+    """Похоже ли это на состояние экрана, а не на факт о человеке."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in _TRANSIENT_MARKERS)
+
+
+def _known_facts(conn, limit: int = 15) -> str:
+    """Что она уже знает: чтобы не записывать одно и то же второй раз."""
+    rows = conn.execute(
+        "SELECT text FROM facts WHERE superseded_by IS NULL AND retracted = 0 "
+        "ORDER BY importance DESC, id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return "; ".join(str(row["text"] or "") for row in rows)

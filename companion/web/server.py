@@ -182,6 +182,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         "dialogue": None,
         "router": None,
         "gateway": None,
+        # Конфиг: по нему считаются пороги ярусов памяти для панели.
+        "config": cfg,
         # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы сборщик
         # мусора не убил реплику на середине.
         "background": set(),
@@ -443,14 +445,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.retrieve import retrieve
 
         found = [fragment.to_dict() for fragment in retrieve(conn, q, limit=15)] if q else []
+        # Ярус виден сразу: видно, что она помнит всегда, что лежит на
+        # полке и что попадёт под нож при уборке.
+        tiers = state["config"].memory.tiers()
+        for fact in search:
+            fact["tier"] = tiers.tier(float(fact.get("importance") or 0.0))
         return {
             "query": q,
             "counts": store.counts(conn),
             "facts": search,
             "profile": store.list_profile(conn),
             "found": found,
-            "recent": [dict(row) for row in store.recent_messages(conn, "web", "local", limit=20)][
-                ::-1
+            "recent": [
+                dict(row) for row in store.recent_messages_anywhere(conn, limit=20)
             ],
         }
 
@@ -464,19 +471,22 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.delete("/api/facts/{fact_id}")
     async def api_delete_fact(fact_id: int) -> dict[str, Any]:
+        """Перекрыть факт: остаётся в базе, но в памяти его больше нет."""
         conn: sqlite3.Connection = state["conn"]
-        row = conn.execute("SELECT id, text FROM facts WHERE id = ?", (fact_id,)).fetchone()
+        row = conn.execute("SELECT id FROM facts WHERE id = ?", (fact_id,)).fetchone()
         if row is None:
             return {"ok": False, "error": "нет такого факта"}
-        # Помечаем, а не удаляем: иначе не понять, что здесь было и почему
-        # это перекрыто. Оригинал остаётся, в памяти его больше нет.
-        correction = store.add_fact(
-            conn, f"факт «{row['text']}» перекрыт по запросу", subject="correction"
-        )
-        conn.execute(
-            "UPDATE facts SET superseded_by = ?, pinned = 0 WHERE id = ?", (correction, fact_id)
-        )
-        return {"ok": True, "deleted": fact_id, "superseded_by": correction}
+        if not store.retract_fact(conn, fact_id):
+            return {"ok": False, "error": "факт уже перекрыт"}
+        return {"ok": True, "retracted": fact_id}
+
+    @app.delete("/api/facts/{fact_id}/purge")
+    async def api_purge_fact(fact_id: int) -> dict[str, Any]:
+        """Удалить факт насовсем: из базы и из памяти."""
+        conn: sqlite3.Connection = state["conn"]
+        if not store.purge_fact(conn, fact_id):
+            return {"ok": False, "error": "нет такого факта"}
+        return {"ok": True, "purged": fact_id}
 
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:

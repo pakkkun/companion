@@ -51,7 +51,20 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.executescript(fallback)
 
     conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+    _migrate(conn)
     log.info("Схема БД готова (версия %s)", SCHEMA_VERSION)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Догнать старую базу новыми колонками.
+
+    CREATE TABLE IF NOT EXISTS не меняет уже созданную таблицу, поэтому
+    недостающие колонки добавляем отдельно.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(facts)")}
+    if "retracted" not in columns:
+        conn.execute("ALTER TABLE facts ADD COLUMN retracted INTEGER NOT NULL DEFAULT 0")
+        log.info("База обновлена: в facts добавлена колонка retracted")
 
 
 @contextmanager

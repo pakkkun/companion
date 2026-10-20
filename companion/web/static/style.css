@@ -87,6 +87,18 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 .actions button { background: #232833; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
 .actions .yes { border-color: var(--good); } .actions .no { border-color: var(--bad); }
 
+/* ярусы памяти в панели */
+.tier-title { margin: 12px 0 2px; font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+.tier-title:first-child { margin-top: 0; }
+.tier-count { background: #232833; border-radius: 9px; padding: 0 7px; font-size: 11px; color: var(--muted); }
+.tier-hint { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.fact-actions { display: inline-flex; gap: 4px; }
+.fact-actions button {
+  background: #232833; border: 1px solid var(--line); color: var(--text);
+  border-radius: 6px; padding: 1px 7px; cursor: pointer; font-size: 12px; line-height: 1.4;
+}
+.fact-actions button:hover { border-color: var(--accent); }
+
 /* одиночный чат */
 .solo-thought { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .solo-thought:last-child { border-bottom: none; }

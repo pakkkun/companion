@@ -216,7 +216,7 @@ class Noticer:
             str(row["text"])
             for row in self.conn.execute(
                 "SELECT text FROM facts WHERE subject = 'user' AND superseded_by IS NULL "
-                "ORDER BY id DESC LIMIT 8"
+                "AND retracted = 0 ORDER BY id DESC LIMIT 8"
             ).fetchall()
         ]
         lines = "\n".join(f"- {note['text']}" for note in notes)
@@ -283,7 +283,9 @@ class Noticer:
             return {"ok": False, "reason": "лимит фактов на сутки исчерпан"}
         if self.already_known(fact):
             return {"ok": False, "reason": "уже знаю"}
-        fact_id = add_fact(self.conn, fact, subject="user", importance=0.65)
+        # То, что она заметила на его компьютере, — деталь момента: в промпте
+        # такая память не лежит, но находится по запросу.
+        fact_id = add_fact(self.conn, fact, subject="user", importance=0.45)
         record_activity(
             self.conn,
             "notes",

@@ -213,6 +213,28 @@ class SoloConfig:
 
 
 @dataclass(frozen=True)
+class MemoryTiers:
+    """Три яруса памяти по важности факта.
+
+    Ниже forget — мусор: его не хранят вовсе. Между forget и always —
+    маловажное: в промпте само не лежит, но находится по запросу (она сама
+    может о нём спросить). От always и выше — помнит всегда.
+    """
+
+    forget: float = 0.3
+    always: float = 0.6
+    always_items: int = 8
+
+    def tier(self, importance: float) -> str:
+        """Имя яруса: low | minor | always."""
+        if importance < self.forget:
+            return "low"
+        if importance < self.always:
+            return "minor"
+        return "always"
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     retrieval_items: int = 8
     min_similarity: float = 0.35
@@ -220,6 +242,18 @@ class MemoryConfig:
     daily_summary_at: str = "04:30"
     importance_decay_per_day: float = 0.95
     keep_recent_days: int = 400
+    # Пороги ярусов памяти. Ниже forget_threshold факт считается мусором и не
+    # хранится; выше always_threshold — то, что она помнит всегда.
+    forget_threshold: float = 0.3
+    always_threshold: float = 0.6
+    always_items: int = 8
+
+    def tiers(self) -> MemoryTiers:
+        return MemoryTiers(
+            forget=self.forget_threshold,
+            always=self.always_threshold,
+            always_items=self.always_items,
+        )
 
 
 @dataclass(frozen=True)
@@ -377,6 +411,16 @@ def load_limits() -> LimitsConfig:
     показывают разное.
     """
     return load_config().limits
+
+
+@lru_cache(maxsize=1)
+def load_memory() -> MemoryConfig:
+    """Настройки памяти: ярусы важности и прочие пороги.
+
+    Кэшируются, как и остальные пороги: ярусы должны быть одни и те же и в
+    промпте, и в уборке, и в извлечении фактов.
+    """
+    return load_config().memory
 
 
 def load_env(root: Path = REPO_ROOT) -> None:

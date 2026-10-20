@@ -316,10 +316,30 @@ def last_user_ts(conn: sqlite3.Connection) -> str | None:
     return row["ts"] if row and row["ts"] else None
 
 
+def recent_messages_anywhere(
+    conn: sqlite3.Connection, limit: int = 20
+) -> list[sqlite3.Row]:
+    """Последние реплики по всем каналам сразу.
+
+    Разговор идёт в Discord, а панель показывала только свою беседу — и
+    «недавний диалог» выглядел застывшим, хотя реплики были рядом.
+    """
+    rows = conn.execute(
+        f"""
+        SELECT id, ts, role, text, channel, chat_id, emotion, mood_intensity, meta
+        FROM messages
+        WHERE {not_probe_sql()}
+        ORDER BY id DESC LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return list(reversed(rows))
+
+
 def list_facts(
     conn: sqlite3.Connection, limit: int = 100, subject: str | None = None
 ) -> list[dict[str, Any]]:
-    where = ["superseded_by IS NULL"]
+    where = ["superseded_by IS NULL", "retracted = 0"]
     params: list[Any] = []
     if subject:
         where.append("subject = ?")
@@ -327,6 +347,21 @@ def list_facts(
     params.append(limit)
     sql = f"SELECT * FROM facts WHERE {' AND '.join(where)} ORDER BY pinned DESC, importance DESC, id DESC LIMIT ?"
     return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def retract_fact(conn: sqlite3.Connection, fact_id: int) -> bool:
+    """Перекрыть факт: он остаётся в базе, но в памяти его больше нет."""
+    cur = conn.execute(
+        "UPDATE facts SET pinned = 0, retracted = 1 WHERE id = ? AND retracted = 0",
+        (int(fact_id),),
+    )
+    return bool(cur.rowcount)
+
+
+def purge_fact(conn: sqlite3.Connection, fact_id: int) -> bool:
+    """Удалить факт насовсем: из базы и из памяти."""
+    cur = conn.execute("DELETE FROM facts WHERE id = ?", (int(fact_id),))
+    return bool(cur.rowcount)
 
 
 def list_profile(conn: sqlite3.Connection) -> dict[str, str]:

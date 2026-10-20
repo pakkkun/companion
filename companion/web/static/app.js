@@ -456,17 +456,63 @@ async function refreshSolo() {
     : '<span class="pill">она пока ни о чём не думала</span>';
 }
 
+/* Ярусы памяти: как она помнит факты и что с каждым из них будет. */
+const TIERS = [
+  {
+    key: "always",
+    title: "Помнит всегда",
+    hint: "это в промпте всегда, независимо от вопроса",
+  },
+  {
+    key: "minor",
+    title: "Маловажное — найдёт по запросу",
+    hint: "в промпте само не лежит, но находится, если спросить",
+  },
+  {
+    key: "low",
+    title: "Мусор",
+    hint: "ниже порога: в памяти не хранится и удаляется при уборке",
+  },
+];
+
+const CHANNEL_WORDS = { discord: "Discord", web: "панель", telegram: "Telegram" };
+
+// «Кто» у факта — по-человечески: в базе лежат служебные значения.
+const SUBJECT_WORDS = {
+  user: "он",
+  her: "она",
+  relationship: "отношения",
+  project: "проект",
+};
+
 async function refreshMemory(query) {
   const data = await api.get(`/api/memory${query ? `?q=${encodeURIComponent(query)}` : ""}`);
-  $("#facts").innerHTML = table(data.facts, [
+  const cols = [
     { label: "факт", key: "text" },
-    { label: "кто", key: "subject" },
+    { label: "кто", get: (r) => SUBJECT_WORDS[r.subject] || r.subject },
     { label: "важн.", get: (r) => r.importance },
-    { label: "", raw: true, get: (r) => `<button data-del="${r.id}" title="перекрыть факт">✕</button>` },
-  ]);
+    {
+      label: "",
+      raw: true,
+      get: (r) =>
+        `<span class="fact-actions">` +
+        `<button data-del="${r.id}" title="перекрыть: факт останется в базе, но уйдёт из памяти">✕</button>` +
+        `<button data-purge="${r.id}" title="удалить насовсем: стереть из базы и из памяти">🗑</button>` +
+        `</span>`,
+    },
+  ];
+  $("#facts").innerHTML = TIERS.map((tier) => {
+    const rows = (data.facts || []).filter((f) => f.tier === tier.key);
+    return (
+      `<h4 class="tier-title">${esc(tier.title)} <span class="tier-count">${rows.length}</span></h4>` +
+      `<div class="tier-hint">${esc(tier.hint)}</div>` +
+      table(rows, cols)
+    );
+  }).join("");
   $("#profile").innerHTML = data.profile && Object.keys(data.profile).length ? kvTable(data.profile) : '<span class="pill">пусто</span>';
   $("#recent").innerHTML = table(data.recent.slice().reverse(), [
     { label: "когда", get: (r) => localTime(r.ts, true) },
+    { label: "где", get: (r) => CHANNEL_WORDS[r.channel] || r.channel },
     { label: "роль", key: "role" },
     { label: "текст", key: "text" },
   ]);
@@ -480,6 +526,13 @@ async function refreshMemory(query) {
   $$("[data-del]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       await api.del(`/api/facts/${btn.dataset.del}`);
+      refreshMemory();
+    }),
+  );
+  $$("[data-purge]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm("Удалить факт насовсем? Он исчезнет из базы и из памяти.")) return;
+      await api.del(`/api/facts/${btn.dataset.purge}/purge`);
       refreshMemory();
     }),
   );

@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS facts (
     importance        REAL    NOT NULL DEFAULT 0.5,
     pinned            INTEGER NOT NULL DEFAULT 0,   -- не затухает
     superseded_by     INTEGER REFERENCES facts(id) ON DELETE SET NULL,
+    -- Перекрыт по желанию человека: остаётся в базе, но в памяти его нет.
+    -- Отличается от удаления насовсем (кнопка «удалить» в панели).
+    retracted         INTEGER NOT NULL DEFAULT 0,
     expires_at        TEXT
 );
 
