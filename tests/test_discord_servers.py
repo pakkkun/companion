@@ -99,7 +99,7 @@ class FakeGuildBrowser:
     async def show_typing(self, channel_id: str) -> bool:
         return True
 
-    async def send(self, channel_id: str, chunks: list[str]) -> dict:
+    async def send(self, channel_id: str, chunks: list[str], dedupe: bool = False) -> dict:
         self.sent.append((channel_id, list(chunks)))
         return {"id": "1", "chunks": list(chunks)}
 
@@ -121,7 +121,9 @@ class FakeGuildBrowser:
     async def read_messages(self, limit: int = 20) -> list[dict]:
         return list(self.messages)
 
-    async def send_to(self, guild_id: str, channel_id: str, chunks: list[str]) -> dict:
+    async def send_to(
+        self, guild_id: str, channel_id: str, chunks: list[str], dedupe: bool = False
+    ) -> dict:
         self.written.append((guild_id, channel_id, list(chunks)))
         return {"id": "999"}
 

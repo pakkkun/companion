@@ -1180,6 +1180,7 @@ class DiscordCompanion:
         text: str,
         chat_id: str | None = None,
         force: bool = False,
+        dedupe: bool = False,
     ) -> bool:
         """Отправить текст в канал. False — сообщение не дошло.
 
@@ -1194,6 +1195,9 @@ class DiscordCompanion:
 
         force=True — проверка связи вручную: человек сам просит попробовать,
         такую попытку можно сделать даже во время ожидания.
+
+        dedupe=True — повторная отправка: если такое сообщение уже в беседе,
+        второй раз оно не пишется.
         """
         if self._restricted_until > time.time() and not force:
             wait = int((self._restricted_until - time.time()) // 60) + 1
@@ -1222,7 +1226,7 @@ class DiscordCompanion:
                 # базе, а в беседе её не было.
                 if not await self.browser.ensure_ready():
                     browser_reason = "окно браузера не готово"
-                elif await self._send_via_browser(channel_id, chunks, chat_id):
+                elif await self._send_via_browser(channel_id, chunks, chat_id, dedupe=dedupe):
                     return True
                 else:
                     browser_reason = "окно браузера не справилось"
@@ -1317,7 +1321,12 @@ class DiscordCompanion:
         if self.browser is None or not await self.browser.ensure_ready():
             return False
         item = self._pending[0]
-        sent = await self._send(item["channel_id"], item["text"], chat_id=item["chat_id"])
+        # Повтор идёт с dedupe: если сообщение уже в беседе (оно могло уйти
+        # даже тогда, когда подтверждения мы не дождались), второй раз его
+        # не пишем — иначе в чате живут дубли.
+        sent = await self._send(
+            item["channel_id"], item["text"], chat_id=item["chat_id"], dedupe=True
+        )
         if not sent:
             return False
         self._pending.pop(0)
@@ -1342,7 +1351,7 @@ class DiscordCompanion:
         await asyncio.sleep(wait)
 
     async def _send_via_browser(
-        self, channel_id: str, chunks: list[str], chat_id: str | None
+        self, channel_id: str, chunks: list[str], chat_id: str | None, dedupe: bool = False
     ) -> str:
         """Отправка через окно браузера: там настоящий веб-клиент.
 
@@ -1352,9 +1361,9 @@ class DiscordCompanion:
         try:
             if guild_id:
                 # Серверный канал: адрес другой, вкладка навигации.
-                message = await self.browser.send_to(guild_id, channel_id, chunks)
+                message = await self.browser.send_to(guild_id, channel_id, chunks, dedupe=dedupe)
             else:
-                message = await self.browser.send(channel_id, chunks)
+                message = await self.browser.send(channel_id, chunks, dedupe=dedupe)
         except DiscordBrowserCaptcha as exc:
             # Проверку решает человек в окне: кодом это не обойти и не нужно.
             log.error("Discord: %s — реши её в открытом окне", exc)

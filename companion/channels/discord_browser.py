@@ -640,10 +640,10 @@ class DiscordBrowser:
         profile_dir: Path,
         executable_path: str | None = None,
         headless: bool = False,
-        typing_delay_ms: int = 70,
+        typing_delay_ms: int = 49,
         typing_speed_factor: float = 1.5,
         typing_jitter: float = 0.7,
-        word_pause_ms: int = 400,
+        word_pause_ms: int = 280,
         message_pause_seconds: float = 6.0,
     ) -> None:
         self.profile_dir = Path(profile_dir)
@@ -1536,8 +1536,13 @@ class DiscordBrowser:
 
     # --- отправка -------------------------------------------------------------
 
-    async def send(self, channel_id: str, chunks: list[str]) -> dict[str, Any]:
+    async def send(
+        self, channel_id: str, chunks: list[str], dedupe: bool = False
+    ) -> dict[str, Any]:
         """Написать в личку как человек: открыть беседу, напечатать, отправить.
+
+        dedupe — повторная отправка: если такое сообщение уже в беседе, оно
+        не отправляется заново.
 
         Возвращает id отправленного сообщения — по нему потом можно поставить
         реакцию «принято» через обычный API.
@@ -1547,7 +1552,7 @@ class DiscordBrowser:
             if page is None:
                 raise DiscordBrowserError("не открылась беседа")
             try:
-                return await self._send(page, "", channel_id, chunks)
+                return await self._send(page, "", channel_id, chunks, dedupe=dedupe)
             except DiscordBrowserError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -1557,7 +1562,9 @@ class DiscordBrowser:
                 self._note_window_gone(exc)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
 
-    async def send_to(self, guild_id: str, channel_id: str, chunks: list[str]) -> dict[str, Any]:
+    async def send_to(
+        self, guild_id: str, channel_id: str, chunks: list[str], dedupe: bool = False
+    ) -> dict[str, Any]:
         """Написать в серверный канал — в отдельной вкладке.
 
         Личная переписка от этого не страдает: она остаётся в первой вкладке.
@@ -1567,7 +1574,7 @@ class DiscordBrowser:
             if page is None:
                 raise DiscordBrowserError("окно браузера не открыто")
             try:
-                return await self._send(page, guild_id, channel_id, chunks)
+                return await self._send(page, guild_id, channel_id, chunks, dedupe=dedupe)
             except DiscordBrowserError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -1615,7 +1622,12 @@ class DiscordBrowser:
         return True
 
     async def _send(
-        self, page: Any, guild_id: str, channel_id: str, chunks: list[str]
+        self,
+        page: Any,
+        guild_id: str,
+        channel_id: str,
+        chunks: list[str],
+        dedupe: bool = False,
     ) -> dict[str, Any]:
         if page is None:
             raise DiscordBrowserError("окно браузера не открыто")
@@ -1645,6 +1657,18 @@ class DiscordBrowser:
                 raise DiscordBrowserError("окно браузера закрыто") from exc
             raise DiscordBrowserError("не нашлось поле ввода в беседе") from exc
 
+        if dedupe:
+            # Повторная отправка: если такое сообщение уже в беседе, второй раз
+            # не пишем — иначе в чате появляются дубли.
+            existing = await self._existing_message_id(page, chunks)
+            if existing:
+                log.info("Discord: такое сообщение уже в беседе — повторно не отправляю")
+                return {
+                    "id": existing.rsplit("-", 1)[-1],
+                    "chunks": list(chunks),
+                    "duplicate": True,
+                }
+
         for index, chunk in enumerate(chunks):
             await self._type_and_verify(page, chunk)
             # Перед отправкой — пауза: человек не жмёт Enter мгновенно.
@@ -1654,7 +1678,18 @@ class DiscordBrowser:
             if not list_id:
                 if await self._captcha_visible(page):
                     raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера")
-                raise DiscordBrowserError("сообщение не появилось в беседе")
+                # Сообщение могло уйти, а список беседы — не показать его:
+                # Discord рисует отправленное не мгновенно. Раньше это читалось
+                # как «не дошло», и реплику клали в очередь на повтор — так
+                # она уходила вторым, третьим и пятым сообщением.
+                # Если поле ввода опустело, значит Enter сработал и текст ушёл.
+                left = _clean_field(await self._composer_text(page)).strip()
+                if left:
+                    raise DiscordBrowserError("сообщение не появилось в беседе")
+                log.warning(
+                    "Discord: сообщение не отрисовалось, но поле очистилось — считаю отправленным"
+                )
+                list_id = await self._last_message_id(page)
             if await self._message_failed(page, list_id):
                 # Discord показал сообщение, но отправить не смог: аккаунт
                 # ограничен. Правду говорим — «доставлено» здесь неправда.
@@ -1833,8 +1868,12 @@ class DiscordBrowser:
     async def _wait_for_message(self, page: Any, chunk: str, timeout_ms: int = 20000) -> str:
         """Ждёт, пока отправленное сообщение появится в списке беседы.
 
-        Проверяем не число элементов (список виртуализирован и может не
-        вырасти), а сам текст последнего сообщения. Возвращает id элемента.
+        Проверяем все видимые сообщения, а не только последнее: он успевает
+        написать в ответ, и тогда наше сообщение — предпоследнее. Проверка
+        «только последнего» выглядела бы как «сообщение не дошло», и реплику
+        брали бы в очередь на повтор — а она уже ушла.
+
+        Возвращает id элемента.
         """
         if page is None:
             return ""
@@ -1843,10 +1882,13 @@ class DiscordBrowser:
             await page.wait_for_function(
                 """(text) => {
                     const items = document.querySelectorAll('[data-list-item-id]');
-                    const last = items[items.length - 1];
-                    if (!last) return false;
-                    const body = last.querySelector('[id^="message-content-"]') || last;
-                    return (body.innerText || '').replace(/\\s+/g, ' ').includes(text);
+                    for (const el of items) {
+                        const body = el.querySelector('[id^="message-content-"]') || el;
+                        if ((body.innerText || '').replace(/\\s+/g, ' ').includes(text)) {
+                            return true;
+                        }
+                    }
+                    return false;
                 }""",
                 arg=needle,
                 timeout=timeout_ms,
@@ -1872,6 +1914,49 @@ class DiscordBrowser:
                 or ""
             )
         except Exception:  # noqa: BLE001
+            return ""
+
+    async def _last_message_id(self, page: Any) -> str:
+        """Id последнего сообщения в беседе (пусто, если списка нет)."""
+        try:
+            last = page.locator(MESSAGE_ITEM).last
+            return str(await last.get_attribute("data-list-item-id") or "")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не получилось взять id последнего сообщения: %s", exc)
+            return ""
+
+    async def _existing_message_id(self, page: Any, chunks: list[str]) -> str:
+        """Есть ли в беседе уже такое же сообщение.
+
+        Нужно для повторной отправки: если сообщение ушло, а подтверждения мы
+        не дождались, отправлять его снова нельзя — получится дубль.
+        """
+        needles = [" ".join(chunk.split())[:60] for chunk in chunks if chunk.strip()]
+        if not needles:
+            return ""
+        try:
+            return str(
+                await page.evaluate(
+                    """(needles) => {
+                        const items = document.querySelectorAll('[data-list-item-id]');
+                        for (let i = items.length - 1; i >= 0; i--) {
+                            const el = items[i];
+                            const body = el.querySelector('[id^="message-content-"]') || el;
+                            const text = (body.innerText || '').replace(/\\s+/g, ' ');
+                            for (const needle of needles) {
+                                if (text.includes(needle)) {
+                                    return el.getAttribute('data-list-item-id') || '';
+                                }
+                            }
+                        }
+                        return '';
+                    }""",
+                    needles,
+                )
+                or ""
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не получилось проверить, есть ли такое сообщение: %s", exc)
             return ""
 
     async def _message_failed(self, page: Any, list_id: str, wait_ms: int = 2000) -> bool:
