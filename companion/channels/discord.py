@@ -1583,6 +1583,67 @@ class DiscordCompanion:
         log.info("Discord: написала в серверный канал %s", title)
         return {"ok": True, "source": title, "id": str(message.get("id") or "")}
 
+    # --- файлы: картинки и документы --------------------------------------------
+
+    async def send_file(
+        self,
+        path: str = "",
+        caption: str = "",
+        chat: str = "",
+        server: str = "",
+        channel: str = "",
+    ) -> dict[str, Any]:
+        """Отправить файл: снимок экрана, картинку или документ.
+
+        Куда отправлять — в его личку (по умолчанию), в беседу с другом
+        (по имени) или в канал сервера (по названию сервера и канала).
+        """
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        text = str(caption or "").strip()
+        if server or channel:
+            target = await self._resolve_channel(server, channel)
+            if target is None:
+                return {"ok": False, "reason": "не нашла такой канал"}
+            guild_id, channel_id, title = target
+            try:
+                message = await self.browser.send_file(channel_id, path, text, guild_id=guild_id)
+            except DiscordBrowserError as exc:
+                log.error("Discord: не отправила файл в канал %s: %s", title, exc)
+                return {"ok": False, "reason": str(exc)}
+            return {
+                "ok": True,
+                "source": title,
+                "id": str(message.get("id") or ""),
+                "file": str(message.get("file") or ""),
+            }
+        name = str(chat or "").strip()
+        if name:
+            opened = await self.browser.open_friend_dm(name)
+            if not opened.get("ok"):
+                return {
+                    "ok": False,
+                    "reason": str(opened.get("reason") or "не открылась беседа"),
+                }
+            channel_id = str(opened.get("id") or "")
+            source = str(opened.get("friend") or name)
+        else:
+            channel_id = self.browser.main_chat
+            source = "его личка"
+        if not channel_id:
+            return {"ok": False, "reason": "не знаю, в какую беседу писать"}
+        try:
+            message = await self.browser.send_file(channel_id, path, text)
+        except DiscordBrowserError as exc:
+            log.error("Discord: не отправила файл: %s", exc)
+            return {"ok": False, "reason": str(exc)}
+        return {
+            "ok": True,
+            "source": source,
+            "id": str(message.get("id") or ""),
+            "file": str(message.get("file") or ""),
+        }
+
     # --- друзья: кому написать в личку -------------------------------------------
 
     async def list_chats(self) -> dict[str, Any]:

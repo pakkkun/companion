@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import random
 from datetime import datetime
 from typing import Any
@@ -15,6 +16,8 @@ from ...config import load_limits
 from ...machine.screen import READ_SCREEN_RULES
 from ...text import clamp
 from ..registry import READ, WRITE, Registry
+
+log = logging.getLogger(__name__)
 
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 
@@ -575,6 +578,51 @@ def _register_web(registry: Registry) -> None:
             }
         return {"ok": True, "source": f"x.com/{name}", "items": items}
 
+    @registry.tool(
+        "web.download",
+        "Скачать файл из интернета и сохранить его: потом его можно отправить в Discord",
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "адрес файла, http или https"},
+                "name": {
+                    "type": "string",
+                    "description": "имя файла, как сохранить (необязательно)",
+                },
+            },
+            "required": ["url"],
+        },
+        policy=READ,
+    )
+    async def web_download(
+        url: str, name: str = "", ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...channels.outgoing import save_download
+        from ...config import load_config
+
+        address = str(url or "").strip()
+        if not address.startswith(("http://", "https://")):
+            return {"ok": False, "reason": "нужен адрес http или https"}
+        config = load_config()
+        limit = int(config.channel("discord").max_file_mb) * 1024 * 1024
+        try:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                resp = await client.get(address, headers={"User-Agent": USER_AGENT})
+                resp.raise_for_status()
+                data = resp.content
+        except Exception as exc:  # noqa: BLE001 - сеть может отказать
+            log.info("Файл не скачался: %s", type(exc).__name__)
+            return {"ok": False, "reason": "не скачалось"}
+        if not data:
+            return {"ok": False, "reason": "файл пустой"}
+        if len(data) > limit:
+            return {"ok": False, "reason": f"файл слишком большой ({len(data) // 1024} КБ)"}
+        filename = str(name or "").strip() or address.rstrip("/").rsplit("/", 1)[-1]
+        path = save_download(data, filename, config.root)
+        if not path:
+            return {"ok": False, "reason": "не сохранился"}
+        return {"ok": True, "path": path, "size": len(data)}
+
 
 # --- вкладки браузера ------------------------------------------------------------
 
@@ -857,6 +905,76 @@ def _register_discord(registry: Registry) -> None:
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.write_dm(user=friend, text=text)
+
+    @registry.tool(
+        "discord.send_file",
+        "Отправить файл или картинку в Discord: снимок экрана, обрезанный кусок, "
+        "файл, который он назвал, или скачанный из интернета",
+        {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "путь к файлу, например data/screenshots/shot-20261021-012759.png"
+                    ),
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "подпись к файлу (необязательно)",
+                },
+                "friend": {
+                    "type": "string",
+                    "description": "имя беседы или друга; пусто — его личка",
+                },
+                "server": {
+                    "type": "string",
+                    "description": "сервер Discord (если файл идёт в канал сервера)",
+                },
+                "channel": {
+                    "type": "string",
+                    "description": "канал сервера",
+                },
+            },
+            "required": ["path"],
+        },
+        policy=WRITE,
+    )
+    async def discord_send_file(
+        path: str = "",
+        caption: str = "",
+        friend: str = "",
+        server: str = "",
+        channel: str = "",
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...channels.outgoing import mentioned_files, resolve_sendable
+        from ...config import load_config
+
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        config = load_config()
+        max_bytes = int(config.channel("discord").max_file_mb) * 1024 * 1024
+        # Отправлять можно свои файлы и те, что он назвал своими словами.
+        allowed = mentioned_files(conn, config.root)
+        target, reason = resolve_sendable(
+            path, root=config.root, max_bytes=max_bytes, allowed=allowed
+        )
+        if target is None:
+            return {"ok": False, "reason": reason}
+        result = await bot.send_file(
+            path=str(target),
+            caption=caption,
+            chat=friend,
+            server=server,
+            channel=channel,
+        )
+        if result.get("ok"):
+            log.info("Discord: отправила файл %s (%s)", target.name, result.get("source"))
+        return result
 
 
 # --- свои заметки и проекты -------------------------------------------------
@@ -1199,21 +1317,72 @@ def _register_screen(registry: Registry) -> None:
 
     @registry.tool(
         "screen.capture",
-        "Сделать снимок экрана и сохранить его в файл",
-        {"type": "object", "properties": {}},
+        "Сделать снимок экрана и сохранить его в файл: можно обрезать кусок "
+        "экрана или снять одно окно",
+        {
+            "type": "object",
+            "properties": {
+                "window": {
+                    "type": "string",
+                    "description": "окно, которое снять (например, «Discord»)",
+                },
+                "x": {"type": "integer", "description": "левая граница обрезки на экране"},
+                "y": {"type": "integer", "description": "верхняя граница обрезки"},
+                "width": {"type": "integer", "description": "ширина обрезки"},
+                "height": {"type": "integer", "description": "высота обрезки"},
+            },
+        },
         policy=READ,
         cooldown_s=15.0,
     )
-    async def screen_capture(conn: Any = None, ctx: Any = None, **_: Any) -> dict[str, Any]:
-        from ...machine.screen import capture_screen
+    async def screen_capture(
+        window: str = "",
+        x: int = 0,
+        y: int = 0,
+        width: int = 0,
+        height: int = 0,
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...machine.screen import capture_screen, find_window, virtual_screen, window_rect
         from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
         if not screenshot_allowed_in((ctx or {}).get("policy")):
             return {"ok": False, "reason": "снимки экрана запрещены политикой"}
-        path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
+        region: tuple[int, int, int, int] | None = None
+        title = ""
+        want = str(window or "").strip()
+        if want:
+            found = find_window(want)
+            if found is None:
+                return {"ok": False, "reason": f"окно «{want}» не нашлось"}
+            _, title = found
+            rect = window_rect(found[0])
+            if rect is None:
+                return {"ok": False, "reason": f"окно «{title}» не показать нечем"}
+            region = rect
+        elif int(width) > 0 and int(height) > 0:
+            # Обрезка: кусок экрана в его пикселях.
+            left, top, screen_w, screen_h = virtual_screen()
+            x0 = max(int(x), left)
+            y0 = max(int(y), top)
+            x1 = min(int(x) + int(width), left + screen_w)
+            y1 = min(int(y) + int(height), top + screen_h)
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                return {"ok": False, "reason": "обрезать нечего: кусок слишком мал"}
+            region = (x0, y0, x1 - x0, y1 - y0)
+        path = capture_screen(
+            SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
-        return {"ok": True, "image": str(path)}
+        result: dict[str, Any] = {"ok": True, "image": str(path)}
+        if region is not None:
+            result["region"] = list(region)
+        if title:
+            result["window"] = title
+        return result
 
     @registry.tool(
         "image.look",

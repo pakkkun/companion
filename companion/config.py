@@ -127,6 +127,10 @@ class ChannelConfig:
     # Насколько свежим считается призыв в канале, который она видит впервые.
     # Всё, что было до этого, — история: на старое «@Zera» отвечать нельзя.
     mention_grace_seconds: float = 900.0
+    # Сколько весит максимальный файл, который она отправляет. Discord и так
+    # не примет больше 10 МБ, а лимит нужен ещё и для того, чтобы она не
+    # пыталась отправить что-то тяжёлое и не ждала отказа.
+    max_file_mb: int = 8
     browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
@@ -500,6 +504,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             mention_grace_seconds=float(
                 _sub(channels_raw, name).get("mention_grace_seconds", 900.0)
             ),
+            max_file_mb=int(_sub(channels_raw, name).get("max_file_mb", 8)),
             browser=_browser_cfg(name),
         )
         for name in ("web", "telegram", "discord")

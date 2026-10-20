@@ -48,6 +48,74 @@ FRIENDS_NAV = '[data-list-item-id$="___friends"]'
 # Личные переписки в боковой полосе: у каждой свой id беседы.
 DMS_ITEM = '[data-list-item-id^="private-channels-uid_"]'
 
+# Кнопка вложения в поле ввода. Discord подписывает её по-английски и
+# по-русски, и названия меняются от версии к версии — поэтому ищем по
+# нескольким словам сразу.
+ATTACH_LABELS = (
+    "attach a file",
+    "upload a file",
+    "attach file",
+    "прикрепить файл",
+    "загрузить файл",
+    "добавить файл",
+    "attach",
+    "upload",
+)
+# Скрипт: найти кнопку вложения в поле ввода и нажать её.
+ATTACH_CLICK_JS = """
+(labels) => {
+    const wanted = labels.map((s) => s.toLowerCase());
+    const scope = document.querySelector('form') || document;
+    const nodes = [...scope.querySelectorAll('button, [role="button"]')];
+    for (const node of nodes) {
+        const label = (node.getAttribute('aria-label') || node.getAttribute('title') || '').toLowerCase();
+        if (!label) continue;
+        if (wanted.some((w) => label.includes(w))) {
+            node.click();
+            return label;
+        }
+    }
+    return '';
+}
+"""
+# Скрипт: нажать пункт меню с файлом (кнопка «+» сперва открывает меню).
+ATTACH_MENU_JS = """
+(labels) => {
+    const wanted = labels.map((s) => s.toLowerCase());
+    const items = [...document.querySelectorAll('[role="menuitem"], [role="menu"] [role="button"], [role="menu"] div')];
+    for (const item of items) {
+        const text = (item.innerText || item.textContent || '').trim().toLowerCase();
+        if (!text || text.length > 40) continue;
+        if (wanted.some((w) => text.includes(w))) {
+            item.click();
+            return text;
+        }
+    }
+    return '';
+}
+"""
+# Скрипт: ждём, пока вложение появится в поле ввода под своим именем.
+ATTACH_READY_JS = """
+(name) => {
+    const form = document.querySelector('form');
+    if (!form) return false;
+    const text = (form.innerText || '');
+    if (text.includes(name)) return true;
+    return !!form.querySelector('a[href*="/attachments/"], img[src*="cdn.discordapp.com"]');
+}
+"""
+# Скрипт: появилось ли сообщение с вложением.
+ATTACH_SENT_JS = """
+(name) => {
+    const items = [...document.querySelectorAll('[data-list-item-id^="chat-messages___chat-messages-"]')];
+    const last = items[items.length - 1];
+    if (!last) return false;
+    const text = (last.innerText || '');
+    if (text.includes(name)) return true;
+    return !!last.querySelector('a[href*="/attachments/"]');
+}
+"""
+
 # Сколько ждать, пока отрисуется канал сервера.
 SERVER_PAGE_TIMEOUT_MS = 20000
 # Сколько ждать, пока страница отдаст содержимое.
@@ -568,6 +636,18 @@ def _clean_field(text: str) -> str:
     for mark in _INVISIBLE:
         text = text.replace(mark, "")
     return text.strip()
+
+
+def _file_ready(path: str) -> Path | None:
+    """Файл для отправки: есть и это файл. Иначе — None.
+
+    Отдельная функция, а не проверка прямо в async-коде: путь на диске
+    трогать из асинхронной функции нельзя.
+    """
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        return None
+    return target
 
 
 def _same_text(got: str, want: str) -> bool:
@@ -1606,6 +1686,141 @@ class DiscordBrowser:
                 self._note_window_gone(exc)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
 
+    async def send_file(
+        self,
+        channel_id: str,
+        path: str,
+        caption: str = "",
+        guild_id: str = "",
+    ) -> dict[str, Any]:
+        """Отправить файл в беседу: снимок экрана, картинку, документ.
+
+        Файл кладётся в поле ввода как вложение, подпись набирается рядом,
+        и всё уходит одним сообщением — как человек отправляет картинку.
+        """
+        target = _file_ready(path)
+        if target is None:
+            raise DiscordBrowserError("файла нет")
+        async with self._send_lock:
+            page = await self.chat_page(channel_id) if not guild_id else await self.free_page()
+            if page is None:
+                raise DiscordBrowserError("окно браузера не открыто")
+            try:
+                return await self._send_file(page, guild_id, channel_id, target, caption)
+            except DiscordBrowserError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._note_window_gone(exc)
+                raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
+
+    async def _send_file(
+        self,
+        page: Any,
+        guild_id: str,
+        channel_id: str,
+        target: Path,
+        caption: str,
+    ) -> dict[str, Any]:
+        await self._prepare_chat(page, guild_id, channel_id)
+        await self._attach_file(page, target)
+        name = target.name
+        # Вложение должно появиться в поле ввода и догрузиться.
+        try:
+            await page.wait_for_function(ATTACH_READY_JS, arg=name, timeout=30000)
+        except Exception as exc:  # noqa: BLE001 - не дождались
+            raise DiscordBrowserError("файл не прикрепился") from exc
+        text = str(caption or "").strip()
+        if text:
+            await self._type_and_verify(page, text)
+            await self._pause(int(self.message_pause_seconds * 500))
+        await page.keyboard.press("Enter")
+        message_id = await self._wait_for_attachment(page, name)
+        if not message_id:
+            # Поле очистилось — значит, Enter сработал, а сообщение просто
+            # не отрисовалось сразу.
+            left = _clean_field(await self._composer_text(page)).strip()
+            if left:
+                raise DiscordBrowserError("сообщение с файлом не появилось в беседе")
+            message_id = await self._last_message_id(page)
+        log.info("Discord: отправила файл %s", name)
+        return {"id": message_id, "file": name, "caption": text}
+
+    async def _prepare_chat(self, page: Any, guild_id: str, channel_id: str) -> None:
+        """Открыть нужную беседу и дождаться поля ввода."""
+        if page is None:
+            raise DiscordBrowserError("окно браузера не открыто")
+        if not self.logged_in and not await self.check_login():
+            raise DiscordBrowserError("в окне нет входа в аккаунт")
+        target = (str(guild_id or ""), str(channel_id))
+        if self.current_location(page) != target:
+            url = (
+                GUILD_URL.format(guild_id=guild_id, channel_id=channel_id)
+                if guild_id
+                else CHAT_URL.format(channel_id=channel_id)
+            )
+            await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            if not guild_id:
+                # В личке ещё и наблюдение: входящие не должны потеряться.
+                await self.watch_chat(page, channel_id)
+        try:
+            await page.wait_for_selector(COMPOSER, timeout=30000)
+        except Exception as exc:  # noqa: BLE001
+            if await self._captcha_visible(page):
+                raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
+            if self._note_window_gone(exc):
+                raise DiscordBrowserError("окно браузера закрыто") from exc
+            raise DiscordBrowserError("не нашлось поле ввода в беседе") from exc
+
+    async def _attach_file(self, page: Any, target: Path) -> None:
+        """Положить файл в поле ввода.
+
+        Сначала пробуем поле для файла, если оно уже есть в странице: так
+        файл уходит сразу. Иначе — кнопка вложения и диалог выбора файла.
+        """
+        if await self._set_file_input(page, target):
+            return
+        chooser = None
+        for attempt in range(3):
+            try:
+                async with page.expect_file_chooser(timeout=8000) as info:
+                    await page.evaluate(ATTACH_CLICK_JS, list(ATTACH_LABELS))
+                chooser = await info.value
+                break
+            except Exception:  # noqa: BLE001 - диалог не открылся
+                # Кнопка «+» сперва открывает меню: там отдельный пункт про файл.
+                await page.evaluate(ATTACH_MENU_JS, list(ATTACH_LABELS))
+                if attempt == 2:
+                    break
+        if chooser is None:
+            raise DiscordBrowserError("не получилось открыть выбор файла")
+        await chooser.set_files(str(target))
+
+    async def _set_file_input(self, page: Any, target: Path) -> bool:
+        """Положить файл прямо в поле выбора файла, если оно есть на странице."""
+        try:
+            inputs = page.locator("input[type=file]")
+            # count() в Playwright — обычный метод, не ожидание.
+            count = inputs.count()
+        except Exception:  # noqa: BLE001 - страница могла закрыться
+            return False
+        for index in range(min(count, 4)):
+            try:
+                await inputs.nth(index).set_input_files(str(target), timeout=8000)
+                return True
+            except Exception:  # noqa: BLE001 - это не то поле
+                continue
+        return False
+
+    async def _wait_for_attachment(self, page: Any, name: str, timeout_ms: int = 25000) -> str:
+        """Дождаться сообщения с файлом и вернуть его id."""
+        try:
+            await page.wait_for_function(ATTACH_SENT_JS, arg=name, timeout=timeout_ms)
+        except Exception:  # noqa: BLE001 - просто не дождались
+            return ""
+        last = page.locator(MESSAGE_ITEM).last
+        list_id = str(await last.get_attribute("data-list-item-id") or "")
+        return list_id.rsplit("-", 1)[-1] if list_id else ""
+
     def _note_window_gone(self, exc: Exception) -> bool:
         """Окно закрыли или оно упало: дальше писать нечем.
 
@@ -1629,33 +1844,7 @@ class DiscordBrowser:
         chunks: list[str],
         dedupe: bool = False,
     ) -> dict[str, Any]:
-        if page is None:
-            raise DiscordBrowserError("окно браузера не открыто")
-        if not self.logged_in and not await self.check_login():
-            raise DiscordBrowserError("в окне нет входа в аккаунт")
-
-        target = (str(guild_id or ""), str(channel_id))
-        if self.current_location(page) != target:
-            url = (
-                GUILD_URL.format(guild_id=guild_id, channel_id=channel_id)
-                if guild_id
-                else CHAT_URL.format(channel_id=channel_id)
-            )
-            await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
-            if not guild_id:
-                # В личке ещё и наблюдение: входящие не должны потеряться.
-                # Ставится на эту вкладку — она слушает свою беседу.
-                # Взведение внутри: всё, что видно, становится историей, а
-                # пришедшее мимо наблюдения — доставляется.
-                await self.watch_chat(page, channel_id)
-        try:
-            await page.wait_for_selector(COMPOSER, timeout=30000)
-        except Exception as exc:  # noqa: BLE001
-            if await self._captcha_visible(page):
-                raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
-            if self._note_window_gone(exc):
-                raise DiscordBrowserError("окно браузера закрыто") from exc
-            raise DiscordBrowserError("не нашлось поле ввода в беседе") from exc
+        await self._prepare_chat(page, guild_id, channel_id)
 
         if dedupe:
             # Повторная отправка: если такое сообщение уже в беседе, второй раз
