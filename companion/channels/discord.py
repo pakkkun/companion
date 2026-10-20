@@ -50,6 +50,9 @@ RESTRICTED_COOLDOWN_SECONDS = 30 * 60
 # Аккаунт помечен как спам: Discord показывает сообщение, но не отправляет его.
 # Тут ждать долго — несколько часов, попытки только хуже.
 NOT_DELIVERED_COOLDOWN_SECONDS = 6 * 3600
+# Сколько недоставленных реплик держать в очереди и как часто её проверять.
+PENDING_LIMIT = 5
+PENDING_RETRY_SECONDS = 30.0
 # Где шёл разговор: переживает перезапуск, иначе после него панель забывает беседу.
 LAST_CHAT_KEY = "discord:last_chat"
 # До какого времени Discord не спрашиваем: переживает перезапуск, иначе
@@ -212,6 +215,9 @@ class DiscordCompanion:
         self._restricted_until: float = 0.0  # до этого времени Discord не спрашиваем
         self._browser_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        self._retry_task: asyncio.Task[None] | None = None
+        # Реплики, которые не дошли: окно вернётся — и они уйдут.
+        self._pending: list[dict[str, Any]] = []
         # Пришедшие подряд сообщения и задача на ответ по ним.
         self._incoming: dict[str, list[str]] = {}
         self._incoming_task: dict[str, asyncio.Task[None]] = {}
@@ -324,15 +330,21 @@ class DiscordCompanion:
         self._browser_task = asyncio.create_task(
             self._watch_browser(), name="discord-browser"
         )
+        # Очередь недоставленного: окно вернётся — и реплики уйдут.
+        self._retry_task = asyncio.create_task(self._retry_pending(), name="discord-retry")
 
     async def _watch_browser(self) -> None:
         """Следит за окном: вошла ли она и не протух ли токен."""
         if self.browser is None:
             return
         try:
+            # Личка с ним закрепляется за первой вкладкой сразу: пока это не
+            # сделано, писать в неё нечем — окно смотрит в другую беседу.
+            await self._pin_main_chat()
             await self.browser.wait_for_login(wait_seconds=600)
-            # Личка могла не открыться сразу — окно ещё входило в аккаунт.
-            # Тогда закрепляем её сейчас, входящие с этого момента не теряются.
+            # Теперь окно вошло в аккаунт: беседу с ним найти можно. Раньше
+            # это делалось здесь же, но после ожидания входа — минуты, в
+            # которые писать было нечем.
             if not self.browser.main_chat:
                 await self.browser.open_main_chat(self.primary_user_id)
             token = await self.browser.token()
@@ -344,6 +356,11 @@ class DiscordCompanion:
             while True:
                 await asyncio.sleep(30)
                 await self.browser.check_login()
+                # Закрепление могло не удаться при запуске: боковая панель
+                # ещё не была загружена. Пробуем снова — иначе отправка в
+                # его личку идёт мимо.
+                if not self.browser.main_chat:
+                    await self.browser.open_main_chat(self.primary_user_id)
                 # Вкладки могли появиться не только её руками (например,
                 # через browser.open): входящие из них тоже должны долетать.
                 await self.browser.adopt_pages()
@@ -351,6 +368,25 @@ class DiscordCompanion:
             raise
         except Exception as exc:  # noqa: BLE001 - ожидание входа не должно ронять сервис
             log.info("Discord: не дождалась входа в браузере (%s): %s", type(exc).__name__, exc)
+
+    async def _pin_main_chat(self, attempts: int = 5) -> str:
+        """Закрепить первую вкладку за личкой с главным собеседником.
+
+        При запуске боковая панель ещё пуста, и беседу он не находит. Раньше
+        закрепление откладывалось до конца ожидания входа (минуты), а писать
+        было нечем: реплики уходили в никуда. Поэтому пробуем сразу и
+        повторяем.
+        """
+        if self.browser is None:
+            return ""
+        for _ in range(attempts):
+            if self.browser.main_chat:
+                return self.browser.main_chat
+            channel_id = await self.browser.open_main_chat(self.primary_user_id)
+            if channel_id:
+                return channel_id
+            await asyncio.sleep(5)
+        return ""
 
     # --- слежение за личными беседами -----------------------------------------
 
@@ -628,6 +664,11 @@ class DiscordCompanion:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._browser_task
             self._browser_task = None
+        if self._retry_task is not None:
+            self._retry_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._retry_task
+            self._retry_task = None
         if self.browser is not None:
             await self.browser.close()
         await self.api.close()
@@ -1010,7 +1051,9 @@ class DiscordCompanion:
                 "Discord: отправка отложена — Discord ограничил аккаунт, ждём ещё %d мин",
                 wait,
             )
-            self._mark_not_delivered(chat_id, "Discord ограничил отправку, ждём")
+            reply_id = self._last_reply_id(chat_id)
+            self._mark_not_delivered(chat_id, "Discord ограничил отправку, ждём", reply_id)
+            self._queue_pending(channel_id, text, chat_id, reply_id)
             return False
         if force and self._restricted_until > time.time():
             log.info("Discord: проверка связи вручную, ограничение не действует")
@@ -1022,13 +1065,27 @@ class DiscordCompanion:
         async with self._send_lock:
             # Любая попытка — это активность в аккаунте, даже неудачная.
             self._last_sent_at = time.time()
-            if self.browser is not None and self.browser.logged_in:
-                if await self._send_via_browser(channel_id, chunks, chat_id):
+            browser_reason = ""
+            if self.browser is not None:
+                # Готовность окна проверяется на живо: записанный флаг успевал
+                # устареть, и отправка молча уходила в никуда — реплика была в
+                # базе, а в беседе её не было.
+                if not await self.browser.ensure_ready():
+                    browser_reason = "окно браузера не готово"
+                elif await self._send_via_browser(channel_id, chunks, chat_id):
                     return True
-                # Окно не справилось — пробуем обычным путём, вдруг Discord уже отпустил.
+                else:
+                    browser_reason = "окно браузера не справилось"
             if not self.token:
                 # Пути через API нет: Discord считает такие запросы самостоятельной
                 # отправкой и метит аккаунт. Туда не стучимся вообще.
+                # Но молчать об этом нельзя: реплика осталась бы в базе и
+                # выгляделала бы отправленной.
+                reason = browser_reason or "писать нечем"
+                log.warning("Discord: %s — сообщение не доставлено", reason)
+                reply_id = self._last_reply_id(chat_id)
+                self._mark_not_delivered(chat_id, reason, reply_id)
+                self._queue_pending(channel_id, text, chat_id, reply_id)
                 return False
 
             reason = ""
@@ -1054,9 +1111,69 @@ class DiscordCompanion:
                     break
 
             if reason:
-                self._mark_not_delivered(chat_id, reason)
+                reply_id = self._last_reply_id(chat_id)
+                self._mark_not_delivered(chat_id, reason, reply_id)
+                self._queue_pending(channel_id, text, chat_id, reply_id)
                 return False
             return True
+
+    def _queue_pending(
+        self,
+        channel_id: str,
+        text: str,
+        chat_id: str | None,
+        message_id: int | None = None,
+    ) -> None:
+        """Отложить реплику, которая не дошла: окно вернётся — и она уйдёт.
+
+        Без этого сообщение просто исчезает: в базе оно есть, в беседе его
+        нет, и человек решает, что она промолчала.
+        """
+        if not text.strip():
+            return
+        if any(
+            item["channel_id"] == channel_id and item["text"] == text
+            for item in self._pending
+        ):
+            return
+        if len(self._pending) >= PENDING_LIMIT:
+            # Дальше очередь не растёт: старые реплики всё равно уже неактуальны.
+            self._pending.pop(0)
+        self._pending.append(
+            {
+                "channel_id": channel_id,
+                "text": text,
+                "chat_id": chat_id,
+                "message_id": message_id,
+            }
+        )
+        log.info("Discord: реплика отложена до отправки (%d в очереди)", len(self._pending))
+
+    async def _retry_pending(self) -> None:
+        """Отправляет отложенное, как только окно снова готово."""
+        while True:
+            try:
+                await asyncio.sleep(PENDING_RETRY_SECONDS)
+                await self._retry_pending_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - очередь не должна ронять сервис
+                log.info("Discord: не смогла отправить отложенное (%s)", exc)
+
+    async def _retry_pending_once(self) -> bool:
+        """Одна попытка отправить отложенное. True — реплика ушла."""
+        if not self._pending:
+            return False
+        if self.browser is None or not await self.browser.ensure_ready():
+            return False
+        item = self._pending[0]
+        sent = await self._send(item["channel_id"], item["text"], chat_id=item["chat_id"])
+        if not sent:
+            return False
+        self._pending.pop(0)
+        log.info("Discord: отправила то, что раньше не дошло")
+        self._mark_delivered(item["chat_id"], item.get("message_id"))
+        return True
 
     async def _wait_send_slot(self) -> None:
         """Держать паузу между её сообщениями: частые реплики — это спам.
@@ -1112,7 +1229,9 @@ class DiscordCompanion:
         log.info("Discord: отправила через окно браузера (сообщение %s)", message_id or "—")
         return message_id
 
-    def _mark_not_delivered(self, chat_id: str | None, reason: str) -> None:
+    def _mark_not_delivered(
+        self, chat_id: str | None, reason: str, message_id: int | None = None
+    ) -> None:
         """Отметить в памяти, что реплика не дошла: молчать об этом нельзя."""
         if not chat_id:
             return
@@ -1121,9 +1240,46 @@ class DiscordCompanion:
             return
         try:
             with transaction(conn):
-                store.mark_delivery_failed(conn, CHANNEL_NAME, chat_id, reason)
+                store.mark_delivery_failed(
+                    conn, CHANNEL_NAME, chat_id, reason, message_id=message_id
+                )
         except Exception as exc:  # noqa: BLE001 - пометка не должна ронять канал
             log.warning("Discord: не смогла отметить недоставленное (%s): %s", type(exc).__name__, exc)
+
+    def _mark_delivered(self, chat_id: str | None, message_id: int | None = None) -> None:
+        """Реплика всё-таки ушла — пометка о недоставленности лишняя."""
+        if not chat_id:
+            return
+        conn = getattr(self.dialogue, "conn", None)
+        if conn is None:
+            return
+        try:
+            with transaction(conn):
+                store.mark_delivered(conn, CHANNEL_NAME, chat_id, message_id=message_id)
+        except Exception as exc:  # noqa: BLE001 - пометка не должна ронять канал
+            log.warning("Discord: не смогла снять пометку о доставке (%s)", type(exc).__name__)
+
+    def _last_reply_id(self, chat_id: str | None) -> int | None:
+        """Id последней её реплики в беседе: пометка должна попасть именно в неё.
+
+        Отправка идёт после того, как реплика сохранена, поэтому последняя
+        запись — это ровно то сообщение, которое мы отправляем.
+        """
+        if not chat_id:
+            return None
+        conn = getattr(self.dialogue, "conn", None)
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT id FROM messages WHERE channel = ? AND chat_id = ? AND role = 'her' "
+                "ORDER BY id DESC LIMIT 1",
+                (CHANNEL_NAME, chat_id),
+            ).fetchone()
+        except Exception as exc:  # noqa: BLE001 - база может быть занята
+            log.debug("Discord: не нашла id реплики (%s): %s", type(exc).__name__, exc)
+            return None
+        return int(row["id"]) if row else None
 
     async def deliver(self, chat_id: str, text: str, force: bool = False) -> bool:
         """Отправить реплику в беседу Discord.
@@ -1165,14 +1321,19 @@ class DiscordCompanion:
         if self.browser is None:
             return ""
         state = self.browser.status()
-        if state.get("running", True):
-            return ""
-        reason = str(state.get("error") or "").strip()
-        detail = f" ({reason})" if reason else ""
-        return (
-            f"Окно Discord сейчас закрыто{detail}, поэтому написать в него нечем. "
-            "Скажи об этом тому, кто ждёт ответа, и не выдумывай, что сообщение дошло."
-        )
+        if not state.get("running", True):
+            reason = str(state.get("error") or "").strip()
+            detail = f" ({reason})" if reason else ""
+            return (
+                f"Окно Discord сейчас закрыто{detail}, поэтому написать в него нечем. "
+                "Скажи об этом тому, кто ждёт ответа, и не выдумывай, что сообщение дошло."
+            )
+        if not state.get("logged_in", True):
+            return (
+                "Окно Discord ещё не вошло в аккаунт, поэтому написать в него нечем. "
+                "Скажи об этом тому, кто ждёт ответа, и не выдумывай, что сообщение дошло."
+            )
+        return ""
 
     def status(self) -> dict[str, Any]:
         """Состояние канала для панели: куда она пишет и не заблокирован ли Discord."""
@@ -1185,6 +1346,8 @@ class DiscordCompanion:
             "restricted": self._restricted_until > time.time(),
             "source": "шлюз" if self.token else "окно браузера",
             "browser": self.browser.status() if self.browser is not None else {"running": False},
+            # Реплики, которые ждут отправки: панель показывает их честно.
+            "pending": len(self._pending),
         }
 
     # --- серверы: где она есть, что там происходит -----------------------------

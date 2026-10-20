@@ -66,6 +66,10 @@ class FakeGuildBrowser:
     async def check_login(self) -> bool:
         return True
 
+    async def ensure_ready(self) -> bool:
+        """Готово ли окно к отправке: проверяется на живо, как в настоящем."""
+        return True
+
     async def wait_for_login(self, wait_seconds: float = 300.0) -> bool:
         return True
 

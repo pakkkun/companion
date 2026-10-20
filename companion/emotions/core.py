@@ -51,6 +51,9 @@ class EmotionState:
     updated_at: float = 0.0
     rumination: str | None = None
     rumination_at: float = 0.0
+    # Возвращалась ли она к этой теме уже. Возврат бывает один: иначе сильное
+    # чувство поджигает состояние на каждом ходу и не даёт ей успокоиться.
+    rumination_fired: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,6 +99,12 @@ class EmotionCore:
         self.sigmoid_max = float(config.sigmoid.get("i_max", 1.0))
         self.mirroring = float(config.mirroring)
         self.rumination_chance = float(config.rumination_chance)
+        # Через сколько минут неотступная мысль возвращается к теме...
+        self.rumination_delay_minutes = float(
+            getattr(config, "rumination_delay_minutes", 60.0)
+        )
+        # ...и через сколько минут тема наконец отпускает.
+        self.rumination_ttl_minutes = float(getattr(config, "rumination_ttl_minutes", 720.0))
         self.baseline = config.baseline
         self.saturation_gamma = float(getattr(config, "saturation_gamma", 2.0))
         self.saturation_floor = float(getattr(config, "saturation_floor", 0.12))
@@ -140,8 +149,24 @@ class EmotionCore:
             return float(configured)
         return float(EMOTIONS.get(label, {}).get("tau", 120))
 
+    def _expire_rumination(self, state: EmotionState, now: float) -> None:
+        """Тема, которую отпустило, больше не занимает голову.
+
+        Раньше «не отпускает» ставилось один раз и не снималось никогда: тема
+        висела в панели сутками, а состояние поджигалось на каждом ходу.
+        """
+        if not state.rumination:
+            return
+        age_min = (now - state.rumination_at) / 60.0
+        if age_min < self.rumination_ttl_minutes:
+            return
+        state.rumination = None
+        state.rumination_at = 0.0
+        state.rumination_fired = False
+
     def decay(self, state: EmotionState, now: float) -> EmotionState:
         """Возврат к базовой линии. Обида не затухает сама — для неё tau огромный."""
+        self._expire_rumination(state, now)
         elapsed_min = max(0.0, (now - state.updated_at) / 60.0)
         if elapsed_min <= 0:
             return state
@@ -258,6 +283,8 @@ class EmotionCore:
         if significance >= 0.6 and random.random() < self.rumination_chance:
             state.rumination = reason or label
             state.rumination_at = now
+            # Новая тема — новый незакрытый гештальт, к ней можно вернуться.
+            state.rumination_fired = False
 
         return state
 
@@ -276,12 +303,24 @@ class EmotionCore:
         return state
 
     def maybe_ruminate(self, state: EmotionState, now: float) -> EmotionState:
-        """Если «не отпускает» дозрело — слегка поджигает состояние снова."""
-        if not state.rumination or now - state.rumination_at < 3600:
+        """«Не отпускает» возвращается к теме — и возвращается один раз.
+
+        Незакрытый гештальт: через час после сильного чувства она сама
+        возвращается к нему. Но возврат не бесконечный: поджигать состояние на
+        каждом ходу — значит, не дать ей успокоиться никогда.
+        """
+        self._expire_rumination(state, now)
+        if not state.rumination or state.rumination_fired:
+            return state
+        age_min = (now - state.rumination_at) / 60.0
+        if age_min < self.rumination_delay_minutes:
             return state
         state.pleasure = _clamp(state.pleasure - 0.05)
         state.arousal = _clamp(state.arousal + 0.05)
         state.intensity = _clamp(state.intensity + 0.08)
+        state.rumination_fired = True
+        # Отсчёт от нового момента: тема живёт дальше, но второй раз не поджигает.
+        state.rumination_at = now
         state.updated_at = now
         return state
 

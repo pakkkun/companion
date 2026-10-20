@@ -929,16 +929,44 @@ class DiscordBrowser:
 
         Проверяем адрес, а не токен: токен нужен только шлюзу, а работать
         через окно она может и без него.
+
+        Смотрим все вкладки, а не только первую: вход один на весь браузер,
+        и рабочая вкладка может стоять на беседе, пока первая ещё на
+        служебной странице. Раньше из-за этого окно считалось «не
+        авторизованным» и отправка молча уходила в никуда.
         """
-        page = self._page
-        if page is None:
+        for page in self._pages():
+            try:
+                url = str(page.url or "")
+            except Exception:  # noqa: BLE001
+                continue
+            if "discord.com/channels" in url and "/login" not in url:
+                self.logged_in = True
+                return True
+        self.logged_in = False
+        return False
+
+    def _pages(self) -> list[Any]:
+        """Все живые вкладки окна: первая, рабочая и те, что открыли сами."""
+        pages: list[Any] = []
+        if self._context is not None:
+            pages.extend(self._context.pages)
+        for page in (self._page, self._free_page):
+            if page is not None and page not in pages:
+                pages.append(page)
+        return pages
+
+    async def ensure_ready(self) -> bool:
+        """Готово ли окно к отправке прямо сейчас.
+
+        Флаг `logged_in` живёт долго и может устареть: окно перевели в
+        другую беседу, страница перезагрузилась, вкладку закрыли. Поэтому
+        перед отправкой состояние проверяется на живо.
+        """
+        if self._page is None:
+            self.logged_in = False
             return False
-        try:
-            url = page.url
-        except Exception:  # noqa: BLE001
-            return False
-        self.logged_in = "/login" not in url and "discord.com/channels" in url
-        return self.logged_in
+        return await self.check_login()
 
     async def wait_for_login(self, wait_seconds: float = 300.0) -> bool:
         """Ждёт, пока человек войдёт в аккаунт в открытом окне.
@@ -1558,7 +1586,7 @@ class DiscordBrowser:
     ) -> dict[str, Any]:
         if page is None:
             raise DiscordBrowserError("окно браузера не открыто")
-        if not self.logged_in:
+        if not self.logged_in and not await self.check_login():
             raise DiscordBrowserError("в окне нет входа в аккаунт")
 
         target = (str(guild_id or ""), str(channel_id))

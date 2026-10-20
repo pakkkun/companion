@@ -208,3 +208,81 @@ def test_calm_never_reads_as_strong():
 def test_all_emotions_have_parameters():
     assert "обида" in EMOTIONS
     assert all("pad" in spec and "tau" in spec for spec in EMOTIONS.values())
+
+
+# --- «не отпускает» ----------------------------------------------------------
+
+
+def _forced_rumination(core, monkeypatch, *, now):
+    """Сильное событие, после которого тема точно остаётся в голове."""
+    monkeypatch.setattr("companion.emotions.core.random.random", lambda: 0.0)
+    return core.apply_event(
+        EmotionState(updated_at=now - 3600),
+        (-0.6, 0.5, -0.3),
+        "обида",
+        0.9,
+        "он сказал грубость",
+        now,
+    )
+
+
+def test_rumination_returns_to_the_topic_once(monkeypatch):
+    """Незакрытый гештальт возвращается к теме — и возвращается один раз."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    assert state.rumination == "он сказал грубость"
+
+    later = now + (core.rumination_delay_minutes + 5) * 60
+    before = state.arousal
+    fired = core.maybe_ruminate(state, later)
+    assert fired.arousal > before, "возврат к теме должен поджигать состояние"
+
+    # Второй раз поджигать уже нечего: состояние должно наконец успокоиться.
+    before = fired.arousal
+    again = core.maybe_ruminate(fired, later + 60)
+    assert again.arousal <= before + 1e-9, "возврат не должен повторяться каждый ход"
+
+
+def test_rumination_releases_itself(monkeypatch):
+    """Тема отпускает: «не отпускает» не висит в панели сутками."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    assert state.rumination
+
+    late = now + (core.rumination_ttl_minutes + 5) * 60
+    released = core.maybe_ruminate(state, late)
+    assert released.rumination is None, "пора отпустить тему"
+    assert "не отпускает" not in released.describe()
+
+
+def test_expired_rumination_leaves_the_prompt(monkeypatch):
+    """Даже без руминации тема уходит из состояния — по ttl, а не по воле случая."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    late = now + (core.rumination_ttl_minutes + 5) * 60
+    decayed = core.decay(state, late)
+    assert decayed.rumination is None
+
+
+def test_new_theme_can_be_returned_to(monkeypatch):
+    """Новая сильная тема — новый незакрытый гештальт: к ней можно вернуться."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    later = now + (core.rumination_delay_minutes + 5) * 60
+    fired = core.maybe_ruminate(state, later)
+    assert fired.rumination_fired is True
+
+    fresh = core.apply_event(
+        fired,
+        (0.5, 0.4, 0.2),
+        "радость",
+        0.9,
+        "он извинился",
+        later + 60,
+    )
+    assert fresh.rumination == "он извинился"
+    assert fresh.rumination_fired is False

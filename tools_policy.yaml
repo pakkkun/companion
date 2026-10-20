@@ -76,6 +76,42 @@ machine_observation:
   watched_processes: []
   poll_seconds: 30
 
+machine_control:
+  # Управление компьютером по прямой просьбе человека: переключить окно,
+  # запустить приложение, напечатать, нажать кнопку. Пользователь разрешил
+  # это явно.
+  # Пустой список allowed = управление выключено целиком.
+  allowed:
+    - focus_window
+    - launch_app
+    - type_text
+    - click
+    - press_key
+  # Ввод текста и нажатия идут вслепую: человек в этот момент может печатать
+  # сам, и его правка ушла бы в чужое окно. Поэтому такие действия всегда
+  # спрашивают подтверждения. Переключение окна и запуск — нет.
+  always_require_confirmation:
+    - type_text
+    - click
+    - press_key
+  # Приложения, которые можно запустить. Всё остальное — нельзя.
+  launch_allowlist:
+    - chrome
+    - notepad
+    - calculator
+    - explorer
+    - discord
+    - telegram
+    - gimp
+    - code
+  # Команды запуска для тех, кого нет в PATH. Значение — строка или список
+  # аргументов; запускается без оболочки.
+  launch_commands:
+    chrome:
+      - "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    explorer: explorer
+    calculator: calc
+
 autonomy:
   # Что она может делать сама без присмотра. Список совпадает с
   # companion/autonomy/activities.py: расхождение — ошибка, а не свобода.

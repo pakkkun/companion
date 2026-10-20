@@ -51,7 +51,7 @@ def test_router_skips_non_zero_retention_for_personal_channels():
     cfg = load_config(REPO_ROOT)
     chain = Router(cfg).chain("dialog", personal=True)
     assert all(spec.is_personal_safe for spec in chain)
-    assert chain[0].alias == "zen-bunny"
+    assert chain[0].alias == "zen-minimax"
 
 
 def test_privacy_switch_releases_free_providers():
@@ -66,7 +66,7 @@ def test_privacy_switch_releases_free_providers():
 
     loose = AppConfig(**{**cfg.__dict__, "models": models})
     aliases = [s.alias for s in Router(loose).chain("dialog", personal=True)]
-    assert "space-bunny" in aliases
+    assert "minimax-m3.1-flash" in aliases
     assert any(a in aliases for a in ("gemini-flash", "groq-fast"))
 
 
@@ -82,10 +82,10 @@ def test_router_skips_failed_probe():
 
     cfg = load_config(REPO_ROOT)
     router = Router(
-        cfg, probes={"space-bunny": ProbeResult(ok=False, details={"model_id": "space-bunny-free"})}
+        cfg, probes={"minimax-m3.1-flash": ProbeResult(ok=False, details={"model_id": "minimax-m3.1-flash-free"})}
     )
     chain = router.chain("dialog", personal=True)
-    assert "space-bunny" not in [s.alias for s in chain]
+    assert "minimax-m3.1-flash" not in [s.alias for s in chain]
     assert chain  # остальные модели остались
 
 
@@ -97,10 +97,10 @@ def test_stale_probe_is_ignored():
     router = Router(
         cfg,
         probes={
-            "space-bunny": ProbeResult(
-                ok=False, details={"model_id": "space-bunny-free", "transport": "http"}
+            "minimax-m3.1-flash": ProbeResult(
+                ok=False, details={"model_id": "minimax-m3.1-flash-free", "transport": "http"}
             )
         },
     )
     aliases = [s.alias for s in router.chain("dialog", personal=True)]
-    assert "space-bunny" in aliases
+    assert "minimax-m3.1-flash" in aliases

@@ -86,11 +86,11 @@ requires: [stream, tool_call]          # или [stream], [vision], [json_schema
 privacy_default: zero_retention        # личные каналы — только такие
 
 models:
-  space-bunny:
-    id: space-bunny-free
+  zen-minimax:
+    id: minimax-m3.1-flash-free
     protocol: openai_chat              # авто-определение из каталога
     privacy: zero_retention
-    caps: { context: 1048576, output: 524288, vision: true, tools: true }
+    caps: { context: 200000, output: 32000, vision: true, tools: true }
   glm-5.3-flash:
     id: glm-5.3-flash-free
     protocol: openai_chat
@@ -118,21 +118,21 @@ models:
 
 roles:
   dialog:
-    primary: space-bunny
-    fallbacks: [glm-5.3-flash, deepseek-v4.1-flash, longcat-2.5]
+    primary: zen-minimax
+    fallbacks: [zen-beam, zen-deepseek, glm-5.3-flash, deepseek-v4.1-flash, longcat-2.5]
     params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 400 }
     timeout_ms: 25000
     retries: 1
 
   appraisal:
     primary: jev                          # структурный оценщик
-    fallbacks: [space-bunny, glm-5.3-flash]
+    fallbacks: [zen-minimax, glm-5.3-flash]
     params: { temperature: 0.2, schema: emotion_v1 }
     timeout_ms: 6000
     retries: 2
 
   autonomy:
-    primary: space-bunny
+    primary: zen-minimax
     fallbacks: [glm-5.3-flash]
     params: { temperature: 0.6, schema: decision_v1 }
     timeout_ms: 8000
@@ -140,16 +140,16 @@ roles:
 
   summary:
     primary: longcat-2.5                   # длинный ввод
-    fallbacks: [space-bunny]
+    fallbacks: [zen-minimax]
     params: { temperature: 0.3, max_output_tokens: 2000 }
 
   vision:
     primary: nemotron-vl
-    fallbacks: [space-bunny]
+    fallbacks: [zen-minimax]
     params: { temperature: 0.3 }
 
   thinking:                               # одиночный чат: мысль и её решение
-    primary: space-bunny
+    primary: zen-minimax
     fallbacks: [glm-5.3-flash]
     requires: [structured]
     params: { temperature: 0.7 }

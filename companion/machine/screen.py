@@ -26,6 +26,60 @@ CAPTURE_SCRIPT = Path(__file__).with_name("capture.ps1")
 # открыто, по одному только заголовку активного окна.
 _MIN_TITLE = 2
 
+# Во сколько раз координаты снимка меньше настоящих. Снимок уменьшают, чтобы
+# картинка не съедала лимит запроса к модели, а клик должен попасть туда же.
+_capture_scale: float = 1.0
+
+
+def capture_scale() -> float:
+    """Множитель «пиксель снимка -> пиксель экрана»."""
+    return _capture_scale
+
+
+def virtual_screen() -> tuple[int, int, int, int]:
+    """Весь экран целиком: (лево, верх, ширина, высота).
+
+    Несколько мониторов — один большой экран: снимок делается целиком, и
+    координаты на нём считаются от левого верхнего угла этого прямоугольника.
+    """
+    if not IS_WINDOWS:
+        return (0, 0, 0, 0)
+    try:
+        import win32api  # type: ignore[import-not-found]
+
+        return (
+            win32api.GetSystemMetrics(76),  # SM_XVIRTUALSCREEN
+            win32api.GetSystemMetrics(77),  # SM_YVIRTUALSCREEN
+            win32api.GetSystemMetrics(78),  # SM_CXVIRTUALSCREEN
+            win32api.GetSystemMetrics(79),  # SM_CYVIRTUALSCREEN
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Размер экрана недоступен: %s", exc)
+        return (0, 0, 0, 0)
+
+
+def _png_size(path: Path) -> tuple[int, int]:
+    """Размер картинки PNG по заголовку файла."""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(24)
+    except OSError:
+        return (0, 0)
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        return (0, 0)
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def _remember_scale(dest: Path) -> None:
+    """Запомнить, во сколько раз снимок меньше экрана."""
+    global _capture_scale
+    width, _ = _png_size(dest)
+    _, _, virtual_width, _ = virtual_screen()
+    if width and virtual_width:
+        _capture_scale = virtual_width / width
+    else:
+        _capture_scale = 1.0
+
 
 def capture_screen(dest: Path, *, max_width: int = 1280, primary: bool = False) -> Path | None:
     """Снимок экрана в PNG. None — если снимок не получился.
@@ -66,6 +120,7 @@ def capture_screen(dest: Path, *, max_width: int = 1280, primary: bool = False) 
         detail = proc.stderr.decode("utf-8", "replace").strip()[:200]
         log.warning("Снимок экрана не сделан: %s", detail or f"код {proc.returncode}")
         return None
+    _remember_scale(dest)
     return dest
 
 
@@ -160,4 +215,11 @@ def screen_size() -> str:
         return ""
 
 
-__all__ = ["capture_screen", "clipboard_text", "list_windows", "screen_size"]
+__all__ = [
+    "capture_scale",
+    "capture_screen",
+    "clipboard_text",
+    "list_windows",
+    "screen_size",
+    "virtual_screen",
+]

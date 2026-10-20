@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import load_limits
+from ..machine.control import check_action, needs_confirmation
 from ..text import clamp
 from .registry import DESTRUCTIVE, READ, WRITE, Registry, Tool, validate_args
 
@@ -169,6 +170,7 @@ class ToolGateway:
             tool.needs_approval
             or tool.policy == DESTRUCTIVE
             or tool.name in self.confirmation_actions
+            or needs_confirmation(self.policy, tool.name)
         )
         if needs_approval and not approved:
             approval_id = self._request_approval(name, args, channel)
@@ -179,6 +181,13 @@ class ToolGateway:
                 needs_approval=True,
                 approval_id=approval_id,
             )
+
+        # Управление машиной — отдельная проверка: список действий лежит в
+        # политике, и личность на него не влияет.
+        allowed, control_reason = check_action(self.policy, name)
+        if not allowed:
+            self._audit(name, args, "denied", summary=control_reason)
+            return ToolResult(ok=False, reason=control_reason)
 
         if tool.name.startswith("fs.") or "path" in tool.schema.get("properties", {}):
             path = str(args.get("path", ""))

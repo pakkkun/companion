@@ -150,6 +150,10 @@ class FakeBrowser:
     async def check_login(self) -> bool:
         return self.logged_in
 
+    async def ensure_ready(self) -> bool:
+        """Готово ли окно к отправке: проверяется на живо, как в настоящем."""
+        return self.logged_in
+
     async def wait_for_login(self, wait_seconds: float = 300.0) -> bool:
         return self.logged_in
 
@@ -579,6 +583,56 @@ async def test_closed_window_marks_message_as_not_delivered(db):
     rows = store.recent_messages(db, "discord", "discord:42", limit=5)
     meta = json.loads(rows[-1]["meta"] or "{}")
     assert meta.get("delivery") == "failed"
+
+
+@pytest.mark.asyncio()
+async def test_not_ready_window_does_not_lose_the_message(db):
+    """Окно ещё не готово: реплика не дошла — и об этом известно, а не тишина."""
+    dialogue = DialogueWithMemory(db, [("done", {"text": "Я здесь"})])
+    browser = FakeBrowser(logged_in=False)
+    bot = make_bot(dialogue, browser=browser, token="")
+    store.save_message(db, channel="discord", chat_id="discord:42", role="her", text="Я здесь")
+
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert browser.sent == []
+    rows = store.recent_messages(db, "discord", "discord:42", limit=5)
+    meta = json.loads(rows[-1]["meta"] or "{}")
+    assert meta.get("delivery") == "failed"
+    # И реплика ждёт своего часа: окно вернётся — и она уйдёт.
+    assert len(bot._pending) == 1
+    assert bot._pending[0]["text"] == "Я здесь"
+
+
+@pytest.mark.asyncio()
+async def test_pending_message_goes_out_when_the_window_is_ready(db):
+    """Окно ожило: отложенная реплика уходит, и панель перестаёт врать."""
+    dialogue = DialogueWithMemory(db, [("done", {"text": "Я здесь"})])
+    browser = FakeBrowser(logged_in=False)
+    bot = make_bot(dialogue, browser=browser, token="")
+    store.save_message(db, channel="discord", chat_id="discord:42", role="her", text="Я здесь")
+
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    assert browser.sent == []
+
+    browser.logged_in = True
+    assert await bot._retry_pending_once() is True
+    assert browser.sent == [("42", ["Я здесь"])]
+    assert bot._pending == []
+    rows = store.recent_messages(db, "discord", "discord:42", limit=5)
+    meta = json.loads(rows[-1]["meta"] or "{}")
+    assert "delivery" not in meta
+
+
+@pytest.mark.asyncio()
+async def test_pending_message_is_not_sent_twice(db):
+    """Одна и та же реплика не должна копиться в очереди и не уйти дважды."""
+    dialogue = DialogueWithMemory(db, [("done", {"text": "Я здесь"})])
+    bot = make_bot(dialogue, browser=FakeBrowser(logged_in=False), token="")
+    store.save_message(db, channel="discord", chat_id="discord:42", role="her", text="Я здесь")
+
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет"))
+    await bot._handle_event("MESSAGE_CREATE", incoming("привет ещё"))
+    assert len(bot._pending) == 1
 
 
 def test_closed_window_is_told_out_loud():

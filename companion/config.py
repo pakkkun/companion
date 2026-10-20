@@ -230,6 +230,10 @@ class EmotionsConfig:
     sigmoid: dict[str, float] = field(default_factory=lambda: {"k": 4.0, "s0": 0.3, "i_max": 1.0})
     mirroring: float = 0.15
     rumination_chance: float = 0.15
+    # «Не отпускает»: через сколько минут неотступная мысль возвращается к теме
+    # и через сколько минут она наконец отпускает.
+    rumination_delay_minutes: float = 60.0
+    rumination_ttl_minutes: float = 720.0
     # Насыщение прибавки (запасной путь, если метка неизвестна модели)
     saturation_gamma: float = 2.0
     saturation_floor: float = 0.12
@@ -503,6 +507,8 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             sigmoid={**_sub(emo_raw, "sigmoid")},
             mirroring=float(emo_raw.get("mirroring", 0.15)),
             rumination_chance=float(emo_raw.get("rumination_chance", 0.15)),
+            rumination_delay_minutes=float(emo_raw.get("rumination_delay_minutes", 60.0)),
+            rumination_ttl_minutes=float(emo_raw.get("rumination_ttl_minutes", 720.0)),
             saturation_gamma=float(emo_raw.get("saturation_gamma", 2.0)),
             saturation_floor=float(emo_raw.get("saturation_floor", 0.12)),
             target_pull_k=float(emo_raw.get("target_pull_k", 1.6)),

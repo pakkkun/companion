@@ -39,6 +39,7 @@ def register_all(registry: Registry) -> Registry:
     _register_machine(registry)
     _register_solo(registry)
     _register_screen(registry)
+    _register_control(registry)
     return registry
 
 
@@ -1050,7 +1051,7 @@ def _register_screen(registry: Registry) -> None:
     async def screen_look(
         question: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...machine.screen import capture_screen
+        from ...machine.screen import capture_scale, capture_screen, virtual_screen
         from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
         context = ctx or {}
@@ -1066,11 +1067,32 @@ def _register_screen(registry: Registry) -> None:
             "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
             "что видно в них и на что это похоже. Не выдумывай того, чего не видно."
         )
+        origin_x, origin_y, virtual_width, virtual_height = virtual_screen()
+        screen = {
+            "width": virtual_width,
+            "height": virtual_height,
+            "left": origin_x,
+            "top": origin_y,
+            # Во сколько раз снимок меньше экрана: по этим координатам можно
+            # потом нажать настоящую кнопку.
+            "scale": round(capture_scale(), 3),
+        }
         try:
             description = await router.describe_image("vision", path.read_bytes(), ask)
         except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
-            return {"ok": True, "image": str(path), "description": "", "reason": str(exc)}
-        return {"ok": True, "image": str(path), "description": (description or "").strip()}
+            return {
+                "ok": True,
+                "image": str(path),
+                "description": "",
+                "screen": screen,
+                "reason": str(exc),
+            }
+        return {
+            "ok": True,
+            "image": str(path),
+            "description": (description or "").strip(),
+            "screen": screen,
+        }
 
     @registry.tool(
         "screen.capture",
@@ -1105,6 +1127,207 @@ def _register_screen(registry: Registry) -> None:
             "count": len(windows),
             "windows": [item["title"] for item in windows],
         }
+
+
+# --- управление машиной -------------------------------------------------------
+#
+# Переключать окна, запускать приложения, печатать и нажимать. Всё это —
+# вмешательство, поэтому правила лежат в политике, а ввод и нажатия
+# спрашивают подтверждения: человек в этот момент может печатать сам.
+
+
+def _control_denied(tool_name: str, ctx: Any) -> str:
+    """Политика запретила действие? Вернём причину, иначе — пусто."""
+    from ...machine.control import check_action
+
+    allowed, reason = check_action((ctx or {}).get("policy"), tool_name)
+    return "" if allowed else reason
+
+
+def _register_control(registry: Registry) -> None:
+    @registry.tool(
+        "apps.focus",
+        "Переключиться на другое окно: указать часть названия окна",
+        {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "часть названия окна, например «Блокнот»",
+                }
+            },
+            "required": ["title"],
+        },
+        policy=WRITE,
+        cooldown_s=3.0,
+    )
+    async def apps_focus(
+        title: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...machine.input import active_window_title, focus_window
+
+        denied = _control_denied("apps.focus", ctx)
+        if denied:
+            return {"ok": False, "reason": denied}
+        result = focus_window(title)
+        if not result.get("ok"):
+            return result
+        result["active_window"] = active_window_title()
+        return result
+
+    @registry.tool(
+        "apps.launch",
+        "Запустить приложение из разрешённого списка",
+        {
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "имя приложения из списка разрешённых",
+                }
+            },
+            "required": ["app"],
+        },
+        policy=WRITE,
+        cooldown_s=5.0,
+    )
+    async def apps_launch(
+        app: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...machine.control import launch_allowlist, launch_commands
+        from ...machine.input import launch_app
+
+        denied = _control_denied("apps.launch", ctx)
+        if denied:
+            return {"ok": False, "reason": denied}
+        policy = (ctx or {}).get("policy") or {}
+        allowed = launch_allowlist(policy)
+        if allowed and app not in allowed:
+            return {
+                "ok": False,
+                "reason": f"«{app}» не в списке разрешённых",
+                "allowed": allowed,
+            }
+        return launch_app(app, launch_commands(policy))
+
+    @registry.tool(
+        "input.type",
+        "Напечатать текст в окне: указать окно, чтобы текст не ушёл в чужое",
+        {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "что напечатать"},
+                "window": {
+                    "type": "string",
+                    "description": "окно, в котором печатать: часть названия",
+                },
+            },
+            "required": ["text"],
+        },
+        policy=WRITE,
+        cooldown_s=2.0,
+    )
+    async def input_type(
+        text: str = "",
+        window: str = "",
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...machine.input import active_window_title, focus_window, type_text
+
+        denied = _control_denied("input.type", ctx)
+        if denied:
+            return {"ok": False, "reason": denied}
+        if window:
+            # Окно указано — печатаем только в него. Не переключились: печатать
+            # нельзя, иначе текст уйдёт туда, куда человек не ждёт.
+            focused = focus_window(window)
+            if not focused.get("ok"):
+                return {
+                    "ok": False,
+                    "reason": focused.get("reason") or "не переключилась",
+                    "active_window": active_window_title(),
+                }
+        result = type_text(text)
+        result["active_window"] = active_window_title()
+        return result
+
+    @registry.tool(
+        "input.click",
+        "Нажать кнопкой мыши в точке снимка экрана",
+        {
+            "type": "object",
+            "properties": {
+                "x": {
+                    "type": "number",
+                    "description": "координата по горизонтали на снимке экрана",
+                },
+                "y": {
+                    "type": "number",
+                    "description": "координата по вертикали на снимке экрана",
+                },
+                "button": {
+                    "type": "string",
+                    "description": "left, right или middle",
+                },
+                "window": {
+                    "type": "string",
+                    "description": "окно: координаты считаются от его угла",
+                },
+                "space": {
+                    "type": "string",
+                    "description": "image — по снимку (по умолчанию), screen — по экрану",
+                },
+            },
+            "required": ["x", "y"],
+        },
+        policy=WRITE,
+        cooldown_s=2.0,
+    )
+    async def input_click(
+        x: float = 0,
+        y: float = 0,
+        button: str = "left",
+        window: str = "",
+        space: str = "image",
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...machine.input import active_window_title, click
+
+        denied = _control_denied("input.click", ctx)
+        if denied:
+            return {"ok": False, "reason": denied}
+        result = click(int(x), int(y), button=button, window=window, space=space)
+        result["active_window"] = active_window_title()
+        return result
+
+    @registry.tool(
+        "input.key",
+        "Нажать клавишу или сочетание клавиш: enter, ctrl+s, alt+tab",
+        {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "клавиша или сочетание"},
+            },
+            "required": ["key"],
+        },
+        policy=WRITE,
+        cooldown_s=2.0,
+    )
+    async def input_key(
+        key: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...machine.input import active_window_title, press_key
+
+        denied = _control_denied("input.key", ctx)
+        if denied:
+            return {"ok": False, "reason": denied}
+        result = press_key(key)
+        result["active_window"] = active_window_title()
+        return result
 
 
 __all__ = ["register_all"]

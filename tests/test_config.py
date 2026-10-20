@@ -25,7 +25,7 @@ def test_roles_have_chain():
     cfg = load_config(REPO_ROOT)
     roles = cfg.role_models()
     assert set(roles) >= {"dialog", "appraisal", "autonomy", "summary"}
-    assert roles["dialog"]["primary"] == "zen-bunny"
+    assert roles["dialog"]["primary"] == "zen-minimax"
     assert roles["dialog"]["fallbacks"]
 
 

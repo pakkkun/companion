@@ -146,30 +146,84 @@ def mark_probe(conn: sqlite3.Connection, ids: list[int]) -> int:
     return marked
 
 
-def mark_delivery_failed(
-    conn: sqlite3.Connection, channel: str, chat_id: str, reason: str
-) -> int:
-    """Пометить последнюю её реплику как недоставленную.
-
-    Ответ может быть готов, но не дойти: Discord отклонил отправку. Панель
-    не должна показывать такое сообщение как доставленное — поэтому в
-    meta реплики появляется пометка, а сама реплика остаётся на месте.
-    """
-    row = conn.execute(
-        "SELECT id, meta FROM messages WHERE channel = ? AND chat_id = ? AND role = 'her' "
-        "ORDER BY id DESC LIMIT 1",
-        (channel, chat_id),
-    ).fetchone()
-    if row is None:
-        return 0
+def _delivery_meta(row: sqlite3.Row) -> dict[str, Any]:
+    """meta реплики: dict, даже если в базе лежит мусор."""
     try:
         meta = json.loads(row["meta"] or "{}")
     except (TypeError, ValueError):
         meta = {}
-    if not isinstance(meta, dict):
-        meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def mark_delivery_failed(
+    conn: sqlite3.Connection,
+    channel: str,
+    chat_id: str,
+    reason: str,
+    message_id: int | None = None,
+) -> int:
+    """Пометить её реплику как недоставленную.
+
+    Ответ может быть готов, но не дойти: Discord отклонил отправку. Панель
+    не должна показывать такое сообщение как доставленное — поэтому в
+    meta реплики появляется пометка, а сама реплика остаётся на месте.
+
+    message_id — конкретная реплика. Без него берётся последняя: так было
+    раньше, но при отложенной отправке это могла быть уже другая реплика.
+    """
+    if message_id is not None:
+        row = conn.execute(
+            "SELECT id, meta FROM messages WHERE id = ? AND role = 'her'",
+            (message_id,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id, meta FROM messages WHERE channel = ? AND chat_id = ? AND role = 'her' "
+            "ORDER BY id DESC LIMIT 1",
+            (channel, chat_id),
+        ).fetchone()
+    if row is None:
+        return 0
+    meta = _delivery_meta(row)
     meta["delivery"] = "failed"
     meta["delivery_reason"] = reason[:200]
+    conn.execute(
+        "UPDATE messages SET meta = ? WHERE id = ?",
+        (json.dumps(meta, ensure_ascii=False), row["id"]),
+    )
+    return 1
+
+
+def mark_delivered(
+    conn: sqlite3.Connection,
+    channel: str,
+    chat_id: str,
+    message_id: int | None = None,
+) -> int:
+    """Снять пометку о недоставленности: реплика всё-таки ушла.
+
+    Метка ставится, когда отправка сорвалась. Если реплику потом удалось
+    отправить (из очереди), пометка обязана исчезнуть — иначе панель будет
+    врать, что сообщение не дошло.
+    """
+    if message_id is not None:
+        row = conn.execute(
+            "SELECT id, meta FROM messages WHERE id = ? AND role = 'her'",
+            (message_id,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id, meta FROM messages WHERE channel = ? AND chat_id = ? AND role = 'her' "
+            "ORDER BY id DESC LIMIT 1",
+            (channel, chat_id),
+        ).fetchone()
+    if row is None:
+        return 0
+    meta = _delivery_meta(row)
+    if meta.get("delivery") != "failed":
+        return 0
+    meta.pop("delivery", None)
+    meta.pop("delivery_reason", None)
     conn.execute(
         "UPDATE messages SET meta = ? WHERE id = ?",
         (json.dumps(meta, ensure_ascii=False), row["id"]),
