@@ -12,6 +12,7 @@ from typing import Any
 
 from ...browser import CARDS_JS
 from ...config import load_limits
+from ...machine.screen import READ_SCREEN_RULES
 from ...text import clamp
 from ..registry import READ, WRITE, Registry
 
@@ -374,14 +375,21 @@ BOOKS_API = "https://openlibrary.org/search.json"
 # и лента выглядит «сломанной», хотя сеть в порядке.
 USER_AGENT = "companion/0.1 (local ai companion)"
 
-# Правило для чтения снимка экрана. Модель зрения на мелком тексте
-# уверенно выдумывает слова и имена, а потом их повторяют как правду.
-# Поэтому неразборчивое так и помечается неразборчивым.
-READ_SCREEN_RULES = (
-    "Не выдумывай того, чего не видно. Переписывай только то, что реально "
-    "прочитала. Если текст мелкий, обрезан или размыт — так и напиши "
-    "«неразборчиво» вместо догадки. Имена, названия каналов и серверов "
-    "переписывай дословно; если сомневаешь в слове — отметь, что не уверена."
+# Правило для чтения снимка экрана живёт в machine.screen: им пользуются и
+# инструмент, и её собственное «посмотреть на экран».
+
+# Слова, которыми просят снять весь рабочий стол, а не одно окно.
+# Такой снимок широкий: модель уменьшает его, мелкий текст рассыпается,
+# и она читает его по-разному от раза к разу.
+WHOLE_SCREEN_WORDS = (
+    "весь экран",
+    "весь рабочий стол",
+    "рабочий стол",
+    "все окна",
+    "всё окно",
+    "экран",
+    "desktop",
+    "screen",
 )
 
 
@@ -1063,8 +1071,11 @@ def _register_screen(registry: Registry) -> None:
                 "window": {
                     "type": "string",
                     "description": (
-                        "окно, которое снять (например, «Discord»). Снимок одного "
-                        "окна читается в натуральную величину, и мелкий текст виден"
+                        "окно, которое снять (например, «Discord»). Без этого "
+                        "снимается то окно, в котором он сейчас работает: один "
+                        "снимок читается в натуральную величину, и мелкий текст "
+                        "виден. «весь экран» — снять весь рабочий стол, но мелкий "
+                        "текст на нём прочитать не выйдет"
                     ),
                 },
             },
@@ -1076,9 +1087,11 @@ def _register_screen(registry: Registry) -> None:
         question: str = "", window: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
         from ...machine.screen import (
+            active_window_region,
             capture_scale,
             capture_screen,
             find_window,
+            list_windows,
             virtual_screen,
             window_rect,
         )
@@ -1093,15 +1106,31 @@ def _register_screen(registry: Registry) -> None:
         origin_x, origin_y, virtual_width, virtual_height = virtual_screen()
         region: tuple[int, int, int, int] | None = None
         window_title = ""
-        if window.strip():
-            found = find_window(window)
+        wide = False
+        want = window.strip()
+        if want and want.casefold() not in WHOLE_SCREEN_WORDS:
+            found = find_window(want)
             if found is None:
-                return {"ok": False, "reason": f"окно «{window.strip()}» не нашлось"}
+                return {"ok": False, "reason": f"окно «{want}» не нашлось"}
             hwnd, window_title = found
             rect = window_rect(hwnd)
             if rect is None:
                 return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
             region = rect
+        else:
+            if want:
+                # Попросили весь экран — так и делаем, но помечаем снимок
+                # как ненадёжный для чтения текста.
+                wide = True
+            else:
+                # Без явного окна берём то, в котором он сейчас работает:
+                # снимок всего рабочего стола (два монитора в ряд) модель
+                # уменьшает до своего размера, и мелкий текст рассыпается.
+                active = active_window_region()
+                if active is not None:
+                    region, window_title = active
+                else:
+                    wide = True
         path = capture_screen(
             SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
         )
@@ -1119,6 +1148,12 @@ def _register_screen(registry: Registry) -> None:
             ask += (
                 f"\n\nЭто снимок окна «{window_title}» в натуральную величину. "
                 "Точки на нём считаются от левого верхнего угла этого окна."
+            )
+        if wide:
+            ask += (
+                "\n\nЭто широкий снимок всего рабочего стола, а модель уменьшает "
+                "его перед разбором. Мелкий текст на нём может быть нечитаем — "
+                "пиши «неразборчиво» и не называй имён, которых не читаешь."
             )
         screen = {
             "width": virtual_width,
@@ -1154,6 +1189,12 @@ def _register_screen(registry: Registry) -> None:
             "image": str(path),
             "description": (description or "").strip(),
             "screen": screen,
+            # Широкий снимок: текст на нём половина — догадка. Такое нельзя
+            # класть в память как факт.
+            "unverified": wide,
+            # Заголовки открытых окон — настоящие данные. Ими она отвечает
+            # на вопрос «что у тебя открыто», не додумывая по мелкой картинке.
+            "windows": [str(item.get("title") or "") for item in list_windows(limit=12)],
         }
 
     @registry.tool(

@@ -253,19 +253,39 @@ class SoloChat:
 
         Снимок уходит только zero-retention модели: на экране может быть личное.
         Если политика запрещает снимки — их не будет, даже если она Very хочет.
+
+        По умолчанию снимается активное окно в натуральную величину: снимок
+        всего рабочего стола модель уменьшает, мелкий текст рассыпается, и
+        она читает его по-разному — или додумывает.
         """
-        from .machine.screen import capture_screen
+        from .machine.screen import READ_SCREEN_RULES, active_window_region, capture_screen
 
         if not screenshot_allowed(self.config):
             return {"ok": False, "reason": "снимки экрана запрещены политикой"}
-        path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
+        region: tuple[int, int, int, int] | None = None
+        window_title = ""
+        active = active_window_region()
+        if active is not None:
+            region, window_title = active
+        path = capture_screen(
+            SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         image = path.read_bytes()
         ask = question or (
             "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
-            "что видно в них и на что это похоже. Не выдумывай того, чего не видно."
+            "что видно в них и на что это похоже."
         )
+        ask = f"{ask}\n\n{READ_SCREEN_RULES}"
+        if window_title:
+            ask += f"\n\nЭто снимок окна «{window_title}» в натуральную величину."
+        else:
+            ask += (
+                "\n\nЭто широкий снимок всего рабочего стола, а модель уменьшает его "
+                "перед разбором. Мелкий текст может быть нечитаем — пиши "
+                "«неразборчиво» и не называй имён, которых не читаешь."
+            )
         try:
             description = await self.router.describe_image("vision", image, ask)
         except Exception as exc:  # noqa: BLE001 - снимок без описания всё равно полезен
@@ -275,6 +295,7 @@ class SoloChat:
             "ok": True,
             "image": str(path),
             "description": (description or "").strip(),
+            "unverified": region is None,
         }
 
 

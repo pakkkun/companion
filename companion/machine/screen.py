@@ -185,6 +185,20 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     return left, top, width, height
 
 
+# Правило для чтения снимка экрана. Модель зрения на мелком тексте
+# уверенно выдумывает слова и имена, а потом их повторяют как правду.
+# Поэтому неразборчивое так и помечается неразборчивым.
+READ_SCREEN_RULES = (
+    "Не выдумывай того, чего не видно. Переписывай только то, что реально "
+    "прочитала. Если текст мелкий, обрезан или размыт — так и напиши "
+    "«неразборчиво» вместо догадки. Имена, названия каналов и серверов "
+    "переписывай дословно; если сомневаешь в слове — отметь, что не уверена."
+)
+
+# Слишком маленькое окно читать бесполезно — лучше снимок всего экрана.
+_MIN_WINDOW = 320
+
+
 def _foreground_window() -> tuple[int, str] | None:
     """Окно, в котором человек сейчас работает: (hwnd, заголовок)."""
     if not IS_WINDOWS:
@@ -199,6 +213,32 @@ def _foreground_window() -> tuple[int, str] | None:
     except Exception as exc:  # noqa: BLE001 - окно могло закрыться
         log.debug("Активное окно недоступно: %s", exc)
         return None
+
+
+def foreground_window() -> tuple[int, str] | None:
+    """Окно, в котором человек сейчас работает: (hwnd, заголовок).
+
+    Именно его стоит снимать по умолчанию: снимок всего рабочего стола
+    (два монитора в ряд) модель потом уменьшает до своего размера, мелкий
+    текст рассыпается, и она читает его по-разному от раза к разу.
+    """
+    return _foreground_window()
+
+
+def active_window_region() -> tuple[tuple[int, int, int, int], str] | None:
+    """Прямоугольник активного окна и его заголовок.
+
+    None — если активного окна нет или оно слишком маленькое: тогда
+    снимок всего экрана лучше, чем крошечный кусок.
+    """
+    active = _foreground_window()
+    if active is None:
+        return None
+    hwnd, title = active
+    rect = window_rect(hwnd)
+    if rect is None or rect[2] < _MIN_WINDOW or rect[3] < _MIN_WINDOW:
+        return None
+    return rect, title
 
 
 def find_window(needle: str) -> tuple[int, str] | None:
@@ -321,10 +361,13 @@ def screen_size() -> str:
 
 
 __all__ = [
+    "READ_SCREEN_RULES",
+    "active_window_region",
     "capture_scale",
     "capture_screen",
     "clipboard_text",
     "find_window",
+    "foreground_window",
     "list_windows",
     "screen_size",
     "virtual_screen",
