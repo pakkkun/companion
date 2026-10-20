@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -35,6 +36,19 @@ class LLMUnavailable(LLMError):
 
 class LLMBadOutput(LLMError):
     """Ответ не прошёл валидацию (например, не разобрался JSON)."""
+
+
+@dataclass
+class _StreamState:
+    """Что пришло в потоке: нужно, чтобы понять, молчала модель или нет."""
+
+    pieces: int = 0
+    thinking: int = 0
+    chunks: int = 0
+    finish: str = ""
+    usage: str = ""
+    tools_seen: bool = False
+    shapes: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -143,8 +157,32 @@ class OpenAICompatClient(BaseClient):
     async def stream_chat(
         self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
     ) -> AsyncIterator[str]:
-        """Поток чанков. Роутер переключится на следующую модель, если поток не пошёл."""
+        """Поток чанков. Роутер переключится на следующую модель, если поток не пошёл.
+
+        Рассуждения модели иногда съедают весь ответ: текста не приходит вовсе,
+        и каскад считает модель сломанной. Тогда повторяем запрос с большим
+        лимитом — как это уже делает запрос без потока.
+        """
         params = params or {}
+        for attempt in range(2):
+            state = _StreamState()
+            async for piece in self._stream_once(messages, params, state):
+                yield piece
+            if state.pieces or not state.thinking or attempt == 1:
+                return
+            log.info(
+                "Модель %s съела ответ размышлениями — повторяю с лимитом побольше",
+                self.spec.id,
+            )
+            params = _wider(params)
+
+    async def _stream_once(
+        self,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+        state: _StreamState,
+    ) -> AsyncIterator[str]:
+        """Один проход потока. Что пришло — пишем в state."""
         url = f"{self.spec.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             async with client.stream(
@@ -161,10 +199,43 @@ class OpenAICompatClient(BaseClient):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    state.chunks += 1
+                    if chunk.get("usage"):
+                        state.usage = str(chunk.get("usage"))
+                    for key in chunk:
+                        state.shapes.add(f"chunk:{key}")
                     for choice in chunk.get("choices") or []:
-                        piece = (choice.get("delta") or {}).get("content")
+                        reason = str(choice.get("finish_reason") or "")
+                        if reason:
+                            state.finish = reason
+                        delta = choice.get("delta") or {}
+                        for key in delta:
+                            state.shapes.add(f"delta:{key}")
+                        piece = delta.get("content")
                         if piece:
+                            state.pieces += 1
                             yield piece
+                        elif delta.get("tool_calls"):
+                            # Модель позвала инструмент в родном формате: текста
+                            # в ответе нет, и каскад решит, что модель молчит.
+                            state.tools_seen = True
+                        if delta.get("reasoning_content"):
+                            state.thinking += 1
+        if not state.pieces:
+            # Текста нет, а поток был: модель отвечала размышлениями, звала
+            # инструмент или молча оборвалась. Без этой записи каскад выглядит
+            # как «модель сломана», и мы не понимаем, что на самом деле пришло.
+            log.warning(
+                "Модель %s вернула поток без текста (finish=%s, tool_calls=%s, "
+                "кусков=%d, размышлений=%d, поля=%s, usage=%s)",
+                self.spec.id,
+                state.finish or "?",
+                state.tools_seen,
+                state.chunks,
+                state.thinking,
+                ",".join(sorted(state.shapes)),
+                state.usage[-120:],
+            )
 
     async def complete(
         self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
@@ -213,6 +284,21 @@ def _more_tokens(params: dict[str, Any]) -> int:
     """Во сколько раз расширить ответ, если его съели размышления модели."""
     current = int(params.get("max_tokens") or params.get("max_output_tokens") or 800)
     return min(current * 3, 64_000)
+
+
+def _wider(params: dict[str, Any]) -> dict[str, Any]:
+    """Параметры запроса с увеличенным лимитом ответа.
+
+    Лимит задаётся двумя именами: часть провайдеров смотрит на max_tokens,
+    часть — на max_output_tokens. Меняем оба, иначе один останется прежним
+    и модель снова не уложится в реплику.
+    """
+    wider = dict(params)
+    limit = _more_tokens(params)
+    if "max_output_tokens" in wider:
+        wider["max_output_tokens"] = limit
+    wider["max_tokens"] = limit
+    return wider
 
 
 class SystemOneClient(BaseClient):
@@ -405,7 +491,6 @@ class OpenCodeCliClient(BaseClient):
 
 def _find_opencode_cli() -> Path:
     """Ищем CLI: сперва переменная окружения, потом комплект десктоп-приложения, потом PATH."""
-    import os
     import shutil
 
     env_path = os.environ.get("COMPANION_OPENCODE_CLI")

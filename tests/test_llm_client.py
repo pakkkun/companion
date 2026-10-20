@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,12 @@ SCHEMA = {
     "properties": {"mood": {"type": "string"}, "intensity": {"type": "number"}},
     "required": ["mood", "intensity"],
 }
+
+
+def _sse(chunks: list[dict]) -> str:
+    """Тело потока в формате SSE."""
+    lines = [f"data: {json.dumps(chunk, ensure_ascii=False)}" for chunk in chunks]
+    return "\n\n".join([*lines, "data: [DONE]"]) + "\n\n"
 
 
 def test_validate_json_plain():
@@ -104,3 +111,81 @@ def test_stale_probe_is_ignored():
     )
     aliases = [s.alias for s in router.chain("dialog", personal=True)]
     assert "minimax-m3.1-flash" in aliases
+
+
+@pytest.mark.asyncio
+async def test_stream_repeats_when_the_model_only_thought(monkeypatch):
+    """Модель, съевшая ответ размышлениями, получает второй шанс с лимитом побольше.
+
+    Без этого каскад считает модель сломанной и отвечает чужим голосом.
+    """
+    import httpx
+
+    from companion.llm.client import OpenAICompatClient
+
+    real_client = httpx.AsyncClient
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            body = _sse([{"choices": [{"index": 0, "delta": {"reasoning_content": "думаю"}}]}])
+        else:
+            body = _sse([{"choices": [{"index": 0, "delta": {"content": "привет"}}]}])
+        return httpx.Response(200, content=body.encode("utf-8"))
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    pieces = [
+        piece
+        async for piece in client.stream_chat(
+            [{"role": "user", "content": "привет"}], {"max_output_tokens": 400}
+        )
+    ]
+    assert "".join(pieces) == "привет"
+    assert len(calls) == 2
+    # Лимит вырос втрое и в обоих именах: иначе модель снова не уложится.
+    assert calls[1]["max_tokens"] == 1200
+    assert calls[1]["max_output_tokens"] == 1200
+
+
+@pytest.mark.asyncio
+async def test_stream_does_not_repeat_when_the_answer_came(monkeypatch):
+    """Ответ пришёл с первого раза — второй запрос не делаем."""
+    import httpx
+
+    from companion.llm.client import OpenAICompatClient
+
+    real_client = httpx.AsyncClient
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        body = _sse(
+            [
+                {"choices": [{"index": 0, "delta": {"reasoning_content": "думаю"}}]},
+                {"choices": [{"index": 0, "delta": {"content": "привет"}}]},
+            ]
+        )
+        return httpx.Response(200, content=body.encode("utf-8"))
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    pieces = [
+        piece
+        async for piece in client.stream_chat(
+            [{"role": "user", "content": "привет"}], {"max_output_tokens": 400}
+        )
+    ]
+    assert "".join(pieces) == "привет"
+    assert len(calls) == 1
