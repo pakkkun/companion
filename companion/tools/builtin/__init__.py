@@ -742,6 +742,93 @@ def _register_discord(registry: Registry) -> None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.write_server_channel(server=server, channel=channel, text=text)
 
+    @registry.tool(
+        "discord.read_above",
+        "Поднять переписку в Discord выше и прочитать, что там было до тега",
+        {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "сколько сообщений, по умолчанию 10"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def discord_read_above(limit: int = 10, ctx: Any = None, **_: Any) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.read_above(limit=limit)
+
+    @registry.tool(
+        "discord.friends",
+        "Список друзей Discord: кому она может написать в личку",
+        {"type": "object", "properties": {}},
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def discord_friends(ctx: Any = None, **_: Any) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.list_friends()
+
+    @registry.tool(
+        "discord.chats",
+        "Список бесед Discord: личные переписки и групповые беседы, между которыми она может переключаться",
+        {"type": "object", "properties": {}},
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def discord_chats(ctx: Any = None, **_: Any) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.list_chats()
+
+    @registry.tool(
+        "discord.open_chat",
+        "Переключиться на беседу Discord: открыть её во вкладке и слушать её",
+        {
+            "type": "object",
+            "properties": {
+                "chat": {"type": "string", "description": "имя беседы из списка бесед"},
+            },
+            "required": ["chat"],
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def discord_open_chat(chat: str = "", ctx: Any = None, **_: Any) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.open_chat(chat=chat)
+
+    @registry.tool(
+        "discord.write_dm",
+        "Написать в личку Discord: имя — из списка бесед, а если беседы нет — из списка друзей",
+        {
+            "type": "object",
+            "properties": {
+                "friend": {
+                    "type": "string",
+                    "description": "имя беседы или друга",
+                },
+                "text": {"type": "string", "description": "что написать"},
+            },
+            "required": ["friend", "text"],
+        },
+        policy=WRITE,
+    )
+    async def discord_write_dm(
+        friend: str = "", text: str = "", ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        bot = _bot(ctx)
+        if bot is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        return await bot.write_dm(user=friend, text=text)
+
 
 # --- свои заметки и проекты -------------------------------------------------
 

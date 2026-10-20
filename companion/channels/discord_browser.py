@@ -40,6 +40,13 @@ MESSAGE_ITEM = "[data-list-item-id]"
 CHANNEL_ITEM = '[data-list-item-id^="channels___"]'
 MESSAGE_LIST = '[data-list-item-id^="chat-messages___chat-messages-"]'
 CAPTCHA_FRAME = "iframe[src*='hcaptcha'], iframe[title*='captcha' i]"
+# Панель «Друзья» в боковой полосе личных сообщений: у каждой строки есть
+# id пользователя (people___<id>), а имя и статус лежат текстом рядом.
+FRIENDS_URL = "https://discord.com/channels/@me"
+FRIENDS_ITEM = '[data-list-item-id^="people___"]'
+FRIENDS_NAV = '[data-list-item-id$="___friends"]'
+# Личные переписки в боковой полосе: у каждой свой id беседы.
+DMS_ITEM = '[data-list-item-id^="private-channels-uid_"]'
 
 # Сколько ждать, пока отрисуется канал сервера.
 SERVER_PAGE_TIMEOUT_MS = 20000
@@ -102,6 +109,82 @@ WATCH_SCRIPT = r"""
         return '';
     };
 
+    const mentionCfg = () => {
+        const cfg = window.__companionMentions || {};
+        return {
+            ids: Array.isArray(cfg.ids) ? cfg.ids.map(String) : [],
+            names: Array.isArray(cfg.names) ? cfg.names.map((n) => String(n).toLowerCase()) : [],
+        };
+    };
+
+    // Упомянули ли её. Точный признак — упоминание по id (у него в разметке
+    // есть data-id); запасной — «@Имя» в тексте, если id не известен.
+    const mentionsHer = (el) => {
+        const cfg = mentionCfg();
+        if (!cfg.ids.length && !cfg.names.length) return false;
+        for (const span of el.querySelectorAll('span.mention, span[data-id]')) {
+            const id = span.getAttribute('data-id') || '';
+            if (id && cfg.ids.includes(id)) return true;
+        }
+        const body = el.querySelector('[id^="message-content-"]');
+        const text = ((body && body.innerText) || '').toLowerCase();
+        for (const name of cfg.names) {
+            if (!name) continue;
+            // Граница после имени: «@Zera» — это она, «@Zeratov» — нет.
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            if (new RegExp('@' + escaped + '(?![\\w])').test(text)) return true;
+        }
+        return false;
+    };
+
+    // Что было до этого сообщения: без этого не понять, к кому вообще
+    // обратились. Берём соседей выше, новые в конец.
+    const contextBefore = (el, limit) => {
+        const out = [];
+        let node = el.previousElementSibling;
+        while (node && out.length < limit) {
+            const listId = node.getAttribute('data-list-item-id') || '';
+            if (listId.startsWith(PREFIX)) {
+                const body = node.querySelector('[id^="message-content-"]');
+                const text = body ? (body.innerText || '').trim() : '';
+                if (text) {
+                    const time = node.querySelector('time');
+                    out.push({
+                        author: authorOf(node),
+                        content: text.slice(0, 400),
+                        ts: time ? (time.getAttribute('datetime') || '') : '',
+                    });
+                }
+            }
+            node = node.previousElementSibling;
+        }
+        return out.reverse();
+    };
+
+    const publish = (el, ids) => {
+        const content = el.querySelector('[id^="message-content-"]');
+        const time = el.querySelector('time');
+        const author = authorOf(el);
+        const text = content ? (content.innerText || '').trim() : '';
+        if (!text) return;
+        const mentioned = mentionsHer(el);
+        const payload = {
+            id: ids.message,
+            channel_id: ids.channel,
+            author: author,
+            content: text,
+            ts: time ? (time.getAttribute('datetime') || '') : '',
+            // Где это написано: личная переписка или серверный канал.
+            // В чат пересылается только личка, поэтому канал известен сразу.
+            guild: guildOf(location.pathname),
+            // Тегнули её: тогда сообщение адресовано ей, а не просто лежит
+            // рядом, и перед ним нужен контекст.
+            mentioned: mentioned,
+            before: mentioned ? contextBefore(el, 12) : [],
+        };
+        try { window.__companionMessage(payload); } catch (e) { /* страница могла уйти */ }
+    };
+
     const scan = () => {
         document.querySelectorAll('[data-list-item-id]').forEach((el) => {
             const listId = el.getAttribute('data-list-item-id') || '';
@@ -115,38 +198,47 @@ WATCH_SCRIPT = r"""
             // Старое сообщение: id в Discord растёт, значит порядок известен.
             if (num <= maxId) return;
             maxId = num;
-            const content = el.querySelector('[id^="message-content-"]');
-            const time = el.querySelector('time');
-            const author = authorOf(el);
-            const text = content ? (content.innerText || '').trim() : '';
-            if (!text) return;
-            const payload = {
-                id: ids.message,
-                channel_id: ids.channel,
-                author: author,
-                content: text,
-                ts: time ? (time.getAttribute('datetime') || '') : '',
-                // Где это написано: личная переписка или серверный канал.
-                // В чат пересылается только личка, поэтому канал известен сразу.
-                guild: guildOf(location.pathname),
-            };
-            try { window.__companionMessage(payload); } catch (e) { /* страница могла уйти */ }
+            publish(el, ids);
         });
     };
 
     window.__companionWatch = {
-        arm: () => {
-            // Всё, что уже на экране, — история. Дальше считаем только новое.
+        arm: (lastSeen) => {
+            const limit = BigInt(lastSeen || 0);
+            if (limit <= 0n) {
+                // Ничего не читали: всё, что на экране, — просто история.
+                document.querySelectorAll('[data-list-item-id]').forEach((el) => {
+                    const listId = el.getAttribute('data-list-item-id') || '';
+                    if (!listId.startsWith(PREFIX)) return;
+                    const ids = readIds(listId);
+                    try {
+                        const num = BigInt(ids.message);
+                        if (num > maxId) maxId = num;
+                    } catch (e) { /* не сообщение */ }
+                });
+                armed = true;
+                return true;
+            }
+            // Всё, что она уже читала, — история. А то, что пришло, пока
+            // никто не смотрел, — новое: его надо доставить, а не потерять.
+            const pending = [];
             document.querySelectorAll('[data-list-item-id]').forEach((el) => {
                 const listId = el.getAttribute('data-list-item-id') || '';
                 if (!listId.startsWith(PREFIX)) return;
                 const ids = readIds(listId);
-                try {
-                    const num = BigInt(ids.message);
-                    if (num > maxId) maxId = num;
-                } catch (e) { /* не сообщение */ }
+                let num = 0n;
+                try { num = BigInt(ids.message); } catch (e) { return; }
+                if (num > limit) pending.push({el: el, ids: ids, num: num, listId: listId});
             });
             armed = true;
+            maxId = limit;
+            pending.sort((a, b) => (a.num < b.num ? -1 : 1));
+            for (const item of pending) {
+                if (item.num <= maxId) continue;
+                maxId = item.num;
+                seen.add(item.listId);
+                publish(item.el, item.ids);
+            }
             return true;
         },
     };
@@ -280,6 +372,129 @@ MESSAGES_JS = r"""
 }
 """
 
+# Поднять переписку выше: сообщения перед тегом могут быть не видны.
+#
+# Прокручиваемый контейнер ищем сами: сообщения лежат в списке, а прокрутка
+# — на ближайшем предке, у которого высота больше видимой.
+SCROLL_UP_JS = r"""
+() => {
+    const first = document.querySelector(
+        '[data-list-item-id^="chat-messages___chat-messages-"]'
+    );
+    if (!first) return {ok: false, reason: 'нет сообщений'};
+    let node = first.parentElement;
+    for (let i = 0; i < 8 && node; i++) {
+        if (node.scrollHeight > node.clientHeight + 40) {
+            const before = node.scrollTop;
+            node.scrollTop = Math.max(0, before - 700);
+            return {ok: true, moved: before - node.scrollTop};
+        }
+        node = node.parentElement;
+    }
+    return {ok: false, reason: 'не нашла прокручиваемый список'};
+}
+"""
+
+# Список друзей из панели «Друзья».
+#
+# У строки панели есть id пользователя (people___<id>), а имя и статус лежат
+# текстом рядом — но не обязательно в самом элементе с id. Поэтому скрипт
+# идёт от элемента вверх и берёт первую строку с видимым текстом: это и есть
+# имя друга, вторая строка — его статус («В сети»).
+FRIENDS_JS = r"""
+() => {
+  const seen = new Set();
+  const out = [];
+  const linesOf = (el) => {
+    let node = el;
+    for (let i = 0; i < 6 && node; i++) {
+      const text = (node.innerText || '').trim();
+      const parts = text.split('\n').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) return parts;
+      node = node.parentElement;
+    }
+    return [];
+  };
+  for (const el of document.querySelectorAll('[data-list-item-id^="people___"]')) {
+    const id = (el.getAttribute('data-list-item-id') || '').replace('people___', '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const lines = linesOf(el);
+    out.push({
+      id: id,
+      name: lines[0] || '',
+      status: lines[1] || '',
+      raw: lines.join(' / '),
+    });
+  }
+  return out;
+}
+"""
+
+# Личные переписки и групповые беседы из боковой полосы.
+#
+# Под тем же префиксом лежат и кнопки навигации («Друзья», «Nitro», «Магазин»):
+# у них нет адреса беседы, поэтому настоящей считается только ссылка вида
+# /channels/@me/<число> — id беседы всегда число.
+DMS_JS = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  for (const el of document.querySelectorAll('[data-list-item-id^="private-channels-uid_"]')) {
+    const href = el.getAttribute('href') || '';
+    const match = href.match(/^\/channels\/@me\/(\d+)/);
+    if (!match) continue;
+    const id = match[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const lines = (el.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    out.push({id: id, name: lines[0] || '', note: lines[1] || ''});
+  }
+  return out;
+}
+"""
+
+# Поиск друга по имени в панели «Друзья».
+#
+# Нажатие делается по метке, которую скрипт ставит прямо в странице: так
+# Playwright кликает именно найденную строку, а не первую похожую надпись
+# в интерфейсе (в боковой полосе имя друга тоже есть).
+FRIEND_FIND_JS = r"""
+(name) => {
+  const wanted = (name || '').trim().toLowerCase();
+  document.querySelectorAll('[data-companion-friend]').forEach((el) => {
+    el.removeAttribute('data-companion-friend');
+  });
+  if (!wanted) return {ok: false, reason: 'не указано имя друга'};
+  const seen = new Set();
+  const found = [];
+  for (const el of document.querySelectorAll('[data-list-item-id^="people___"]')) {
+    const id = (el.getAttribute('data-list-item-id') || '').replace('people___', '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    let node = el;
+    let lines = [];
+    for (let i = 0; i < 6 && node; i++) {
+      const text = (node.innerText || '').trim();
+      const parts = text.split('\n').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) { lines = parts; break; }
+      node = node.parentElement;
+    }
+    const rowName = (lines[0] || '').trim();
+    if (!rowName) continue;
+    found.push({id: id, name: rowName, status: lines[1] || '', node: node, el: el});
+  }
+  const exact = found.find((f) => f.name.toLowerCase() === wanted);
+  const pick = exact || found.find((f) => f.name.toLowerCase().indexOf(wanted) !== -1);
+  if (!pick) return {ok: false, reason: 'нет друга с именем «' + name + '»'};
+  // Кнопка «написать сообщение» рядом с именем открывает личку.
+  const button = pick.node && pick.node.querySelector ? pick.node.querySelector('button') : null;
+  const target = button || pick.el;
+  target.setAttribute('data-companion-friend', '1');
+  return {ok: true, id: pick.id, name: pick.name, status: pick.status};
+}
+"""
+
 # Куда искать установленный Chrome, если путь не задан в конфиге.
 CHROME_PATHS = (
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -335,6 +550,33 @@ def _same_text(got: str, want: str) -> bool:
 def _same_spacing(got: str, want: str) -> bool:
     """Тот же текст, но и пробелы на месте."""
     return " ".join(got.split()) == " ".join(want.split())
+
+
+def _name_matches(reference: str, name: str) -> bool:
+    """Нашли ли имя в названии беседы: и полное совпадение, и вхождение.
+
+    «Nozeru» подходит и под беседу с Nozeru, и под групповую «Nozeru,
+    notzer0puck» — но сначала всегда берётся полное совпадение.
+    """
+    left = " ".join(str(reference or "").split()).casefold()
+    right = " ".join(str(name or "").split()).casefold()
+    if not left or not right:
+        return False
+    return right in left
+
+
+def _pick_chat(chats: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    """Беседа по имени: сначала точное совпадение, потом вхождение."""
+    wanted = " ".join(str(name or "").split()).casefold()
+    if not wanted:
+        return None
+    exact = [chat for chat in chats if " ".join(str(chat.get("name") or "").split()).casefold() == wanted]
+    if exact:
+        return exact[0]
+    for chat in chats:
+        if _name_matches(str(chat.get("name") or ""), wanted):
+            return chat
+    return None
 
 
 def _describe_difference(got: str, want: str) -> str:
@@ -393,6 +635,21 @@ class DiscordBrowser:
         self.logged_in = False
         self.last_error = ""
         self._token = ""
+        # Кто слушает окно: обработчик входящих сообщений из страницы.
+        self._message_handler: Any = None
+        # Какие беседы уже слушаются: канал -> вкладка. Вторая вкладка на ту же
+        # беседу дала бы дубликаты входящих.
+        self._watched: dict[str, Any] = {}
+        # Беседа, которой закреплена первая вкладка: её нельзя вытеснить.
+        self._main_chat: str = ""
+        # Имена друзей по их id: в боковой полосе у лички название — имя
+        # собеседника, а id там не видно. Заглядываем в «Друзей» один раз.
+        self._friend_names: dict[str, str] = {}
+        # Как её узнают в тегах: id и имена. По ним она замечает упоминания.
+        self._mention_ids: set[str] = set()
+        self._mention_names: set[str] = set()
+        # Как узнать номер последнего прочитанного сообщения в беседе.
+        self._last_seen: Any = None
 
     # --- запуск --------------------------------------------------------------
 
@@ -400,6 +657,11 @@ class DiscordBrowser:
     def context(self) -> Any:
         """Контекст браузера — им же читают страницы (companion/browser.py)."""
         return self._context
+
+    @property
+    def main_chat(self) -> str:
+        """Беседа, закреплённая за первой вкладкой (его личка)."""
+        return self._main_chat
 
     async def start(self) -> bool:
         """Поднять окно браузера и открыть Discord."""
@@ -442,6 +704,177 @@ class DiscordBrowser:
         self._playwright = None
         self._page = None
         self._free_page = None
+
+    # --- беседы: первая вкладка — под его личку, рабочая — под остальное ------
+
+    async def chat_page(self, channel_id: str, focus: bool = True) -> Any:
+        """Вкладка для беседы: первая — под его личку, рабочая — под остальное.
+
+        Первая вкладка занята личкой с ним: он должен слышать её, пока она
+        занята кем-то другим. Остальные беседы живут в рабочей вкладке, и
+        переключается она между ними так же, как человек, — нажимая слева.
+        Возвращает вкладку или None, если её нет.
+        """
+        channel_id = str(channel_id or "")
+        # Живость вкладки тут не проверяется: если окно закрыли, пусть об этом
+        # скажет сама отправка — «окно закрыто», а не «нет беседы».
+        if channel_id and self.current_location(self._page) == ("", channel_id):
+            return self._page
+        if channel_id and channel_id == self._main_chat:
+            # Его личка закреплена за первой вкладкой: переводить её в рабочую
+            # нельзя, иначе входящие перестанут приходить.
+            return self._page
+        page = await self.free_page()
+        if page is not None and focus:
+            await self._focus(page)
+        return page
+
+    async def _page_alive(self, page: Any) -> bool:
+        if page is None:
+            return False
+        try:
+            return not page.is_closed()
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _listener_alive(self, page: Any, channel_id: str) -> bool:
+        """Вкладка ещё живая и всё ещё показывает эту беседу.
+
+        Если она ушла в другую переписку, прежнюю она уже не слышит — её место
+        должен занять тот, кто откроет беседу следующим.
+        """
+        if not await self._page_alive(page):
+            return False
+        return self.current_location(page)[1] == str(channel_id)
+
+    async def _focus(self, page: Any) -> None:
+        """Показать вкладку человеку: она должна видеть, где она сейчас."""
+        if page is None:
+            return
+        try:
+            await page.bring_to_front()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не показала вкладку: %s", exc)
+
+    async def adopt_pages(self) -> None:
+        """Найти в окне новые вкладки Discord и включить за ними наблюдение.
+
+        Вкладку может открыть и сама (через browser.open) — тогда входящие из
+        неё тоже должны долетать до диалога, иначе переключение на другую
+        беседу означало бы, что она перестала слышать её.
+        """
+        if self._message_handler is None:
+            return
+        for page in self._context.pages if self._context is not None else []:
+            try:
+                url = str(page.url or "")
+            except Exception:  # noqa: BLE001 - вкладку могли закрыть
+                continue
+            if "discord.com/channels" not in url:
+                continue
+            if self.current_location(page)[0]:
+                continue  # серверный канал: в чат он всё равно не несёт
+            if await page.evaluate("() => Boolean(window.__companionWatch)") is True:
+                continue  # уже слежу
+            await self.watch_chat(page)
+
+    async def list_dms(self) -> list[dict[str, Any]]:
+        """Личные переписки и групповые беседы — из боковой полосы."""
+        for page in (self._page, self._free_page):
+            if page is None:
+                continue
+            dms = await self._dom_list(DMS_JS, page=page)
+            if dms:
+                return dms
+        # Ни одна вкладка не показывает боковую полосу: заходим в личные сообщения.
+        page = await self.free_page()
+        if page is None:
+            return []
+        try:
+            await page.goto(FRIENDS_URL, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            await page.wait_for_timeout(800)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не открылись личные сообщения: %s", exc)
+            return []
+        return await self._dom_list(DMS_JS, page=page)
+
+    async def dm_for_user(self, user_id: str) -> str:
+        """Беседа с человеком по его id.
+
+        В панели «Друзья» у строки есть id, а имя лежит рядом текстом: так
+        собеседник опознаётся точно, без догадок. Имя нужно, чтобы найти его
+        беседу в боковой полосе — там у лички название это имя собеседника.
+        """
+        user_id = str(user_id or "").strip()
+        if not user_id:
+            return ""
+        name = self._friend_names.get(user_id, "")
+        if not name:
+            # Список друзей ещё не смотрели: заглядываем один раз.
+            await self.list_friends()
+            name = self._friend_names.get(user_id, "")
+        if not name:
+            return ""
+        chat = _pick_chat(await self.list_dms(), name)
+        if chat is None:
+            return ""
+        return str(chat.get("id") or "")
+
+    async def open_main_chat(self, user_id: str) -> str:
+        """Закрепить первую вкладку за личкой с человеком.
+
+        Его личка всегда стоит в первой вкладке: её нельзя вытеснить другой
+        беседой — иначе входящие в неё перестанут доходить.
+        """
+        user_id = str(user_id or "").strip()
+        if not user_id or self._page is None:
+            return ""
+        channel_id = await self.dm_for_user(user_id)
+        if not channel_id:
+            log.info("Discord: не нашла беседу с %s", user_id)
+            return ""
+        try:
+            await self._page.goto(
+                CHAT_URL.format(channel_id=channel_id),
+                wait_until="domcontentloaded",
+                timeout=PAGE_TIMEOUT_MS,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не открыла личку %s: %s", channel_id, exc)
+            return ""
+        if not await self._wait_composer(self._page, 15000):
+            log.info("Discord: личка %s открылась, но поля ввода нет", channel_id)
+            return ""
+        self._main_chat = channel_id
+        await self.watch_chat(self._page, channel_id)
+        log.info("Discord: первая вкладка закреплена за личкой %s", channel_id)
+        return channel_id
+
+    async def open_chat(self, channel_id: str) -> bool:
+        """Открыть беседу в рабочей вкладке и слушать её.
+
+        Если беседа — его личка, её слушает первая вкладка: тогда просто
+        показываем её человеку, ничего не переключая.
+        """
+        channel_id = str(channel_id or "")
+        if not channel_id:
+            return False
+        page = await self.chat_page(channel_id, focus=False)
+        if page is None:
+            return False
+        try:
+            if self.current_location(page) != ("", channel_id):
+                await page.goto(
+                    CHAT_URL.format(channel_id=channel_id),
+                    wait_until="domcontentloaded",
+                    timeout=PAGE_TIMEOUT_MS,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не открылась беседа %s: %s", channel_id, exc)
+            return False
+        await self.watch_chat(page, channel_id)
+        await self._focus(page)
+        return True
 
     # --- вкладка для «свободной навигации» -----------------------------------
 
@@ -524,33 +957,76 @@ class DiscordBrowser:
 
     # --- чтение входящих из окна ------------------------------------------------
 
-    async def watch_messages(self, handler: Any) -> None:
+    async def watch_messages(self, handler: Any, page: Any = None) -> None:
         """Включает наблюдение за новыми сообщениями прямо в окне.
 
         handler получает словарь: id, channel_id, author, content, ts. Это
         замена шлюзу: токен не нужен, а сообщения приходят из настоящего
         веб-клиента.
+
+        Страницу можно указать: личная переписка живёт в первой вкладке, а
+        беседа с другом — в отдельной, и обе надо слушать.
         """
-        page = self._page
-        if page is None:
+        target = page if page is not None else self._page
+        if target is None:
             return
+        self._message_handler = handler
         try:
-            await page.expose_function("__companionMessage", handler)
+            await target.expose_function("__companionMessage", handler)
         except Exception as exc:  # noqa: BLE001 - уже навешано или страница ушла
             log.debug("Discord: не получилось подписаться на окно: %s", exc)
-        await self.install_watch()
+        await self.install_watch(target)
 
-    async def install_watch(self) -> None:
+    async def install_watch(self, page: Any = None) -> None:
         """Вешает наблюдение в страницу (после каждой перезагрузки — заново)."""
-        page = self._page
-        if page is None:
+        target = page if page is not None else self._page
+        if target is None:
             return
         try:
-            await page.evaluate(WATCH_SCRIPT)
+            await target.evaluate(WATCH_SCRIPT)
         except Exception as exc:  # noqa: BLE001 - страница могла переехать
             log.debug("Discord: наблюдение за окном не поставилось: %s", exc)
+        # Упоминания живут в той же странице: после перехода их надо передать
+        # заново, иначе теги перестанут замечаться.
+        await self._apply_mentions(target)
 
-    async def arm_watch(self, max_wait_ms: int = 15000) -> None:
+    async def set_mentions(self, ids: Any = (), names: Any = ()) -> None:
+        """Как её тегают: id и имена. По ним она замечает упоминания.
+
+        Имена нужны и тогда, когда id неизвестен: в переписке может быть
+        «@Zera» без всякой привязки к аккаунту.
+        """
+        self._mention_ids = {str(i).strip() for i in (ids or ()) if str(i).strip()}
+        self._mention_names = {
+            str(n).strip().casefold() for n in (names or ()) if str(n).strip()
+        }
+        if self._mention_ids or self._mention_names:
+            log.info(
+                "Discord: замечаю упоминания: %s",
+                ", ".join(
+                    [f"id {i}" for i in sorted(self._mention_ids)]
+                    + [f"@{n}" for n in sorted(self._mention_names)]
+                ),
+            )
+        await self._apply_mentions()
+
+    async def _apply_mentions(self, page: Any = None) -> None:
+        """Передать открытым вкладкам, кого она замечает."""
+        payload = {"ids": sorted(self._mention_ids), "names": sorted(self._mention_names)}
+        targets = [page] if page is not None else [self._page, self._free_page]
+        for target in targets:
+            if target is None:
+                continue
+            try:
+                await target.evaluate(
+                    "(cfg) => { window.__companionMentions = cfg; }", payload
+                )
+            except Exception as exc:  # noqa: BLE001 - страница могла переехать
+                log.debug("Discord: не передала имена для упоминаний: %s", exc)
+
+    async def arm_watch(
+        self, max_wait_ms: int = 15000, page: Any = None, last_seen_id: int = 0
+    ) -> None:
         """Отмечает всё, что видно на экране, как историю.
 
         Сначала ждём, пока переписка перестанет меняться: значит, история
@@ -560,16 +1036,20 @@ class DiscordBrowser:
         Ждать надо именно непустую переписку: если взвести наблюдение, пока
         сообщения ещё не отрисовались, вся история потом придёт как новые
         сообщения — и она ответит на каждое.
+
+        last_seen_id — номер последнего прочитанного сообщения. Всё, что
+        новее него и уже видно на экране, пришло мимо наблюдения: его надо
+        доставить, а не списать в историю.
         """
-        page = self._page
-        if page is None:
+        target = page if page is not None else self._page
+        if target is None:
             return
         try:
             stable = 0
             last = -1
             waited = 0
             while waited < max_wait_ms:
-                count = await page.evaluate(
+                count = await target.evaluate(
                     "() => document.querySelectorAll("
                     "'[data-list-item-id^=\"chat-messages___chat-messages-\"]').length"
                 )
@@ -580,11 +1060,22 @@ class DiscordBrowser:
                 else:
                     stable = 0
                 last = count
-                await page.wait_for_timeout(400)
+                await target.wait_for_timeout(400)
                 waited += 400
-            await page.evaluate("() => window.__companionWatch && window.__companionWatch.arm()")
+            await target.evaluate(
+                "() => window.__companionWatch && "
+                f"window.__companionWatch.arm({int(last_seen_id)})"
+            )
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не получилось взвести наблюдение: %s", exc)
+
+    def set_last_seen(self, lookup: Any) -> None:
+        """Как узнать номер последнего прочитанного сообщения в беседе.
+
+        Без этого при взведении наблюдения нельзя отличить старую историю от
+        того, что пришло мимо.
+        """
+        self._last_seen = lookup
 
     def current_location(self, page: Any = None) -> tuple[str, str]:
         """Где она сейчас смотрит: (сервер, канал).
@@ -614,22 +1105,6 @@ class DiscordBrowser:
     def current_channel_id(self) -> str:
         """Какая беседа сейчас открыта в окне (по адресу)."""
         return self.current_location()[1]
-
-    async def open_chat(self, channel_id: str) -> bool:
-        """Открыть беседу в окне, если она ещё не открыта."""
-        page = self._page
-        if page is None:
-            return False
-        if self.current_channel_id() == str(channel_id):
-            return True
-        try:
-            await page.goto(CHAT_URL.format(channel_id=channel_id), wait_until="domcontentloaded")
-        except Exception as exc:  # noqa: BLE001
-            log.debug("Discord: не открылась беседа %s: %s", channel_id, exc)
-            return False
-        await self.install_watch()
-        await self.arm_watch()
-        return True
 
     # --- серверы: открыть, прочитать, написать --------------------------------
 
@@ -727,6 +1202,225 @@ class DiscordBrowser:
             return messages[-limit:]
         return messages
 
+    async def read_above(self, limit: int = 10, channel_id: str = "") -> list[dict[str, Any]]:
+        """Подняться по переписке выше и прочитать, что там было.
+
+        Когда её тегнули, а что было до тега — непонятно, она поднимает
+        список сообщений и читает то, что выше. Так она понимает, к кому
+        вообще обратились.
+        """
+        page = self._page
+        if channel_id:
+            # Читать надо там, где висит беседа с тегом: в другой вкладке
+            # переписки может не быть вовсе.
+            page = self._watched.get(str(channel_id)) or page
+        if page is None:
+            page = await self.free_page()
+        if page is None:
+            return []
+        before = await self._dom_list(MESSAGES_JS, page=page)
+        try:
+            await page.evaluate(SCROLL_UP_JS)
+        except Exception as exc:  # noqa: BLE001 - страница могла переехать
+            log.debug("Discord: не подняла переписку: %s", exc)
+            return []
+        await page.wait_for_timeout(1200)
+        after = await self._dom_list(MESSAGES_JS, page=page)
+        known = {str(msg.get("text") or "") for msg in before}
+        # Всё, чего раньше не было видно, — это и есть «выше». Порядок
+        # документа: от старых к новым, так её проще читать.
+        fresh = [msg for msg in after if str(msg.get("text") or "") not in known]
+        if limit > 0:
+            return fresh[:limit]
+        return fresh
+
+    # --- друзья: список и личка -------------------------------------------------
+
+    async def friends_page(self) -> Any:
+        """Открывает панель «Друзья» и возвращает вкладку, где она видна.
+
+        Панель живёт в боковой полосе личных сообщений, поэтому вкладка
+        навигации уходит в личные сообщения и там открывает «Друзья».
+        """
+        page = await self.free_page()
+        if page is None:
+            return None
+        try:
+            await page.goto(FRIENDS_URL, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            await page.wait_for_selector(FRIENDS_NAV, timeout=SERVER_PAGE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не открылся список друзей: %s", exc)
+            return None
+        await self._click_friends_nav(page)
+        await self._click_all_friends_tab(page)
+        try:
+            await page.wait_for_selector(FRIENDS_ITEM, timeout=SERVER_PAGE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: список друзей не отрисовался: %s", exc)
+        await page.wait_for_timeout(600)
+        return page
+
+    async def list_friends(self) -> list[dict[str, Any]]:
+        """Друзья в панели «Друзья»: кому она может написать в личку."""
+        page = await self.friends_page()
+        if page is None:
+            return []
+        friends = await self._dom_list(FRIENDS_JS, page=page)
+        for friend in friends:
+            name = str(friend.get("name") or "").strip()
+            if not name:
+                log.info("Discord: друг без имени: %s", friend.get("raw") or friend.get("id"))
+                continue
+            user_id = str(friend.get("id") or "").strip()
+            if user_id:
+                self._friend_names[user_id] = name
+        return friends
+
+    async def _click_friends_nav(self, page: Any) -> None:
+        """Нажать «Друзья» в боковой полосе личных сообщений."""
+        try:
+            await page.locator(FRIENDS_NAV).first.click(timeout=8000)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не нажала «Друзья»: %s", exc)
+        # Запасной путь: пункт меню виден по надписи.
+        for label in ("Друзья", "Friends"):
+            try:
+                await page.get_by_text(label, exact=True).first.click(timeout=4000)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+
+    async def _click_all_friends_tab(self, page: Any) -> None:
+        """Включить «Все»: по умолчанию панель показывает только тех, кто онлайн.
+
+        Без этого офлайн-друг в списке не виден, а написать ему всё равно можно.
+        """
+        for label in ("Все", "All"):
+            try:
+                await page.get_by_role("tab", name=label, exact=True).first.click(timeout=4000)
+                await page.wait_for_timeout(500)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        for label in ("Все", "All"):
+            try:
+                await page.get_by_text(label, exact=True).first.click(timeout=4000)
+                await page.wait_for_timeout(500)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            await page.locator('[role="tab"]').nth(1).click(timeout=4000)
+            await page.wait_for_timeout(500)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не переключила вкладку друзей: %s", exc)
+
+    async def open_friend_dm(self, name: str) -> dict[str, Any]:
+        """Открыть личку с другом: из списка бесед, а если её нет — из «Друзей»."""
+        # Довольно часто беседа уже есть в списке — тогда её открываем своей
+        # вкладкой и панель друзей не трогаем.
+        chat = _pick_chat(await self.list_dms(), name)
+        if chat is not None:
+            channel_id = str(chat.get("id") or "")
+            page = await self.chat_page(channel_id)
+            if page is not None:
+                return {"ok": True, "id": channel_id, "friend": str(chat.get("name") or name)}
+        # Беседы нет: ищем друга в панели «Друзья» и открываем личку оттуда.
+        return await self._open_friend_from_panel(name)
+
+    async def _open_friend_from_panel(self, name: str) -> dict[str, Any]:
+        """Открыть личку с другом через панель «Друзья» в окне."""
+        page = await self.friends_page()
+        if page is None:
+            return {"ok": False, "reason": "окно браузера не открыто"}
+        found = await page.evaluate(FRIEND_FIND_JS, name)
+        if not isinstance(found, dict) or not found.get("ok"):
+            reason = "не нашла друга с таким именем"
+            if isinstance(found, dict) and found.get("reason"):
+                reason = str(found["reason"])
+            return {"ok": False, "reason": reason}
+        try:
+            await page.locator('[data-companion-friend="1"]').click(timeout=8000)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не нажала на друга: %s", exc)
+        if not await self._wait_composer(page, 8000):
+            # Запасной путь: беседа открывается и по id пользователя.
+            user_id = str(found.get("id") or "")
+            if not user_id:
+                return {"ok": False, "reason": "не открылась беседа с другом"}
+            try:
+                await page.goto(
+                    CHAT_URL.format(channel_id=user_id),
+                    wait_until="domcontentloaded",
+                    timeout=PAGE_TIMEOUT_MS,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Discord: не открыла беседу с другом: %s", exc)
+                return {"ok": False, "reason": f"не открылась беседа: {exc}"}
+            if not await self._wait_composer(page, 15000):
+                return {"ok": False, "reason": "не открылась беседа с другом"}
+        channel_id = self.current_location(page)[1]
+        # Вкладка открылась в беседе: слушать её, если ещё не слушается.
+        await self.watch_chat(page, channel_id)
+        return {
+            "ok": True,
+            "id": channel_id,
+            "friend": str(found.get("name") or name),
+            "user_id": str(found.get("id") or ""),
+        }
+
+    async def watch_chat(self, page: Any, channel_id: str = "") -> None:
+        """Следить за беседой в вкладке: её ответ должен прийти в диалог.
+
+        Одна беседа — один слушатель. Вторая вкладка на ту же переписку дала бы
+        дубликаты: одно и то же сообщение приходило бы в диалог дважды.
+        """
+        if page is None or self._message_handler is None:
+            return
+        channel_id = str(channel_id or "") or self.current_location(page)[1]
+        if not channel_id:
+            return
+        listener = self._watched.get(channel_id)
+        if listener is not None and listener is not page and not await self._listener_alive(
+            listener, channel_id
+        ):
+            listener = None
+        if listener is not None and listener is not page:
+            log.info("Discord: беседа %s уже слушается", channel_id)
+            return
+        self._watched[channel_id] = page
+        try:
+            await page.expose_function("__companionMessage", self._message_handler)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не подписалась на беседу: %s", exc)
+        # Наблюдение живёт в самой странице и умирает при переходе на другой
+        # адрес, поэтому ставим его заново каждый раз: скрипт сам понимает,
+        # если уже стоит, а взвод отмечает видимое как историю.
+        await self.install_watch(page)
+        await self.arm_watch(8000, page=page, last_seen_id=self._last_seen_id(channel_id))
+        log.info("Discord: слежу за беседой %s", channel_id)
+
+    def _last_seen_id(self, channel_id: str) -> int:
+        """Номер последнего прочитанного сообщения в беседе (0 — не знаем)."""
+        if self._last_seen is None:
+            return 0
+        try:
+            return int(self._last_seen(channel_id) or 0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Discord: не узнала номер прочитанного: %s", exc)
+            return 0
+
+    async def _wait_composer(self, page: Any, timeout_ms: int = 15000) -> bool:
+        """Появилось ли поле ввода: значит, беседа открылась."""
+        if page is None:
+            return False
+        try:
+            await page.wait_for_selector(COMPOSER, timeout=timeout_ms)
+            return True
+        except Exception:  # noqa: BLE001 - просто не дождались
+            return False
+
     async def _api_get(self, path: str) -> Any:
         """Запрос к API Discord изнутри окна."""
         page = self._page
@@ -780,8 +1474,11 @@ class DiscordBrowser:
         реакцию «принято» через обычный API.
         """
         async with self._send_lock:
+            page = await self.chat_page(channel_id)
+            if page is None:
+                raise DiscordBrowserError("не открылась беседа")
             try:
-                return await self._send(self._page, "", channel_id, chunks)
+                return await self._send(page, "", channel_id, chunks)
             except DiscordBrowserError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -802,6 +1499,31 @@ class DiscordBrowser:
                 raise DiscordBrowserError("окно браузера не открыто")
             try:
                 return await self._send(page, guild_id, channel_id, chunks)
+            except DiscordBrowserError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._note_window_gone(exc)
+                raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
+
+    async def send_to_friend(self, name: str, chunks: list[str]) -> dict[str, Any]:
+        """Написать другу в личку — открыть беседу и напечатать как человек.
+
+        Друг может быть и в списке бесед, и только в списке друзей: сначала
+        она ищет беседу, потом панель «Друзья». Писать при этом она идёт в
+        вкладку беседы — так её ответ никуда не сбивается.
+        """
+        async with self._send_lock:
+            opened = await self.open_friend_dm(name)
+            if not opened.get("ok"):
+                raise DiscordBrowserError(
+                    str(opened.get("reason") or "не открылась беседа с другом")
+                )
+            channel_id = str(opened.get("id") or "")
+            page = await self.chat_page(channel_id)
+            if page is None or not channel_id:
+                raise DiscordBrowserError("не открылась беседа с другом")
+            try:
+                return await self._send(page, "", channel_id, chunks)
             except DiscordBrowserError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -841,10 +1563,10 @@ class DiscordBrowser:
             await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
             if not guild_id:
                 # В личке ещё и наблюдение: входящие не должны потеряться.
-                await self.install_watch()
-                # История этой беседы — не новость. Взводим наблюдение до набора
-                # текста, чтобы то, что придёт во время ответа, она услышала.
-                await self.arm_watch()
+                # Ставится на эту вкладку — она слушает свою беседу.
+                # Взведение внутри: всё, что видно, становится историей, а
+                # пришедшее мимо наблюдения — доставляется.
+                await self.watch_chat(page, channel_id)
         try:
             await page.wait_for_selector(COMPOSER, timeout=30000)
         except Exception as exc:  # noqa: BLE001

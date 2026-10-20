@@ -89,6 +89,10 @@ autonomy:
     - self.reflect
     - discord.servers
     - discord.read_channel
+    - discord.friends
+    # Переключаться между беседами она может сама: это чтение, а не письмо.
+    - discord.chats
+    - discord.open_chat
   forbidden_self_activity:
     - shell.exec
     - net.send_on_behalf
@@ -96,3 +100,5 @@ autonomy:
     # Писать в серверный канал Discord она может только по просьбе:
     # сама она туда не пишет, иначе сервер забивается её спамом.
     - discord.write_channel
+    # И другу в личку — только по просьбе: писать людям самой нельзя.
+    - discord.write_dm

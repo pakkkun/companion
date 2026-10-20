@@ -43,7 +43,7 @@ DECISION_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": (
                 "ничего | играть | читать | твиттер | искать | смотреть | вкладка | "
-                "следить | работать | думать | спать | сервер | серверы"
+                "следить | работать | думать | спать | сервер | серверы | друзья | чат | чаты"
             ),
         },
         "detail": {"type": "string", "description": "что именно, по-русски"},
@@ -64,6 +64,9 @@ ACTION_TO_TOOL = {
     "думать": "self.reflect",
     "серверы": "discord.servers",
     "сервер": "discord.read_channel",
+    "друзья": "discord.friends",
+    "чаты": "discord.chats",
+    "чат": "discord.open_chat",
     "ничего": "",
     "спать": "",
 }
@@ -611,6 +614,13 @@ class AutonomyLoop:
             return {"limit": 10}
         if tool == "discord.servers":
             return {}
+        if tool == "discord.friends":
+            return {}
+        if tool == "discord.chats":
+            return {}
+        if tool == "discord.open_chat":
+            # Имя беседы — из её плана, если она его назвала.
+            return {"chat": detail.strip()}
         if tool == "discord.read_channel":
             # Название канала — из её плана, если она его назвала.
             return {"channel": detail.strip(), "limit": 15}

@@ -98,6 +98,10 @@ class ChannelConfig:
     # отправкой и метит аккаунт как спам. Без токена канал живёт на окне
     # браузера: там она читает и пишет сама.
     use_token: bool = False
+    # Читать через API можно всегда: чтение Discord не метит как спам.
+    # Это позволяет замечать новое во всех личных беседах сразу, а не только
+    # в той, на которую сейчас смотрит окно.
+    use_token_for_reads: bool = False
     # Кому можно писать в канал: пустой список — кому угодно, кто дотянется.
     # В личных каналах лучше ограничить себя одним id.
     allowed_user_ids: tuple[str, ...] = ()
@@ -106,6 +110,17 @@ class ChannelConfig:
     # Как она подписана в Discord: по этому имени её собственные сообщения
     # отличаются от чужих.
     self_name: str = ""
+    # Главный собеседник: его личка всегда слушается и не вытесняется другими
+    # беседами. Пусто — берётся первый из allowed_user_ids.
+    primary_user_id: str = ""
+    # Как часто спрашивать Discord, где вообще есть новое сообщение.
+    # Окно слышит одну беседу, а личных бесед больше: этот опрос снимает
+    # зависимость от того, на что сейчас смотрит вкладка.
+    poll_interval_seconds: float = 15.0
+    # Сколько ждать тишины, прежде чем ответить. Человек пишет по частям,
+    # и отвечать на каждое сообщение — значит повторяться и выглядеть так,
+    # будто она не поняла вопрос.
+    bundle_wait_seconds: float = 4.0
     # Минимальный интервал между её сообщениями, с. Discord считает частые
     # реплики в одну минуту спамом, даже если каждая по отдельности живая.
     min_send_interval_seconds: float = 20.0
@@ -387,6 +402,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             enabled=bool(_sub(channels_raw, name).get("enabled", False)),
             token_env=_sub(channels_raw, name).get("token_env"),
             use_token=bool(_sub(channels_raw, name).get("use_token", False)),
+            use_token_for_reads=bool(_sub(channels_raw, name).get("use_token_for_reads", False)),
             allowed_user_ids=tuple(
                 str(uid) for uid in (_sub(channels_raw, name).get("allowed_user_ids") or [])
             ),
@@ -394,6 +410,13 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
                 str(name_) for name_ in (_sub(channels_raw, name).get("allowed_user_names") or [])
             ),
             self_name=str(_sub(channels_raw, name).get("self_name", "")),
+            primary_user_id=str(_sub(channels_raw, name).get("primary_user_id", "")),
+            poll_interval_seconds=float(
+                _sub(channels_raw, name).get("poll_interval_seconds", 15.0)
+            ),
+            bundle_wait_seconds=float(
+                _sub(channels_raw, name).get("bundle_wait_seconds", 4.0)
+            ),
             min_send_interval_seconds=float(
                 _sub(channels_raw, name).get("min_send_interval_seconds", 20.0)
             ),

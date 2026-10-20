@@ -38,11 +38,16 @@ class ContextBundle:
     his: str = ""
     preferences: str = ""
     place: str = ""
+    # К ней обратились: что было в беседе до призыва. Это контекст разговора,
+    # а не слова, которые ей сказали.
+    mention: str = ""
 
     def as_text(self) -> str:
         now = self.now
         lines = [f"Время: {now:%H:%M}, {WEEKDAYS[now.weekday()]}"]
         lines.append(f"Канал: {self.channel}")
+        if self.mention:
+            lines.append(self.mention)
         if self.place:
             lines.append(self.place)
         lines.append(f"Ты сейчас: {self.emotion.describe()}")
@@ -101,6 +106,7 @@ class ContextBundle:
             "tools": self.tools,
             "his": self.his,
             "preferences": self.preferences,
+            "mention": self.mention,
             "text": self.as_text(),
         }
 

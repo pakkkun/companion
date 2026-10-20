@@ -34,6 +34,7 @@ from .discord_browser import (
     DiscordBrowserCaptcha,
     DiscordBrowserError,
     DiscordMessageNotDelivered,
+    _pick_chat,
 )
 
 log = logging.getLogger(__name__)
@@ -56,6 +57,9 @@ RESTRICTED_UNTIL_KEY = "discord:restricted_until"
 # Какое сообщение в беседе она уже видела: переживает перезапуск, иначе
 # переписка после рестарта приходит заново и она отвечает на старое.
 LAST_ID_KEY = "discord:last_id"
+# Пометка в начале сообщения: «к ней обратились». По ней пачка сообщений
+# собирается правильно — обращение к ней идёт первым.
+MENTION_MARK = "Тебя позвали в беседе."
 
 # Как назвать действие по-человечески, когда она просит подтверждение.
 TOOL_WORDS = {
@@ -101,6 +105,18 @@ def tool_phrase(tool: str) -> str:
     return TOOL_WORDS.get(tool, tool)
 
 
+def _message_number(message: dict[str, Any]) -> int:
+    """Номер сообщения как число: по нему видно, что новее.
+
+    Идентификаторы Discord растут, поэтому их сравнение и есть порядок
+    переписки. Неразобранный номер считаем нулём: такой просто пропустим.
+    """
+    try:
+        return int(str(message.get("id") or ""))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _matches(reference: str, name: str) -> bool:
     """Подходит ли канал под то, что она назвала.
 
@@ -135,10 +151,14 @@ class DiscordCompanion:
         browser: DiscordBrowser | None = None,
         allowed_user_names: tuple[str, ...] = (),
         self_name: str = "",
+        read_token: str = "",
     ) -> None:
         self.config = config
         self.dialogue = dialogue
         self.token = token
+        # Токен только для чтения: через API она читает, но не пишет. Discord
+        # считает самостоятельную отправку спамом и метит аккаунт.
+        self.read_token = read_token.strip()
         self.tools = tools
         self.lifecycle = lifecycle
         self.allowed_user_ids = {str(uid).strip() for uid in allowed_user_ids if str(uid).strip()}
@@ -149,22 +169,49 @@ class DiscordCompanion:
         self.self_name = self_name.strip()
         # Пауза между её сообщениями: частые реплики Discord считает спамом.
         channel_cfg = getattr(config, "channels", {}).get(CHANNEL_NAME)
+        # Главный собеседник: его личка закреплена за первой вкладкой, чтобы
+        # входящие в неё нельзя было потерять, переключившись на другую беседу.
+        self.primary_user_id = str(getattr(channel_cfg, "primary_user_id", "") or "").strip()
+        if not self.primary_user_id and allowed_user_ids:
+            self.primary_user_id = str(allowed_user_ids[0]).strip()
         self.min_send_interval_seconds = float(
             getattr(channel_cfg, "min_send_interval_seconds", 0.0) or 0.0
+        )
+        # Как часто спрашивать Discord, где есть новое сообщение.
+        self.poll_interval_seconds = float(
+            getattr(channel_cfg, "poll_interval_seconds", 15.0) or 15.0
+        )
+        # Сколько ждать тишины, прежде чем ответить: человек пишет по частям,
+        # и отвечать на каждое сообщение — значит повторяться.
+        self.bundle_wait_seconds = float(
+            getattr(channel_cfg, "bundle_wait_seconds", 4.0) or 4.0
         )
         self._last_sent_at = 0.0
         # Отправки — строго по очереди: поле ввода в браузере одно на всех.
         self._send_lock = asyncio.Lock()
-        self.api = api or DiscordApi(token)
+        self.api = api or DiscordApi(token or self.read_token)
         self.connection = connection or DiscordGateway(token, self._handle_event)
         # Окно браузера: в нём она читает и пишет сама. Это основной путь:
         # токен тут не нужен, а Discord такие запросы метит как спам.
         self.browser = browser
+        if browser is not None:
+            # Окну нужно знать, что она уже прочитала: по этому номеру оно
+            # отличает старую историю от того, что пришло мимо наблюдения.
+            browser.set_last_seen(self._last_seen_id)
         self._user_id = ""
+        self._username = ""
+        # Беседа, где её позвали: «читать выше» нужно именно там.
+        self._mention_channel = ""
         self._approvals: dict[str, int] = {}  # id сообщения -> id запроса подтверждения
         self._last_chat: tuple[str, float] | None = None
         self._restricted_until: float = 0.0  # до этого времени Discord не спрашиваем
         self._browser_task: asyncio.Task[None] | None = None
+        self._poll_task: asyncio.Task[None] | None = None
+        # Пришедшие подряд сообщения и задача на ответ по ним.
+        self._incoming: dict[str, list[str]] = {}
+        self._incoming_task: dict[str, asyncio.Task[None]] = {}
+        # Если к ней обратились — что было в беседе до призыва.
+        self._incoming_mention: dict[str, str] = {}
 
     # --- запуск и остановка --------------------------------------------------
 
@@ -173,7 +220,13 @@ class DiscordCompanion:
         self._restore_last_chat()
         self._restore_restriction()
         await self._start_browser()
+        if self.read_token:
+            # Через API видно новое во всех личных беседах сразу.
+            await self._start_polling()
         if not self.token:
+            # Отправки через API не будет: токен тут только для чтения. Но
+            # свой id и имя ей нужны — по ним она замечает упоминания.
+            await self._learn_identity()
             if self.browser is None:
                 log.info("Discord: токен не задан — канал не запущен")
                 return
@@ -186,6 +239,8 @@ class DiscordCompanion:
             log.error("Discord: не смогла войти под своим аккаунтом: %s", exc)
             return
         self._user_id = me["id"]
+        self._username = str(me.get("username") or "")
+        await self._refresh_mentions()
         log.info(
             "Discord: это %s (%s), канал поднимается",
             me.get("global_name") or me.get("username") or "она",
@@ -196,6 +251,39 @@ class DiscordCompanion:
                 "Discord: список allowed_user_ids пуст — она ответит любому, кто напишет"
             )
         await self.connection.start()
+
+    async def _learn_identity(self) -> None:
+        """Узнать свой id и имя: по ним она замечает упоминания.
+
+        Хватает чтения: спрашиваем себя, а не пишем за себя.
+        """
+        if self.read_token and not self._user_id:
+            try:
+                me = await self.api.me()
+            except DiscordApiError as exc:
+                log.debug("Discord: не узнала свой id: %s", exc)
+            else:
+                self._user_id = str(me.get("id") or "")
+                self._username = str(me.get("username") or "")
+                if self._user_id:
+                    log.info(
+                        "Discord: это %s (%s)", me.get("username") or "она", self._user_id
+                    )
+        await self._refresh_mentions()
+
+    async def _refresh_mentions(self) -> None:
+        """Передать окну, кого она замечает: себя — по id и по именам.
+
+        По id — надёжно: в разметке Discord у упоминания есть data-id. По
+        имени — запасной путь: «@Zera» может быть и без привязки.
+        """
+        if self.browser is None:
+            return
+        names = [self.self_name, self._username]
+        await self.browser.set_mentions(
+            ids=[self._user_id] if self._user_id else [],
+            names=[name for name in names if name],
+        )
 
     async def _start_browser(self) -> None:
         """Поднять окно браузера: в нём она читает и пишет сама.
@@ -213,9 +301,14 @@ class DiscordCompanion:
         if not started:
             return
         await self.browser.watch_messages(self._handle_browser_message)
+        # Сказать окну, кого она замечает: по этому она видит упоминания.
+        await self._refresh_mentions()
+        # Личка с ним закрепляется за первой вкладкой: её нельзя вытеснить
+        # другой беседой, иначе входящие перестанут доходить.
+        main_chat = await self.browser.open_main_chat(self.primary_user_id)
         # Открываем ту беседу, где в последний раз говорили: окно должно
         # смотреть на переписку, иначе она не видит входящих.
-        if self._last_chat:
+        if self._last_chat and self._last_chat[0] != main_chat:
             await self.browser.open_chat(self._last_chat[0])
         # Ждём входа в фоне: сервис должен работать и без Discord.
         self._browser_task = asyncio.create_task(
@@ -228,26 +321,181 @@ class DiscordCompanion:
             return
         try:
             await self.browser.wait_for_login(wait_seconds=600)
+            # Личка могла не открыться сразу — окно ещё входило в аккаунт.
+            # Тогда закрепляем её сейчас, входящие с этого момента не теряются.
+            if not self.browser.main_chat:
+                await self.browser.open_main_chat(self.primary_user_id)
             token = await self.browser.token()
             if token:
                 self._use_token(token)
                 log.info("Discord: взяла токен из окна браузера")
+                await self._start_polling()
             # Дальше — просто держим состояние окна в актуальном виде.
             while True:
                 await asyncio.sleep(30)
                 await self.browser.check_login()
+                # Вкладки могли появиться не только её руками (например,
+                # через browser.open): входящие из них тоже должны долетать.
+                await self.browser.adopt_pages()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - ожидание входа не должно ронять сервис
             log.info("Discord: не дождалась входа в браузере (%s): %s", type(exc).__name__, exc)
 
+    # --- слежение за личными беседами -----------------------------------------
+
+    async def _start_polling(self) -> None:
+        """Включить слежение за личными беседами через API.
+
+        Окно слышит ту беседу, в которой сейчас смотрит, а бесед больше.
+        Поэтому она ещё и спрашивает у Discord, где вообще есть новое: так
+        ни одна личка не зависит от того, какая вкладка сейчас открыта.
+        """
+        if self._poll_task is not None:
+            return
+        try:
+            me = await self.api.me()
+            self._user_id = str(me.get("id") or "")
+            self._username = str(me.get("username") or "")
+            # Теперь страница знает, чьи упоминания замечать.
+            await self._refresh_mentions()
+        except DiscordApiError as exc:
+            log.info("Discord: не узнала свой id через API (%s)", exc)
+        self._poll_task = asyncio.create_task(self._poll_dms(), name="discord-poll")
+        log.info(
+            "Discord: слежу за личными беседами через API (раз в %d с)",
+            int(self.poll_interval_seconds),
+        )
+
+    async def _poll_dms(self) -> None:
+        """Раз в минуту спрашивать: где в личках появилось новое."""
+        while True:
+            await asyncio.sleep(self.poll_interval_seconds)
+            try:
+                await self._check_dms()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - опрос не должен ронять сервис
+                log.debug("Discord: не проверил личные беседы: %s", exc)
+
+    async def _check_dms(self) -> None:
+        """Забрать новое из всех личных бесед."""
+        if not (self.read_token or self.token):
+            return
+        channels = await self.api.dm_channels()
+        for channel in channels:
+            channel_id = str(channel.get("id") or "")
+            last_message_id = str(channel.get("last_message_id") or "")
+            if not channel_id or not last_message_id:
+                continue
+            known = self._last_seen_id(channel_id)
+            if known <= 0:
+                # Эту беседу она ещё не читала: всё, что там есть, — просто
+                # история, а не новости.
+                self._remember_id(channel_id, last_message_id)
+                continue
+            try:
+                if int(last_message_id) <= known:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            await self._read_new_messages(channel_id)
+
+    async def _read_new_messages(self, channel_id: str) -> None:
+        """Забрать из беседы то, что она ещё не читала."""
+        # Забираем щедро: между опросами могло набежать много сообщений, а
+        # пропущенные она уже не увидит никогда.
+        messages = await self.api.recent_messages(channel_id, limit=50)
+        # Discord отдаёт новые сначала: для порядка в диалоге разворачиваем.
+        ordered = sorted(
+            (msg for msg in messages if isinstance(msg, dict)),
+            key=lambda msg: _message_number(msg),
+        )
+        # Контекст накапливается по ходу: что было до тега — это часть пачки.
+        context: list[dict[str, str]] = []
+        for message in ordered:
+            message_id = str(message.get("id") or "")
+            author = message.get("author") or {}
+            author_id = str(author.get("id") or "")
+            text = str(message.get("content") or "").strip()
+            mentioned = self._is_mention(text)
+            is_own = bool(self._user_id) and author_id == self._user_id
+            if message_id and not self._already_seen(channel_id, message_id):
+                # Считали: что бы это ни было, повторно не переберём. Свои
+                # сообщения тоже — иначе опрос всё время перечитывал бы их.
+                self._remember_id(channel_id, message_id)
+                if text and not is_own and not author.get("bot"):
+                    if mentioned:
+                        # К ней обратились: даже от незнакомца, даже в серверном
+                        # канале. Это ровно то, о чём она должна узнать.
+                        self._mention_channel = channel_id
+                        log.info("Discord: позвали в беседе %s — отвечаю", channel_id)
+                        await self._process_incoming(
+                            channel_id, text, mention=self._mention_note(context[-8:])
+                        )
+                    elif self._is_allowed(author_id):
+                        await self._process_incoming(channel_id, text)
+                    else:
+                        log.info(
+                            "Discord: сообщение от постороннего (id %s) — пропускаю",
+                            author_id,
+                        )
+            if text:
+                context.append(
+                    {
+                        "author": str(
+                            author.get("global_name") or author.get("username") or "кто-то"
+                        ),
+                        "content": text,
+                    }
+                )
+
+    def _is_mention(self, text: str) -> bool:
+        """Упомянули ли её в тексте.
+
+        Discord отдаёт упоминание как «<@id>» (или «<@!id>», если с ником).
+        Если id неизвестен, остаётся запасной путь — «@Имя» в тексте.
+        """
+        if not text:
+            return False
+        if self._user_id and f"<@{self._user_id}>" in text:
+            return True
+        if self._user_id and f"<@!{self._user_id}>" in text:
+            return True
+        lowered = text.casefold()
+        for name in (self.self_name, self._username):
+            if not name:
+                continue
+            # Граница после имени: «@Zera» — это она, «@Zeratov» — нет.
+            if re.search(rf"@{re.escape(name.casefold())}(?!\w)", lowered):
+                return True
+        return False
+
     def _use_token(self, token: str) -> None:
-        self.token = token
+        """Токен из окна: он годится для чтения, но не для отправки.
+
+        Отправку через API мы не включаем: Discord считает такие запросы
+        самостоятельным письмом и метит аккаунт.
+        """
+        self.read_token = token
         self.api.use_token(token)
         self.connection.use_token(token)
 
     async def stop(self) -> None:
         await self.connection.stop()
+        for task in self._incoming_task.values():
+            task.cancel()
+        for task in self._incoming_task.values():
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._incoming_task.clear()
+        self._incoming.clear()
+        self._incoming_mention.clear()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._poll_task
+            self._poll_task = None
         if self._browser_task is not None:
             self._browser_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -280,8 +528,9 @@ class DiscordCompanion:
         channel_id = str(data.get("channel_id") or "")
         if not text or not channel_id:
             return
-        if self._last_chat and channel_id != self._last_chat[0]:
-            # Серверный канал: в чат пересылается только личка.
+        if str(data.get("guild_id") or "").strip():
+            # Серверный канал: в чат пересылается только личка. Сервер она
+            # читает сама, когда захочет, и отвечает там сама.
             log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
             return
         if self._already_seen(channel_id, str(data.get("id") or "")):
@@ -296,23 +545,66 @@ class DiscordCompanion:
         author = str(data.get("author") or "").strip()
         text = str(data.get("content") or "").strip()
         channel_id = str(data.get("channel_id") or "")
+        # Тегнули её: к ней обратились, а не просто написали рядом.
+        mentioned = bool(data.get("mentioned"))
         if not text or not channel_id:
             return
-        if str(data.get("guild") or "").strip():
-            # Серверный канал: в чат пересылается только личка. Сервер она
-            # читает сама, когда захочет, и отвечает там сама.
+        if str(data.get("guild") or "").strip() and not mentioned:
+            # Серверный канал: в чат пересылается только личка. Но если
+            # позвали — это уже к ней, и она отвечает там же.
             log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
             return
         if self.self_name and author.casefold() == self.self_name.casefold():
             return  # это она сама
-        if not self._is_allowed_name(author):
+        if not mentioned and not self._is_allowed_name(author):
             log.info("Discord: сообщение от постороннего (%s) — пропускаю", author or "?")
             return
         if self._already_seen(channel_id, str(data.get("id") or "")):
             return
         # Как и в шлюзе: прочитано — значит прочитано, даже если ответ не ушёл.
         self._remember_id(channel_id, str(data.get("id") or ""))
+        if mentioned:
+            # Запоминаем, где позвали: «читать выше» нужно в той же беседе.
+            self._mention_channel = channel_id
+            log.info("Discord: позвали в беседе %s — отвечаю", channel_id)
+            await self._process_incoming(
+                channel_id, text, mention=self._mention_note(data.get("before") or [])
+            )
+            return
         await self._process_incoming(channel_id, text)
+
+    @staticmethod
+    def _mention_note(before: Any) -> str:
+        """Заметка для контекста: к ней обратились, и вот что было до призыва.
+
+        Это контекст разговора, а не слова, которые ей сказали, — поэтому
+        уходит отдельной строкой в контекст, а не в текст сообщения.
+        """
+        lines = [MENTION_MARK]
+        items = [item for item in (before or []) if isinstance(item, dict)]
+        if items:
+            lines.append("Что было до тега:")
+            for item in items:
+                who = str(item.get("author") or "").strip() or "кто-то"
+                lines.append(f"- {who}: {str(item.get('content') or '').strip()}")
+        return "\n".join(lines)
+
+    async def read_above(self, limit: int = 10, channel_id: str = "") -> dict[str, Any]:
+        """Поднять переписку в окне и вернуть то, что было выше.
+
+        Когда позвали, а что было до тега — непонятно, она читает выше сама.
+        """
+        if self.browser is None:
+            return {"ok": False, "reason": "окно браузера не открыто"}
+        where = str(channel_id or "").strip() or self._mention_channel
+        try:
+            messages = await self.browser.read_above(limit=limit, channel_id=where)
+        except Exception as exc:  # noqa: BLE001 - окно могло закрыться
+            log.info("Discord: не подняла переписку: %s", exc)
+            return {"ok": False, "reason": "не подняла переписку"}
+        if not messages:
+            return {"ok": True, "messages": [], "reason": "выше ничего не нашлось"}
+        return {"ok": True, "messages": messages}
 
     # --- что она уже видела ---------------------------------------------------
 
@@ -357,21 +649,63 @@ class DiscordCompanion:
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не запомнила номер сообщения: %s", exc)
 
-    async def _process_incoming(self, channel_id: str, text: str) -> None:
-        """Общий путь входящего сообщения: диалог, ответ, доставка."""
+    async def _process_incoming(self, channel_id: str, text: str, mention: str = "") -> None:
+        """Входящее сообщение: копим и отвечаем, когда он закончит писать.
+
+        Человек пишет несколькими сообщениями («ты там за книгами?» — «нет» —
+        «может, дать твиттер-аккаунт?»). Отвечать на каждое отдельно — значит
+        повторяться и выглядеть так, будто она не поняла вопрос. Поэтому
+        ждём тишины и отвечаем один раз на всю пачку.
+
+        mention — если к ней обратились, тут то, что было в беседе до призыва.
+        """
         self._last_chat = (channel_id, time.time())
         self._remember_chat(channel_id)
         log.info("Discord: новое сообщение, канал %s", channel_id)
+        self._incoming.setdefault(channel_id, []).append(text)
+        if mention:
+            self._incoming_mention[channel_id] = mention
+        if self.bundle_wait_seconds <= 0:
+            # Без ожидания тишины отвечаем сразу: так проверяют сам диалог.
+            texts = self._incoming.pop(channel_id, [])
+            await self._answer(channel_id, texts, self._incoming_mention.pop(channel_id, ""))
+            return
+        task = self._incoming_task.get(channel_id)
+        if task is not None and not task.done():
+            task.cancel()
+        self._incoming_task[channel_id] = asyncio.create_task(
+            self._reply_to_incoming(channel_id), name=f"discord-turn-{channel_id}"
+        )
 
+    async def _reply_to_incoming(self, channel_id: str) -> None:
+        """Дождаться тишины и ответить на всё, что пришло подряд."""
+        try:
+            await asyncio.sleep(self.bundle_wait_seconds)
+        except asyncio.CancelledError:
+            raise
+        texts = self._incoming.pop(channel_id, [])
+        mention = self._incoming_mention.pop(channel_id, "")
+        self._incoming_task.pop(channel_id, None)
+        if not texts:
+            return
+        if len(texts) > 1:
+            log.info("Discord: отвечаю на %d сообщений подряд, канал %s", len(texts), channel_id)
+        await self._answer(channel_id, texts, mention)
+
+    async def _answer(self, channel_id: str, texts: list[str], mention: str = "") -> None:
+        """Диалог, ответ, доставка."""
+        text = "\n".join(texts)
         stop_word = (getattr(self.config.tools, "stop_word", "") or "").strip().lower()
-        if stop_word and text.lower() == stop_word:
+        if stop_word and any(item.strip().lower() == stop_word for item in texts):
             await self._send(channel_id, "Остановилась.", chat_id=self.chat_id(channel_id))
             return
 
         typing = asyncio.create_task(self._typing_loop(channel_id))
         try:
             await self._start_typing(channel_id)
-            reply, approval = await self._dialogue_reply(self.chat_id(channel_id), text)
+            reply, approval = await self._dialogue_reply(
+                self.chat_id(channel_id), text, mention
+            )
         finally:
             typing.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -438,13 +772,15 @@ class DiscordCompanion:
         return name.strip().casefold() in self.allowed_user_names
 
     async def _dialogue_reply(
-        self, chat_id: str, text: str
+        self, chat_id: str, text: str, mention: str = ""
     ) -> tuple[str, dict[str, Any] | None]:
         """Гоняет общий диалог и возвращает реплику и возможный запрос подтверждения."""
         if self.lifecycle is not None:
             self.lifecycle.on_message(text=text)
         try:
-            stream = await self.dialogue.handle(CHANNEL_NAME, chat_id, text)
+            stream = await self.dialogue.handle(
+                CHANNEL_NAME, chat_id, text, mention=mention
+            )
         except Exception as exc:  # noqa: BLE001 - канал не должен ронять сервис
             log.error("Discord: диалог упал (%s): %s", type(exc).__name__, exc)
             if self.lifecycle is not None:
@@ -760,6 +1096,92 @@ class DiscordCompanion:
             return {"ok": False, "reason": str(exc)}
         log.info("Discord: написала в серверный канал %s", title)
         return {"ok": True, "source": title, "id": str(message.get("id") or "")}
+
+    # --- друзья: кому написать в личку -------------------------------------------
+
+    async def list_chats(self) -> dict[str, Any]:
+        """Беседы, между которыми она может переключаться.
+
+        Личные переписки и групповые беседы из боковой полосы: серверы она
+        видит через discord.servers.
+        """
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        dms = await self.browser.list_dms()
+        items = [
+            {
+                "name": str(chat.get("name") or ""),
+                "note": str(chat.get("note") or ""),
+            }
+            for chat in dms
+            if str(chat.get("name") or "").strip()
+        ]
+        if not items:
+            return {"ok": False, "reason": "не вижу списка бесед"}
+        return {"ok": True, "chats": items}
+
+    async def open_chat(self, chat: str = "") -> dict[str, Any]:
+        """Переключиться на беседу: открыть её во вкладке и слушать её.
+
+        Личная беседа получает свою вкладку и наблюдение — входящие из неё
+        долетают до диалога. Канал сервера — своя вкладка навигации.
+        """
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        name = str(chat or "").strip()
+        if not name:
+            return {"ok": False, "reason": "не указана беседа"}
+        picked = _pick_chat(await self.browser.list_dms(), name)
+        if picked is not None:
+            channel_id = str(picked.get("id") or "")
+            if await self.browser.open_chat(channel_id):
+                title = str(picked.get("name") or name)
+                self._remember_chat(channel_id)
+                log.info("Discord: переключилась на беседу %s", title)
+                return {"ok": True, "chat": title}
+            return {"ok": False, "reason": "не открылась беседа"}
+        target = await self._resolve_channel("", name)
+        if target is not None:
+            guild_id, channel_id, title = target
+            if await self.browser.open_server_channel(guild_id, channel_id):
+                log.info("Discord: открыла канал %s", title)
+                return {"ok": True, "chat": title}
+            return {"ok": False, "reason": "не открылся канал"}
+        return {"ok": False, "reason": "не нашла такой беседы"}
+
+    async def list_friends(self) -> dict[str, Any]:
+        """Список друзей: кому она может написать в личку."""
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        friends = await self.browser.list_friends()
+        items = [
+            {
+                "name": str(friend.get("name") or ""),
+                "status": str(friend.get("status") or ""),
+            }
+            for friend in friends
+            if str(friend.get("name") or "").strip()
+        ]
+        if not items:
+            return {"ok": False, "reason": "не вижу списка друзей"}
+        return {"ok": True, "friends": items}
+
+    async def write_dm(self, user: str = "", text: str = "") -> dict[str, Any]:
+        """Написать в личку: имя — из списка бесед, а если беседы нет — из друзей."""
+        if self.browser is None:
+            return {"ok": False, "reason": "Discord не подключён"}
+        name = str(user or "").strip()
+        if not name:
+            return {"ok": False, "reason": "не указано, кому писать"}
+        if not str(text or "").strip():
+            return {"ok": False, "reason": "нечего писать"}
+        try:
+            message = await self.browser.send_to_friend(name, split_message(text))
+        except DiscordBrowserError as exc:
+            log.error("Discord: не написала другу %s: %s", name, exc)
+            return {"ok": False, "reason": str(exc)}
+        log.info("Discord: написала другу %s", name)
+        return {"ok": True, "friend": name, "id": str(message.get("id") or "")}
 
     async def _resolve_channel(
         self, server: str = "", channel: str = ""

@@ -23,7 +23,9 @@ class FakeDialogue:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, str]] = []
 
-    async def handle(self, channel: str, chat_id: str, text: str):  # noqa: ANN201
+    async def handle(
+        self, channel: str, chat_id: str, text: str, *, mention: str = ""
+    ):  # noqa: ANN201
         from companion.core.bus import DialogueStream
 
         self.calls.append((channel, chat_id, text))
@@ -73,6 +75,16 @@ class FakeGuildBrowser:
     async def open_chat(self, channel_id: str) -> bool:
         return True
 
+    def set_last_seen(self, lookup) -> None:
+        self.last_seen = lookup
+
+    @property
+    def main_chat(self) -> str:
+        return ""
+
+    async def open_main_chat(self, user_id: str) -> str:
+        return ""
+
     async def show_typing(self, channel_id: str) -> bool:
         return True
 
@@ -104,7 +116,7 @@ class FakeGuildBrowser:
 
 
 def make_bot(browser: FakeGuildBrowser | None = None) -> DiscordCompanion:
-    return DiscordCompanion(
+    bot = DiscordCompanion(
         CFG,
         FakeDialogue(),
         token="",
@@ -112,6 +124,9 @@ def make_bot(browser: FakeGuildBrowser | None = None) -> DiscordCompanion:
         allowed_user_names=("notzer0puck",),
         self_name="Zera",
     )
+    # Ожидание тишины в тестах не ждём: сборку сообщений проверяют отдельно.
+    bot.bundle_wait_seconds = 0.0
+    return bot
 
 
 def browser_message(guild: str = "", channel_id: str = "42") -> dict:
@@ -150,8 +165,29 @@ async def test_private_message_is_answered():
 
 
 @pytest.mark.asyncio()
-async def test_gateway_message_from_another_channel_is_ignored():
+async def test_gateway_server_message_is_ignored():
     """Через шлюз то же самое: серверный канал не превращается в диалог."""
+    browser = FakeGuildBrowser()
+    bot = make_bot(browser)
+    await bot._handle_message(
+        {
+            "id": "999",
+            "channel_id": "222",
+            "guild_id": "111",
+            "content": "привет",
+            "author": {"id": "1495427472257454110", "bot": False, "username": "он"},
+        }
+    )
+    assert bot.dialogue.calls == []
+    assert browser.sent == []
+
+
+@pytest.mark.asyncio()
+async def test_gateway_message_from_another_private_chat_is_heard():
+    """Групповая личка — тоже личка: её нельзя отбрасывать.
+
+    Раньше шлюз отбрасывал всё, кроме последней беседы, и группа молчала.
+    """
     browser = FakeGuildBrowser()
     bot = make_bot(browser)
     bot._last_chat = ("42", 0.0)
@@ -163,8 +199,7 @@ async def test_gateway_message_from_another_channel_is_ignored():
             "author": {"id": "1495427472257454110", "bot": False, "username": "он"},
         }
     )
-    assert bot.dialogue.calls == []
-    assert browser.sent == []
+    assert bot.dialogue.calls == [("discord", "discord:222", "привет")]
 
 
 # --- серверы: список, чтение, запись ---------------------------------------------

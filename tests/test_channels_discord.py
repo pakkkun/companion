@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -21,7 +22,7 @@ from companion.channels.discord_api import (
 )
 from companion.config import load_config
 from companion.core.bus import DialogueStream
-from companion.db.db import connect, init_db
+from companion.db.db import connect, get_kv, init_db, set_kv
 from companion.memory import store
 
 CFG = load_config()
@@ -37,6 +38,10 @@ class FakeApi:
         self.typed: list[str] = []
         self.closed = False
         self.messages: list[dict] = []
+        # Личные беседы: id -> номер последнего сообщения.
+        self.dm_channels_data: list[dict] = []
+        # Сообщения бесед: id -> список сообщений (новые сначала).
+        self.recent: dict[str, list[dict]] = {}
 
     async def me(self) -> dict:
         if self.fail_login:
@@ -54,6 +59,12 @@ class FakeApi:
 
     async def close(self) -> None:
         self.closed = True
+
+    async def dm_channels(self) -> list[dict]:
+        return list(self.dm_channels_data)
+
+    async def recent_messages(self, channel_id: str, limit: int = 20) -> list[dict]:
+        return list(self.recent.get(channel_id, []))
 
 
 class FakeConnection:
@@ -76,9 +87,14 @@ class FakeDialogue:
     def __init__(self, events: list[tuple[str, dict]] | None = None) -> None:
         self.events = events or [("done", {"text": "Привет"})]
         self.calls: list[tuple[str, str, str]] = []
+        # Что пришло к ней «о позыве»: контекст до тега.
+        self.mentions: list[str] = []
 
-    async def handle(self, channel: str, chat_id: str, text: str) -> DialogueStream:
+    async def handle(
+        self, channel: str, chat_id: str, text: str, *, mention: str = ""
+    ) -> DialogueStream:
         self.calls.append((channel, chat_id, text))
+        self.mentions.append(mention)
         stream = DialogueStream()
         for kind, data in self.events:
             await stream.emit(kind, **data)
@@ -93,6 +109,11 @@ class FakeBrowser:
         self.sent: list[tuple[str, list[str]]] = []
         self.opened: list[str] = []
         self.typing: list[str] = []
+        # Кого она замечает как упоминание.
+        self.mention_ids: list[str] = []
+        self.mention_names: list[str] = []
+        # Как её просили читать выше.
+        self.above_reads: list[tuple[int, str]] = []
 
     async def start(self) -> bool:
         return True
@@ -122,6 +143,16 @@ class FakeBrowser:
         self.opened.append(channel_id)
         return True
 
+    def set_last_seen(self, lookup) -> None:
+        self.last_seen = lookup
+
+    @property
+    def main_chat(self) -> str:
+        return ""
+
+    async def open_main_chat(self, user_id: str) -> str:
+        return ""
+
     async def show_typing(self, channel_id: str) -> bool:
         self.typing.append(channel_id)
         return True
@@ -129,6 +160,14 @@ class FakeBrowser:
     async def send(self, channel_id: str, chunks: list[str]) -> dict:
         self.sent.append((channel_id, list(chunks)))
         return {"id": "9001", "chunks": list(chunks)}
+
+    async def set_mentions(self, ids=(), names=()) -> None:
+        self.mention_ids = list(ids)
+        self.mention_names = list(names)
+
+    async def read_above(self, limit: int = 10, channel_id: str = "") -> list[dict]:
+        self.above_reads.append((limit, channel_id))
+        return [{"author": "он", "text": "то, что было выше"}]
 
     def status(self) -> dict:
         return {"running": True, "logged_in": self.logged_in}
@@ -150,6 +189,8 @@ def make_bot(dialogue: FakeDialogue | None = None, **kwargs) -> DiscordCompanion
     bot.connection = connection
     # Паузу между сообщениями в тестах не ждём: она проверяется отдельно.
     bot.min_send_interval_seconds = 0.0
+    # Ожидание тишины тоже: сборку сообщений проверяют отдельные тесты.
+    bot.bundle_wait_seconds = 0.0
     return bot
 
 
@@ -306,6 +347,9 @@ def browser_message(
     content: str = "привет",
     channel_id: str = "42",
     message_id: str = "1561790000000000000",
+    mentioned: bool = False,
+    guild: str = "",
+    before: list[dict] | None = None,
 ) -> dict:
     """Сообщение, прочитанное из окна: там видно имя, а не id."""
     return {
@@ -314,6 +358,9 @@ def browser_message(
         "author": author,
         "content": content,
         "ts": "2026-10-19T20:00:00.000Z",
+        "mentioned": mentioned,
+        "guild": guild,
+        "before": before or [],
     }
 
 
@@ -585,6 +632,296 @@ async def test_stop_word_does_not_call_model():
     await bot._handle_event("MESSAGE_CREATE", incoming("стоп"))
     assert dialogue.calls == []
     assert bot.api.sent == [("42", "Остановилась.")]
+
+
+# --- сообщения подряд ------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_messages_in_a_row_are_answered_once():
+    """Несколько сообщений подряд — один ответ.
+
+    Он пишет по частям («ты там за книгами?», «может дать твиттер-аккаунт?»).
+    Ответ на каждое отдельно — это повторы и вид «она не поняла вопрос».
+    """
+    dialogue = FakeDialogue()
+    bot = make_bot(dialogue)
+    bot.bundle_wait_seconds = 0.05
+    await bot._handle_event("MESSAGE_CREATE", incoming("ты там за книгами?"))
+    await bot._handle_event("MESSAGE_CREATE", incoming("может дать твиттер-аккаунт?"))
+    assert dialogue.calls == []  # ждём, пока он закончит писать
+    await asyncio.sleep(0.3)
+    assert len(dialogue.calls) == 1
+    assert "ты там за книгами?" in dialogue.calls[0][2]
+    assert "может дать твиттер-аккаунт?" in dialogue.calls[0][2]
+
+
+@pytest.mark.asyncio()
+async def test_later_message_starts_a_new_turn():
+    """Ответила — и следующее сообщение снова ждёт своего ответа."""
+    dialogue = FakeDialogue()
+    bot = make_bot(dialogue)
+    bot.bundle_wait_seconds = 0.05
+    await bot._handle_event("MESSAGE_CREATE", incoming("первое"))
+    await asyncio.sleep(0.3)
+    await bot._handle_event("MESSAGE_CREATE", incoming("второе"))
+    await asyncio.sleep(0.3)
+    assert [call[2] for call in dialogue.calls] == ["первое", "второе"]
+
+
+# --- личные беседы мимо окна ---------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_new_message_in_another_chat_is_noticed(db):
+    """Новое в беседе, на которую окно не смотрит, — тоже доходит.
+
+    Окно слышит одну переписку, а личных бесед больше. Поэтому она ещё и
+    спрашивает у Discord, где вообще есть новое.
+    """
+    api = FakeApi()
+    api.dm_channels_data = [{"id": "99", "last_message_id": "150"}]
+    api.recent = {
+        "99": [
+            {
+                "id": "150",
+                "channel_id": "99",
+                "content": "ты где вообще сейчас?",
+                "author": {"id": "7", "bot": False},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    set_kv(db, "discord:last_id:99", "100")
+    await bot._check_dms()
+    assert dialogue.calls == [("discord", "discord:99", "ты где вообще сейчас?")]
+
+
+@pytest.mark.asyncio()
+async def test_own_messages_are_not_treated_as_incoming(db):
+    """Её собственные сообщения она за свои не считает."""
+    api = FakeApi()
+    api.dm_channels_data = [{"id": "99", "last_message_id": "150"}]
+    api.recent = {
+        "99": [
+            {
+                "id": "150",
+                "channel_id": "99",
+                "content": "я сама себе",
+                "author": {"id": "42", "bot": False},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7", "42"))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    set_kv(db, "discord:last_id:99", "100")
+    await bot._check_dms()
+    assert dialogue.calls == []
+
+
+@pytest.mark.asyncio()
+async def test_unread_chat_is_taken_as_history(db):
+    """Беседа, которую она ещё не читала, — это просто история."""
+    api = FakeApi()
+    api.dm_channels_data = [{"id": "99", "last_message_id": "150"}]
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api)
+    bot.token = "test-token"
+    await bot._check_dms()
+    assert dialogue.calls == []
+    assert get_kv(db, "discord:last_id:99", "0") == "150"
+
+
+# --- упоминания -----------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_mention_is_answered_with_the_context_before_it():
+    """Позвали — значит ответить, и с тем, что было до тега.
+
+    Без того, что было до тега, она не понимает, к кому вообще обратились.
+    Контекст уходит отдельной строкой, а текст остаётся его собственным.
+    """
+    browser = FakeBrowser()
+    dialogue = FakeDialogue([("done", {"text": "Слушаю"})])
+    bot = make_bot(
+        dialogue,
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(
+        browser_message(
+            content="@Zera что скажешь?",
+            mentioned=True,
+            before=[
+                {"author": "он", "content": "ты тут?"},
+                {"author": "она", "content": "да, я тут"},
+            ],
+        )
+    )
+    assert len(dialogue.calls) == 1
+    assert dialogue.calls[0][2] == "@Zera что скажешь?"
+    note = dialogue.mentions[0]
+    assert "Тебя позвали" in note
+    assert "ты тут?" in note
+    assert "да, я тут" in note
+
+
+@pytest.mark.asyncio()
+async def test_mention_from_a_server_channel_is_answered():
+    """В серверном канале сообщения в чат не идут — но призыв это адрес ей."""
+    browser = FakeBrowser()
+    dialogue = FakeDialogue([("done", {"text": "Слушаю"})])
+    bot = make_bot(
+        dialogue,
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(
+        browser_message(
+            author="кто-то ещё",
+            content="@Zera вы тут?",
+            channel_id="77",
+            mentioned=True,
+            guild="1561863508713283626",
+        )
+    )
+    assert len(dialogue.calls) == 1
+    assert browser.sent == [("77", ["Слушаю"])]
+
+
+@pytest.mark.asyncio()
+async def test_server_message_without_mention_stays_out_of_chat():
+    """Обычное сообщение сервера в беседу не превращается."""
+    browser = FakeBrowser()
+    dialogue = FakeDialogue()
+    bot = make_bot(
+        dialogue,
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(
+        browser_message(
+            author="кто-то ещё",
+            content="просто пишут в канале",
+            channel_id="77",
+            guild="1561863508713283626",
+        )
+    )
+    assert dialogue.calls == []
+    assert browser.sent == []
+
+
+@pytest.mark.asyncio()
+async def test_own_messages_advance_the_watermark(db):
+    """Свои сообщения тоже считаются прочитанными.
+
+    Иначе опрос всё время перечитывал бы одну и ту же пачку и зря долбил
+    Discord запросами.
+    """
+    api = FakeApi()
+    api.dm_channels_data = [{"id": "99", "last_message_id": "150"}]
+    api.recent = {
+        "99": [
+            {
+                "id": "150",
+                "channel_id": "99",
+                "content": "я сама себе",
+                "author": {"id": "42", "bot": False},
+            }
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7", "42"))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    set_kv(db, "discord:last_id:99", "148")
+    await bot._check_dms()
+    assert dialogue.calls == []
+    assert get_kv(db, "discord:last_id:99", "0") == "150"
+
+
+@pytest.mark.asyncio()
+async def test_mention_in_polled_chat_carries_context(db):
+    """Позвали в беседе, которую окно не показывает, — тоже услышно.
+
+    Опрос спрашивает Discord напрямую, поэтому упоминание он видит сам.
+    """
+    api = FakeApi()
+    api.dm_channels_data = [{"id": "99", "last_message_id": "150"}]
+    api.recent = {
+        "99": [
+            {
+                "id": "150",
+                "channel_id": "99",
+                "content": "<@42> ты тут?",
+                "author": {"id": "7", "bot": False, "username": "он"},
+            },
+            {
+                "id": "149",
+                "channel_id": "99",
+                "content": "кто-нибудь тут?",
+                "author": {"id": "8", "bot": False, "username": "она"},
+            },
+        ]
+    }
+    dialogue = DialogueWithMemory(db)
+    bot = make_bot(dialogue, api=api, allowed_user_ids=("7",))
+    bot.token = "test-token"
+    bot._user_id = "42"
+    set_kv(db, "discord:last_id:99", "148")
+    await bot._check_dms()
+    assert len(dialogue.calls) == 1
+    assert dialogue.calls[0][2] == "<@42> ты тут?"
+    note = dialogue.mentions[0]
+    assert "Тебя позвали" in note
+    assert "кто-нибудь тут?" in note
+
+
+@pytest.mark.asyncio()
+async def test_read_above_looks_in_the_chat_where_she_was_called():
+    """Читать выше надо там, где позвали: в другой беседе переписки нет."""
+    browser = FakeBrowser()
+    bot = make_bot(FakeDialogue(), browser=browser, self_name="Zera")
+    await bot._handle_browser_message(
+        browser_message(content="@Zera", channel_id="77", mentioned=True)
+    )
+    result = await bot.read_above(limit=5)
+    assert result["ok"] is True
+    assert browser.above_reads == [(5, "77")]
+    assert result["messages"] == [{"author": "он", "text": "то, что было выше"}]
+
+
+@pytest.mark.asyncio()
+async def test_window_is_told_who_to_notice():
+    """Окно должно знать, кого замечать: по id и по имени."""
+    browser = FakeBrowser()
+    bot = make_bot(FakeDialogue(), browser=browser, self_name="Zera")
+    bot._user_id = "1561779228293333156"
+    bot._username = "whoeveritmightbehmmm"
+    await bot._refresh_mentions()
+    assert browser.mention_ids == ["1561779228293333156"]
+    assert "Zera" in browser.mention_names
+    assert "whoeveritmightbehmmm" in browser.mention_names
+
+
+def test_mention_is_recognised_by_id_and_by_name():
+    """Упоминание — это «@Имя» или «<@id>», а не любое слово с буквой @."""
+    bot = make_bot(self_name="Zera")
+    bot._user_id = "1561779228293333156"
+    assert bot._is_mention("<@1561779228293333156> привет")
+    assert bot._is_mention("<@!1561779228293333156> привет")
+    assert bot._is_mention("@Zera привет")
+    assert bot._is_mention("@zera")
+    assert not bot._is_mention("@Zeratov привет")
+    assert not bot._is_mention("просто текст")
 
 
 # --- куда она пишет первой ------------------------------------------------------

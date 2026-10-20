@@ -151,6 +151,7 @@ class Dialogue:
         game: str = "",
         his: str = "",
         prefs: str = "",
+        mention: str = "",
     ) -> ContextBundle:
         self._refresh_persona()
         memories = retrieve(
@@ -190,6 +191,7 @@ class Dialogue:
             his=his,
             preferences=prefs,
             place=note,
+            mention=mention,
         )
 
     async def _maybe_play_move(self, chat_id: str, user_text: str) -> tuple[str, bool]:
@@ -312,9 +314,17 @@ class Dialogue:
             return (
                 hint
                 + "\n\nДействий больше не будет. Ответь ему обычной репликой: "
-                "без JSON, без фигурных скобок, просто словами."
+                "без JSON, без фигурных скобок, просто словами. Если ты хотела "
+                "сделать что-то ещё — не выдумывай, что это уже сделано: скажи "
+                "честно, что не успела."
             )
-        return hint + "\n\nТеперь ответь ему текстом, опираясь на результат." + TOOL_SCHEMA_HINT
+        return (
+            hint
+            + "\n\nЕсли того, что он просил, ещё не сделано — сделай следующим "
+            "шагом (JSON-вызов инструмента). Слово «сейчас» ничего не делает: "
+            "переключение, чтение и запись происходят только через инструмент."
+            + TOOL_SCHEMA_HINT
+        )
 
     @staticmethod
     def _no_words_text() -> str:
@@ -436,7 +446,10 @@ class Dialogue:
             "сыграть, посмотреть, что происходит на компьютере) — ответь ОДНИМ JSON "
             'вида {"tool": "имя", "args": {...}} и ничего больше. '
             f"Доступно:\n{self.registry.catalog()}\n"
-            "Никогда не выдумывай, что сделала действие: если нужно действие — вызови его."
+            "Никогда не выдумывай, что сделала действие: если нужно действие — вызови его. "
+            "Прошедшее время «переключилась», «открыла», «посмотрела», «написала» "
+            "уместно ТОЛЬКО после того, как инструмент вернул результат. Не было "
+            "вызова — не было и действия: тогда говори «сейчас переключусь» и вызывай."
         )
 
     # --- основной ход --------------------------------------------------------
@@ -459,12 +472,16 @@ class Dialogue:
         chat_id: str,
         user_text: str,
         stream: DialogueStream | None = None,
+        *,
+        mention: str = "",
     ) -> DialogueStream:
         """Один ход диалога.
 
         Поток можно принести с собой: веб-сервер создаёт его заранее и отдаёт
         клиенту сразу, иначе пришлось бы ждать конца хода, чтобы начать
         его показывать, и панель молчала бы минуту.
+
+        mention — если к ней обратились, тут то, что было в беседе до призыва.
         """
         stream = stream or DialogueStream()
         user_text = (user_text or "").strip()
@@ -528,6 +545,7 @@ class Dialogue:
             game=game_note,
             his=his_line,
             prefs=prefs_line,
+            mention=mention,
         )
         await stream.emit("context", context=context.to_dict())
 

@@ -66,3 +66,23 @@ def test_absence_is_empty_right_after_he_wrote(dialogue):
     save_message(dialogue.conn, channel="web", chat_id="local", role="user", text="я тут")
     bundle = _context(dialogue)
     assert bundle.absence == ""
+
+
+def test_mention_comes_into_the_context(dialogue):
+    """К ней обратились: в контексте видно, что было в беседе до призыва.
+
+    Это контекст разговора, а не слова, которые ей сказали, — поэтому он
+    отдельной строкой, а не частью его реплики.
+    """
+    state = dialogue.emotions.load(dialogue.conn)
+    bundle = dialogue.build_context(
+        "discord",
+        "discord:42",
+        state,
+        "@Zera что скажешь?",
+        mention="Тебя позвали в беседе.\nЧто было до тега:\n- он: ты тут?",
+    )
+    text = bundle.as_text()
+    assert "Тебя позвали в беседе." in text
+    assert "ты тут?" in text
+    assert bundle.to_dict()["mention"].startswith("Тебя позвали")

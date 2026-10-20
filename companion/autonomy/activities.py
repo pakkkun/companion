@@ -29,6 +29,9 @@ SELF_ACTIVITY = (
     "self.reflect",
     "discord.servers",
     "discord.read_channel",
+    "discord.friends",
+    "discord.chats",
+    "discord.open_chat",
 )
 
 WEIGHTS = {
@@ -44,6 +47,9 @@ WEIGHTS = {
     "self.reflect": 1,
     "discord.servers": 1,
     "discord.read_channel": 2,
+    "discord.friends": 1,
+    "discord.chats": 1,
+    "discord.open_chat": 1,
 }
 
 # О чём ей интересно подумать, когда она сама выбирает тему
@@ -201,6 +207,9 @@ ACTIVITY_WORDS = {
     "self.reflect": "думала о себе",
     "discord.servers": "смотрела, где она есть в Discord",
     "discord.read_channel": "читала серверный канал",
+    "discord.friends": "смотрела список друзей",
+    "discord.chats": "смотрела список бесед",
+    "discord.open_chat": "переключилась на другую беседу",
     "initiative": "написала первой",
     "sleep": "спала и собрала день",
     "facts": "запомнила",

@@ -92,6 +92,13 @@ async def _start_discord(
     token = ""
     if channel_cfg.use_token:
         token = os.environ.get(channel_cfg.token_env or "DISCORD_USER_TOKEN", "").strip()
+    # Токен для чтения: Discord не считает чтение спамом, а с ним видно новое
+    # во всех личных беседах сразу, а не только в открытой вкладке.
+    read_token = ""
+    if channel_cfg.use_token_for_reads:
+        read_token = os.environ.get(
+            channel_cfg.token_env or "DISCORD_USER_TOKEN", ""
+        ).strip()
     browser = None
     if channel_cfg.browser.enabled:
         from ..channels.discord_browser import DiscordBrowser
@@ -122,6 +129,7 @@ async def _start_discord(
         allowed_user_names=channel_cfg.allowed_user_names,
         self_name=channel_cfg.self_name,
         browser=browser,
+        read_token=read_token,
     )
     await bot.start()
     return bot

@@ -179,6 +179,38 @@ class DiscordApi:
         data = await self._post("/users/@me/channels", {"recipient_id": user_id})
         return str(data.get("id", ""))
 
+    async def dm_channels(self) -> list[dict[str, Any]]:
+        """Личные беседы: id и номер последнего сообщения в каждой.
+
+        Одним запросом видно, где вообще есть новое: остальное можно и не
+        спрашивать. Сюда попадают и лички, и групповые переписки — обе она
+        читает как «личку».
+        """
+        data = await self._get("/users/@me/channels")
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            channel_id = str(item.get("id") or "")
+            if not channel_id:
+                continue
+            out.append(
+                {
+                    "id": channel_id,
+                    "last_message_id": str(item.get("last_message_id") or ""),
+                }
+            )
+        return out
+
+    async def recent_messages(self, channel_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Последние сообщения беседы: Discord отдаёт новые сначала."""
+        data = await self._get(f"/channels/{channel_id}/messages?limit={max(1, int(limit))}")
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
+
     async def close(self) -> None:
         await self._client.aclose()
 
