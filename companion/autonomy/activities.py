@@ -14,6 +14,7 @@ from typing import Any
 
 from ..config import load_limits
 from ..memory.store import record_activity
+from ..text import clamp
 
 # Что доступно без разрешения пользователя (совпадает с tools_policy.yaml)
 SELF_ACTIVITY = (
@@ -73,7 +74,7 @@ def summarize_result(value: Any, limit: int | None = None) -> str:
     def brief(item: Any, size: int | None = None) -> str:
         if size is None:
             size = limits.news_item
-        return " ".join(str(item).split())[:size]
+        return clamp(" ".join(str(item).split()), size)
 
     def one(key: str, val: Any) -> str:
         if key in _RESULT_SKIP:
@@ -107,7 +108,7 @@ def summarize_result(value: Any, limit: int | None = None) -> str:
     else:
         text = str(value)
     text = " ".join(text.split())
-    return text[:limit] + ("…" if len(text) > limit else "")
+    return clamp(text, limit)
 
 
 async def do_activity(

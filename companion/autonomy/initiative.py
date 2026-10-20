@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..memory.store import record_activity, save_message
+from ..text import clamp
 from ..tools.builtin import activity_result_limit
 from .sleep import Phase, SleepController
 
@@ -182,7 +183,7 @@ class Initiator:
         prompt = (
             f"Причина, по которой ты пишешь первой: {reason}.\n"
             f"Чем ты занималась последней: {activity.get('target', 'ничем')} — "
-            f"{str(activity.get('result', ''))[:activity_result_limit()]}\n"
+            f"{clamp(str(activity.get('result', '')), activity_result_limit())}\n"
             f"Сейчас {datetime.now():%H:%M}.\n"
             f"Что ты точно знаешь о нём: {'; '.join(facts) or 'почти ничего'}\n\n"
             "Напиши ему ОДНУ короткую реплику от первого лица женского рода, 1–2 предложения, "
@@ -277,7 +278,7 @@ class Initiator:
         state["last_ts"] = time.time()
         self._save_state(state)
         record_activity(
-            self.conn, "self", target="initiative", result=text[:activity_result_limit()], note=reason
+            self.conn, "self", target="initiative", result=clamp(text, activity_result_limit()), note=reason
         )
         self.last_message = {"id": message_id, "ts": state["last_ts"], "text": text, "reason": reason}
         SleepController(self.config, self.conn).spend_curiosity()

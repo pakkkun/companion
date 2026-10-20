@@ -13,6 +13,7 @@ from typing import Any
 
 from ..config import load_limits
 from ..empathy import PERSON_LABELS, detect_his_state
+from ..text import clamp
 from .core import EMOTIONS, heuristic_deltas
 
 log = logging.getLogger(__name__)
@@ -137,7 +138,7 @@ class Appraiser:
             significance = max(0.0, min(1.0, _num(data.get("significance"), 0.3)))
             # «Повод» показывается в чате целиком: обрезанная фраза читается
             # как поломка, а не как объяснение.
-            reason = str(data.get("reason", ""))[: load_limits().emotion_reason]
+            reason = clamp(str(data.get("reason", "")), load_limits().emotion_reason)
             # Что чувствует он, а не компаньон: если модель промолчала, читаем сами.
             his_label = str(data.get("his_emotion", "")).strip()
             if his_label not in PERSON_LABELS:
