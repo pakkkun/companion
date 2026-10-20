@@ -16,10 +16,13 @@ from companion.db.db import connect, init_db
 from companion.memory import store
 from companion.memory.audit import (
     apply_decisions,
+    final_text,
     find_duplicates,
     is_duplicate,
     pick_keeper,
     plan,
+    reconcile_duplicates,
+    safe_rewrite,
     subject_of,
 )
 from companion.memory.dream import Dreamer
@@ -175,3 +178,78 @@ def test_old_correction_notes_are_purged(db: sqlite3.Connection):
     ] == 0
     row = db.execute("SELECT retracted FROM facts WHERE id = ?", (fact_id,)).fetchone()
     assert row["retracted"] == 1, "факт должен остаться перекрытым, а не вернуться в память"
+
+
+# --- правка текста факта ----------------------------------------------------
+
+
+def test_rewrite_may_drop_an_unsupported_part():
+    """Правка без новых слов — можно: выдуманную деталь убрать."""
+    original = "Рисует в Clip Studio Paint, открыл шесть PaintTool-ов с референсами"
+    assert safe_rewrite(original, "Рисует в Clip Studio Paint") == "Рисует в Clip Studio Paint"
+
+
+def test_rewrite_may_not_add_new_claims():
+    """Новых слов в правке быть не должно: иначе модель допишет fact."""
+    original = "Он любит пиво"
+    assert safe_rewrite(original, "Он любит пиво и водку") == original
+
+
+def test_rewrite_may_not_flip_negation():
+    """«не» переворачивает смысл факта, его трогать нельзя."""
+    original = "Он не любит пиво"
+    assert safe_rewrite(original, "Он любит пиво") == original
+
+
+def test_rewrite_may_not_add_numbers_or_names():
+    """Числа и имена — часть утверждения, их нельзя вписать заново."""
+    original = "Он играет в Tribes of the East"
+    assert safe_rewrite(original, "Он играет в шесть Tribes of the East") == original
+    assert safe_rewrite(original, "Он играет в Guild Wars") == original
+
+
+def test_manual_rewrite_is_applied_as_is():
+    """Ручная правка — решение человека, её не проверяем."""
+    original = "Предложил завести ей твиттер-аккаунт на отдельную почту"
+    decision = {"manual": True, "text": "Предложил завести ей твиттер-аккаунт"}
+    assert final_text(original, decision) == "Предложил завести ей твиттер-аккаунт"
+
+
+# --- дубли ------------------------------------------------------------------
+
+
+def test_duplicate_group_keeps_the_more_important_fact():
+    """Из группы остаётся самый важный, а не тот, кого выбрала модель."""
+    facts = [
+        {"id": 1, "text": "любит пиво", "importance": 0.4},
+        {"id": 2, "text": "любит пиво и рыбу", "importance": 0.8},
+    ]
+    groups = reconcile_duplicates(facts, {}, [(1, [2])])
+    assert groups == [(2, [1])]
+
+
+def test_duplicate_group_does_not_lose_both_facts(db: sqlite3.Connection):
+    """Если хранителя собираются удалить, второй факт остаётся: знание не теряется."""
+    store.add_fact(db, "любит пиво", subject="user", importance=0.8)
+    store.add_fact(db, "любит пиво и рыбу", subject="user", importance=0.4)
+    facts = store.list_facts(db, limit=10)
+    by_text = {fact["text"]: fact for fact in facts}
+    decisions = {
+        int(by_text["любит пиво"]["id"]): {"action": "drop", "reason": "выдумано"}
+    }
+    groups = reconcile_duplicates(facts, decisions, [(int(by_text["любит пиво"]["id"]), [int(by_text["любит пиво и рыбу"]["id"])])])
+    assert groups == [], "второй факт не должен уходить в дубль"
+
+    apply_decisions(db, facts, decisions, duplicates=groups, tiers=TIERS)
+    left = [row["text"] for row in db.execute("SELECT text FROM facts").fetchall()]
+    assert left == ["любит пиво и рыбу"]
+
+
+def test_human_keeper_is_not_overruled_by_importance():
+    """Если хранителя задал человек, его выбор не обсуждается."""
+    facts = [
+        {"id": 1, "text": "любит пиво", "importance": 0.8},
+        {"id": 2, "text": "любит пиво и рыбу", "importance": 0.4},
+    ]
+    groups = reconcile_duplicates(facts, {}, [(2, [1])], strict=True)
+    assert groups == [(2, [1])]

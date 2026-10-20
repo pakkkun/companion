@@ -76,10 +76,19 @@ def main(argv: list[str] | None = None) -> int:
     p_reset.set_defaults(func=_reset)
 
     p_audit = sub.add_parser(
-        "memory-audit", help="разобрать накопленную память: дубли, важность, «кто»"
+        "memory-audit", help="разобрать накопленную память: дубли, важность, «кто», выдумки"
     )
     p_audit.add_argument("--dry-run", action="store_true", help="только показать план")
     p_audit.add_argument("--yes", action="store_true", help="без этого вопроса не будет")
+    p_audit.add_argument(
+        "--no-evidence",
+        action="store_true",
+        help="без свидетельств (его слов и наблюдений): быстрее, но слепее",
+    )
+    p_audit.add_argument(
+        "--override",
+        help="json с ручными правками решений: {\"152\": {\"action\": \"keep\"}}",
+    )
     p_audit.set_defaults(func=_memory_audit)
 
     args = parser.parse_args(argv)
@@ -128,7 +137,17 @@ def _memory_audit(args: argparse.Namespace) -> int:
 
     from .db.db import connect, init_db
     from .llm.router import Router
-    from .memory.audit import MemoryAuditor, apply_decisions, plan
+    from .memory.audit import (
+        AUDIT_BATCH,
+        EVIDENCE_BATCH,
+        MemoryAuditor,
+        apply_decisions,
+        final_text,
+        pick_keeper,
+        plan,
+        reconcile_duplicates,
+    )
+    from .memory.evidence import collect as collect_evidence
     from .memory.store import list_facts
 
     load_env()
@@ -154,30 +173,68 @@ def _memory_audit(args: argparse.Namespace) -> int:
             print("Нечего разбирать.")
             return 0
 
+        # Дубли: сначала очевидные (слова совпадают), потом смысловые (слова
+        # разные, смысл один — их видно только глазами).
         dupe_plan = plan(facts)
-        duplicates = dupe_plan["duplicate_ids"]
-        print(f"Дублей найдено: {len(duplicates)}")
-        for fact_id in sorted(duplicates):
-            print(f"  дубль #{fact_id}: {dupe_plan['texts'].get(str(fact_id), '')}")
+        lexical_groups = dupe_plan["groups"]
+        groups: list[tuple[int, list[int]]] = []
+        for group in lexical_groups:
+            keeper = pick_keeper(facts, group)
+            groups.append((keeper, [int(item) for item in group if int(item) != keeper]))
+        print(f"Дублей по словам: {sum(len(dups) for _, dups in groups)}")
 
-        survivors = [f for f in facts if int(f["id"]) not in duplicates]
+        survivors = [
+            f
+            for f in facts
+            if not any(int(f["id"]) in dups for _, dups in groups)
+        ]
         router = Router(cfg)
         router.load_probes(conn)
         auditor = MemoryAuditor(router, tiers)
-        decisions = asyncio.run(auditor.audit(survivors))
+
+        # Свидетельства: его собственные слова и то, что открывалось у него на
+        # экране. Без них модель судит о фактах по одному тексту — и выдумки
+        # проходят как правда.
+        evidence = None
+        if not args.no_evidence:
+            evidence = collect_evidence(conn, survivors)
+            unproven = [fid for fid, ev in evidence.items() if not ev.grounded]
+            print(f"Свидетельств собрано для {len(evidence)} фактов, без опоры: {len(unproven)}")
+            for fact_id in sorted(unproven):
+                text = next((str(f["text"]) for f in survivors if int(f["id"]) == fact_id), "")
+                print(f"  без опоры #{fact_id}: {text[:120]}")
+
+        decisions = asyncio.run(
+            auditor.audit(
+                survivors,
+                batch=EVIDENCE_BATCH if evidence else AUDIT_BATCH,
+                evidence=evidence,
+            )
+        )
         print(f"Решений получено: {len(decisions)} из {len(survivors)}")
 
         # Смысловые дубли: слова разные, смысл один — их видно только глазами.
-        semantic = asyncio.run(auditor.find_duplicates(survivors))
-        for group in semantic:
-            keeper = int(group["keeper"])
-            if keeper in duplicates:
-                # Хранитель уже убран как лексический дубль — группу пропускаем.
-                continue
-            for fact_id in group["duplicates"]:
-                if fact_id not in duplicates:
-                    print(f"  дубль #{fact_id}: оставляем #{keeper}")
-                    duplicates.add(fact_id)
+        # Если человек задал слияния сам, модель тут не нужна.
+        decisions, human_groups = _apply_overrides(decisions, args.override)
+        if human_groups is None:
+            semantic = asyncio.run(auditor.find_duplicates(survivors))
+            for group in semantic:
+                keeper = int(group["keeper"])
+                duplicates = [int(item) for item in group["duplicates"]]
+                if not duplicates:
+                    continue
+                groups.append((keeper, duplicates))
+                print(f"  смысловой дубль: оставляем #{keeper}, убираем {duplicates}")
+        else:
+            for keeper, duplicates in human_groups:
+                groups.append((keeper, duplicates))
+                print(f"  слияние вручную: оставляем #{keeper}, убираем {duplicates}")
+
+        # Кто останется в группе дублей: модель могла собираться удалить
+        # хранителя — тогда остаётся следующий, и знание не пропадает.
+        final_groups = reconcile_duplicates(
+            facts, decisions, groups, strict=human_groups is not None
+        )
 
         if args.dry_run:
             print("\nПлан (ничего не применено):")
@@ -186,10 +243,18 @@ def _memory_audit(args: argparse.Namespace) -> int:
                 if not decision:
                     continue
                 mark = "удалить" if decision["action"] == "drop" else "оставить"
-                print(
+                line = (
                     f"  #{fact['id']} {mark} важность {decision['importance']:.2f} "
                     f"кто={decision['subject']} — {decision['reason']}"
                 )
+                print(line)
+                new_text = final_text(str(fact["text"]), decision)
+                if new_text != str(fact["text"]):
+                    print(f"      было: {fact['text']}")
+                    print(f"      стало: {new_text}")
+            for keeper, dups in final_groups:
+                for fact_id in dups:
+                    print(f"  #{fact_id} удалить — дубль (остаётся #{keeper})")
             return 0
 
         if not args.yes:
@@ -203,18 +268,91 @@ def _memory_audit(args: argparse.Namespace) -> int:
             conn,
             facts,
             decisions,
-            duplicate_ids=duplicates,
+            duplicates=final_groups,
             tiers=tiers,
         )
         print("\nГотово.")
         print(f"  оставлено : {report['kept']}")
         print(f"  удалено   : {report['dropped']}")
         print(f"  переоценено: {report['rescaled']}")
+        print(f"  исправлено: {report['rewritten']}")
         for fact_id, reason in sorted(report["reasons"].items()):
             print(f"  #{fact_id}: {reason}")
+        _save_audit_report(conn, report)
         return 0
     finally:
         conn.close()
+
+
+def _apply_overrides(
+    decisions: dict[int, dict], path: str | None
+) -> tuple[dict[int, dict], list[tuple[int, list[int]]] | None]:
+    """Ручные правки к решениям модели: у человека последнее слово.
+
+    Файл — json вида:
+      {"facts": {"137": {"action": "keep", "importance": 0.6}},
+       "groups": [{"keeper": 209, "duplicates": [182]}]}
+
+    «facts» заменяет решение модели по указанным фактам; текст из правки
+    применяется как есть — это решение человека, а не модели. «groups» задаёт
+    точный список слияний и заменяет размышления модели о дублях.
+    """
+    if not path:
+        return decisions, None
+    import json
+    from pathlib import Path
+
+    source = Path(path)
+    if not source.exists():
+        print(f"Файл правок не найден: {source}")
+        return decisions, None
+    payload = json.loads(source.read_text(encoding="utf-8")) or {}
+    for key, value in (payload.get("facts") or {}).items():
+        fact_id = int(key)
+        current = dict(decisions.get(fact_id) or {})
+        if "action" in value:
+            current["action"] = "drop" if str(value["action"]) == "drop" else "keep"
+        if "importance" in value:
+            current["importance"] = max(0.0, min(1.0, float(value["importance"])))
+        if "subject" in value:
+            from .memory.audit import subject_of
+
+            current["subject"] = subject_of(value["subject"])
+        if "text" in value:
+            current["text"] = str(value["text"])
+            current["manual"] = True
+        if "reason" in value:
+            current["reason"] = str(value["reason"])
+        current.setdefault("reason", "правка вручную")
+        decisions[fact_id] = current
+        print(f"  правка вручную: #{fact_id} — {current.get('reason')}")
+
+    groups: list[tuple[int, list[int]]] | None = None
+    if payload.get("groups") is not None:
+        groups = [
+            (int(item["keeper"]), [int(fid) for fid in item.get("duplicates") or []])
+            for item in payload["groups"]
+        ]
+        print(f"  слияний задано вручную: {len(groups)}")
+    return decisions, groups
+
+
+def _save_audit_report(conn, report: dict) -> None:
+    """Оставить разбор в базе: что и почему убрали."""
+    import json
+    from datetime import UTC, datetime
+
+    from .db.db import set_kv
+
+    payload = {
+        "kept": report.get("kept", 0),
+        "dropped": report.get("dropped", 0),
+        "rescaled": report.get("rescaled", 0),
+        "rewritten": report.get("rewritten", 0),
+        "reasons": report.get("reasons", {}),
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    set_kv(conn, "memory.audit.report", json.dumps(payload, ensure_ascii=False))
 
 
 def _probe(args: argparse.Namespace) -> int:
