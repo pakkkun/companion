@@ -264,7 +264,7 @@ class VisionRouter:
 
 
 @pytest.mark.asyncio
-async def test_screen_look_tool_describes_the_screen(db, monkeypatch, tmp_path):
+async def test_screen_look_tool_describes_the_screen(db, cfg, monkeypatch, tmp_path):
     """Инструмент смотрит на экран и возвращает то, что разглядела."""
     import companion.machine.screen as screen_module
 
@@ -277,10 +277,35 @@ async def test_screen_look_tool_describes_the_screen(db, monkeypatch, tmp_path):
     tool = registry.get("screen.look")
     assert tool is not None
     router = VisionRouter()
-    result = await tool.handler(question="что открыто?", conn=db, ctx={"router": router})
+    result = await tool.handler(
+        question="что открыто?",
+        conn=db,
+        ctx={"router": router, "policy": cfg.tool_policy},
+    )
     assert result["ok"] is True
     assert result["description"] == "на экране Discord и GIMP"
     assert router.seen == [b"\x89PNG\r\n\x1a\n"]
+
+
+@pytest.mark.asyncio
+async def test_screen_look_tool_obeys_the_policy(db, cfg, monkeypatch, tmp_path):
+    """Политика запрещает снимки — инструмент не снимает экран."""
+    import companion.machine.screen as screen_module
+
+    def _boom(dest, **kwargs):  # noqa: ANN001, ANN202 - снимка быть не должно
+        raise AssertionError("снимок экрана не разрешён")
+
+    monkeypatch.setattr(screen_module, "capture_screen", _boom)
+    narrow = {
+        **cfg.tool_policy,
+        "machine_observation": {"allowed": ["active_window_title"]},
+    }
+    registry = register_all(Registry())
+    tool = registry.get("screen.look")
+    assert tool is not None
+    result = await tool.handler(conn=db, ctx={"router": VisionRouter(), "policy": narrow})
+    assert result["ok"] is False
+    assert "политикой" in result["reason"]
 
 
 @pytest.mark.asyncio

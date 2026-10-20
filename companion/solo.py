@@ -55,7 +55,12 @@ def screenshot_allowed(config) -> bool:  # noqa: ANN001 - AppConfig
     Политика — единственное место, где решается, можно ли смотреть на экран.
     Даже если она захочет сама, без разрешения снимка не будет.
     """
-    observation = (config.tool_policy.get("machine_observation") or {})
+    return screenshot_allowed_in(config.tool_policy)
+
+
+def screenshot_allowed_in(policy: dict[str, Any] | None) -> bool:
+    """То же, но по самой политике: так же работают инструменты."""
+    observation = (policy or {}).get("machine_observation") or {}
     allowed = set(observation.get("allowed") or [])
     return "screenshot" in allowed
 
@@ -282,5 +287,6 @@ __all__ = [
     "recent_thoughts",
     "save_thought",
     "screenshot_allowed",
+    "screenshot_allowed_in",
     "thought_texts",
 ]

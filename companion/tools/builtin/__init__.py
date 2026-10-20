@@ -996,12 +996,20 @@ def _register_solo(registry: Registry) -> None:
         topic: str = "",
         place: str = "",
         conn: Any = None,
+        ctx: Any = None,
         **_: Any,
     ) -> dict[str, Any]:
         from ...solo import save_thought
 
+        context = ctx or {}
         thought_id = save_thought(
-            conn, text, topic=topic, place=place, source="dialog", channel="dialog"
+            conn,
+            text,
+            topic=topic,
+            place=place,
+            source="dialog",
+            channel=str(context.get("channel") or "dialog"),
+            chat_id=str(context.get("chat_id") or ""),
         )
         return {"ok": True, "id": thought_id, "text": text}
 
@@ -1043,9 +1051,12 @@ def _register_screen(registry: Registry) -> None:
         question: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
         from ...machine.screen import capture_screen
-        from ...solo import SCREENSHOT_DIR
+        from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
-        router = (ctx or {}).get("router")
+        context = ctx or {}
+        if not screenshot_allowed_in(context.get("policy")):
+            return {"ok": False, "reason": "снимки экрана запрещены политикой"}
+        router = context.get("router")
         if router is None:
             return {"ok": False, "reason": "нечем смотреть"}
         path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
@@ -1068,10 +1079,12 @@ def _register_screen(registry: Registry) -> None:
         policy=READ,
         cooldown_s=15.0,
     )
-    async def screen_capture(conn: Any = None, **_: Any) -> dict[str, Any]:
+    async def screen_capture(conn: Any = None, ctx: Any = None, **_: Any) -> dict[str, Any]:
         from ...machine.screen import capture_screen
-        from ...solo import SCREENSHOT_DIR
+        from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
+        if not screenshot_allowed_in((ctx or {}).get("policy")):
+            return {"ok": False, "reason": "снимки экрана запрещены политикой"}
         path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}

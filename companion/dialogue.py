@@ -723,10 +723,14 @@ class Dialogue:
                 channel=channel,
                 ctx={
                     "chat_id": chat_id,
+                    "channel": channel,
                     "router": self.router,
                     "reader": self.reader,
                     "tabs": self.tabs,
                     "discord": self.discord,
+                    # Политика — там же, где её проверяют: инструмент должен
+                    # знать, разрешён ли ему снимок экрана.
+                    "policy": self.config.tool_policy,
                 },
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
