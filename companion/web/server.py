@@ -504,6 +504,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "sigmoid": cfg.emotions.sigmoid,
             "mirroring": cfg.emotions.mirroring,
             "rumination_chance": cfg.emotions.rumination_chance,
+            # Сколько тема «не отпускает» может держаться, если её не сняли.
+            "rumination_ttl_minutes": getattr(
+                cfg.emotions, "rumination_ttl_minutes", 720.0
+            ),
             "history": history,
         }
 
@@ -542,6 +546,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "last_plan": autonomy.last_plan,
             "duty": {"why": duty["why"], "action": duty["action"]} if duty else None,
             "mood": mood.label,
+            # Что у неё в голове: состояние целиком, чтобы панель показала
+            # и «не отпускает», а не только ярлык настроения.
+            "emotion": mood.as_dict(),
+            "rumination_ttl_minutes": getattr(
+                cfg.emotions, "rumination_ttl_minutes", 720.0
+            ),
             "budget_left": autonomy.budget_left(),
             "enabled": cfg.autonomy.enabled,
             "he_around": around,

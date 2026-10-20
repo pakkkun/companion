@@ -23,6 +23,12 @@ from ..config import AppConfig
 from ..db.db import get_kv, set_kv, transaction
 from ..dialogue import Dialogue
 from ..memory import store
+from .attachments import (
+    Attachment,
+    describe_attachments,
+    from_dom,
+    from_message,
+)
 from .discord_api import (
     DiscordApi,
     DiscordApiError,
@@ -53,6 +59,8 @@ NOT_DELIVERED_COOLDOWN_SECONDS = 6 * 3600
 # Сколько недоставленных реплик держать в очереди и как часто её проверять.
 PENDING_LIMIT = 5
 PENDING_RETRY_SECONDS = 30.0
+# Сколько ждать, пока модель разглядит присланную картинку.
+ATTACHMENT_WAIT_SECONDS = 60.0
 # Где шёл разговор: переживает перезапуск, иначе после него панель забывает беседу.
 LAST_CHAT_KEY = "discord:last_chat"
 # До какого времени Discord не спрашиваем: переживает перезапуск, иначе
@@ -228,6 +236,11 @@ class DiscordCompanion:
         # Канал -> сервер: в серверном канале адрес канала другой, и отвечать
         # туда надо по-настоящему, а не в личку.
         self._channel_guild: dict[str, str] = {}
+        # Прикреплённые картинки: их надо разглядеть, иначе она не поймёт,
+        # что ей прислали. Описание идёт параллельно ожиданию тишины.
+        self._incoming_attachments: dict[str, list[Attachment]] = {}
+        self._attachment_task: dict[str, asyncio.Task[None]] = {}
+        self._attachment_note: dict[str, str] = {}
 
     # --- запуск и остановка --------------------------------------------------
 
@@ -532,13 +545,16 @@ class DiscordCompanion:
             author = message.get("author") or {}
             author_id = str(author.get("id") or "")
             text = str(message.get("content") or "").strip()
+            # Картинка в сообщении — тоже сообщение: без текста она выглядит
+            # пустым, и она бы решила, что ему нечего показать.
+            attachments = from_message(message)
             mentioned = self._is_mention(text)
             is_own = bool(self._user_id) and author_id == self._user_id
             if message_id and not self._already_seen(channel_id, message_id):
                 # Считали: что бы это ни было, повторно не переберём. Свои
                 # сообщения тоже — иначе опрос всё время перечитывал бы их.
                 self._remember_id(channel_id, message_id)
-                if text and not is_own and not author.get("bot"):
+                if (text or attachments) and not is_own and not author.get("bot"):
                     if mentioned and first_sight and not self._is_recent(
                         message, grace_seconds
                     ):
@@ -557,25 +573,34 @@ class DiscordCompanion:
                             self._readable(text),
                             mention=self._mention_note(context[-8:]),
                             author_id=author_id,
+                            attachments=attachments,
                         )
                     elif only_mentions:
                         # Серверный канал: без призыва это чужая болтовня,
                         # в беседу она не идёт.
                         pass
                     elif self._is_allowed(author_id):
-                        await self._process_incoming(channel_id, text, author_id=author_id)
+                        await self._process_incoming(
+                            channel_id, text, author_id=author_id, attachments=attachments
+                        )
                     else:
                         log.info(
                             "Discord: сообщение от постороннего (id %s) — пропускаю",
                             author_id,
                         )
-            if text:
+            if text or attachments:
+                content = text
+                if attachments:
+                    # В контексте она видит, что было картинкой: иначе разговор
+                    # выглядит пустым.
+                    names = ", ".join(item.label for item in attachments)
+                    content = f"{text} (вложение: {names})".strip()
                 context.append(
                     {
                         "author": str(
                             author.get("global_name") or author.get("username") or "кто-то"
                         ),
-                        "content": text,
+                        "content": content,
                     }
                 )
 
@@ -694,7 +719,8 @@ class DiscordCompanion:
             return
         text = (data.get("content") or "").strip()
         channel_id = str(data.get("channel_id") or "")
-        if not text or not channel_id:
+        attachments = from_message(data)
+        if not (text or attachments) or not channel_id:
             return
         if str(data.get("guild_id") or "").strip():
             # Серверный канал: в чат пересылается только личка. Сервер она
@@ -706,16 +732,23 @@ class DiscordCompanion:
         # Запоминаем ДО обработки: если отправка сорвётся, она всё равно уже
         # прочитала это сообщение, и перезапуск не должен начать переписку заново.
         self._remember_id(channel_id, str(data.get("id") or ""))
-        await self._process_incoming(channel_id, text, author_id=str(author.get("id") or ""))
+        await self._process_incoming(
+            channel_id,
+            text,
+            author_id=str(author.get("id") or ""),
+            attachments=attachments,
+        )
 
     async def _handle_browser_message(self, data: dict[str, Any]) -> None:
         """Новое сообщение, прочитанное прямо из окна браузера."""
         author = str(data.get("author") or "").strip()
         text = str(data.get("content") or "").strip()
         channel_id = str(data.get("channel_id") or "")
+        # Картинка в сообщении: в окне у неё только адрес, без текста.
+        attachments = from_dom(data)
         # Тегнули её: к ней обратились, а не просто написали рядом.
         mentioned = bool(data.get("mentioned"))
-        if not text or not channel_id:
+        if not (text or attachments) or not channel_id:
             return
         if str(data.get("guild") or "").strip() and not mentioned:
             # Серверный канал: в чат пересылается только личка. Но если
@@ -739,9 +772,10 @@ class DiscordCompanion:
                 channel_id,
                 self._readable(text),
                 mention=self._mention_note(data.get("before") or []),
+                attachments=attachments,
             )
             return
-        await self._process_incoming(channel_id, text)
+        await self._process_incoming(channel_id, text, attachments=attachments)
 
     @staticmethod
     def _mention_note(before: Any) -> str:
@@ -829,6 +863,7 @@ class DiscordCompanion:
         text: str,
         mention: str = "",
         author_id: str = "",
+        attachments: list[Attachment] | None = None,
     ) -> None:
         """Входящее сообщение: копим и отвечаем, когда он закончит писать.
 
@@ -839,6 +874,7 @@ class DiscordCompanion:
 
         mention — если к ней обратились, тут то, что было в беседе до призыва.
         author_id — кто написал: главный собеседник или нет.
+        attachments — картинки из сообщения: их надо разглядеть.
         """
         self._last_chat = (channel_id, time.time())
         self._remember_chat(channel_id)
@@ -848,9 +884,14 @@ class DiscordCompanion:
             self._incoming_mention[channel_id] = mention
         if author_id:
             self._incoming_author[channel_id] = author_id
+        if attachments:
+            self._note_attachments(channel_id, attachments)
         if self.bundle_wait_seconds <= 0:
             # Без ожидания тишины отвечаем сразу: так проверяют сам диалог.
             texts = self._incoming.pop(channel_id, [])
+            note = await self._attachment_note_for(channel_id)
+            if note:
+                texts.append(note)
             await self._answer(
                 channel_id,
                 texts,
@@ -865,6 +906,56 @@ class DiscordCompanion:
             self._reply_to_incoming(channel_id), name=f"discord-turn-{channel_id}"
         )
 
+    # --- вложения -------------------------------------------------------------
+
+    def _note_attachments(self, channel_id: str, attachments: list[Attachment]) -> None:
+        """Картинки из сообщения: разглядеть и запомнить, что она увидела."""
+        items = self._incoming_attachments.setdefault(channel_id, [])
+        for item in attachments:
+            if item not in items:
+                items.append(item)
+        task = self._attachment_task.get(channel_id)
+        if task is not None and not task.done():
+            # Описание уже идёт: новые вложения оно подхватит само.
+            return
+        self._attachment_task[channel_id] = asyncio.create_task(
+            self._describe_attachments(channel_id), name=f"discord-attach-{channel_id}"
+        )
+
+    async def _describe_attachments(self, channel_id: str) -> None:
+        """Разглядеть вложения: модель со зрением смотрит картинку и говорит словами."""
+        while True:
+            items = list(self._incoming_attachments.get(channel_id) or [])
+            if not items:
+                self._incoming_attachments.pop(channel_id, None)
+                return
+            try:
+                note = await describe_attachments(getattr(self.dialogue, "router", None), items)
+            except Exception as exc:  # noqa: BLE001 - картинка не та, беда не наша
+                log.info("Discord: вложения не разглядели: %s", exc)
+                note = ""
+            if note:
+                previous = self._attachment_note.get(channel_id, "")
+                self._attachment_note[channel_id] = f"{previous}\n{note}".strip()
+            # Убираем то, что разглядели: всё остальное пришло позже.
+            self._incoming_attachments[channel_id] = [
+                item for item in (self._incoming_attachments.get(channel_id) or []) if item not in items
+            ]
+
+    async def _attachment_note_for(self, channel_id: str) -> str:
+        """Дождаться описания картинок: отвечать, не разглядев их, — значит врать."""
+        task = self._attachment_task.get(channel_id)
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=ATTACHMENT_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - не разглядели, ответим без этого
+                pass
+        note = self._attachment_note.pop(channel_id, "")
+        self._attachment_task.pop(channel_id, None)
+        return note
+
     async def _reply_to_incoming(self, channel_id: str) -> None:
         """Дождаться тишины и ответить на всё, что пришло подряд."""
         try:
@@ -877,6 +968,9 @@ class DiscordCompanion:
         self._incoming_task.pop(channel_id, None)
         if not texts:
             return
+        note = await self._attachment_note_for(channel_id)
+        if note:
+            texts.append(note)
         if len(texts) > 1:
             log.info("Discord: отвечаю на %d сообщений подряд, канал %s", len(texts), channel_id)
         await self._answer(channel_id, texts, mention, author_id)

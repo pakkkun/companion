@@ -255,6 +255,23 @@ function emotionCard(emotion, appraisal) {
     ${emotion.rumination ? `<div class="kv"><span>не отпускает</span><span>${esc(emotion.rumination)}</span></div>` : ""}
     ${appraisal ? `<div class="kv"><span>оценка</span><span>${esc(appraisal.source)} · ${Math.round((appraisal.significance || 0) * 100)}%</span></div>` : ""}`;
 }
+
+/* «Не отпускает» — отдельным блоком: это не строка в настроении, а то,
+   что занимает её голову. Видно, сколько держит и когда отпустит. */
+function ruminationBlock(emotion, ttlMinutes) {
+  if (!emotion || !emotion.rumination) return '<span class="pill">ничего не держит</span>';
+  const at = Number(emotion.rumination_at || 0);
+  const ttl = Number(ttlMinutes || 0);
+  const ageMin = at ? Math.max(0, Math.round((Date.now() / 1000 - at) / 60)) : 0;
+  const age = ageMin < 60 ? `${ageMin} мин` : `${Math.floor(ageMin / 60)} ч ${ageMin % 60} мин`;
+  const until = at && ttl ? new Date((at + ttl * 60) * 1000).toLocaleString("ru-RU") : "—";
+  return kvTable({
+    тема: emotion.rumination,
+    "держит уже": age,
+    "отпустит к": until,
+  });
+}
+
 const fmt = (v) => (v >= 0 ? "+" : "") + Number(v || 0).toFixed(2);
 
 function kvTable(obj) {
@@ -362,6 +379,7 @@ async function refreshLife() {
     автономия: data.enabled ? "вкл" : "выкл",
   });
   $("#life-budget").textContent = `бюджет часа: ${data.budget_left ?? "—"}`;
+  $("#life-rumination").innerHTML = ruminationBlock(data.emotion, data.rumination_ttl_minutes);
   const init = data.initiative || {};
   $("#life-initiative").innerHTML = kvTable({
     "пишет первой": init.enabled ? "да" : "нет",

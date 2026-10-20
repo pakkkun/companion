@@ -1,0 +1,275 @@
+"""Вложения в беседе: картинки, которые прислали.
+
+Discord отдаёт вложение файлом, а не текстом: у сообщения есть список
+attachments с адресом, именем и типом. Без разбора вложений сообщение с
+картинкой выглядит пустым — и она решает, что ей ничего не прислали, и
+отвечает «не вижу, что прислали».
+
+Здесь три вещи: собрать вложения из сообщения, скачать картинку и
+превратить её в текст через модель со зрением. Тот же путь использует
+инструмент `image.look`: посмотреть на картинку, адрес которой известен.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+# Сколько весит максимальная картинка. Больше — не качаем: это уже не
+# «картинка в беседе», а файл.
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+# Как долго ждать скачивания.
+DOWNLOAD_TIMEOUT_S = 30.0
+
+IMAGE_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/avif",
+}
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif")
+
+# Адрес картинки в окне Discord: аватарки и эмодзи живут по другим путям.
+ATTACHMENT_URL_MARK = "/attachments/"
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+# Куда складывать то, что она посмотрела. Вне git: это личное.
+ATTACHMENT_DIR = "data/attachments"
+
+DESCRIBE_ASK = (
+    "Опиши эту картинку по-русски: что на ней изображено, какой текст на ней "
+    "написан (перепиши важное дословно) и что это значит. Отвечай обычным "
+    "текстом, без разметки и заголовков. Если это таблица, список или документ — "
+    "перепиши пункты. Не выдумывай того, чего на картинке нет."
+)
+
+# Сколько места описание занимает в разговоре: длинный пересказ всё равно
+# полезнее, чем ничего, но в контекст он должен влезать.
+DESCRIPTION_LIMIT = 2000
+
+
+@dataclass
+class Attachment:
+    """Вложение: адрес, имя и что это за файл."""
+
+    url: str
+    filename: str = ""
+    content_type: str = ""
+    width: int = 0
+    height: int = 0
+    size: int = 0
+
+    @property
+    def is_image(self) -> bool:
+        """Картинка ли это: по типу, а если типа нет — по имени файла."""
+        kind = (self.content_type or "").split(";")[0].strip().lower()
+        if kind:
+            return kind in IMAGE_TYPES or kind.startswith("image/")
+        name = (self.filename or self.url.split("?")[0]).lower()
+        return name.endswith(IMAGE_SUFFIXES)
+
+    @property
+    def label(self) -> str:
+        """Как назвать вложение в тексте."""
+        return self.filename or self.url.rsplit("/", 1)[-1].split("?")[0] or "картинка"
+
+
+def from_message(message: dict[str, Any]) -> list[Attachment]:
+    """Вложения из сообщения API Discord."""
+    out: list[Attachment] = []
+    for item in message.get("attachments") or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or item.get("proxy_url") or "").strip()
+        if not url.startswith("http"):
+            continue
+        out.append(
+            Attachment(
+                url=url,
+                filename=str(item.get("filename") or ""),
+                content_type=str(item.get("content_type") or ""),
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+                size=int(item.get("size") or 0),
+            )
+        )
+    return out
+
+
+def from_dom(entry: dict[str, Any]) -> list[Attachment]:
+    """Картинки из окна браузера: там у сообщения есть только адреса.
+
+    Адрес вытаскивает сам скрипт в окне: только вложения, без аватарок.
+    """
+    out: list[Attachment] = []
+    for url in entry.get("images") or []:
+        text = str(url or "").strip()
+        if not text.startswith("http") or ATTACHMENT_URL_MARK not in text:
+            continue
+        name = text.split("?")[0].rsplit("/", 1)[-1]
+        out.append(Attachment(url=text, filename=name))
+    return out
+
+
+async def fetch_image(
+    url: str, *, client: Any = None, max_bytes: int = MAX_IMAGE_BYTES
+) -> tuple[bytes, str] | None:
+    """Скачать картинку. Возвращает байты и тип, либо None.
+
+    None — это не картинка, не скачалось или слишком большая: молча отдавать
+    такое модели нельзя, она бы описала то, чего не видела.
+    """
+    import httpx
+
+    own = client is None
+    if own:
+        client = httpx.AsyncClient(timeout=DOWNLOAD_TIMEOUT_S, follow_redirects=True)
+    try:
+        async with client.stream("GET", url) as resp:
+            if resp.status_code != 200:
+                log.info("Вложение не скачалось: %s (%s)", resp.status_code, url[:120])
+                return None
+            kind = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if kind and not (kind in IMAGE_TYPES or kind.startswith("image/")):
+                log.info("Вложение не картинка: %s (%s)", kind, url[:120])
+                return None
+            data = bytearray()
+            async for chunk in resp.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    log.info("Вложение слишком большое: %s", url[:120])
+                    return None
+            if not data:
+                return None
+            return bytes(data), kind or "image/png"
+    except Exception as exc:  # noqa: BLE001 - сеть отвалилась, это не повод падать
+        log.info("Вложение не скачалось: %s (%s)", exc, url[:120])
+        return None
+    finally:
+        if own:
+            await client.aclose()
+
+
+def save_image(data: bytes, filename: str = "image.png") -> str:
+    """Положить картинку в data/attachments: чтобы можно было посмотреть и позже."""
+    from pathlib import Path
+
+    try:
+        folder = Path(ATTACHMENT_DIR)
+        folder.mkdir(parents=True, exist_ok=True)
+        safe = _SAFE_NAME.sub("_", filename or "image.png")[-60:]
+        target = folder / safe
+        index = 1
+        while target.exists():
+            stem, _, suffix = safe.rpartition(".")
+            target = folder / f"{stem or safe}_{index}.{suffix}" if stem else folder / f"{safe}_{index}"
+            index += 1
+        target.write_bytes(data)
+        return str(target)
+    except OSError as exc:  # noqa: BLE001 - файл не сохранился, но картинка уже есть
+        log.info("Картинку не сохранил: %s", exc)
+        return ""
+
+
+def read_saved_image(path: str) -> tuple[bytes, str] | None:
+    """Прочитать сохранённую картинку.
+
+    Только из папки с вложениями: путь не должен превращаться в способ
+    прочитать что угодно на диске.
+    """
+    import mimetypes
+    from pathlib import Path
+
+    try:
+        root = Path(ATTACHMENT_DIR).resolve()
+        target = Path(path)
+        if not target.is_absolute():
+            # Путь из сообщения вида «data/attachments/image.png».
+            target = Path.cwd() / target
+        target = target.resolve()
+    except OSError:
+        return None
+    if root not in target.parents or not target.exists():
+        return None
+    try:
+        data = target.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return None
+    kind = mimetypes.guess_type(target.name)[0] or "image/png"
+    if not kind.startswith("image/"):
+        return None
+    return data, kind
+
+
+async def describe_image(router: Any, data: bytes, *, ask: str = "") -> str:
+    """Что на картинке — словами. Пустая строка, если разглядеть не вышло."""
+    if router is None:
+        return ""
+    question = ask or DESCRIBE_ASK
+    try:
+        text = await router.describe_image("vision", data, question)
+    except Exception as exc:  # noqa: BLE001 - модель молчит, это не повод падать
+        log.info("Картинку не разглядели: %s", exc)
+        return ""
+    from ..text import clamp
+
+    return clamp((text or "").strip(), DESCRIPTION_LIMIT)
+
+
+async def describe_attachments(
+    router: Any, attachments: list[Attachment], *, ask: str = ""
+) -> str:
+    """Вложения — текстом: строки вида «[картинка: описание]».
+
+    Не-картинки тоже упоминаются: она должна знать, что файл прислали, даже
+    если открыть его нечем.
+    """
+    if not attachments:
+        return ""
+    lines: list[str] = []
+    for item in attachments:
+        if not item.is_image:
+            lines.append(f"[файл {item.label}: не открываю, знаю только имя]")
+            continue
+        fetched = await fetch_image(item.url)
+        if fetched is None:
+            lines.append(f"[картинка {item.label}: не получилось забрать]")
+            continue
+        data, _kind = fetched
+        saved = save_image(data, item.label)
+        description = await describe_image(router, data, ask=ask)
+        if not description:
+            lines.append(f"[картинка {item.label}: не разглядела]")
+            continue
+        line = f"[картинка {item.label}: {description}]"
+        if saved:
+            # Путь оставляем: к этой картинке можно вернуться и рассмотреть
+            # её ещё раз через `image.look`.
+            line += f" (файл: {saved})"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+__all__ = [
+    "Attachment",
+    "DESCRIBE_ASK",
+    "MAX_IMAGE_BYTES",
+    "describe_attachments",
+    "describe_image",
+    "fetch_image",
+    "from_dom",
+    "from_message",
+    "read_saved_image",
+    "save_image",
+]

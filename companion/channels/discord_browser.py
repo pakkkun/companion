@@ -161,18 +161,34 @@ WATCH_SCRIPT = r"""
         return out.reverse();
     };
 
+    // Картинки в сообщении: у вложений адрес содержит /attachments/, а
+    // аватарки и эмодзи живут по другим путям. Без этого фильтра она бы
+    // «посмотрела» на аватарку отправителя.
+    const imagesOf = (el) => {
+        const out = [];
+        el.querySelectorAll('img').forEach((img) => {
+            const src = img.getAttribute('src') || '';
+            if (!src.startsWith('https://cdn.discordapp.com/attachments/')) return;
+            if (!out.includes(src)) out.push(src);
+        });
+        return out;
+    };
+
     const publish = (el, ids) => {
         const content = el.querySelector('[id^="message-content-"]');
         const time = el.querySelector('time');
         const author = authorOf(el);
         const text = content ? (content.innerText || '').trim() : '';
-        if (!text) return;
+        const images = imagesOf(el);
+        // Сообщение без текста, но с картинкой — тоже сообщение.
+        if (!text && !images.length) return;
         const mentioned = mentionsHer(el);
         const payload = {
             id: ids.message,
             channel_id: ids.channel,
             author: author,
             content: text,
+            images: images,
             ts: time ? (time.getAttribute('datetime') || '') : '',
             // Где это написано: личная переписка или серверный канал.
             // В чат пересылается только личка, поэтому канал известен сразу.

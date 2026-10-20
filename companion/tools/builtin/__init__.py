@@ -1113,6 +1113,65 @@ def _register_screen(registry: Registry) -> None:
         return {"ok": True, "image": str(path)}
 
     @registry.tool(
+        "image.look",
+        "Посмотреть на картинку и сказать, что на ней: по адресу или по пути к файлу",
+        {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "адрес картинки (http/https) или путь к сохранённому файлу",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "что именно её интересует на картинке",
+                },
+            },
+            "required": ["url"],
+        },
+        policy=READ,
+        cooldown_s=5.0,
+    )
+    async def image_look(
+        url: str = "", question: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...channels.attachments import (
+            describe_image,
+            fetch_image,
+            read_saved_image,
+            save_image,
+        )
+        from ...solo import screenshot_allowed_in
+
+        context = ctx or {}
+        # Смотреть вообще — по тому же правилу, что и снимки экрана.
+        if not screenshot_allowed_in(context.get("policy")):
+            return {"ok": False, "reason": "смотреть запрещено политикой"}
+        address = (url or "").strip()
+        if not address:
+            return {"ok": False, "reason": "нужен адрес картинки или путь к файлу"}
+        path = ""
+        if address.startswith(("http://", "https://")):
+            fetched = await fetch_image(address)
+            if fetched is None:
+                return {"ok": False, "reason": "не скачалось или это не картинка"}
+            data, _kind = fetched
+        else:
+            # Уже сохранённая картинка: то, что она видела раньше.
+            saved = read_saved_image(address)
+            if saved is None:
+                return {"ok": False, "reason": "не нашла такой картинки"}
+            data, _kind = saved
+        router = context.get("router")
+        description = await describe_image(router, data, ask=question)
+        if not description:
+            return {"ok": False, "reason": "не разглядела"}
+        if not path:
+            name = address.split("?")[0].rsplit("/", 1)[-1] or "image.png"
+            path = save_image(data, name)
+        return {"ok": True, "description": description, "image": path}
+
+    @registry.tool(
         "apps.windows",
         "Посмотреть, какие окна сейчас открыты на компьютере",
         {"type": "object", "properties": {}},
