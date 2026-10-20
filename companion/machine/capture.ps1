@@ -2,20 +2,31 @@
 #
 # Снимок нужен, чтобы она могла посмотреть на экран своими глазами, а не
 # гадать по заголовку окна. Скрипт ничего не меняет: только читает кадр и
-# сохраняет его в файл. Разрешение уменьшается, чтобы картинка не съедала
-# лимит запроса к модели.
+# сохраняет его в файл.
+#
+# По умолчанию снимок идёт в натуральную величину: уменьшенный снимок
+# широкого рабочего стола превращал мелкий текст в кашу, и модель потом
+# додумывала его от себя. MaxWidth, если задан, ограничивает ширину.
+# Region (-Left -Top -Width -Height) снимает только кусок экрана — так
+# окно читается в натуральную величину, даже если рабочий стол широкий.
 
 param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [int]$MaxWidth = 1280,
-    [switch]$Primary
+    [int]$MaxWidth = 0,
+    [switch]$Primary,
+    [int]$Left = 0,
+    [int]$Top = 0,
+    [int]$Width = 0,
+    [int]$Height = 0
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if ($Primary) {
+if ($Width -gt 0 -and $Height -gt 0) {
+    $bounds = New-Object System.Drawing.Rectangle $Left, $Top, $Width, $Height
+} elseif ($Primary) {
     $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 } else {
     $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen

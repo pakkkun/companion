@@ -367,6 +367,16 @@ BOOKS_API = "https://openlibrary.org/search.json"
 # и лента выглядит «сломанной», хотя сеть в порядке.
 USER_AGENT = "companion/0.1 (local ai companion)"
 
+# Правило для чтения снимка экрана. Модель зрения на мелком тексте
+# уверенно выдумывает слова и имена, а потом их повторяют как правду.
+# Поэтому неразборчивое так и помечается неразборчивым.
+READ_SCREEN_RULES = (
+    "Не выдумывай того, чего не видно. Переписывай только то, что реально "
+    "прочитала. Если текст мелкий, обрезан или размыт — так и напиши "
+    "«неразборчиво» вместо догадки. Имена, названия каналов и серверов "
+    "переписывай дословно; если сомневаешь в слове — отметь, что не уверена."
+)
+
 
 def news_feeds() -> dict[str, str]:
     """Ленты новостей: из конфига, а этот список — запасной.
@@ -1042,16 +1052,29 @@ def _register_screen(registry: Registry) -> None:
                 "question": {
                     "type": "string",
                     "description": "что именно её интересует на экране",
-                }
+                },
+                "window": {
+                    "type": "string",
+                    "description": (
+                        "окно, которое снять (например, «Discord»). Снимок одного "
+                        "окна читается в натуральную величину, и мелкий текст виден"
+                    ),
+                },
             },
         },
         policy=READ,
         cooldown_s=10.0,
     )
     async def screen_look(
-        question: str = "", conn: Any = None, ctx: Any = None, **_: Any
+        question: str = "", window: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...machine.screen import capture_scale, capture_screen, virtual_screen
+        from ...machine.screen import (
+            capture_scale,
+            capture_screen,
+            find_window,
+            virtual_screen,
+            window_rect,
+        )
         from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
         context = ctx or {}
@@ -1060,14 +1083,36 @@ def _register_screen(registry: Registry) -> None:
         router = context.get("router")
         if router is None:
             return {"ok": False, "reason": "нечем смотреть"}
-        path = capture_screen(SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png")
+        origin_x, origin_y, virtual_width, virtual_height = virtual_screen()
+        region: tuple[int, int, int, int] | None = None
+        window_title = ""
+        if window.strip():
+            found = find_window(window)
+            if found is None:
+                return {"ok": False, "reason": f"окно «{window.strip()}» не нашлось"}
+            hwnd, window_title = found
+            rect = window_rect(hwnd)
+            if rect is None:
+                return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
+            region = rect
+        path = capture_screen(
+            SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         ask = question or (
             "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
-            "что видно в них и на что это похоже. Не выдумывай того, чего не видно."
+            "что видно в них и на что это похоже."
         )
-        origin_x, origin_y, virtual_width, virtual_height = virtual_screen()
+        # Правило честности — всегда, даже когда вопрос задала она сама:
+        # размытый текст модель додумывает, а потом говорит это как правду.
+        ask = f"{ask}\n\n{READ_SCREEN_RULES}"
+        if window_title:
+            # Чтобы названные ею точки совпали с тем, куда кликает инструмент.
+            ask += (
+                f"\n\nЭто снимок окна «{window_title}» в натуральную величину. "
+                "Точки на нём считаются от левого верхнего угла этого окна."
+            )
         screen = {
             "width": virtual_width,
             "height": virtual_height,
@@ -1077,6 +1122,16 @@ def _register_screen(registry: Registry) -> None:
             # потом нажать настоящую кнопку.
             "scale": round(capture_scale(), 3),
         }
+        if window_title:
+            # Снимок окна: координаты в нём — от левого верхнего угла окна.
+            screen["window"] = window_title
+            screen["origin"] = [region[0], region[1]] if region else []
+            screen["size"] = [region[2], region[3]] if region else []
+            screen["note"] = (
+                "Снимок только этого окна, в натуральную величину. Точки на нём "
+                "считаются от левого верхнего угла окна: нажимать через "
+                f"input.click с window=«{window_title}»."
+            )
         try:
             description = await router.describe_image("vision", path.read_bytes(), ask)
         except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет

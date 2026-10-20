@@ -309,6 +309,83 @@ async def test_screen_look_tool_obeys_the_policy(db, cfg, monkeypatch, tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_screen_look_can_capture_one_window(db, cfg, monkeypatch, tmp_path):
+    """Окно снимается в натуральную величину: так мелкий текст читается."""
+    import companion.machine.screen as screen_module
+
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    seen: dict[str, object] = {}
+
+    def _capture(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена снимка
+        seen.update(kwargs)
+        return shot
+
+    monkeypatch.setattr(screen_module, "capture_screen", _capture)
+    monkeypatch.setattr(screen_module, "find_window", lambda needle: (42, "Гоев ковчег - Discord"))
+    monkeypatch.setattr(screen_module, "window_rect", lambda hwnd: (10, 20, 800, 600))
+
+    registry = register_all(Registry())
+    tool = registry.get("screen.look")
+    assert tool is not None
+    result = await tool.handler(
+        window="Discord",
+        conn=db,
+        ctx={"router": VisionRouter(), "policy": cfg.tool_policy},
+    )
+    assert result["ok"] is True
+    assert seen["region"] == (10, 20, 800, 600)
+    assert result["screen"]["window"] == "Гоев ковчег - Discord"
+    assert result["screen"]["origin"] == [10, 20]
+
+
+@pytest.mark.asyncio
+async def test_screen_look_says_when_the_window_is_not_found(db, cfg, monkeypatch):
+    """Нет окна — честно об этом, а не снимок всего экрана вместо него."""
+    import companion.machine.screen as screen_module
+
+    monkeypatch.setattr(screen_module, "find_window", lambda needle: None)
+    registry = register_all(Registry())
+    tool = registry.get("screen.look")
+    assert tool is not None
+    result = await tool.handler(
+        window="НетТакого",
+        conn=db,
+        ctx={"router": VisionRouter(), "policy": cfg.tool_policy},
+    )
+    assert result["ok"] is False
+    assert "не нашлось" in result["reason"]
+
+
+@pytest.mark.asyncio
+async def test_screen_look_asks_the_model_to_be_honest(db, cfg, monkeypatch, tmp_path):
+    """В просьбе модели есть запрет додумывать неразборчивый текст."""
+    import companion.machine.screen as screen_module
+
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(screen_module, "capture_screen", lambda dest, **kwargs: shot)
+
+    class _Router:
+        prompt = ""
+
+        async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
+            self.prompt = prompt
+            return "окно"
+
+    router = _Router()
+    registry = register_all(Registry())
+    tool = registry.get("screen.look")
+    assert tool is not None
+    await tool.handler(
+        question="что написано?",
+        conn=db,
+        ctx={"router": router, "policy": cfg.tool_policy},
+    )
+    assert "неразборчиво" in router.prompt
+
+
+@pytest.mark.asyncio
 async def test_apps_windows_tool_lists_titles(db, monkeypatch):
     import companion.machine.screen as screen_module
 

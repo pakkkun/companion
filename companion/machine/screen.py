@@ -28,6 +28,8 @@ _MIN_TITLE = 2
 
 # Во сколько раз координаты снимка меньше настоящих. Снимок уменьшают, чтобы
 # картинка не съедала лимит запроса к модели, а клик должен попасть туда же.
+# При натуральном снимке множитель равен единице: пиксели снимка и есть
+# пиксели экрана.
 _capture_scale: float = 1.0
 
 
@@ -81,8 +83,21 @@ def _remember_scale(dest: Path) -> None:
         _capture_scale = 1.0
 
 
-def capture_screen(dest: Path, *, max_width: int = 1280, primary: bool = False) -> Path | None:
+def capture_screen(
+    dest: Path,
+    *,
+    max_width: int = 0,
+    primary: bool = False,
+    region: tuple[int, int, int, int] | None = None,
+) -> Path | None:
     """Снимок экрана в PNG. None — если снимок не получился.
+
+    max_width=0 — снимок в натуральную величину, без уменьшения. Так мелкий
+    текст остаётся читаемым: уменьшенный снимок широкого рабочего стола
+    превращал подписи в кашу, и модель потом додумывала их от себя.
+
+    region — кусок экрана (лево, верх, ширина, высота). Снимок одного окна
+    в натуральную величину читается куда лучше, чем целый рабочий стол.
 
     Скрипт лежит рядом с модулем: одна и та же логика нужна и сервису, и
     ручной проверке из консоли.
@@ -106,6 +121,18 @@ def capture_screen(dest: Path, *, max_width: int = 1280, primary: bool = False) 
     ]
     if primary:
         args.append("-Primary")
+    if region:
+        left, top, width, height = region
+        args += [
+            "-Left",
+            str(int(left)),
+            "-Top",
+            str(int(top)),
+            "-Width",
+            str(int(width)),
+            "-Height",
+            str(int(height)),
+        ]
     try:
         proc = subprocess.run(  # noqa: S603 - свой скрипт, аргументы под контролем
             args,
@@ -120,8 +147,74 @@ def capture_screen(dest: Path, *, max_width: int = 1280, primary: bool = False) 
         detail = proc.stderr.decode("utf-8", "replace").strip()[:200]
         log.warning("Снимок экрана не сделан: %s", detail or f"код {proc.returncode}")
         return None
-    _remember_scale(dest)
+    if region:
+        # Снимок куска экрана: его пиксели — пиксели экрана, без уменьшения.
+        global _capture_scale
+        _capture_scale = 1.0
+    else:
+        _remember_scale(dest)
     return dest
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Прямоугольник окна: (лево, верх, ширина, высота)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import win32gui  # type: ignore[import-not-found]
+
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    except Exception as exc:  # noqa: BLE001 - окно могло закрыться
+        log.debug("Прямоугольник окна недоступен: %s", exc)
+        return None
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    return left, top, width, height
+
+
+def _foreground_window() -> tuple[int, str] | None:
+    """Окно, в котором человек сейчас работает: (hwnd, заголовок)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import win32gui  # type: ignore[import-not-found]
+
+        hwnd = int(win32gui.GetForegroundWindow() or 0)
+        if not hwnd:
+            return None
+        return hwnd, win32gui.GetWindowText(hwnd).strip()
+    except Exception as exc:  # noqa: BLE001 - окно могло закрыться
+        log.debug("Активное окно недоступно: %s", exc)
+        return None
+
+
+def find_window(needle: str) -> tuple[int, str] | None:
+    """Найти окно по подстроке заголовка. Возвращает (hwnd, заголовок).
+
+    Подстрока ищется без учёта регистра: её присылает модель, и написана она
+    может быть как угодно.
+
+    Сначала смотрим на то окно, в котором человек сейчас работает: «Discord»
+    должен означать тот Discord, который открыт перед ним, а не первый
+    подходящий в списке.
+    """
+    want = (needle or "").strip().casefold()
+    if not want:
+        return None
+    active = _foreground_window()
+    if active is not None and want in active[1].casefold():
+        return active
+    best: tuple[int, str] | None = None
+    for item in list_windows(limit=60):
+        title = str(item.get("title") or "").strip()
+        if not title or want not in title.casefold():
+            continue
+        # Самое короткое совпадение — обычно точное имя окна, а не заголовок
+        # вкладки внутри него.
+        if best is None or len(title) < len(best[1]):
+            best = (int(item["hwnd"]), title)
+    return best
 
 
 def list_windows(limit: int = 20) -> list[dict[str, Any]]:
@@ -219,7 +312,9 @@ __all__ = [
     "capture_scale",
     "capture_screen",
     "clipboard_text",
+    "find_window",
     "list_windows",
     "screen_size",
     "virtual_screen",
+    "window_rect",
 ]
