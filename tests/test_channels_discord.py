@@ -113,6 +113,7 @@ class FakeDialogue:
         mention: str = "",
         author_id: str = "",
         picture: dict | None = None,
+        may_silence: bool = False,
     ) -> DialogueStream:
         self.calls.append((channel, chat_id, text))
         self.mentions.append(mention)

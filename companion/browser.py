@@ -72,8 +72,25 @@ CARDS_JS = r"""
 """
 
 
-POSTS_WITH_IMAGES_JS = r"""
+SEARCH_RESULTS_JS = r"""
 (sel) => {
+  const out = [];
+  for (const card of Array.from(document.querySelectorAll(sel || 'div.result'))) {
+    const link = card.querySelector('a.result__a') || card.querySelector('a');
+    if (!link) continue;
+    const title = (link.innerText || link.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!title) continue;
+    const snippetEl = card.querySelector('.result__snippet') || card.querySelector('a.result__snippet');
+    const snippet = snippetEl
+      ? (snippetEl.innerText || snippetEl.textContent || '').replace(/\s+/g, ' ').trim()
+      : '';
+    out.push({title: title, url: link.href || '', text: snippet});
+  }
+  return out;
+}
+"""
+
+POSTS_WITH_IMAGES_JS = r"""(sel) => {
   const text = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
   const lines = (el) => (el.innerText || el.textContent || '').trim().split('\n')
     .map((s) => s.trim()).filter(Boolean);

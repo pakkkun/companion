@@ -12,6 +12,7 @@ import random
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 
 from ...browser import POSTS_WITH_IMAGES_JS
 from ...config import load_limits
@@ -721,6 +722,52 @@ def _register_web(registry: Registry) -> None:
             for doc in docs
         ]
         return {"query": query, "books": books}
+
+    @registry.tool(
+        "web.search",
+        "Искать в интернете. Поисковик — DuckDuckGo: он отдаёт выдачу браузеру, "
+        "а Google браузеру не доверяет. Возвращает заголовки, ссылки и короткие "
+        "описания; читать найденное — инструментом browser.read.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "что ищем"},
+                "limit": {"type": "integer", "description": "сколько результатов, по умолчанию 8"},
+            },
+            "required": ["query"],
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def web_search(
+        query: str = "", limit: int = 8, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...browser import SEARCH_RESULTS_JS
+
+        reader = (ctx or {}).get("reader")
+        if reader is None or not getattr(reader, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        text = str(query or "").strip()
+        if not text:
+            return {"ok": False, "reason": "нечего искать"}
+        url = f"https://duckduckgo.com/?q={quote_plus(text)}"
+        data = await reader.read(
+            url,
+            extract_js=SEARCH_RESULTS_JS,
+            wait_selector="div.result",
+            limit=max(1, min(int(limit), 20)),
+            raw=True,
+        )
+        if not data.get("ok"):
+            return data
+        items = list(data.get("items") or [])
+        if not items:
+            return {
+                "ok": False,
+                "reason": "поиск ничего не вернул: страница не отрисовалась",
+                "url": url,
+            }
+        return {"ok": True, "query": text, "url": url, "items": items}
 
     @registry.tool(
         "web.read_page",

@@ -253,11 +253,30 @@ class Dialogue:
             elsewhere=self._elsewhere_lines(channel, chat_id),
             gap=self._channel_gap(channel, chat_id),
             x_accounts=self._x_accounts(),
+            nicknames=self._nicknames(),
             knowledge=self._knowledge_lines(),
             thoughts=thought_texts(
                 self.conn, limit=self.config.solo.thoughts_in_prompt
             ),
         )
+
+    def _nicknames(self) -> str:
+        """Как к нему можно обратиться: и по имени, и по кличке.
+
+        В общем канале, где несколько человек, она решает сама, к кому
+        обращаться, — и для этого ей нужны имена.
+        """
+        from .config import load_config
+
+        try:
+            channel = load_config().channel("discord")
+        except Exception as exc:  # noqa: BLE001 - конфиг читается всегда, но пусть
+            log.debug("диалог: не прочитал имена собеседника: %s", exc)
+            return ""
+        names = [str(name).strip() for name in (channel.allowed_user_names or ()) if str(name).strip()]
+        if not names:
+            return ""
+        return ", ".join(names)
 
     def _knowledge_lines(self) -> list[str]:
         """Её собственные заметки: несколько последних, чтобы помнила.
@@ -461,13 +480,15 @@ class Dialogue:
             return {}
         return result if isinstance(result, dict) and result.get("ok") else {}
 
-    def _may_skip(self, author_id: str) -> bool:
+    def _may_skip(self, author_id: str, may_silence: bool = False) -> bool:
         """Можно ли ей решить промолчать.
 
-        Главному собеседнику она отвечает всегда: молчание, которое никто не
-        объяснил, обижает сильнее ответа. Всем остальным её решение действует —
-        это её право, а не её каприз.
+        В личке главному собеседнику она отвечает всегда: молчание, которое
+        никто не объяснил, обижает сильнее ответа. В общем канале — другое
+        дело: там отвечать на каждое сообщение нельзя, и решает она сама.
         """
+        if may_silence:
+            return True
         if not author_id:
             return False
         primary = self.config.channel("discord").primary_user_id
@@ -726,6 +747,7 @@ class Dialogue:
         mention: str = "",
         author_id: str = "",
         picture: dict[str, Any] | None = None,
+        may_silence: bool = False,
     ) -> DialogueStream:
         """Один ход диалога.
 
@@ -756,6 +778,7 @@ class Dialogue:
                 author_id=author_id,
                 think_task=think_task,
                 picture=picture,
+                may_silence=may_silence,
             )
         except Exception as exc:  # noqa: BLE001 - ход не должен зависать
             # Любая неожиданная ошибка внутри хода не должна оставлять человека
@@ -804,6 +827,7 @@ class Dialogue:
         author_id: str = "",
         think_task: Any = None,
         picture: dict[str, Any] | None = None,
+        may_silence: bool = False,
     ) -> DialogueStream:
         """Тело хода: от оценки эмоции до реплики."""
         self._appraisal_turn += 1
@@ -882,7 +906,7 @@ class Dialogue:
             context.thoughts = [item for item in context.thoughts if item != context.thought]
             await stream.emit("thought", thought=thought)
             await stream.emit("context", context=context.to_dict())
-            if thought.get("verdict") == VERDICT_SKIP and self._may_skip(author_id):
+            if thought.get("verdict") == VERDICT_SKIP and self._may_skip(author_id, may_silence):
                 # Она решила промолчать. Её решение — не для главного
                 # собеседника: с ним молчание обижает сильнее ответа.
                 log.info("Она решила промолчать: %s", context.thought[:120])

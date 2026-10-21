@@ -51,6 +51,8 @@ class ContextBundle:
     # Что она может читать в X: список аккаунтов. В описании инструмента он
     # тоже есть, но там длинная строка, и до неё она не добирается.
     x_accounts: str = ""
+    # Как к нему можно обратиться: формально и по кличке.
+    nicknames: str = ""
     # Её собственные заметки: то, что она подметила сама.
     knowledge: list[str] = field(default_factory=list)
     # Чем она думала недавно — чтобы не повторяться и не забывать.
@@ -75,6 +77,8 @@ class ContextBundle:
             lines.append(self.gap)
         if self.x_accounts:
             lines.append(f"Аккаунты X, которые ты читаешь: {self.x_accounts}")
+        if self.nicknames:
+            lines.append(f"Как к нему можно обратиться: {self.nicknames}")
         if self.machine:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.seen:
@@ -147,6 +151,7 @@ class ContextBundle:
             "elsewhere": self.elsewhere,
             "gap": self.gap,
             "x_accounts": self.x_accounts,
+            "nicknames": self.nicknames,
             "knowledge": list(self.knowledge),
             "thoughts": self.thoughts,
             "text": self.as_text(),

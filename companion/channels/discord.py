@@ -211,6 +211,12 @@ class DiscordCompanion:
         self.mention_grace_seconds = float(
             getattr(channel_cfg, "mention_grace_seconds", 900.0) or 900.0
         )
+        # Окно контекста: позвали — и она остаётся в разговоре, пока тема
+        # та же. Каждое сообщение продлевает окно.
+        self.context_minutes = float(
+            getattr(channel_cfg, "context_minutes", 10.0) or 10.0
+        )
+        self._context_until: dict[str, float] = {}
         self._last_sent_at = 0.0
         # Отправки — строго по очереди: поле ввода в браузере одно на всех.
         self._send_lock = asyncio.Lock()
@@ -607,6 +613,9 @@ class DiscordCompanion:
                         # К ней обратились: даже от незнакомца, даже в серверном
                         # канале. Это ровно то, о чём она должна узнать.
                         self._mention_channel = channel_id
+                        # Окно контекста: дальше в этом канале тегать её
+                        # не нужно — тема та же.
+                        self._open_context(channel_id)
                         log.info("Discord: позвали в беседе %s — отвечаю", channel_id)
                         await self._process_incoming(
                             channel_id,
@@ -617,9 +626,18 @@ class DiscordCompanion:
                             context_attachments=self._picture_above(context),
                         )
                     elif only_mentions:
+                        if self._context_open(channel_id):
+                            # Окно открыто: беседу читает, отвечать не обязана.
+                            self._open_context(channel_id)
+                            await self._process_incoming(
+                                channel_id,
+                                text,
+                                mention=self._context_note(channel_id),
+                                author_id=author_id,
+                                attachments=attachments,
+                            )
                         # Серверный канал: без призыва это чужая болтовня,
                         # в беседу она не идёт.
-                        pass
                     elif self._is_allowed(author_id):
                         await self._process_incoming(
                             channel_id, text, author_id=author_id, attachments=attachments
@@ -718,9 +736,42 @@ class DiscordCompanion:
                 return True
         return False
 
+    # --- окно контекста --------------------------------------------------------
+
+    def _open_context(self, channel_id: str) -> None:
+        """Позвали: она остаётся в разговоре этого канала.
+
+        Окно скользящее: каждое новое сообщение продлевает его, пока она сама
+        не решит, что тема ушла.
+        """
+        self._context_until[channel_id] = time.time() + self.context_minutes * 60
+
+    def _context_open(self, channel_id: str) -> bool:
+        """Открыто ли окно контекста в этом канале."""
+        until = float(self._context_until.get(channel_id) or 0.0)
+        if until <= 0:
+            return False
+        if time.time() > until:
+            self._context_until.pop(channel_id, None)
+            return False
+        return True
+
+    def _close_context(self, channel_id: str) -> None:
+        """Тема ушла — разговор закрыт."""
+        self._context_until.pop(channel_id, None)
+
+    def _context_note(self, channel_id: str) -> str:
+        """Строка для промпта: она в контексте канала."""
+        minutes = max(1, int(self.context_minutes))
+        return (
+            f"Ты в контексте этого канала: тебя позвали, и разговор всё тот же "
+            f"(окно {minutes} мин, каждое сообщение его продлевает). Отвечать "
+            "не обязана на каждое сообщение — только если есть повод, и тому, "
+            "кому по делу. Если тема ушла — промолчи, и разговор закроется."
+        )
+
     def _use_token(self, token: str) -> None:
         """Токен из окна: он годится для чтения, но не для отправки.
-
         Отправку через API мы не включаем: Discord считает такие запросы
         самостоятельным письмом и метит аккаунт.
         """
@@ -809,19 +860,20 @@ class DiscordCompanion:
         mentioned = bool(data.get("mentioned"))
         if not (text or attachments) or not channel_id:
             return
-        if str(data.get("guild") or "").strip() and not mentioned:
+        guild_id = str(data.get("guild") or "").strip()
+        in_context = bool(guild_id) and not mentioned and self._context_open(channel_id)
+        if guild_id and not mentioned and not in_context:
             # Серверный канал: в чат пересылается только личка. Но если
             # позвали — это уже к ней, и она отвечает там же.
             log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
             return
-        guild_id = str(data.get("guild") or "").strip()
         if guild_id:
             # Какому серверу принадлежит канал: без этого ответ ушёл бы в
             # личку вместо того канала, где её позвали.
             self._channel_guild[channel_id] = guild_id
         if self.self_name and author.casefold() == self.self_name.casefold():
             return  # это она сама
-        if not mentioned and not self._is_allowed_name(author):
+        if not mentioned and not in_context and not self._is_allowed_name(author):
             log.info("Discord: сообщение от постороннего (%s) — пропускаю", author or "?")
             return
         if self._already_seen(channel_id, str(data.get("id") or "")):
@@ -831,13 +883,29 @@ class DiscordCompanion:
         if mentioned:
             # Запоминаем, где позвали: «читать выше» нужно в той же беседе.
             self._mention_channel = channel_id
+            # Окно контекста: дальше в этом канале тегать её не нужно.
+            self._open_context(channel_id)
             log.info("Discord: позвали в беседе %s — отвечаю", channel_id)
             await self._process_incoming(
                 channel_id,
                 self._readable(text),
                 mention=self._mention_note(data.get("before") or []),
+                author_id=str(data.get("user_id") or ""),
                 attachments=attachments,
                 context_attachments=self._picture_above_browser(data.get("before") or []),
+            )
+            return
+        if in_context:
+            # Окно открыто: беседу читает, отвечать не обязана. Каждое
+            # сообщение продлевает окно, пока тема та же.
+            self._open_context(channel_id)
+            log.info("Discord: канал %s — она в контексте, читаю", channel_id)
+            await self._process_incoming(
+                channel_id,
+                text,
+                mention=self._context_note(channel_id),
+                author_id=str(data.get("user_id") or ""),
+                attachments=attachments,
             )
             return
         await self._process_incoming(channel_id, text, attachments=attachments)
@@ -1173,9 +1241,18 @@ class DiscordCompanion:
         """Гоняет общий диалог и возвращает реплику и возможный запрос подтверждения."""
         if self.lifecycle is not None:
             self.lifecycle.on_message(text=text)
+        # В серверном канале ей можно промолчать: отвечать на каждое сообщение
+        # беседы нельзя, и решает она сама.
+        may_silence = bool(self._channel_guild.get(chat_id))
         try:
             stream = await self.dialogue.handle(
-                CHANNEL_NAME, chat_id, text, mention=mention, author_id=author_id, picture=picture
+                CHANNEL_NAME,
+                chat_id,
+                text,
+                mention=mention,
+                author_id=author_id,
+                picture=picture,
+                may_silence=may_silence,
             )
         except Exception as exc:  # noqa: BLE001 - канал не должен ронять сервис
             log.error("Discord: диалог упал (%s): %s", type(exc).__name__, exc)
@@ -1202,6 +1279,12 @@ class DiscordCompanion:
         if approval is not None:
             # Диалог в этом случае не может ничего сказать: она ждёт решения.
             reply = "Мне нужно твоё подтверждение, чтобы это сделать."
+        elif not reply.strip() and may_silence:
+            # Она промолчала: тема в этом канале её больше не держит — окно
+            # контекста закрывается, и снова звать её придётся.
+            if self._context_open(chat_id):
+                log.info("Discord: канал %s — она промолчала, окно контекста закрыто", chat_id)
+                self._close_context(chat_id)
         if self.lifecycle is not None:
             self.lifecycle.mark_idle()
         return reply, approval
