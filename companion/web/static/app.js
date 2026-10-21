@@ -526,8 +526,7 @@ async function refreshMemory(query) {
       { label: "вес", key: "score" },
       { label: "текст", key: "text" },
     ]);
-  }
-  $$("[data-evidence]").forEach((btn) =>
+  }  $$("[data-evidence]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       const data = await api.get(`/api/facts/${btn.dataset.evidence}/evidence`);
       const box = $("#fact-evidence");
@@ -711,6 +710,7 @@ const REFRESHERS = {
   life: refreshLife,
   solo: refreshSolo,
   memory: refreshMemory,
+  knowledge: refreshKnowledge,
   emotions: refreshEmotions,
   activity: refreshActivity,
   machine: refreshMachine,
@@ -722,6 +722,7 @@ const TAB_NAMES = {
   life: "жизнь",
   solo: "размышления",
   memory: "память",
+  knowledge: "знания",
   emotions: "эмоции",
   activity: "активности",
   machine: "машина",
@@ -775,6 +776,29 @@ function schedulePoll() {
 
 $("#memory-search").addEventListener("click", () => refreshMemory($("#memory-query").value.trim()));
 $("#memory-all").addEventListener("click", () => refreshMemory());
+
+// База знаний: вкладки-дерево и записи — то, что она подметила сама.
+async function refreshKnowledge(query) {
+  const data = await api.get(`/api/knowledge${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+  const tabs = (data.categories || []).map(
+    (c) =>
+      `<div class="kv-row"><span>${esc(c.path)}</span><span class="pill">${esc(c.records)}</span></div>`,
+  );
+  $("#knowledge-tabs").innerHTML = tabs.length
+    ? tabs.join("")
+    : '<span class="pill">вкладок пока нет</span>';
+  $("#knowledge-records").innerHTML = table(data.records || [], [
+    { label: "вкладка", get: (r) => r.category_path || "—" },
+    { label: "заголовок", key: "title" },
+    { label: "запись", key: "text" },
+    { label: "откуда", key: "source" },
+    { label: "когда", get: (r) => localTime(r.ts, true) },
+  ]);
+}
+$("#knowledge-search").addEventListener("click", () =>
+  refreshKnowledge($("#knowledge-query").value.trim()),
+);
+$("#knowledge-all").addEventListener("click", () => refreshKnowledge());
 
 // Кнопки одиночного чата: «подумать» и «подумать, посмотрев на экран».
 async function soloThink(look) {

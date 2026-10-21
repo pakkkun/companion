@@ -23,6 +23,7 @@
   <button class="tab" data-tab="life">Жизнь</button>
   <button class="tab" data-tab="solo">Размышления</button>
   <button class="tab" data-tab="memory">Память</button>
+  <button class="tab" data-tab="knowledge">Знания</button>
   <button class="tab" data-tab="emotions">Эмоции</button>
   <button class="tab" data-tab="activity">Активности</button>
   <button class="tab" data-tab="machine">Машина</button>
@@ -138,6 +139,25 @@
     </div>
     <h3>Свидетельства факта</h3>
     <div id="fact-evidence" class="card small" hidden></div>
+  </section>
+
+  <!-- ЗНАНИЯ -->
+  <section id="tab-knowledge" class="panel">
+    <div class="row">
+      <input id="knowledge-query" placeholder="поиск по базе знаний: что она подметила…" />
+      <button id="knowledge-search">Найти</button>
+      <button id="knowledge-all">Показать всё</button>
+    </div>
+    <div class="grid">
+      <div>
+        <h3>Вкладки</h3>
+        <div id="knowledge-tabs" class="card small scroll"></div>
+      </div>
+      <div>
+        <h3>Записи</h3>
+        <div id="knowledge-records" class="card scroll"></div>
+      </div>
+    </div>
   </section>
 
   <!-- ЭМОЦИИ -->

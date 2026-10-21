@@ -502,6 +502,32 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             ],
         }
 
+    @app.get("/api/knowledge")
+    async def api_knowledge(q: str = "", category: str = "") -> dict[str, Any]:
+        """База знаний: вкладки-дерево и записи.
+
+        Факты живут в памяти, знания — здесь: то, что она подметила сама.
+        """
+        from ..memory.knowledge import find_category, list_categories, list_records, search_records
+
+        conn: sqlite3.Connection = state["conn"]
+        categories = list_categories(conn)
+        if category:
+            found = find_category(conn, category)
+            records = (
+                list_records(conn, category_id=int(found["id"]), limit=200) if found else []
+            )
+        elif q:
+            records = search_records(conn, q, limit=50)
+        else:
+            records = list_records(conn, limit=200)
+        return {
+            "query": q,
+            "category": category,
+            "categories": categories,
+            "records": records,
+        }
+
     @app.post("/api/facts")
     async def api_add_fact(request: FactRequest) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
