@@ -869,6 +869,17 @@ class Dialogue:
                 think_task=think_task,
                 picture=picture,
             )
+        except Exception as exc:  # noqa: BLE001 - ход не должен зависать
+            # Любая неожиданная ошибка внутри хода не должна оставлять человека
+            # перед пустым экраном: говорим честно, что сломалось.
+            log.exception("Диалог оборвался: %s", exc)
+            reply = self._unavailable_text(exc)
+            try:
+                await stream.fail(reply)
+                self._remember_reply(channel, chat_id, reply, self.emotions.load(self.conn))
+            except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
+                log.exception("Диалог: не удалось отправить отказ")
+            return stream
         finally:
             # Мысль, о которой никто не спросил, не должна висеть в фоне.
             if think_task is not None and not think_task.done():

@@ -93,12 +93,15 @@ class BaseClient:
         }
 
     @staticmethod
-    def _raise_for_status(resp: httpx.Response) -> None:
+    async def _raise_for_status(resp: httpx.Response) -> None:
         if resp.status_code in (401, 403):
             raise LLMAuthError(f"Ключ отклонён ({resp.status_code})")
         if resp.status_code == 429 or resp.status_code >= 500:
             raise LLMUnavailable(f"Модель недоступна ({resp.status_code})")
         if resp.status_code >= 400:
+            # Тело потока ещё не прочитано: без aread() обращение к .text падает
+            # с httpx.ResponseNotRead, и настоящая причина ошибки теряется.
+            await resp.aread()
             raise LLMError(f"Ошибка модели ({resp.status_code}): {resp.text[:200]}")
 
     async def complete(
@@ -188,7 +191,7 @@ class OpenAICompatClient(BaseClient):
             async with client.stream(
                 "POST", url, headers=self._headers(), json=self._payload(messages, params, True)
             ) as resp:
-                self._raise_for_status(resp)
+                await self._raise_for_status(resp)
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -258,7 +261,7 @@ class OpenAICompatClient(BaseClient):
             resp = await client.post(
                 url, headers=self._headers(), json=self._payload(messages, params, False)
             )
-            self._raise_for_status(resp)
+            await self._raise_for_status(resp)
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
@@ -319,7 +322,7 @@ class SystemOneClient(BaseClient):
         payload = {"model": self.spec.id, "state": state, "questions": questions}
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.post(self.url, headers=self._headers(), json=payload)
-            self._raise_for_status(resp)
+            await self._raise_for_status(resp)
             return resp.json()
 
 

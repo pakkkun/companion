@@ -189,3 +189,33 @@ async def test_stream_does_not_repeat_when_the_answer_came(monkeypatch):
     ]
     assert "".join(pieces) == "привет"
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_error_says_what_went_wrong(monkeypatch):
+    """Ошибка в потоке — это понятная ошибка, а не падение внутри httpx.
+
+    Тело потока не прочитано, и обращение к .text без aread() падало с
+    httpx.ResponseNotRead: причина терялась, а ход диалога обрывался.
+    """
+    import httpx
+
+    from companion.llm.client import LLMError, OpenAICompatClient
+
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, content=b'{"error": "context too long"}')
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    with pytest.raises(LLMError) as excinfo:
+        async for _ in client.stream_chat([{"role": "user", "content": "привет"}]):
+            pass
+    assert "400" in str(excinfo.value)
+    assert "context too long" in str(excinfo.value)
