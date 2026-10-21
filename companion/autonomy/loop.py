@@ -114,6 +114,8 @@ class AutonomyLoop:
         # когда картинка изменилась. Модель зовётся редко — на каждый кадр
         # её бюджет не рассчитан.
         self.watcher = ScreenWatcher(config, router, conn)
+        # Настоящие названия Discord — чтобы сверять с ними прочитанное.
+        self.watcher.names_provider = self._discord_names
         # Одиночный чат: там она думает вслух, сама с собой.
         self.solo = SoloChat(config, conn, router)
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
@@ -200,6 +202,28 @@ class AutonomyLoop:
                 raise
             except Exception as exc:  # noqa: BLE001 - фоновая задача не должна умирать
                 log.info("Режим слежения упал: %s", exc)
+
+    async def _discord_names(self) -> list[str]:
+        """Настоящие названия Discord: серверы, каналы, беседы.
+
+        Прочитанное с экрана сверяется с ними: выдуманный «#сверо» сразу
+        виден как выдумка.
+        """
+        if self.discord is None:
+            return []
+        names: list[str] = []
+        try:
+            servers = await self.discord.list_servers()
+            for server in servers.get("servers") or []:
+                names.append(str(server.get("server") or ""))
+                for channel in server.get("channels") or []:
+                    names.append(str(channel.get("channel") or ""))
+            chats = await self.discord.list_chats()
+            for chat in chats.get("chats") or []:
+                names.append(str(chat.get("name") or ""))
+        except Exception as exc:  # noqa: BLE001 - список имён не критичен
+            log.debug("Список Discord не получился: %s", exc)
+        return [name for name in names if name]
 
     async def _live_watch(self) -> None:
         """Один шаг слежения: снимок, описание, запись наблюдения."""
@@ -654,7 +678,14 @@ class AutonomyLoop:
         seen = "; ".join(note["text"] for note in notes)
 
         if reaction == "запомнить":
-            saved = self.noticer.remember(str(decision.get("fact") or ""))
+            # Откуда она это узнала: прочитала на экране или решила сама.
+            # Разница всплывёт в разговоре: «я видела» вместо «он сказал».
+            source = (
+                "screen"
+                if any(note.get("kind") == WATCH_KIND for note in notes)
+                else "self"
+            )
+            saved = self.noticer.remember(str(decision.get("fact") or ""), source=source)
             if not saved.get("ok"):
                 return {
                     "acted": False,

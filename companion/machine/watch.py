@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .screen import READ_SCREEN_RULES, active_window_region, capture_screen
+from .verify import known_windows, suspect_names
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +42,8 @@ MODE_KEY = "vision:watch:mode"
 # у слежения своя квота, разовые взгляды её не трогают.
 ROLE_LOOK = "vision"
 ROLE_WATCH = "vision_watch"
+# Перечитывание кадра в натуральную величину: точнее и медленнее.
+ROLE_PRECISE = "vision_precise"
 
 # Слова, которыми модель признаётся, что не разобрала кадр.
 UNCLEAR_MARKERS = (
@@ -101,6 +104,9 @@ class ScreenWatcher:
         self.config = config
         self.router = router
         self.conn = conn
+        # Кто ещё знает настоящие названия (серверы и каналы Discord) — их
+        # даёт владелец watcher'а.
+        self.names_provider: Any = None
         self._last_digest = ""
         self._last_look = 0.0
         self._last_describe = 0.0
@@ -155,12 +161,44 @@ class ScreenWatcher:
                 "Отвечай по-русски. Это снимок окна в натуральную величину. "
                 "Прочитай, что в нём написано, дословно, и скажи, что человек "
                 "в нём делает. Не додумывай то, чего не видно. "
+                "Слова переписки переписывай дословно, но не пересказывай, о чём "
+                "разговор: участников по окну не узнать. "
                 + READ_SCREEN_RULES
             )
         return (
             f"Отвечай по-русски, одним-двумя предложениями. Опиши это окно в {words} "
             "словах или меньше: что человек в нём делает. Без пересказа мелкого "
-            "текста и без догадок. " + READ_SCREEN_RULES
+            "текста и без догадок. "
+            "Не пересказывай разговор: по окну переписки не видно, о чём там спор и кто "
+            "с кем говорит, — скажи только, что окно открыто и какие отдельные слова "
+            "различимы. " + READ_SCREEN_RULES
+        )
+
+    def _ask_with_truth(self, *, precise: bool, window: str, known: list[str]) -> str:
+        """Тот же вопрос, но с настоящими именами.
+
+        Модель зрения на мелком тексте путает слова: окно «ELDEN RING™» она
+        называла «Dark Souls». Когда рядом лежит настоящее название, путаться
+        труднее.
+        """
+        ask = self._ask(precise=precise)
+        if window:
+            ask += f"\n\nЭто снимок окна «{window}» — так оно называется на самом деле."
+        if known:
+            listed = "; ".join(known[:12])
+            ask += (
+                f"\n\nНастоящие названия, которые есть на самом деле: {listed}. "
+                "Не называй других: если видишь что-то похожее, но не совпадает, "
+                "так и напиши «не уверена, что это»."
+            )
+        return ask
+
+    def _correction(self, suspects: list[str]) -> str:
+        """Подсказка модели: этих названий нет."""
+        listed = ", ".join(f"«{name}»" for name in suspects[:5])
+        return (
+            f"\n\nТы назвала {listed} — таких здесь нет. Перечитай кадр и скажи "
+            "без этих названий: если не уверена в слове — так и напиши «не уверена»."
         )
 
     # --- взгляд -------------------------------------------------------------
@@ -190,17 +228,38 @@ class ScreenWatcher:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "экран не изменился"}
 
-        text = await self._describe(shot, role=ROLE_LOOK, precise=False)
+        known = await self.known_names()
+        text = await self._describe(
+            shot, role=ROLE_LOOK, precise=False, ask=self._ask_with_truth(
+                precise=False, window=title, known=known
+            )
+        )
         if not text:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "модель не описала кадр"}
+        suspects = suspect_names(text, known)
+        if suspects:
+            # Назвала то, чего нет: она перечитывает кадр с подсказкой.
+            log.info("Взгляд на экран: названы несуществующие имена: %s", ", ".join(suspects))
+            fixed = await self._describe(
+                shot,
+                role=ROLE_LOOK,
+                precise=False,
+                ask=self._ask_with_truth(
+                    precise=False, window=title, known=known
+                )
+                + self._correction(suspects),
+            )
+            if fixed:
+                text = fixed
+                suspects = suspect_names(text, known)
         if self._unclear(text) and bool(self._setting("escalate", True)):
             # Что-то не разобралось: она перечитывает кадр в натуральную
             # величину. Дороже, но зато не остаётся с догадкой.
             precise_shot = self._capture_precise(shots_dir, region)
             if precise_shot is not None:
                 precise_text = await self._describe(
-                    precise_shot, role=ROLE_LOOK, precise=True
+                    precise_shot, role=ROLE_PRECISE, precise=True
                 )
                 if precise_text:
                     text = precise_text
@@ -209,7 +268,30 @@ class ScreenWatcher:
         self._last_look = time.monotonic()
         self._last_describe = self._last_look
         self._forget_old(shots_dir, keep=shot)
-        return {"ok": True, "text": text, "window": title, "image": str(shot)}
+        return {
+            "ok": True,
+            "text": text,
+            "window": title,
+            "image": str(shot),
+            "suspects": suspects,
+        }
+
+    async def known_names(self) -> list[str]:
+        """Настоящие названия: окна на экране и то, что есть в Discord.
+
+        Сверять прочитанное не с чем, кроме как с этим списком: без него
+        любое слово в кавычках выглядело бы выдумкой.
+        """
+        names = [title for title in known_windows() if title]
+        provider = self.names_provider
+        if provider is not None:
+            try:
+                extra = await provider()
+            except Exception as exc:  # noqa: BLE001 - список имён не критичен
+                log.debug("Список настоящих имён не получился: %s", exc)
+                extra = []
+            names.extend(str(name) for name in (extra or []) if str(name or "").strip())
+        return names
 
     async def look_live(self) -> dict[str, Any]:
         """Взгляд в режиме слежения: снимок часто, описание — когда изменилось.
@@ -235,15 +317,40 @@ class ScreenWatcher:
         if digest == self._last_digest:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "экран не изменился"}
-        text = await self._describe(shot, role=ROLE_WATCH, precise=False)
+        known = await self.known_names()
+        text = await self._describe(
+            shot,
+            role=ROLE_WATCH,
+            precise=False,
+            ask=self._ask_with_truth(precise=False, window=title, known=known),
+        )
         if not text:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "модель не описала кадр"}
+        suspects = suspect_names(text, known)
+        if suspects:
+            log.info("Слежение: названы несуществующие имена: %s", ", ".join(suspects))
+            fixed = await self._describe(
+                shot,
+                role=ROLE_WATCH,
+                precise=False,
+                ask=self._ask_with_truth(precise=False, window=title, known=known)
+                + self._correction(suspects),
+            )
+            if fixed:
+                text = fixed
+                suspects = suspect_names(text, known)
         self._last_digest = digest
         self._last_look = time.monotonic()
         self._last_describe = self._last_look
         self._forget_old(shots_dir, keep=shot)
-        return {"ok": True, "text": text, "window": title, "image": str(shot)}
+        return {
+            "ok": True,
+            "text": text,
+            "window": title,
+            "image": str(shot),
+            "suspects": suspects,
+        }
 
     # --- детали -------------------------------------------------------------
 
@@ -263,13 +370,17 @@ class ScreenWatcher:
         path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}-full.png"
         return capture_screen(path, region=region)
 
-    async def _describe(self, shot: Path, *, role: str, precise: bool) -> str:
+    async def _describe(
+        self, shot: Path, *, role: str, precise: bool, ask: str | None = None
+    ) -> str:
         """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
         try:
             data = await asyncio.to_thread(shot.read_bytes)
             description = await asyncio.wait_for(
-                self.router.describe_image(role, data, self._ask(precise=precise)),
+                self.router.describe_image(
+                    role, data, ask if ask is not None else self._ask(precise=precise)
+                ),
                 timeout=timeout,
             )
         except TimeoutError:

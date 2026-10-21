@@ -65,6 +65,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "retracted" not in columns:
         conn.execute("ALTER TABLE facts ADD COLUMN retracted INTEGER NOT NULL DEFAULT 0")
         log.info("База обновлена: в facts добавлена колонка retracted")
+    if "source" not in columns:
+        # Откуда факт: разговор, экран или её собственное решение.
+        conn.execute("ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+        log.info("База обновлена: в facts добавлена колонка source")
 
 
 @contextmanager

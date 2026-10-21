@@ -39,6 +39,23 @@ FRESH_SECONDS = 2 * 3600
 # Насколько длинным может быть факт о нём.
 FACT_LIMIT = 200
 
+
+def _age_seconds(ts: str) -> float:
+    """Сколько секунд прошло с момента наблюдения."""
+    from ..core.clock import seconds_since
+
+    return float(seconds_since(ts) or 0.0)
+
+
+def _when(age: float | None) -> str:
+    """Человеческое «когда это было»."""
+    seconds = float(age or 0.0)
+    if seconds < 90:
+        return "только что"
+    if seconds < 3600:
+        return f"{int(seconds // 60)} мин назад"
+    return f"{int(seconds // 3600)} ч назад"
+
 REACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -191,6 +208,7 @@ class Noticer:
                         "id": int(row["id"]),
                         "text": str(row["payload"] or ""),
                         "kind": str(row["kind"] or OBSERVATION_KIND),
+                        "age": _age_seconds(str(row["ts"] or "")),
                     }
                 )
         return fresh
@@ -230,9 +248,12 @@ class Noticer:
                 "AND retracted = 0 ORDER BY id DESC LIMIT 8"
             ).fetchall()
         ]
-        lines = "\n".join(f"- {note['text']}" for note in notes)
+        lines = "\n".join(
+            f"- {_when(note.get('age'))}: {note['text']}" for note in notes
+        )
         prompt = (
-            "Ты девушка, ИИ-компаньон. Ты только что посмотрела на его компьютер и увидела:\n"
+            "Ты девушка, ИИ-компаньон. Ты посмотрела на его компьютер и увидела "
+            "(у каждого наблюдения — когда это было):\n"
             f"{lines}\n\n"
             f"Что ты уже знаешь о нём: {'; '.join(facts) or 'почти ничего'}\n"
             f"Сейчас {datetime.now():%H:%M}.\n\n"
@@ -242,7 +263,14 @@ class Noticer:
             "- сделать — хочешь что-то сделать в ответ (action: играть|читать|искать|работать|думать, "
             "detail: что именно)\n"
             "- промолчать — ничего особенного не произошло\n\n"
-            "Не выдумывай: опирайся только на то, что выше. Факт — только о нём, не о себе."
+            "Правила, без которых ты будешь врать:\n"
+            "- каждое наблюдение — отдельный момент. Не соединяй их в одну сцену: "
+            "в игре он смотрел одно, в Discord — другое, и это не «одна картина»;\n"
+            "- о том, что было минуту назад, говори в прошедшем времени. Свежим "
+            "считается только самое последнее наблюдение, всё остальное — уже прошлое;\n"
+            "- ты видишь окно, а не весь разговор. Кто с кем там говорит, по окну "
+            "не узнать: не выдумывай участников и не пересказывай чужой спор;\n"
+            "- опирайся только на то, что выше. Факт — только о нём, не о себе."
         )
         try:
             return await self.router.structured(
@@ -282,8 +310,13 @@ class Noticer:
                 return True
         return False
 
-    def remember(self, text: str) -> dict[str, Any]:
-        """Запомнить факт о нём — по её собственному решению."""
+    def remember(self, text: str, source: str = "self") -> dict[str, Any]:
+        """Запомнить факт о нём — по её собственному решению.
+
+        source — откуда она это узнала: 'screen' (прочитала на экране) или
+        'self' (решила по тому, что видела). Разница важна: прочитанное с
+        экрана она потом пересказывает как «я видела», а не «он сказал».
+        """
         from ..memory.store import add_fact, record_activity
 
         fact = (text or "").strip()[:FACT_LIMIT]
@@ -296,7 +329,9 @@ class Noticer:
             return {"ok": False, "reason": "уже знаю"}
         # То, что она заметила на его компьютере, — деталь момента: в промпте
         # такая память не лежит, но находится по запросу.
-        fact_id = add_fact(self.conn, fact, subject="user", importance=0.45)
+        fact_id = add_fact(
+            self.conn, fact, subject="user", importance=0.45, source=str(source or "self")
+        )
         record_activity(
             self.conn,
             "notes",

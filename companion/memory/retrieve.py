@@ -165,20 +165,32 @@ def _activity_fragment(row: dict[str, Any]) -> MemoryFragment:
 
 
 def _fact_fragment(fact: Any, score: float) -> MemoryFragment:
+    # Пометка источника: прочитанное с экрана и услышанное от него — разные
+    # вещи, и в разговоре она должна говорить об этом по-разному.
+    source = str(fact["source"] or "") if _has_source(fact) else ""
+    mark = " · с экрана" if source == "screen" else ""
     return MemoryFragment(
         kind="fact",
-        text=f"[{fact['subject']}] {fact['text']}",
+        text=f"[{fact['subject']}{mark}] {fact['text']}",
         score=score,
         ts=str(fact["ts"] or ""),
         source_id=fact["id"],
     )
 
 
+def _has_source(fact: Any) -> bool:
+    """Есть ли в факте колонка источника: старая база могла её не иметь."""
+    try:
+        return "source" in fact.keys()  # type: ignore[union-attr]
+    except AttributeError:
+        return False
+
+
 def _always_facts(conn: sqlite3.Connection, tiers: MemoryTiers) -> list[MemoryFragment]:
     """Факты, которые она помнит всегда: они в промпте независимо от запроса."""
     rows = conn.execute(
         """
-        SELECT id, ts, text, subject, importance FROM facts
+        SELECT id, ts, text, subject, importance, source FROM facts
         WHERE superseded_by IS NULL AND subject != 'correction' AND retracted = 0
           AND (pinned = 1 OR importance >= ?)
         ORDER BY pinned DESC, importance DESC, id DESC LIMIT ?
@@ -231,7 +243,7 @@ def retrieve(
         like = f"%{stem}%"
         facts = conn.execute(
             """
-            SELECT id, ts, text, subject, importance, confidence
+            SELECT id, ts, text, subject, importance, confidence, source
             FROM facts
             WHERE superseded_by IS NULL AND subject != 'correction' AND retracted = 0
               AND importance >= ? AND (text LIKE ? OR subject LIKE ?)

@@ -82,6 +82,22 @@ models:
     provider: zen_proxy
     privacy: zero_retention
     caps: { context: 200000, output: 32000, vision: true, tools: true }
+  # Зрение, которое отвечает быстро: на кадр уходит 3–10 с, а у minimax
+  # 20–45 с — для живого режима это разница между «смотрю» и «отстала».
+  zen-nemotron:
+    id: nemotron-3.5-super-vl-free
+    provider: zen_proxy
+    privacy: zero_retention
+    params: { reasoning_effort: minimal }
+    caps: { context: 200000, output: 32000, vision: true, tools: true }
+  # Самая быстрая на кадр (2–3 с) и достаточно точная: читает, что видно,
+  # и не выдумывает содержание разговора.
+  zen-glm:
+    id: glm-5.3-flash-free
+    provider: zen_proxy
+    privacy: zero_retention
+    params: { reasoning_effort: minimal }
+    caps: { context: 131072, output: 8192, vision: true, tools: true }
 
   # --- Бесплатные через OpenCode CLI (zero-retention) ------------------------
   minimax-m3.1-flash:
@@ -170,20 +186,32 @@ roles:
 
   vision:
     # Экран — это личное: сначала zero-retention модель, у которой есть зрение.
+    # Замер на кадре 1936×1056: glm 2.4 с, minimax 2.8 с, nemotron 37 с.
+    # Быстрая модель идёт первой, точная — запасной.
     # Gemini (free_tier) может улучшать свои модели на диалогах, поэтому он
     # только в самом конце.
-    primary: zen-minimax
-    fallbacks: [minimax-m3.1-flash, gemini-flash]
+    primary: zen-glm
+    fallbacks: [zen-minimax, zen-nemotron, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
     params: { temperature: 0.3 }
     timeout_ms: 60000
     retries: 1
 
+  vision_precise:
+    # Перечитывание кадра в натуральную величину, когда текст не разобрался.
+    # Точная модель отвечает дольше, но читает дословно.
+    primary: zen-minimax
+    fallbacks: [zen-glm, zen-nemotron, minimax-m3.1-flash, gemini-flash]
+    requires: [vision]
+    params: { temperature: 0.2 }
+    timeout_ms: 90000
+    retries: 1
+
   vision_watch:
     # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
     # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
-    primary: zen-minimax
-    fallbacks: [minimax-m3.1-flash, gemini-flash]
+    primary: zen-glm
+    fallbacks: [zen-minimax, zen-nemotron, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
     params: { temperature: 0.3 }
     timeout_ms: 30000
@@ -215,6 +243,8 @@ budgets:
     # Режим слежения за экраном: снимок каждые 10 секунд, описание — когда
     # картинка изменилась. Свой счётчик, разовые взгляды его не трогают.
     vision_watch: 240
+    # Перечитывание кадра в натуральную величину: медленно, но точно.
+    vision_precise: 40
   per_day:
     dialog: 800
     thinking: 300

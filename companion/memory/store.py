@@ -240,13 +240,15 @@ def add_fact(
     importance: float = 0.6,
     source_message_id: int | None = None,
     pinned: bool = False,
+    source: str = "",
 ) -> int:
+    """Записать факт. source — откуда он: '' (разговор), 'screen', 'self'."""
     cur = conn.execute(
         """
-        INSERT INTO facts(ts, subject, text, source_message_id, confidence, importance, pinned)
-        VALUES (datetime('now'), ?, ?, ?, ?, ?, ?)
+        INSERT INTO facts(ts, subject, text, source_message_id, confidence, importance, pinned, source)
+        VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?)
         """,
-        (subject, text, source_message_id, confidence, importance, int(pinned)),
+        (subject, text, source_message_id, confidence, importance, int(pinned), str(source or "")),
     )
     return int(cur.lastrowid or 0)
 

@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS facts (
     subject           TEXT    NOT NULL,          -- user | her | relationship | project
     text              TEXT    NOT NULL,
     source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    -- Откуда факт: '' (из разговора) | screen (прочитано с экрана) | self (её решение).
+    -- Читала с экрана и слышала от него — разные вещи, и говорить о них надо по-разному.
+    source            TEXT    NOT NULL DEFAULT '',
     confidence        REAL    NOT NULL DEFAULT 0.7,
     importance        REAL    NOT NULL DEFAULT 0.5,
     pinned            INTEGER NOT NULL DEFAULT 0,   -- не затухает

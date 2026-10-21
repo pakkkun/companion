@@ -154,8 +154,11 @@ class Dialogue:
         """Её собственный последний взгляд на экран: что она видела глазами.
 
         Это не пересказ чужой модели в истории, а её собственный взгляд:
-        в разговоре она может опираться на него как на увиденное.
+        в разговоре она может опираться на него как на увиденное. С возрастом:
+        кадр был полчаса назад — и это полчаса назад.
         """
+        from .core.clock import seconds_since
+
         row = self.conn.execute(
             "SELECT payload, ts FROM machine_observations WHERE kind = 'screen' "
             "ORDER BY id DESC LIMIT 1"
@@ -163,7 +166,16 @@ class Dialogue:
         if row is None:
             return ""
         text = str(row["payload"] or "").strip()
-        return text[:400]
+        if not text:
+            return ""
+        age = float(seconds_since(str(row["ts"] or "")) or 0.0)
+        if age < 90:
+            stamp = "только что"
+        elif age < 3600:
+            stamp = f"{int(age // 60)} мин назад"
+        else:
+            stamp = f"{int(age // 3600)} ч назад"
+        return f"{stamp} — {text[:300]}"
 
     def _activity_line(self) -> str:
         rows = list_activities(self.conn, limit=3)
