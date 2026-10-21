@@ -190,6 +190,28 @@ def test_too_many_projects_a_day_is_refused(db):
     assert projects.create_project(db, "ещё один")["ok"] is False
 
 
+def test_a_closed_project_stays_but_stops_pulling(db):
+    """Закрытый проект не тянет, но остаётся в списке: видно, чем она закончила."""
+    created = projects.create_project(db, "свой рассказ", "дописать")
+    project_id = int(created["project"]["id"])
+    closed = projects.close_project(db, project_id)
+    assert closed["ok"] is True
+    assert closed["status"] == "done"
+    active = projects.list_projects(db, only_active=True)
+    assert all(int(item["id"]) != project_id for item in active)
+    # Но он не исчез: закрытое видно.
+    assert any(int(item["id"]) == project_id for item in projects.list_projects(db))
+
+
+def test_the_active_projects_are_capped(db):
+    """Одновременно живых проектов — не больше десяти."""
+    for index in range(projects.MAX_ACTIVE):
+        assert projects.create_project(db, f"проект {index}")["ok"] is True
+    refused = projects.create_project(db, "одиннадцатый")
+    assert refused["ok"] is False
+    assert "закончи старые" in refused["reason"]
+
+
 def test_progress_appends_to_notes(db):
     projects.create_project(db, "свой рассказ")
     project = projects.rotate(db)

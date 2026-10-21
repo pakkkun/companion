@@ -200,6 +200,28 @@ class Initiator:
 
     # --- текст ---------------------------------------------------------------
 
+    def _last_look(self) -> str:
+        """Что она видела на экране глазами: чтобы реплика была про кадр, а не про ощущение."""
+        row = self.conn.execute(
+            "SELECT payload, ts FROM machine_observations WHERE kind = 'screen' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return ""
+        text = str(row["payload"] or "").strip()
+        if not text:
+            return ""
+        from ..core.clock import seconds_since
+
+        age = float(seconds_since(str(row["ts"] or "")) or 0.0)
+        if age < 90:
+            stamp = "только что"
+        elif age < 3600:
+            stamp = f"{int(age // 60)} мин назад"
+        else:
+            stamp = f"{int(age // 3600)} ч назад"
+        return f"{stamp} — {text[:300]}"
+
     async def compose(self, reason: str) -> str:
         """Попросить модель сказать о причине. Без модели — молчит, а не выдумывает."""
         activity = self._last_activity() or {}
@@ -213,6 +235,7 @@ class Initiator:
             f"Причина, по которой ты пишешь первой: {reason}.\n"
             f"Чем ты занималась последней: {activity.get('target', 'ничем')} — "
             f"{clamp(str(activity.get('result', '')), activity_result_limit())}\n"
+            f"Что ты видела на экране недавно: {self._last_look() or 'ничего'}\n"
             f"Сейчас {datetime.now():%H:%M}.\n"
             f"Что ты точно знаешь о нём: {'; '.join(facts) or 'почти ничего'}\n\n"
             "Напиши ему ОДНУ короткую реплику от первого лица женского рода, 1–2 предложения, "
@@ -220,7 +243,8 @@ class Initiator:
             "в третьем лице: он читает твоё сообщение, а не разбор поведения. "
             "Без приветствия «привет», без вопроса в конце и без обещаний. "
             "Если сказать нечего — не пиши вовсе: молчание лучше пустого сообщения. "
-            "Не выдумывай события: опирайся только на перечисленное."
+            "Не выдумывай события: опирайся только на перечисленное. "
+            "Пиши о том, что видела своими глазами, а не о том, что тебе кажется."
         )
         try:
             from ..core.persona import load_persona

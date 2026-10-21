@@ -263,7 +263,33 @@ class AutonomyLoop:
         note = f"увидела в окне «{look.get('window') or ''}»: {look.get('text')}"
         self.noticer.record(note, kind=WATCH_KIND)
         log.info("Слежение: %s", note[:140])
+        self._remember_look(look)
         await self._react_to_look()
+
+    def _remember_look(self, look: dict[str, Any]) -> None:
+        """Увиденное — в базу знаний: чтобы через неделю она помнила, что он играл.
+
+        Запись не о нём, а о том, что она подметила: вкладка «Он играет /
+        <окно>». Повтор того же кадра запись не плодит — обновляется.
+        """
+        from ..memory.knowledge import ensure_category, write_record
+
+        window = str(look.get("window") or "").strip()
+        text = str(look.get("text") or "").strip()
+        if not text:
+            return
+        try:
+            category = ensure_category(self.conn, f"Он играет / {window}" if window else "Он играет")
+            write_record(
+                self.conn,
+                title=window or "что было на экране",
+                text=text,
+                category_id=int(category["id"]) if category else None,
+                source="слежение",
+                confidence=0.5,
+            )
+        except Exception as exc:  # noqa: BLE001 - база знаний не должна ломать слежение
+            log.debug("Не записала увиденное в базу знаний: %s", exc)
 
     async def _react_to_look(self) -> None:
         """Отреагировать на увиденное сразу, а не на ближайшем тике.

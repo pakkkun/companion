@@ -127,3 +127,20 @@ async def test_organize_survives_a_silent_model(db):
 
     report = await knowledge.organize(db, FakeRouter())
     assert report["ok"] is False
+
+
+def test_what_she_saw_goes_into_the_base(db):
+    """Увиденное в режиме слежения ложится в базу знаний.
+
+    Так через неделю она отвечает «что он играл» по записям, а не по памяти.
+    """
+    from companion.autonomy.loop import AutonomyLoop
+
+    loop = AutonomyLoop.__new__(AutonomyLoop)
+    loop.conn = db
+    loop._remember_look({"window": "Darkest Dungeon II", "text": "идёт бой, отряд против босса"})
+    records = knowledge.list_records(db)
+    assert records
+    assert any("босса" in str(item["text"]) for item in records)
+    paths = [item["category_path"] for item in records]
+    assert any("Он играет" in path for path in paths)

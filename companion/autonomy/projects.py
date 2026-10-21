@@ -15,7 +15,7 @@ from typing import Any
 # Сколько проектов может быть одновременно и сколько она может завести за
 # день. Ограничение техническое: «по сотне каждый день» — это уже не замысел,
 # а мусор в базе.
-MAX_ACTIVE = 40
+MAX_ACTIVE = 10
 MAX_PER_DAY = 10
 
 
@@ -75,6 +75,27 @@ def create_project(
     return {"ok": True, "project": dict(row)}
 
 
+def close_project(conn: sqlite3.Connection, project_id: int) -> dict[str, Any]:
+    """Закрыть проект: он не удаляется, а просто больше не тянет её.
+
+    Закрытое можно открыть снова — поэтому в базе видно, что было и чем
+    она закончила.
+    """
+    row = conn.execute("SELECT id, title, status FROM projects WHERE id = ?", (int(project_id),)).fetchone()
+    if row is None:
+        return {"ok": False, "reason": "нет такого проекта"}
+    conn.execute(
+        "UPDATE projects SET status = 'done', last_progress_ts = datetime('now') WHERE id = ?",
+        (int(project_id),),
+    )
+    return {
+        "ok": True,
+        "project_id": int(row["id"]),
+        "title": str(row["title"] or ""),
+        "status": "done",
+    }
+
+
 def seed_projects(conn: sqlite3.Connection, seeds: list[dict[str, Any]] | None) -> int:
     """Посеять проекты из конфига — только если у неё их ещё нет.
 
@@ -122,6 +143,7 @@ __all__ = [
     "MAX_ACTIVE",
     "MAX_PER_DAY",
     "add_progress",
+    "close_project",
     "create_project",
     "list_projects",
     "rotate",

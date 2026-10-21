@@ -1611,6 +1611,27 @@ def _register_notes(registry: Registry) -> None:
         return create_project(conn, title, goal)
 
     @registry.tool(
+        "projects.close",
+        "Закрыть свой проект: он не удаляется, но больше не тянет. Закрытое можно "
+        "снова открыть — поэтому видно, что было и чем она закончила.",
+        {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "номер проекта"},
+            },
+            "required": ["project_id"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def projects_close(
+        project_id: int = 0, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import close_project
+
+        return close_project(conn, int(project_id))
+
+    @registry.tool(
         "projects.progress",
         "Отметить, что сделала по своему проекту",
         {
