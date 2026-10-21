@@ -89,6 +89,30 @@ class PinRequest(BaseModel):
     pinned: bool = True
 
 
+def _budget_spent(router: Router, cfg: AppConfig) -> dict[str, Any]:
+    """Сколько вызовов каждой роли ушло за час и за сутки.
+
+    Счётчики живут в памяти процесса, поэтому после перезапуска они
+    обнуляются — но показывать их полезно: видно, кто съедает квоту.
+    """
+    budgets = cfg.models.get("budgets") or {}
+    per_hour = budgets.get("per_hour") or {}
+    per_day = budgets.get("per_day") or {}
+    out: dict[str, Any] = {}
+    try:
+        router.usage.reset_if_needed()
+    except Exception:  # noqa: BLE001 - счётчики не должны ломать панель
+        return out
+    for role in sorted(set(per_hour) | set(per_day)):
+        out[role] = {
+            "hour": router.usage.hourly(role),
+            "hour_limit": per_hour.get(role),
+            "day": router.usage.daily(role),
+            "day_limit": per_day.get(role),
+        }
+    return out
+
+
 class ApprovalRequest(BaseModel):
     approved: bool = True
 
@@ -769,6 +793,34 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "sleep": cfg.sleep.__dict__,
             "privacy": cfg.models.get("privacy"),
             "budgets": cfg.models.get("budgets"),
+            "budget_spent": _budget_spent(state["router"], cfg),
+        }
+
+    @app.get("/api/facts/{fact_id}/evidence")
+    async def api_fact_evidence(fact_id: int) -> dict[str, Any]:
+        """Свидетельства факта: его слова и наблюдения, на которых он стоит.
+
+        Это честный ответ на вопрос «откуда она это взяла»: видно, что
+        подтверждает факт, а что осталось на её словах.
+        """
+        conn: sqlite3.Connection = state["conn"]
+        row = conn.execute(
+            "SELECT id, ts, text, subject, importance, source, pinned FROM facts WHERE id = ?",
+            (int(fact_id),),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "нет такого факта"}
+        from ..memory.evidence import collect
+
+        fact = dict(row)
+        evidence = collect(conn, [fact]).get(int(fact_id))
+        return {
+            "ok": True,
+            "fact": fact,
+            "quotes": (evidence.quotes if evidence else []),
+            "observations": (evidence.observations if evidence else []),
+            "her_words": (evidence.her_words if evidence else []),
+            "grounded": bool(evidence.grounded) if evidence else False,
         }
 
     @app.get("/api/logs")

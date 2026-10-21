@@ -496,6 +496,7 @@ async function refreshMemory(query) {
       raw: true,
       get: (r) =>
         `<span class="fact-actions">` +
+        `<button data-evidence="${r.id}" title="показать, на чём этот факт стоит: его слова и наблюдения">?</button>` +
         `<button data-pin="${r.id}" data-pinned="${r.pinned ? 1 : 0}" title="${r.pinned ? "снять закрепление: факт больше не всегда перед глазами" : "закрепить: факт всегда перед глазами"}">📌</button>` +
         `<button data-del="${r.id}" title="перекрыть: факт останется в базе, но уйдёт из памяти">✕</button>` +
         `<button data-purge="${r.id}" title="удалить насовсем: стереть из базы и из памяти">🗑</button>` +
@@ -510,6 +511,8 @@ async function refreshMemory(query) {
       table(rows, cols)
     );
   }).join("");
+  $("#fact-evidence").innerHTML = "";
+  $("#fact-evidence").hidden = true;
   $("#profile").innerHTML = data.profile && Object.keys(data.profile).length ? kvTable(data.profile) : '<span class="pill">пусто</span>';
   $("#recent").innerHTML = table(data.recent.slice().reverse(), [
     { label: "когда", get: (r) => localTime(r.ts, true) },
@@ -524,6 +527,33 @@ async function refreshMemory(query) {
       { label: "текст", key: "text" },
     ]);
   }
+  $$("[data-evidence]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const data = await api.get(`/api/facts/${btn.dataset.evidence}/evidence`);
+      const box = $("#fact-evidence");
+      if (!data.ok) {
+        box.innerHTML = `<span class="pill">${esc(data.error || "не нашлось")}</span>`;
+        box.hidden = false;
+        return;
+      }
+      const quotes = (data.quotes || [])
+        .map((q) => `<div class="ev-quote">[${esc(localTime(q.ts, true))}] ${esc(q.text)}</div>`)
+        .join("");
+      const obs = (data.observations || [])
+        .map((o) => `<div class="ev-obs">[${esc(localTime(o.ts, true))}] ${esc(o.text)}</div>`)
+        .join("");
+      const hers = (data.her_words || [])
+        .map((h) => `<div class="ev-her">[${esc(localTime(h.ts, true))}] ${esc(h.text)}</div>`)
+        .join("");
+      box.innerHTML =
+        `<h4>${data.grounded ? "Стоит на его словах и наблюдениях" : "Только на её словах"}</h4>` +
+        (quotes ? `<div class="ev-block"><b>Его слова</b>${quotes}</div>` : "") +
+        (obs ? `<div class="ev-block"><b>Наблюдения</b>${obs}</div>` : "") +
+        (hers ? `<div class="ev-block"><b>Её слова (слабое свидетельство)</b>${hers}</div>` : "") +
+        (!quotes && !obs && !hers ? '<span class="pill">свидетельств нет</span>' : "");
+      box.hidden = false;
+    }),
+  );
   $$("[data-pin]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       const value = btn.dataset.pinned === "1" ? false : true;
@@ -662,6 +692,22 @@ async function refreshSettings() {
   $("#settings-service").innerHTML = kvTable({ ...data.service, ...data.latency });
   $("#settings-memory").innerHTML = kvTable({ ...data.memory, ...data.autonomy, ...data.sleep });
   $("#settings-privacy").innerHTML = kvTable({ privacy: data.privacy, budgets: data.budgets });
+  // Живые счётчики: кто съедает квоту — видно сразу.
+  const spent = data.budget_spent || {};
+  const rows = Object.entries(spent).map(([role, s]) => [
+    role,
+    `${s.hour}${s.hour_limit ? "/" + s.hour_limit : ""} за час, ` +
+      `${s.day}${s.day_limit ? "/" + s.day_limit : ""} за сутки`,
+  ]);
+  $("#budgets-spent").innerHTML = rows.length
+    ? table(
+        rows.map(([role, value]) => ({ role, value })),
+        [
+          { label: "роль", key: "role" },
+          { label: "израсходовано", key: "value" },
+        ],
+      )
+    : '<span class="pill">счётчики пусты (сервис недавно перезапустился)</span>';
   const logs = await api.get("/api/logs?lines=40");
   $("#logs").innerHTML = `<pre>${esc(logs.lines.join("\n"))}</pre>`;
 }
