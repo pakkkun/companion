@@ -168,6 +168,49 @@ async def page_body(page: Any, limit: int = TEXT_LIMIT) -> str:
     return str(text or "")[:limit]
 
 
+async def page_texts(page: Any, selector: str) -> list[str]:
+    """Тексты элементов по селектору."""
+    try:
+        found = await page.eval_on_selector_all(
+            selector,
+            "els => els.map(e => (e.innerText || e.textContent || '').trim()).filter(Boolean)",
+        )
+    except Exception:  # noqa: BLE001 - селектор мог не совпасть
+        return []
+    return [str(item).strip() for item in (found or []) if str(item).strip()]
+
+
+async def page_body_text(page: Any) -> str:
+    """Весь текст страницы."""
+    try:
+        return await page.inner_text("body")
+    except Exception:  # noqa: BLE001 - страница могла быть пустой
+        return ""
+
+
+async def extract_page(page: Any, extract_js: str, raw: bool = False) -> list[Any]:
+    """Разбор страницы своим скриптом: так достаются посты и выдача поиска."""
+    try:
+        found = await page.evaluate(extract_js)
+    except Exception as exc:  # noqa: BLE001 - скрипт мог упасть на разметке
+        log.info("Разбор страницы не удался (%s): %s", type(exc).__name__, exc)
+        return []
+    if raw:
+        # Скрипт вернул словари — значит, разборчик знает, что ему нужно.
+        return [item for item in (found or []) if isinstance(item, dict)]
+    out: list[str] = []
+    for item in found or []:
+        if isinstance(item, dict):
+            title = str(item.get("title") or "").strip()
+            body = str(item.get("text") or "").strip()
+            text = f"{title}: {body}" if title and body else (body or title)
+        else:
+            text = " ".join(str(item).split())
+        if text:
+            out.append(text)
+    return out
+
+
 async def settle_page(page: Any, wait_selector: str) -> None:
     """Дождаться содержимого: страница могла дорисовываться."""
     if wait_selector:
@@ -256,11 +299,11 @@ class PageReader:
         # а не «ничего нет»: пробуем ещё несколько раз.
         for attempt in range(RETRY_ATTEMPTS):
             if extract_js:
-                items = await self._extract(page, extract_js, raw=raw)
+                items = await extract_page(page, extract_js, raw=raw)
             else:
                 selectors = [selector] if selector else list(HEADLINE_SELECTORS)
                 for sel in selectors:
-                    items = await self._texts(page, sel)
+                    items = await page_texts(page, sel)
                     if items:
                         break
             if items or attempt == RETRY_ATTEMPTS - 1:
@@ -268,7 +311,7 @@ class PageReader:
             await page.wait_for_timeout(RETRY_MS)
         text = ""
         if not items:
-            text = (await self._body(page))[:TEXT_LIMIT]
+            text = (await page_body_text(page))[:TEXT_LIMIT]
         return {
             "ok": True,
             "url": url,
@@ -293,42 +336,6 @@ class PageReader:
                 return None
         return self._scratch
 
-    async def _extract(self, page: Any, extract_js: str, raw: bool = False) -> list[Any]:
-        try:
-            found = await page.evaluate(extract_js)
-        except Exception as exc:  # noqa: BLE001 - скрипт мог упасть на разметке
-            log.info("Разбор страницы не удался (%s): %s", type(exc).__name__, exc)
-            return []
-        if raw:
-            # Скрипт вернул словари — значит, разборчик знает, что ему нужно.
-            return [item for item in (found or []) if isinstance(item, dict)]
-        out: list[str] = []
-        for item in found or []:
-            if isinstance(item, dict):
-                title = str(item.get("title") or "").strip()
-                body = str(item.get("text") or "").strip()
-                text = f"{title}: {body}" if title and body else (body or title)
-            else:
-                text = " ".join(str(item).split())
-            if text:
-                out.append(text)
-        return out
-
-    async def _texts(self, page: Any, selector: str) -> list[str]:
-        try:
-            found = await page.eval_on_selector_all(
-                selector,
-                "els => els.map(e => (e.innerText || e.textContent || '').trim()).filter(Boolean)",
-            )
-        except Exception:  # noqa: BLE001 - селектор мог не совпасть
-            return []
-        return [str(item).strip() for item in (found or []) if str(item).strip()]
-
-    async def _body(self, page: Any) -> str:
-        try:
-            return await page.inner_text("body")
-        except Exception:  # noqa: BLE001 - страница могла быть пустой
-            return ""
 
 
 class TabManager:
@@ -454,7 +461,7 @@ class TabManager:
             if wait_selector:
                 await settle_page(page, wait_selector)
             for attempt in range(RETRY_ATTEMPTS):
-                items = await self._extract(page, extract_js, raw=True)
+                items = await extract_page(page, extract_js, raw=True)
                 if items or attempt == RETRY_ATTEMPTS - 1:
                     break
                 await page.wait_for_timeout(RETRY_MS)
