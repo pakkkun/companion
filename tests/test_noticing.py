@@ -275,11 +275,13 @@ def test_a_screen_look_is_an_observation_too(db, cfg):
     assert pending[0]["kind"] == "screen"
 
 
-async def test_what_she_saw_on_screen_is_not_a_fact(db, cfg):
-    """Прочитанное с экрана в память не идёт: модель чтения экрана путает слова."""
+async def test_what_she_saw_on_screen_can_be_remembered(db, cfg):
+    """Прочитанное с экрана она запоминает: он это написал или показал — это его."""
     router = ReactionRouter({"reaction": "запомнить", "fact": "он рисует в Clip Studio"})
     loop = make_loop(db, cfg, router)
     seed_screen_look(db)
     result = await loop._notice()
-    assert result["acted"] is False
-    assert db.execute("SELECT COUNT(*) AS c FROM facts").fetchone()["c"] == 0
+    assert result["acted"] is True
+    assert result["kind"] == "запомнить"
+    row = db.execute("SELECT text FROM facts ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["text"] == "он рисует в Clip Studio"

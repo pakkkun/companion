@@ -615,16 +615,6 @@ class AutonomyLoop:
         seen = "; ".join(note["text"] for note in notes)
 
         if reaction == "запомнить":
-            if any(note.get("kind") == WATCH_KIND for note in notes):
-                # Увиденное на снимке экрана — не факт о нём. Модель чтения
-                # экрана путает слова, и такой «факт» она потом пересказывает
-                # как правду. Комментировать можно, запоминать — нет.
-                log.info("Она хотела запомнить увиденное с экрана — не записываю")
-                return {
-                    "acted": False,
-                    "kind": "промолчать",
-                    "reason": "прочитанное с экрана в память не идёт",
-                }
             saved = self.noticer.remember(str(decision.get("fact") or ""))
             if not saved.get("ok"):
                 return {
