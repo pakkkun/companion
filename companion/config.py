@@ -199,6 +199,9 @@ class LimitsConfig:
     # Аргументы и итог действия в журнале аудита.
     audit_args: int = 1200
     audit_summary: int = 1000
+    # Инициативная реплика: сколько символов. Длиннее — она начинает
+    # рассказывать вместо того, чтобы сказать.
+    initiative_max_chars: int = 220
 
 
 @dataclass(frozen=True)

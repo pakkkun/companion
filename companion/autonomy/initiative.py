@@ -162,12 +162,57 @@ class Initiator:
             "self.reflect",
         }:
             return False
+        if target == "games.play" and self._game_was_against_machine():
+            # Сыграть с компьютером — это её собственное занятие, а не новость
+            # для него. Раньше она пересказывала каждую партию, и это был
+            # самый частый повтор в её речи.
+            return False
+        if self._already_mentioned(activity):
+            # Одну и ту же новость два раза пересказывать нельзя.
+            return False
         try:
             when = datetime.strptime(str(activity.get("ts") or ""), "%Y-%m-%d %H:%M:%S")
         except ValueError:
             return False
         now_utc = datetime.now(UTC).replace(tzinfo=None)
         return (now_utc - when).total_seconds() <= 8 * 3600
+
+    def _game_was_against_machine(self) -> bool:
+        """Играла с компьютером, а не с ним."""
+        row = self.conn.execute(
+            "SELECT opponent FROM game_sessions ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return False
+        opponent = str(row["opponent"] or "").strip().casefold()
+        return opponent in {"компьютер", "машина", "computer", "machine", "cpu", "бот"}
+
+    def _already_mentioned(self, activity: dict[str, Any]) -> bool:
+        """Говорила ли она уже об этом занятии.
+
+        Смотрим её последние реплики по всем каналам: если там уже есть слова
+        этого занятия («крестики-нолики», «читала новости»), второй раз
+        пересказывать нечего.
+        """
+        from ..memory.store import recent_messages_anywhere
+        from .activities import ACTIVITY_WORDS
+
+        verb = ACTIVITY_WORDS.get(str(activity.get("target") or ""), "")
+        marker = str(activity.get("result") or "").strip()
+        needles: list[str] = []
+        for source in (verb, marker):
+            for word in source.replace(";", " ").split():
+                word = word.strip().casefold()
+                if len(word) >= 5 and word.isalpha():
+                    needles.append(word)
+                    break
+        if not needles:
+            return False
+        for row in recent_messages_anywhere(self.conn, limit=14):
+            text = str(row["text"] or "").casefold()
+            if any(needle in text for needle in needles):
+                return True
+        return False
 
     # --- текст ---------------------------------------------------------------
 
@@ -190,6 +235,7 @@ class Initiator:
             "как в чате. Ты пишешь ЕМУ, поэтому обращайся к нему на «ты» и не говори о нём "
             "в третьем лице: он читает твоё сообщение, а не разбор поведения. "
             "Без приветствия «привет», без вопроса в конце и без обещаний. "
+            "Если сказать нечего — не пиши вовсе: молчание лучше пустого сообщения. "
             "Не выдумывай события: опирайся только на перечисленное."
         )
         try:
@@ -215,7 +261,7 @@ class Initiator:
         except Exception as exc:  # noqa: BLE001 - нет модели = нет инициативы
             log.info("Инициативная реплика не удалась (%s): %s", type(exc).__name__, exc)
             return ""
-        return (text or "").strip()[:400]
+        return (text or "").strip()[: int(self.config.limits.initiative_max_chars)]
 
     async def write(
         self,
