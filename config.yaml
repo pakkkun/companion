@@ -107,10 +107,31 @@ news:
     championat: https://www.championat.com/rss/news
   # Аккаунты X (Twitter), которые она читает браузером. RSS-зеркала X мертвы
   # (закрыты, 404, 451), а страница аккаунта видна и без входа — этого хватает.
+  # Список — её досуг: игры, аниме, арт. По запросу она читает любой ник.
   twitter_accounts:
-    - NASA
-    - Nature
-    - arxiv
+    # игры
+    - IGN
+    - PCGamer
+    - GamesRadar
+    - Kotaku
+    - Polygon
+    - Eurogamer
+    - StopGame
+    # аниме
+    - Crunchyroll
+    - myanimelist
+    - anilistco
+    - Funimation
+    - AnimePlanet
+    # арт и художество
+    - colossalart
+    - ArtStation
+    - Behance
+    - DeviantArt
+    - pixiv
+    - wallhaven
+    - dailyart
+    - artofanimation
 
 browser:
   # Страницы, которые она открывает сама, если конкретный адрес не назвали.

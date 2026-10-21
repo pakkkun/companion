@@ -72,6 +72,43 @@ CARDS_JS = r"""
 """
 
 
+POSTS_WITH_IMAGES_JS = r"""
+(sel) => {
+  const text = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  const lines = (el) => (el.innerText || el.textContent || '').trim().split('\n')
+    .map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const card of Array.from(document.querySelectorAll(sel || 'article'))) {
+    const head = card.querySelector('h1, h2, h3, h4');
+    let title = head ? text(head) : '';
+    if (!title) {
+      const parts = lines(card);
+      if (parts.length > 1 && parts[0].length <= 60) title = parts[0];
+    }
+    let body = '';
+    for (const div of card.querySelectorAll('div')) {
+      if (div.querySelector('div')) continue;
+      const value = text(div);
+      if (value.length > body.length) body = value;
+    }
+    if (!body) body = text(card);
+    // Картинки поста: в pbs.twimg.com/media лежат сами картинки, а в
+    // /profile_images — аватарки и иконки, они нам не нужны.
+    const images = [];
+    for (const img of card.querySelectorAll('img')) {
+      const src = img.src || '';
+      if (!src.includes('pbs.twimg.com/media')) continue;
+      if (images.includes(src)) continue;
+      images.push(src);
+    }
+    if (!body && !title) continue;
+    out.push({title: title, text: body, images: images});
+  }
+  return out;
+}
+"""
+
+
 async def page_cards(page: Any, selector: str = "", limit: int = 20) -> list[str]:
     """Карточки страницы как строки «заголовок: текст».
 
@@ -125,11 +162,14 @@ class PageReader:
         limit: int = 20,
         extract_js: str = "",
         wait_selector: str = "",
+        raw: bool = False,
     ) -> dict[str, Any]:
         """Открыть адрес и вернуть заголовки (или текст, если заголовков нет).
 
         extract_js — функция на JavaScript, которая возвращает список строк.
         Так вытаскиваются твиты: их разметка меняется, а текст лежит в статье.
+        raw=True — вернуть то, что вернул скрипт, словарями: так отдаются
+        посты вместе с картинками.
         """
         if not url.startswith(ALLOWED_SCHEMES):
             return {"ok": False, "reason": "только http и https"}
@@ -142,6 +182,7 @@ class PageReader:
                 limit=limit,
                 extract_js=extract_js,
                 wait_selector=wait_selector,
+                raw=raw,
             )
         except Exception as exc:  # noqa: BLE001 - страница могла не открыться
             log.info("Страница не прочиталась (%s): %s", type(exc).__name__, exc)
@@ -155,6 +196,7 @@ class PageReader:
         limit: int,
         extract_js: str,
         wait_selector: str,
+        raw: bool = False,
     ) -> dict[str, Any]:
         page = await self._context.new_page()
         try:
@@ -165,13 +207,13 @@ class PageReader:
                 title = (await page.title()) or ""
             except Exception:  # noqa: BLE001 - заголовок не обязателен
                 title = ""
-            items: list[str] = []
+            items: list[Any] = []
             # Тяжёлые страницы рисуются долго: элемент появляется раньше
             # текста. Поэтому пустой результат — это «ещё не догрузилось»,
             # а не «ничего нет»: пробуем ещё несколько раз.
             for attempt in range(RETRY_ATTEMPTS):
                 if extract_js:
-                    items = await self._extract(page, extract_js)
+                    items = await self._extract(page, extract_js, raw=raw)
                 else:
                     selectors = [selector] if selector else list(HEADLINE_SELECTORS)
                     for sel in selectors:
@@ -209,12 +251,15 @@ class PageReader:
                 log.debug("Не дождались элемента %s", wait_selector)
         await page.wait_for_timeout(SETTLE_MS)
 
-    async def _extract(self, page: Any, extract_js: str) -> list[str]:
+    async def _extract(self, page: Any, extract_js: str, raw: bool = False) -> list[Any]:
         try:
             found = await page.evaluate(extract_js)
         except Exception as exc:  # noqa: BLE001 - скрипт мог упасть на разметке
             log.info("Разбор страницы не удался (%s): %s", type(exc).__name__, exc)
             return []
+        if raw:
+            # Скрипт вернул словари — значит, разборчик знает, что ему нужно.
+            return [item for item in (found or []) if isinstance(item, dict)]
         out: list[str] = []
         for item in found or []:
             if isinstance(item, dict):

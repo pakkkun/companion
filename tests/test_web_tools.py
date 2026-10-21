@@ -131,14 +131,14 @@ async def test_read_twitter_opens_the_account_page():
 
     registry = Registry()
     _register_web(registry)
-    reader = FakeReader(["NASA: запуск состоялся", "Nature: новая статья"])
+    reader = FakeReader([{"title": "IGN", "text": "запуск состоялся", "images": []}])
     result = await registry.get("web.read_twitter").handler(
-        account="NASA", limit=5, ctx={"reader": reader}
+        account="IGN", limit=5, ctx={"reader": reader}
     )
-    assert result["source"] == "x.com/NASA"
-    assert "запуск состоялся" in result["items"][0]
+    assert result["source"] == "x.com/IGN"
+    assert "запуск состоялся" in result["items"][0]["text"]
     call = reader.calls[0]
-    assert call["url"] == "https://x.com/NASA"
+    assert call["url"] == "https://x.com/IGN"
     # Посты рисуются скриптом: без ожидания и разбора страница пустая.
     assert call["wait_selector"] == "article"
     assert "article" in str(call["extract_js"])
@@ -151,34 +151,34 @@ async def test_read_twitter_without_browser_says_so():
 
     registry = Registry()
     _register_web(registry)
-    result = await registry.get("web.read_twitter").handler(account="NASA", ctx={})
+    result = await registry.get("web.read_twitter").handler(account="IGN", ctx={})
     assert result["ok"] is False
     assert result["reason"]
 
 
 async def test_read_twitter_picks_a_known_account():
-    """Аккаунт не из списка — берём любой из заданных, а не выдуманный."""
+    """Ник не из списка: мусор — берём из списка, латиницу — как просили."""
     from companion.tools.builtin import _register_web, twitter_accounts
     from companion.tools.registry import Registry
 
     registry = Registry()
     _register_web(registry)
-    reader = FakeReader(["пост"])
+    reader = FakeReader([{"title": "", "text": "пост", "images": []}])
     await registry.get("web.read_twitter").handler(account="нет-такого", ctx={"reader": reader})
     assert reader.calls[0]["url"].removeprefix("https://x.com/") in twitter_accounts()
 
 
-async def test_read_twitter_uses_the_common_parser():
-    """X читается общим разбором страницы: под каждый сайт свой код не нужен."""
-    from companion.browser import CARDS_JS
+async def test_read_twitter_uses_its_own_parser():
+    """У X свой разбор: к постам нужны ещё и картинки."""
+    from companion.browser import POSTS_WITH_IMAGES_JS
     from companion.tools.builtin import _register_web
     from companion.tools.registry import Registry
 
     registry = Registry()
     _register_web(registry)
-    reader = FakeReader(["NASA: запуск состоялся"])
-    await registry.get("web.read_twitter").handler(account="NASA", ctx={"reader": reader})
-    assert reader.calls[0]["extract_js"] == CARDS_JS
+    reader = FakeReader([{"title": "IGN", "text": "пост", "images": []}])
+    await registry.get("web.read_twitter").handler(account="IGN", ctx={"reader": reader})
+    assert reader.calls[0]["extract_js"] == POSTS_WITH_IMAGES_JS
 
 
 async def test_read_twitter_says_so_when_nothing_came():

@@ -11,7 +11,7 @@ import random
 from datetime import datetime
 from typing import Any
 
-from ...browser import CARDS_JS
+from ...browser import POSTS_WITH_IMAGES_JS
 from ...config import load_limits
 from ...machine.screen import READ_SCREEN_RULES
 from ...machine.verify import suspect_names
@@ -496,6 +496,65 @@ def browser_pages() -> tuple[str, ...]:
     return tuple(load_config().browser_pages.pages)
 
 
+def _clean_handle(account: str) -> str:
+    """Ник аккаунта X: только буквы, цифры и подчёркивание.
+
+    Иначе в адрес попадёт мусор от модели — и мы откроем чужую страницу.
+    """
+    raw = str(account or "").strip().lstrip("@")
+    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    handle = "".join(ch for ch in raw if ch in allowed)
+    return handle[:15]
+
+
+async def _posts_with_images(
+    ctx: Any, items: list[Any], *, max_images: int = 5
+) -> list[dict[str, Any]]:
+    """Посты и их картинки: текст плюс то, что на картинках.
+
+    Картинку она видит сама: байты уходят в модель, а в тексте поста остаётся
+    её описание — как с вложениями в Discord.
+    """
+    from ...channels.attachments import describe_image, fetch_image, save_image
+
+    router = (ctx or {}).get("router")
+    out: list[dict[str, Any]] = []
+    left = max(0, int(max_images))
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        title = str(item.get("title") or "").strip()
+        pictures: list[dict[str, Any]] = []
+        for url in list(item.get("images") or [])[:left]:
+            fetched = await fetch_image(str(url))
+            if fetched is None:
+                continue
+            data, _kind = fetched
+            left -= 1
+            saved = save_image(data, f"x-{url.rsplit('/', 1)[-1].split('?')[0] or 'image.jpg'}")
+            description = await describe_image(router, data)
+            pictures.append(
+                {
+                    "url": str(url),
+                    "path": saved,
+                    "description": description,
+                    "mark": "[картинка из поста]" if description else "",
+                }
+            )
+            if left <= 0:
+                break
+        post = {"title": title, "text": text, "images": pictures}
+        if pictures:
+            described = "; ".join(
+                f"{p['description']}" for p in pictures if p.get("description")
+            )
+            if described:
+                post["text"] = f"{text} [на картинках: {described}]".strip()
+        out.append(post)
+    return out
+
+
 def _register_web(registry: Registry) -> None:
     import httpx
 
@@ -603,39 +662,53 @@ def _register_web(registry: Registry) -> None:
 
     @registry.tool(
         "web.read_twitter",
-        "Прочитать свежие посты из X (Twitter): страница аккаунта видна и без входа",
+        "Прочитать свежие посты из X (Twitter): страница аккаунта видна и без входа. "
+        "Картинки постов тоже приходят — она их видит.",
         {
             "type": "object",
             "properties": {
                 "account": {
                     "type": "string",
-                    "description": f"аккаунт: {' | '.join(twitter_accounts())}",
+                    "description": (
+                        "аккаунт, любой: «IGN», «pixiv», «artofanimation». "
+                        "Пусто — наугад из её списка"
+                    ),
                 },
                 "limit": {"type": "integer", "description": "сколько постов, по умолчанию 5"},
+                "images": {
+                    "type": "integer",
+                    "description": "сколько картинок разглядеть, по умолчанию 5",
+                },
             },
         },
         policy=READ,
         tags=["autonomy"],
     )
     async def web_read_twitter(
-        account: str = "", limit: int = 5, ctx: Any = None, **_: Any
+        account: str = "",
+        limit: int = 5,
+        images: int = 5,
+        ctx: Any = None,
+        **_: Any,
     ) -> dict[str, Any]:
         reader = (ctx or {}).get("reader")
         if reader is None or not getattr(reader, "available", False):
             return {"ok": False, "reason": "браузер не открыт"}
         accounts = list(twitter_accounts())
-        if not accounts:
-            return {"ok": False, "reason": "не заданы аккаунты X для чтения"}
-        name = account if account in accounts else random.choice(accounts)
+        name = _clean_handle(account)
+        if not name:
+            if not accounts:
+                return {"ok": False, "reason": "не заданы аккаунты X для чтения"}
+            name = random.choice(accounts)
         count = max(1, min(int(limit), 20))
         url = f"https://x.com/{name}"
-        # Разбор общий: посты — это «карточки» на странице, как и записи
-        # в любой ленте. Под X ничего особенного дописывать не приходится.
+        # Разбор свой: к постам нужны ещё и картинки.
         data = await reader.read(
             url,
-            extract_js=CARDS_JS,
+            extract_js=POSTS_WITH_IMAGES_JS,
             wait_selector="article",
             limit=count,
+            raw=True,
         )
         if not data.get("ok"):
             return data
@@ -650,7 +723,8 @@ def _register_web(registry: Registry) -> None:
                 "title": str(data.get("title") or ""),
                 "note": str(data.get("text") or "")[:400],
             }
-        return {"ok": True, "source": f"x.com/{name}", "items": items}
+        posts = await _posts_with_images(ctx, items, max_images=max(0, int(images)))
+        return {"ok": True, "source": f"x.com/{name}", "items": posts}
 
     @registry.tool(
         "web.download",
