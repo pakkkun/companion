@@ -269,17 +269,19 @@ class AutonomyLoop:
     def _remember_look(self, look: dict[str, Any]) -> None:
         """Увиденное — в базу знаний: чтобы через неделю она помнила, что он играл.
 
-        Запись не о нём, а о том, что она подметила: вкладка «Он играет /
-        <окно>». Повтор того же кадра запись не плодит — обновляется.
+        Одна запись на окно, обновляется на месте: кадры идут каждые пол-
+        минуты, и если бы каждый становился записью, база забилась бы
+        описаниями кадров вместо знаний.
         """
-        from ..memory.knowledge import ensure_category, write_record
+        from ..memory.knowledge import ensure_category, find_by_title, write_record
 
         window = str(look.get("window") or "").strip()
         text = str(look.get("text") or "").strip()
         if not text:
             return
         try:
-            category = ensure_category(self.conn, f"Он играет / {window}" if window else "Он играет")
+            category = ensure_category(self.conn, "На его экране")
+            existing = find_by_title(self.conn, window or "что было на экране")
             write_record(
                 self.conn,
                 title=window or "что было на экране",
@@ -287,6 +289,7 @@ class AutonomyLoop:
                 category_id=int(category["id"]) if category else None,
                 source="слежение",
                 confidence=0.5,
+                record_id=int(existing["id"]) if existing else None,
             )
         except Exception as exc:  # noqa: BLE001 - база знаний не должна ломать слежение
             log.debug("Не записала увиденное в базу знаний: %s", exc)

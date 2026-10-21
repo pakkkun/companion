@@ -217,6 +217,21 @@ def find_twin(conn: sqlite3.Connection, title: str, text: str) -> dict[str, Any]
     return None
 
 
+def find_by_title(conn: sqlite3.Connection, title: str) -> dict[str, Any] | None:
+    """Запись с точно таким заголовком.
+
+    Нужна там, где запись обновляется на месте: кадр экрана меняется, а
+    запись должна остаться одна, а не множиться.
+    """
+    wanted = str(title or "").strip().casefold()
+    if not wanted:
+        return None
+    for item in list_records(conn, limit=200):
+        if str(item.get("title") or "").strip().casefold() == wanted:
+            return item
+    return None
+
+
 def write_record(
     conn: sqlite3.Connection,
     *,
@@ -434,6 +449,7 @@ __all__ = [
     "delete_record",
     "digest",
     "ensure_category",
+    "find_by_title",
     "find_category",
     "find_twin",
     "list_categories",

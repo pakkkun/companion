@@ -142,5 +142,19 @@ def test_what_she_saw_goes_into_the_base(db):
     records = knowledge.list_records(db)
     assert records
     assert any("босса" in str(item["text"]) for item in records)
-    paths = [item["category_path"] for item in records]
-    assert any("Он играет" in path for path in paths)
+    assert any("На его экране" in str(item["category_path"]) for item in records)
+
+
+def test_the_screen_does_not_fill_the_base(db):
+    """Кадры идут каждые пол-минуты: запись должна обновляться, а не множиться."""
+    from companion.autonomy.loop import AutonomyLoop
+
+    loop = AutonomyLoop.__new__(AutonomyLoop)
+    loop.conn = db
+    for round_no in range(5):
+        loop._remember_look(
+            {"window": "Darkest Dungeon II", "text": f"раунд {round_no}, отряд против босса"}
+        )
+    records = knowledge.list_records(db)
+    assert len(records) == 1
+    assert "раунд 4" in str(records[0]["text"])
