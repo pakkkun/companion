@@ -902,7 +902,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """
         cfg = load_config()
         width, height = cfg.canvas_size
-        html = (STATIC_DIR / "canvas.html").read_text(encoding="utf-8")
+        html = (STATIC_DIR / "canvas.template.html").read_text(encoding="utf-8")
         html = html.replace("__CANVAS_WIDTH__", str(width)).replace(
             "__CANVAS_HEIGHT__", str(height)
         )

@@ -230,7 +230,7 @@ class SoloConfig:
     look_at_screen: bool = True
     # Как часто она думает сама с собой, минут. Мысль на каждый тик съедала бы
     # бюджет часа и превращалась бы в поток одинаковых записей.
-    self_think_minutes: float = 45.0
+    self_think_minutes: float = 25.0
     # Сколько мыслей показывать в панели.
     panel_limit: int = 40
 
@@ -699,7 +699,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             thoughts_in_prompt=int(_sub(raw, "solo").get("thoughts_in_prompt", 3)),
             look_at_screen=bool(_sub(raw, "solo").get("look_at_screen", True)),
-            self_think_minutes=float(_sub(raw, "solo").get("self_think_minutes", 45.0)),
+            self_think_minutes=float(_sub(raw, "solo").get("self_think_minutes", 25.0)),
             panel_limit=int(_sub(raw, "solo").get("panel_limit", 40)),
         ),
         vision=VisionConfig(**{**_sub(raw, "vision")}),

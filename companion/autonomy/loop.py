@@ -637,8 +637,10 @@ class AutonomyLoop:
         Это не ответ и не сообщение ему: просто её собственная мысль. Поэтому
         она идёт отдельным шагом, не мешает разговору и не требует повода.
 
-        Частота ограничена: мысль на каждый тик съедала бы бюджет часа и
-        превращалась бы в поток одинаковых записей.
+        Частота ограничена: мысль на каждый тик превращалась бы в поток
+        одинаковых записей. Но запрета «его нет рядом» больше нет: её
+        внутренняя жизнь не должна зависеть от того, сидит ли он за
+        компьютером. Наоборот — когда его нет, ей есть о чём подумать.
         """
         if not self.config.solo.enabled:
             return {"thought": False, "reason": "одиночный чат выключен"}
@@ -651,9 +653,6 @@ class AutonomyLoop:
                 since = gap
             if since < gap:
                 return {"thought": False, "reason": "недавно думала"}
-        if not around and not force:
-            # Его нет рядом: она отдыхает, а не размышляет о нём.
-            return {"thought": False, "reason": "он отошёл"}
 
         topic, context = self._think_topic()
         try:
@@ -678,19 +677,8 @@ class AutonomyLoop:
         from ..memory.knowledge import list_records
 
         parts: list[str] = []
-        try:
-            machine = sensors.snapshot(
-                self.config.tool_policy.get("machine_observation")
-            ).get("summary")
-        except Exception:  # noqa: BLE001 - сенсор не должен ломать мысль
-            machine = ""
-        if machine:
-            parts.append(f"На его компьютере: {machine}")
-        activity = describe_activity(
-            str(self.last_action.get("target") or ""), str(self.last_action.get("detail") or "")
-        )
-        if activity:
-            parts.append(f"Чем ты занималась последней: {activity}")
+        # Сначала её мир: проекты, заметки, дела. То, что он делает, — фон в
+        # конце: пока оно было первым, каждая мысль сводилась к нему.
         projects = list_projects(self.conn, only_active=True)[:5]
         if projects:
             parts.append(
@@ -708,6 +696,19 @@ class AutonomyLoop:
             parts.append(
                 "Что ты подметила и записала: " + "; ".join(str(item["title"]) for item in records)
             )
+        activity = describe_activity(
+            str(self.last_action.get("target") or ""), str(self.last_action.get("detail") or "")
+        )
+        if activity:
+            parts.append(f"Чем ты занималась последней: {activity}")
+        try:
+            machine = sensors.snapshot(
+                self.config.tool_policy.get("machine_observation")
+            ).get("summary")
+        except Exception:  # noqa: BLE001 - сенсор не должен ломать мысль
+            machine = ""
+        if machine:
+            parts.append(f"На его компьютере: {machine}")
         last = last_thought(self.conn)
         if last:
             parts.append(f"Ты уже думала: {str(last.get('text') or '')[:200]}")

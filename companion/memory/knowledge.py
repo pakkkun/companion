@@ -217,6 +217,38 @@ def find_twin(conn: sqlite3.Connection, title: str, text: str) -> dict[str, Any]
     return None
 
 
+def merge_duplicate_tabs(conn: sqlite3.Connection) -> int:
+    """Слить одинаковые вкладки: одна и та же папка под двумя именами — мусор.
+
+    Возвращает, сколько вкладок слито. Записи и вложенные вкладки переезжают
+    в ту, что осталась, — ничего не пропадает.
+    """
+    rows = conn.execute(
+        "SELECT id, parent_id, name FROM knowledge_categories ORDER BY id"
+    ).fetchall()
+    seen: dict[tuple[int, str], int] = {}
+    merged = 0
+    for row in rows:
+        key = (int(row["parent_id"] or 0), str(row["name"] or "").strip().casefold())
+        if not key[1]:
+            continue
+        if key in seen:
+            keep = seen[key]
+            conn.execute(
+                "UPDATE knowledge SET category_id = ? WHERE category_id = ?",
+                (keep, int(row["id"])),
+            )
+            conn.execute(
+                "UPDATE knowledge_categories SET parent_id = ? WHERE parent_id = ?",
+                (keep, int(row["id"])),
+            )
+            conn.execute("DELETE FROM knowledge_categories WHERE id = ?", (int(row["id"]),))
+            merged += 1
+        else:
+            seen[key] = int(row["id"])
+    return merged
+
+
 def find_by_title(conn: sqlite3.Connection, title: str) -> dict[str, Any] | None:
     """Запись с точно таким заголовком.
 
@@ -399,6 +431,11 @@ async def organize(
         return {"ok": False, "reason": str(exc)}
 
     counts = {"updated": 0, "moved": 0, "deleted": 0, "categories": 0}
+    # Одинаковые вкладки — мусор: сливаем их до разбора, чтобы модель не
+    # перекладывала записи между двумя папками с одним именем.
+    merged = merge_duplicate_tabs(conn)
+    if merged:
+        counts["merged"] = merged
     for item in data.get("updates") or []:
         record_id = int(item.get("id") or 0)
         if not record_id:
@@ -453,6 +490,7 @@ __all__ = [
     "find_category",
     "find_twin",
     "list_categories",
+    "merge_duplicate_tabs",
     "list_records",
     "move_category",
     "move_record",

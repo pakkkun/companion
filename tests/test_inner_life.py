@@ -1,0 +1,91 @@
+"""Её внутренняя жизнь: мысли идут и без него, а сон оставляет монолог."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from companion.config import load_config
+from companion.db.db import connect, init_db
+
+REPO_ROOT = load_config().root
+
+
+@pytest.fixture()
+def db(tmp_path: Path):
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+class _Router:
+    """Модель, которая отвечает предсказуемо."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[dict]] = []
+
+    async def structured(self, role: str, messages, schema=None, params=None):  # noqa: ANN001
+        self.calls.append(messages)
+        return {
+            "thought": "Думаю о своём проекте, а он опять копается в коде.",
+            "verdict": "skip",
+            "place": "",
+            "topic": "свой проект",
+        }
+
+    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+        self.calls.append(messages)
+        return "День вышел обычный, но я закончила одну запись."
+
+
+def _loop(db, router):
+    from companion.autonomy.loop import AutonomyLoop
+    from companion.solo import SoloChat
+
+    loop = AutonomyLoop.__new__(AutonomyLoop)
+    loop.conn = db
+    loop.config = load_config(REPO_ROOT)
+    loop.router = router
+    loop.solo = SoloChat(loop.config, db, router)
+    loop.last_action = {}
+    loop.lifecycle = None
+    return loop
+
+
+async def test_she_thinks_even_when_he_is_away(db):
+    """Её мысли не зависят от того, сидит ли он за компьютером."""
+    router = _Router()
+    loop = _loop(db, router)
+    result = await loop._maybe_think(around=False)
+    assert result["ok"] is True
+    assert "своём проекте" in result["thought"]
+    assert result["topic"] == "свой проект"
+
+
+def test_the_thought_context_starts_with_her_world(db):
+    """Сначала её проекты, его компьютер — в самом конце."""
+    from companion.autonomy.projects import create_project
+
+    create_project(db, "разбор его игр", "смотреть и записывать")
+
+    loop = _loop(db, _Router())
+    topic, context = loop._think_topic()
+    assert topic == ""
+    assert context.index("Твои проекты") < context.index("На его компьютере")
+    assert "разбор его игр" in context
+
+
+async def test_sleep_leaves_a_thought_of_its_own(db):
+    """Сон — тоже монолог: в одиночном чате остаётся мысль о дне."""
+    from companion.memory.dream import Dreamer
+
+    router = _Router()
+    dreamer = Dreamer(load_config(REPO_ROOT), db, router)
+    assert await dreamer._leave_thought("день был обычный")
+    rows = db.execute("SELECT topic, text, source FROM solo_thoughts").fetchall()
+    assert rows
+    assert rows[0]["source"] == "sleep"
+    # Сводка дня уходит в мысль как знание, а не как ответ ему.
+    assert "день был обычный" in rows[0]["text"] or "проекте" in rows[0]["text"]

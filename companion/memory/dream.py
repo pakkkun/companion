@@ -41,6 +41,10 @@ class Dreamer:
             "INSERT OR REPLACE INTO episodes(day, summary, mood_delta, topics) VALUES (?, ?, ?, ?)",
             (today, summary, mood, ", ".join(stats["topics"][:6])),
         )
+        # Сон — это тоже её монолог с собой: пока она «спит», в одиночном чате
+        # остаётся мысль о том, как прошёл день. Без неё её внутренняя жизнь
+        # начинается только с ответа ему.
+        await self._leave_thought(summary)
         self._decay_importance()
         self._prune_old()
         forgotten = self._forget_low()
@@ -117,6 +121,25 @@ class Dreamer:
         except Exception as exc:  # noqa: BLE001 - сон не должен ломаться из-за уборки
             log.info("Ночная уборка памяти не вышла: %s", exc)
             return {}
+
+    async def _leave_thought(self, summary: str) -> bool:
+        """Оставить мысль в одиночном чате: что она поняла за день.
+
+        Это её монолог с собой во сне — то, чего в разговоре не бывает.
+        """
+        try:
+            from ..solo import SoloChat
+
+            chat = SoloChat(self.config, self.conn, self.router)
+            result = await chat.think(
+                topic="Как прошёл день",
+                context=f"Сводка дня: {summary}",
+                source="sleep",
+            )
+            return bool(result.get("ok"))
+        except Exception as exc:  # noqa: BLE001 - сон не должен ломаться из-за мысли
+            log.info("Ночная мысль не вышла: %s", exc)
+            return False
 
     def _backup(self) -> str:
         """Копия базы: на живой базе она делается через SQLite, а не копированием файла."""
