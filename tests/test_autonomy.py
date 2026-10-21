@@ -162,35 +162,45 @@ def test_presence_survives_broken_sensors(monkeypatch, cfg):
 # --- проекты ------------------------------------------------------------------
 
 
-def test_starter_projects_created_once(db):
-    assert projects.ensure_starter_projects(db) == 3
-    assert projects.ensure_starter_projects(db) == 0
-    assert len(projects.list_projects(db, only_active=True)) == 3
-
-
-def test_loop_leaves_projects_empty_by_default(db, cfg):
-    """Чистый лист остаётся чистым: проекты не заводятся сами по себе."""
-    make_loop(db, cfg)
-    assert projects.list_projects(db) == []
+def test_she_starts_a_project_herself(db):
+    """Проект заводит она: тема — её, и второй раз такую не заводят."""
+    first = projects.create_project(db, "разобраться в сне", "прочитать и записать")
+    assert first["ok"] is True
+    again = projects.create_project(db, "разобраться в сне")
+    assert again["ok"] is False
+    assert len(projects.list_projects(db, only_active=True)) == 1
 
 
 def test_loop_seeds_projects_when_configured(db, cfg):
-    """Но если попросили в конфиге — заводятся."""
-    seeded = replace(cfg, autonomy=replace(cfg.autonomy, starter_projects=True))
+    """Если человек описал проект в конфиге — он заводится."""
+    seeded = replace(
+        cfg,
+        autonomy=replace(
+            cfg.autonomy, seed_projects=({"title": "разбор его игр", "goal": "смотреть"},)
+        ),
+    )
     make_loop(db, seeded)
-    assert len(projects.list_projects(db)) == 3
+    assert len(projects.list_projects(db)) == 1
+
+
+def test_too_many_projects_a_day_is_refused(db):
+    """По сотне проектов в день — это уже не замысел, а мусор."""
+    for index in range(projects.MAX_PER_DAY):
+        assert projects.create_project(db, f"проект {index}")["ok"] is True
+    assert projects.create_project(db, "ещё один")["ok"] is False
 
 
 def test_progress_appends_to_notes(db):
-    projects.ensure_starter_projects(db)
+    projects.create_project(db, "свой рассказ")
     project = projects.rotate(db)
-    updated = projects.add_progress(db, project["id"], "сыграла партию")
-    assert "сыграла партию" in updated["notes"]
+    updated = projects.add_progress(db, project["id"], "написала абзац")
+    assert "написала абзац" in updated["notes"]
     assert updated["last_progress_ts"] is not None
 
 
 def test_rotate_picks_least_recently_touched(db):
-    projects.ensure_starter_projects(db)
+    projects.create_project(db, "первый")
+    projects.create_project(db, "второй")
     first = projects.rotate(db)
     projects.add_progress(db, first["id"], "поговорила о сне")
     second = projects.rotate(db)
@@ -288,6 +298,8 @@ async def test_she_thinks_when_he_is_away_and_the_diary_is_stale(db, cfg, monkey
     )
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 99.0)
     loop = make_loop(db, cfg, FakeRouter({"action": "думать", "detail": "о своём", "mood": "скука"}))
+    # Проект свежий: долг должен быть за дневником, а не за проектом.
+    _touch_all_projects(db)
     result = await loop.tick()
     assert result["acted"] is True
     assert result["tool"] == "self.reflect"
@@ -412,7 +424,8 @@ def _touch_all_projects(db) -> None:
 
 def test_duty_picks_the_project_that_stood(db, cfg, monkeypatch):
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
-    projects.ensure_starter_projects(db)
+    projects.create_project(db, "разбор его игр")
+    projects.create_project(db, "своя страница")
     loop = make_loop(db, cfg)
     _touch_all_projects(db)
     db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
@@ -425,7 +438,7 @@ def test_duty_picks_the_project_that_stood(db, cfg, monkeypatch):
 
 def test_no_duty_when_nothing_stalled(db, cfg, monkeypatch):
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
-    projects.ensure_starter_projects(db)
+    projects.create_project(db, "разбор его игр")
     loop = make_loop(db, cfg)
     _touch_all_projects(db)
     assert loop.duty() is None
@@ -445,7 +458,7 @@ async def test_duty_overrides_reading_news(db, cfg, monkeypatch):
     """Пока есть долг, «почитать новости» его не отменяет."""
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
     router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
-    projects.ensure_starter_projects(db)
+    projects.create_project(db, "разбор его игр")
     loop = make_loop(db, cfg, router)
     _touch_all_projects(db)
     db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
@@ -461,7 +474,7 @@ async def test_duty_works_on_the_project_it_names(db, cfg, monkeypatch):
     """Заметка и шаг должны быть про один и тот же проект."""
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
     router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
-    projects.ensure_starter_projects(db)
+    projects.create_project(db, "разбор его игр")
     loop = make_loop(db, cfg, router)
     _touch_all_projects(db)
     db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))

@@ -83,7 +83,7 @@ class BrowserConfig:
     typing_delay_ms: int = 49
     # Во сколько раз набор быстрее этой задержки. Пауза между символами при этом
     # остаётся разной: человек печатает неровно, и ровный ритм выдаёт бота.
-    typing_speed_factor: float = 1.5
+    typing_speed_factor: float = 1.95
     # Разброс паузы между символами: доля от средней (0.7 — примерно от 30% до 170%).
     typing_jitter: float = 0.7
     # Пауза между словами, мс. Разброс делает ритм живым, а не машинным.
@@ -354,10 +354,10 @@ class AutonomyConfig:
     # в который она давно не писала, сильнее желания почитать новости.
     project_pull_hours: float = 3.0
     diary_pull_hours: float = 4.0
-    # Заводить ли ей проекты при первом запуске. По умолчанию нет: проекты —
-    # это её собственная выдумка, и чистый лист должен оставаться чистым,
-    # пока она сама не придумает себе занятие.
-    starter_projects: bool = False
+    # Проекты, которые заводятся при первом запуске (если своих ещё нет).
+    # Заготовок в коде нет: темы придумывает она сама. Но если человек описал
+    # проект здесь — это его слово, и оно выполняется.
+    seed_projects: tuple[dict[str, Any], ...] = ()
     # Замечать ли его действия и решать, что с ними делать. Раз она живёт,
     # информация приходит к ней сама: из диалога и с его компьютера.
     notice_enabled: bool = True
@@ -664,7 +664,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             project_pull_hours=float(_sub(raw, "autonomy").get("project_pull_hours", 3.0)),
             diary_pull_hours=float(_sub(raw, "autonomy").get("diary_pull_hours", 4.0)),
-            starter_projects=bool(_sub(raw, "autonomy").get("starter_projects", False)),
+            seed_projects=tuple(
+                dict(item) for item in (_sub(raw, "autonomy").get("seed_projects") or [])
+            ),
         ),
         solo=SoloConfig(
             enabled=bool(_sub(raw, "solo").get("enabled", True)),

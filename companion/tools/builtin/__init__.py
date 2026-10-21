@@ -1,7 +1,8 @@
 """Встроенные инструменты компаньона.
 
-Здесь только безопасные по умолчанию действия: время, память, игры и наблюдение.
-Действия с доступом к файлам и командами появятся позже и тоже закроются песочницей.
+Здесь только безопасные по умолчанию действия: время, память, веб, браузер,
+Discord, её файлы и наблюдение. Действия с доступом к файлам закрыты
+песочницей из политики: писать можно только в свою папку.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import logging
 import random
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from ...browser import POSTS_WITH_IMAGES_JS
@@ -40,6 +42,7 @@ def register_all(registry: Registry) -> Registry:
     _register_browser(registry)
     _register_discord(registry)
     _register_notes(registry)
+    _register_files(registry)
     _register_machine(registry)
     _register_solo(registry)
     _register_screen(registry)
@@ -1299,6 +1302,29 @@ def _register_notes(registry: Registry) -> None:
         return {"saved": text, "file": path}
 
     @registry.tool(
+        "projects.start",
+        "Звести свой проект: то, чем ты собираешься заниматься сама. Тему "
+        "придумываешь ты — та, которая тебе действительно интересна. Цель — "
+        "одной строкой: что считается сделанным.",
+        {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "название дела"},
+                "goal": {"type": "string", "description": "что считается результатом"},
+            },
+            "required": ["title"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def projects_start(
+        title: str = "", goal: str = "", conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import create_project
+
+        return create_project(conn, title, goal)
+
+    @registry.tool(
         "projects.progress",
         "Отметить, что сделала по своему проекту",
         {
@@ -1394,6 +1420,95 @@ def _add_progress(conn: Any, project_id: int, note: str) -> Any:
     from ...autonomy.projects import add_progress
 
     return add_progress(conn, project_id, note)
+
+
+# --- её файлы ----------------------------------------------------------------
+
+
+def _register_files(registry: Registry) -> None:
+    @registry.tool(
+        "fs.write",
+        "Записать файл в свою папку. Путь — относительно корня, например "
+        "«data/her/заметка.md». Вне своей папки писать нельзя.",
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "путь файла"},
+                "text": {"type": "string", "description": "что записать"},
+                "append": {
+                    "type": "integer",
+                    "description": "1 — дописать в конец, 0 — перезаписать (по умолчанию)",
+                },
+            },
+            "required": ["path", "text"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def fs_write(
+        path: str = "",
+        text: str = "",
+        append: int = 0,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...tools.herfiles import write_file
+
+        gateway = (ctx or {}).get("gateway")
+        root = Path(getattr(gateway, "root", "."))
+        # Сначала песочница, потом запись: иначе файл появился бы там, куда
+        # писать нельзя.
+        allowed, reason = gateway.check_path(str(root / path)) if gateway else (False, "нет шлюза")
+        if not allowed:
+            return {"ok": False, "reason": reason}
+        return write_file(root, path, text, append=bool(int(append)))
+
+    @registry.tool(
+        "fs.read",
+        "Прочитать свой файл.",
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "путь файла"},
+                "limit": {"type": "integer", "description": "сколько строк, по умолчанию 400"},
+            },
+            "required": ["path"],
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def fs_read(path: str = "", limit: int = 400, ctx: Any = None, **_: Any) -> dict[str, Any]:
+        from ...tools.herfiles import read_file
+
+        gateway = (ctx or {}).get("gateway")
+        root = Path(getattr(gateway, "root", "."))
+        allowed, reason = gateway.check_path(str(root / path)) if gateway else (False, "нет шлюза")
+        if not allowed:
+            return {"ok": False, "reason": reason}
+        return read_file(root, path, limit=int(limit))
+
+    @registry.tool(
+        "fs.list",
+        "Что лежит в папке: своей или вложенной.",
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "путь папки; пусто — своя папка"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def fs_list(path: str = "", ctx: Any = None, **_: Any) -> dict[str, Any]:
+        from ...tools.herfiles import list_dir
+
+        gateway = (ctx or {}).get("gateway")
+        root = Path(getattr(gateway, "root", "."))
+        target = str(root / path) if path else str(root)
+        allowed, reason = gateway.check_path(target) if gateway else (False, "нет шлюза")
+        if not allowed:
+            return {"ok": False, "reason": reason}
+        return list_dir(root, path)
 
 
 # --- наблюдение за машиной ---------------------------------------------------

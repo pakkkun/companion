@@ -278,6 +278,8 @@ async def test_tick_can_trigger_a_message(db, cfg, monkeypatch):
             return {"action": "читать", "detail": "новости", "mood": "скука"}
 
     loop.router = Router()
+    # Проекты свежие: иначе долг по проекту перебьёт выбор модели.
+    db.execute("UPDATE projects SET last_progress_ts = datetime('now')")
     result = await loop.tick(force=True)
     assert result["wrote_first"]["wrote"] is True
     assert result["acted"] is True

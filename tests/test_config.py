@@ -54,10 +54,10 @@ def test_privacy_switch_defaults_to_strict():
     assert providers["opencode_cli"]["privacy"] == "zero_retention"
 
 
-def test_filesystem_sandbox_is_closed_by_default():
-    """Песочница файлов по умолчанию пуста: доступ к файлам выключен до явной настройки."""
+def test_filesystem_sandbox_is_only_her_folder():
+    """Песочница — ровно её папка: больше ей писать некуда."""
     cfg = load_config(REPO_ROOT)
     fs = cfg.tool_policy["filesystem"]
-    assert fs["sandbox_roots"] == []
+    assert fs["sandbox_roots"] == ["data/her"]
     assert fs["allow_delete"] is False
     assert any("C:/Windows" in p for p in fs["forbidden"])

@@ -101,8 +101,8 @@ def test_the_roots_of_sending_are_in_the_policy():
     fs = CFG.tool_policy.get("filesystem") or {}
     assert "data/screenshots" in (fs.get("attach_roots") or [])
     assert "data/downloads" in (fs.get("attach_roots") or [])
-    # Песочница файлов при этом осталась выключенной.
-    assert fs.get("sandbox_roots") == []
+    # Песочница файлов при этом — только её папка.
+    assert fs.get("sandbox_roots") == ["data/her"]
 
 
 # --- правила: файлы, которые он назвал -----------------------------------------
@@ -287,9 +287,10 @@ def test_the_gateway_refuses_a_forbidden_place(gateway):
     assert "запрещён" in reason
 
 
-def test_the_gateway_keeps_the_sandbox_empty(gateway):
-    """Песочница файлов не тронулась: отправка — отдельное правило."""
-    assert gateway.sandbox_roots == []
+def test_the_gateway_keeps_the_sandbox_narrow(gateway):
+    """Песочница — только её папка: отправка — отдельное правило."""
+    assert len(gateway.sandbox_roots) == 1
+    assert gateway.sandbox_roots[0].endswith("data\\her")
     assert gateway.attach_roots
 
 

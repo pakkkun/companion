@@ -137,8 +137,12 @@ class AutonomyLoop:
         self.last_plan: dict[str, Any] = {}
         self._load_last_action()
         self.allowed = self._allowed_from_policy()
-        if self.config.autonomy.starter_projects:
-            projects.ensure_starter_projects(conn)
+        # Проекты из конфига: заготовок в коде больше нет, темы — её. Но если
+        # человек описал проект в конфиге, это его слово.
+        if self.config.autonomy.seed_projects:
+            created = projects.seed_projects(conn, self.config.autonomy.seed_projects)
+            if created:
+                log.info("Автономия: заведено проектов из конфига — %d", created)
 
     def _tool_ctx(self) -> dict[str, Any]:
         """Что инструменты видят из мира.
@@ -152,6 +156,7 @@ class AutonomyLoop:
             "reader": self.reader,
             "tabs": self.tabs,
             "discord": self.discord,
+            "gateway": getattr(self, "gateway", None),
             "policy": self.config.tool_policy,
         }
 

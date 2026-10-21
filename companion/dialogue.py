@@ -947,6 +947,9 @@ class Dialogue:
                     "reader": self.reader,
                     "tabs": self.tabs,
                     "discord": self.discord,
+                    # Шлюз: инструменту нужен, чтобы проверить песочницу
+                    # (у неё есть своя папка, и писать можно только в неё).
+                    "gateway": self.gateway,
                     # Политика — там же, где её проверяют: инструмент должен
                     # знать, разрешён ли ему снимок экрана.
                     "policy": self.config.tool_policy,

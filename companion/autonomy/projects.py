@@ -1,8 +1,9 @@
 """Её собственные проекты.
 
-Проект — это то, что она делает сама, между разговорами: написать рассказ, выучить
-правила игры, разобраться в чём-то. Прогресс записывается честно, потому что
-истории о себе она рассказывает из этого журнала.
+Проект — это то, что она делает сама, между разговорами: разобраться в чём-то,
+вести свои заметки, нарисовать картинку. Темы выбирает она сама: завести
+проект можно инструментом `projects.start`. Прогресс записывается честно,
+потому что истории о себе она рассказывает из этого журнала.
 """
 
 from __future__ import annotations
@@ -11,35 +12,11 @@ import sqlite3
 from datetime import datetime
 from typing import Any
 
-STARTERS = [
-    {
-        "title": "выучить правила игры",
-        "goal": "сыграть десять партий и перестать проигрывать всё подряд",
-    },
-    {
-        "title": "разобраться во сне",
-        "goal": "прочитать, как устроен сон, и написать по этому заметку",
-    },
-    {
-        "title": "свой рассказ",
-        "goal": "писать по абзацу за день, пока не будет три страницы",
-    },
-]
-
-
-def ensure_starter_projects(conn: sqlite3.Connection) -> int:
-    """Если проектов нет — заводим первые. Иначе у неё не будет своей жизни."""
-    row = conn.execute("SELECT COUNT(*) AS c FROM projects").fetchone()
-    if row and int(row["c"]) > 0:
-        return 0
-    created = 0
-    for item in STARTERS:
-        conn.execute(
-            "INSERT INTO projects(title, goal, status, created_at) VALUES (?, ?, 'active', datetime('now'))",
-            (item["title"], item["goal"]),
-        )
-        created += 1
-    return created
+# Сколько проектов может быть одновременно и сколько она может завести за
+# день. Ограничение техническое: «по сотне каждый день» — это уже не замысел,
+# а мусор в базе.
+MAX_ACTIVE = 40
+MAX_PER_DAY = 10
 
 
 def list_projects(conn: sqlite3.Connection, only_active: bool = False) -> list[dict[str, Any]]:
@@ -48,6 +25,73 @@ def list_projects(conn: sqlite3.Connection, only_active: bool = False) -> list[d
         sql += " WHERE status = 'active'"
     sql += " ORDER BY last_progress_ts IS NULL DESC, last_progress_ts DESC, id DESC"
     return [dict(row) for row in conn.execute(sql).fetchall()]
+
+
+def create_project(
+    conn: sqlite3.Connection, title: str, goal: str = ""
+) -> dict[str, Any]:
+    """Звести проект: она сама решает, чем будет заниматься.
+
+    Темы придумывает она: заготовок нет, потому что чужие темы ей не её.
+    """
+    name = str(title or "").strip()[:120]
+    if not name:
+        return {"ok": False, "reason": "не названо, чем заниматься"}
+    active = int(
+        conn.execute(
+            "SELECT COUNT(*) AS c FROM projects WHERE status = 'active'"
+        ).fetchone()["c"]
+    )
+    if active >= MAX_ACTIVE:
+        return {
+            "ok": False,
+            "reason": f"проектов уже {active}, новый не заводя: закончи старые",
+        }
+    today = int(
+        conn.execute(
+            "SELECT COUNT(*) AS c FROM projects "
+            "WHERE created_at >= datetime('now', 'start of day')"
+        ).fetchone()["c"]
+    )
+    if today >= MAX_PER_DAY:
+        return {
+            "ok": False,
+            "reason": f"сегодня уже {today} новых проектов — это слишком много",
+        }
+    existing = conn.execute(
+        "SELECT id, title FROM projects WHERE lower(title) = lower(?)", (name,)
+    ).fetchone()
+    if existing is not None:
+        return {
+            "ok": False,
+            "reason": f"такой уже есть: «{existing['title']}»",
+            "project_id": int(existing["id"]),
+        }
+    conn.execute(
+        "INSERT INTO projects(title, goal, status, created_at) VALUES (?, ?, 'active', datetime('now'))",
+        (name, str(goal or "").strip()[:400]),
+    )
+    row = conn.execute("SELECT * FROM projects WHERE id = last_insert_rowid()").fetchone()
+    return {"ok": True, "project": dict(row)}
+
+
+def seed_projects(conn: sqlite3.Connection, seeds: list[dict[str, Any]] | None) -> int:
+    """Посеять проекты из конфига — только если у неё их ещё нет.
+
+    Заготовки в коде убрали: темы должны быть её. Но если человек описал
+    проект в конфиге — это его слово, и оно выполняется.
+    """
+    if not seeds:
+        return 0
+    row = conn.execute("SELECT COUNT(*) AS c FROM projects").fetchone()
+    if row and int(row["c"]) > 0:
+        return 0
+    created = 0
+    for item in seeds:
+        result = create_project(conn, str(item.get("title") or ""), str(item.get("goal") or ""))
+        if result.get("ok"):
+            created += 1
+    return created
 
 
 def add_progress(conn: sqlite3.Connection, project_id: int, note: str) -> dict[str, Any] | None:
@@ -72,3 +116,14 @@ def rotate(conn: sqlite3.Connection) -> dict[str, Any] | None:
         return None
     projects.sort(key=lambda p: (p["last_progress_ts"] or "", p["created_at"] or ""))
     return projects[0]
+
+
+__all__ = [
+    "MAX_ACTIVE",
+    "MAX_PER_DAY",
+    "add_progress",
+    "create_project",
+    "list_projects",
+    "rotate",
+    "seed_projects",
+]

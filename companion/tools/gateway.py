@@ -61,7 +61,11 @@ class ToolGateway:
         self.reusable_approval: bool = bool(approval.get("reusable", False))
 
         fs = policy.get("filesystem") or {}
-        self.sandbox_roots: list[str] = [str(p) for p in (fs.get("sandbox_roots") or [])]
+        # Корни песочницы — относительно корня репозитория: в политике они
+        # короткие («data/her»), а проверка идёт по абсолютному пути.
+        self.sandbox_roots: list[str] = [
+            str((Path(self.root) / str(p)).resolve()) for p in (fs.get("sandbox_roots") or [])
+        ]
         self.forbidden: list[str] = [str(p).lower() for p in (fs.get("forbidden") or [])]
         self.forbidden_patterns: list[str] = [
             str(p).lower() for p in (fs.get("forbidden_patterns") or [])
