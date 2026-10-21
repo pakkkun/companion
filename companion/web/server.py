@@ -278,12 +278,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             dialogue.channel_note = discord_bot.channel_note
             # Читать страницы она может тем же браузером, в котором пишет:
             # отдельный браузер ради новостей не нужен.
-            reader = PageReader(discord_bot.browser.context if discord_bot.browser else None)
+            tabs = TabManager(discord_bot.browser.context if discord_bot.browser else None)
+            # Рабочая вкладка — одна на всё время, и создаётся сейчас, при
+            # старте: новая вкладка в Chromium становится активной, и окно
+            # выводится на экран. Созданная заранее вкладка остаётся тихой.
+            scratch_page = await tabs.scratch_page()
+            reader = PageReader(
+                discord_bot.browser.context if discord_bot.browser else None,
+                scratch_page=scratch_page,
+            )
             autonomy.reader = reader
             dialogue.reader = reader
             # И вкладки те же: она открывает страницы и переключается по ним
             # сама, без отдельного инструмента под каждый сайт.
-            tabs = TabManager(discord_bot.browser.context if discord_bot.browser else None)
             autonomy.tabs = tabs
             dialogue.tabs = tabs
             # И ходить по серверам Discord она может тем же окном: читать

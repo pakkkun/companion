@@ -186,9 +186,11 @@ class PageReader:
     вкладку, и окно дёргалось на глазах.
     """
 
-    def __init__(self, context: Any = None) -> None:
+    def __init__(self, context: Any = None, scratch_page: Any = None) -> None:
         self._context = context
-        self._scratch: Any = None
+        # Рабочая вкладка: если её дали заранее (при старте сервиса) — новая
+        # вкладка никогда не создаётся, и окно не выводится на экран.
+        self._scratch: Any = scratch_page
 
     @property
     def available(self) -> bool:
@@ -358,7 +360,12 @@ class TabManager:
         return self._context is not None
 
     async def scratch(self) -> int | None:
-        """Номер рабочей вкладки: открывается один раз и переиспользуется."""
+        """Номер рабочей вкладки: открывается один раз и переиспользуется.
+
+        Создавать её лучше при старте, а не по ходу: новая вкладка в Chromium
+        становится активной, и окно выводится на экран. Созданная заранее
+        вкладка остаётся на заднем плане.
+        """
         if self._context is None:
             return None
         if self._scratch is None:
@@ -369,6 +376,26 @@ class TabManager:
                 return None
             self._mine[id(self._scratch)] = self._scratch
         return self._number(self._scratch)
+
+    async def open_in_scratch(self, url: str) -> dict[str, Any]:
+        """Открыть адрес в рабочей вкладке: новая вкладка не создаётся."""
+        tab = await self.scratch()
+        if tab is None:
+            return {"ok": False, "reason": "не открылась рабочая вкладка"}
+        return await self.open(url, tab=tab)
+
+    async def scratch_page(self) -> Any:
+        """Сама рабочая вкладка: её можно отдать и читателю страниц."""
+        if self._context is None:
+            return None
+        if self._scratch is None:
+            try:
+                self._scratch = await self._context.new_page()
+            except Exception as exc:  # noqa: BLE001 - окно могли закрыть
+                log.info("Не открылась рабочая вкладка: %s", exc)
+                return None
+            self._mine[id(self._scratch)] = self._scratch
+        return self._scratch
 
     async def list_tabs(self) -> list[dict[str, Any]]:
         """Все вкладки окна: номер, заголовок, адрес."""

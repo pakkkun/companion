@@ -1003,7 +1003,11 @@ def _register_browser(registry: Registry) -> None:
             if not pages:
                 return {"ok": False, "reason": "не задано, какие страницы открывать"}
             target = random.choice(list(pages))
-        return await tabs.open(target, tab=int(tab or 0))
+        if int(tab or 0):
+            return await tabs.open(target, tab=int(tab))
+        # Без номера вкладки — в рабочую: новая вкладка в Chromium становится
+        # активной, и окно выводится на экран. Рабочая вкладка тихая.
+        return await tabs.open_in_scratch(target)
 
     @registry.tool(
         "browser.read",
