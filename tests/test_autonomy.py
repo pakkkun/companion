@@ -498,7 +498,7 @@ async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch)
 
         async def complete(self, role, messages, params=None):  # noqa: ANN001
             self.messages = messages
-            return "думаю о партии"
+            return "думаю о своём проекте и о том, что читала"
 
     db.execute(
         "INSERT INTO activities(ts, kind, target, result) "
@@ -533,7 +533,7 @@ async def test_reflect_prompt_is_about_her(db, cfg, tmp_path, monkeypatch):
 
         async def complete(self, role, messages, params=None):  # noqa: ANN001
             self.messages = messages
-            return "думаю о своём"
+            return "думаю о своём проекте: он стоит, а я всё не начну"
 
     store.save_message(db, channel="web", chat_id="local", role="user", text="Привет. Кто ты?")
     projects.create_project(db, "разбор его игр", "смотреть и записывать")
