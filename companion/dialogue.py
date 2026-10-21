@@ -294,7 +294,10 @@ class Dialogue:
         except Exception as exc:  # noqa: BLE001 - конфиг читается всегда, но пусть
             log.debug("диалог: не прочитал список аккаунтов X: %s", exc)
             return ""
-        return ", ".join(accounts)
+        if not accounts:
+            return ""
+        # С числом: без него она называла «двадцать два» вместо двадцати.
+        return f"{len(accounts)} аккаунтов — " + ", ".join(accounts)
 
     def _channel_gap(self, channel: str, chat_id: str, hours: float = 1.0) -> str:
         """Он давно не писал в этот канал — и это важно сказать прямо.
