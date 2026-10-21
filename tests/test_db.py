@@ -21,7 +21,6 @@ EXPECTED_TABLES = {
     "profile",
     "episodes",
     "activities",
-    "game_sessions",
     "projects",
     "machine_observations",
     "tool_audit",

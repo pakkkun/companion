@@ -18,7 +18,6 @@ from ..text import clamp
 
 # Что доступно без разрешения пользователя (совпадает с tools_policy.yaml)
 SELF_ACTIVITY = (
-    "games.play",
     "web.read_news",
     "web.read_twitter",
     "web.find_books",
@@ -37,7 +36,6 @@ SELF_ACTIVITY = (
 )
 
 WEIGHTS = {
-    "games.play": 3,
     "web.read_news": 2,
     "web.read_twitter": 2,
     "web.find_books": 1,
@@ -96,8 +94,6 @@ def summarize_result(value: Any, limit: int | None = None) -> str:
             return ""
         if not val:
             return ""
-        if key == "game":
-            val = _GAME_NAMES.get(val, val)
         if key == "result":
             val = RESULT_WORDS.get(val, val)
         return f"{label}: {val}" if label else val
@@ -137,12 +133,12 @@ async def do_activity(
 
 
 def weighted_choice(exclude: list[str] | None = None) -> str:
-    """Взвешенный выбор занятия: игры и проекты любит больше, чем чтение."""
+    """Взвешенный выбор занятия: проекты и чтение она любит больше."""
     import random
 
     pool = {k: v for k, v in WEIGHTS.items() if k not in (exclude or [])}
     if not pool:
-        return "games.play"
+        return "web.read_news"
     return random.choices(list(pool), weights=list(pool.values()))[0]
 
 
@@ -194,8 +190,6 @@ def notes_age_hours() -> float | None:
 # Словарь занятий: в журнале лежат машинные имена, а в памяти и в реплике они
 # должны читаться как её жизнь, а не как выгрузка логов.
 ACTIVITY_WORDS = {
-    "games.play": "играла",
-    "tic_tac_toe": "играла в крестики-нолики",
     "coin_flip": "кидала монетку",
     "dice": "бросала кубик",
     "web.read_news": "читала новости",
@@ -235,7 +229,6 @@ _RESULT_KEYS: dict[str, str] = {
     "titles": "",
     "books": "книги",
     "query": "запрос",
-    "game": "",
     "result": "",
     "project": "",
     "thought": "мысль",
@@ -265,14 +258,6 @@ _RESULT_SKIP = frozenset(
         "summary",
     }
 )
-
-# Названия игр — по-человечески.
-_GAME_NAMES = {
-    "tic_tac_toe": "крестики-нолики",
-    "coin_flip": "монетка",
-    "dice": "кубик",
-}
-
 
 def _readable_result(result: str, limit: int | None = None) -> str:
     """Починить старые строки журнала, где итог лежал python-repr.

@@ -56,7 +56,6 @@ from .memory.store import (
     list_activities,
     recent_messages,
     record_activity,
-    record_game,
     save_message,
 )
 from .solo import VERDICT_SKIP, SoloChat, thought_texts
@@ -203,7 +202,6 @@ class Dialogue:
         chat_id: str,
         state,
         user_text: str,
-        game: str = "",
         his: str = "",
         prefs: str = "",
         mention: str = "",
@@ -242,7 +240,6 @@ class Dialogue:
             seen=self._seen_line(),
             activity=self._activity_line(),
             absence=describe_absence(absence_seconds),
-            game=game,
             diary=recent_notes(),
             episodes=self._episode_lines(),
             tools=self.tool_catalog(),
@@ -477,118 +474,6 @@ class Dialogue:
         if primary and author_id == primary:
             return False
         return True
-
-    async def _maybe_play_move(self, chat_id: str, user_text: str) -> tuple[str, bool]:
-        """Если идёт партия и он назвал клетку — считаем ход сами.
-
-        Модель не должна ни разбираться в очереди, ни считать поле: она получает
-        уже произошедшее и просто реагирует. Так партия идёт настоящая, а не
-        «я сыграла сама с собой и рассказала».
-
-        Второе значение — действительно ли клетка применялась (или пыталась).
-        По нему петля инструментов понимает, что ход уже сделан, и не даёт
-        модели применить его второй раз.
-        """
-        from .tools.games import (
-            active,
-            apply_move,
-            load,
-            parse_command,
-            parse_move,
-            render,
-            start,
-            surrender,
-        )
-
-        if not chat_id:
-            return "", False
-        command = parse_command(user_text)
-        if command == "restart":
-            # Перезапускать можно только то, что уже было: если партии никогда
-            # не было, «заново» в обычном разговоре не должно оживлять игру.
-            if load(self.conn, chat_id) is None:
-                return "", False
-            state = start(self.conn, chat_id)
-            return (
-                "Он начал партию заново. Поле пустое: "
-                f"{render(state.board, with_numbers=True)}. "
-                "Ход его, ты ещё не ходила — свой ход не заявляй заранее.",
-                False,
-            )
-        if command == "surrender":
-            result = surrender(self.conn, chat_id)
-            if result.get("ok"):
-                with transaction(self.conn):
-                    record_game(
-                        self.conn,
-                        "tic_tac_toe",
-                        opponent="он",
-                        score=result["board"],
-                        result=result["outcome"],
-                        moves=result.get("moves", 0),
-                    )
-                    record_activity(self.conn, "game", target="tic_tac_toe", result=result["outcome"])
-                return (
-                    f"Он сдался. Партия закончилась: {result['outcome']}. Поле: {result['board']}.",
-                    True,
-                )
-        if not active(self.conn, chat_id):
-            return "", False
-        cell = parse_move(user_text)
-        if not cell:
-            return "", False
-        result = apply_move(self.conn, chat_id, cell)
-        if not result.get("ok"):
-            return (
-                f"Ход не сделан: {result.get('reason')}. Поле: {result.get('board')}.",
-                True,
-            )
-        with transaction(self.conn):
-            if result.get("finished"):
-                # В журнал идёт только доигранная партия: «ходила пять раз» —
-                # это не событие её жизни, а «сыграла и проиграла» — событие.
-                record_game(
-                    self.conn,
-                    "tic_tac_toe",
-                    opponent="он",
-                    score=result["board"],
-                    result=result["outcome"],
-                    moves=result.get("moves", 0),
-                )
-                record_activity(self.conn, "game", target="tic_tac_toe", result=result["outcome"])
-        if result.get("finished"):
-            return (
-                f"Партия закончилась: {result['outcome']}. Поле: {result['board']}. "
-                "Поздравляю, но говорить за тебя не буду.",
-                True,
-            )
-        return (
-            f"Его ход: клетка {result['your_cell']}. Поле: {result['board']}. "
-            f"Ходов сделано: {result['moves']}. "
-            "Твоя отметка уже на поле — вторую не придумывай.",
-            True,
-        )
-
-    async def _game_status_note(self, chat_id: str, user_text: str) -> str:
-        """Партия идёт, его ход не распознан — напомнить про игру в промпте.
-
-        Только для реплик, похожих на ход: без этого напоминание про поле
-        улетало в промпт на каждое сообщение, и он отвечал про игру, когда
-        просто рассказывал свой день.
-        """
-        from .tools.games import active, load, looks_like_move, render
-
-        if not chat_id or not looks_like_move(user_text):
-            return ""
-        if not active(self.conn, chat_id):
-            return ""
-        state = load(self.conn, chat_id)
-        if state is None:
-            return ""
-        return (
-            f"Партия идёт, его ход. Поле: {render(state.board, with_numbers=True)}. "
-            "Если он называет клетку непонятно — попроси сказать номером, сама за него не ходи."
-        )
 
     @staticmethod
     def _tool_hint(tool_notes: list[str], strict: bool = False) -> str:
@@ -937,11 +822,6 @@ class Dialogue:
         with transaction(self.conn):
             save_message(self.conn, channel=channel, chat_id=chat_id, role="user", text=history_text)
 
-        # 0. партия с человеком: ход считает код, а не модель
-        game_note, move_done = await self._maybe_play_move(chat_id, user_text)
-        if not game_note:
-            game_note = await self._game_status_note(chat_id, user_text)
-
         # 1. оценка события и сдвиг состояния
         state = self.emotions.load(self.conn)
         appraisal = await self.appraiser.evaluate(
@@ -982,7 +862,6 @@ class Dialogue:
             chat_id,
             state,
             model_text,
-            game=game_note,
             his=his_line,
             prefs=prefs_line,
             mention=mention,
@@ -1056,15 +935,6 @@ class Dialogue:
                 # так и не ответит, а пользователю улетит служебный JSON.
                 log.info("Модель на третьем круге всё ещё просит инструмент '%s' — отвечаю текстом", name)
                 break
-            if move_done and name == "games.play":
-                # Ход уже посчитан кодом: второй раз его применять нельзя,
-                # иначе на доске окажется две отметки вместо одной.
-                tool_notes.append("games.play: ход уже сделан в этом сообщении, поле описано выше")
-                messages = [
-                    *messages,
-                    {"role": "user", "content": self._tool_hint(tool_notes, strict=True)},
-                ]
-                continue
             await stream.emit("tool_call", tool=name, args=args)
             result = await self.gateway.execute(
                 name,

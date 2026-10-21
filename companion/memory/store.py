@@ -271,25 +271,6 @@ def record_activity(
     return int(cur.lastrowid or 0)
 
 
-def record_game(
-    conn: sqlite3.Connection,
-    game: str,
-    opponent: str,
-    score: str,
-    result: str,
-    moves: int,
-    log: str = "",
-) -> int:
-    cur = conn.execute(
-        """
-        INSERT INTO game_sessions(ts, game, opponent, score, result, moves, log)
-        VALUES (datetime('now'), ?, ?, ?, ?, ?, ?)
-        """,
-        (game, opponent, score, result, moves, log),
-    )
-    return int(cur.lastrowid or 0)
-
-
 # --- чтение ----------------------------------------------------------------
 
 
@@ -392,19 +373,10 @@ def list_activities(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str,
     ]
 
 
-def list_games(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
-    return [
-        dict(row)
-        for row in conn.execute(
-            "SELECT * FROM game_sessions ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
-    ]
-
-
 def counts(conn: sqlite3.Connection) -> dict[str, int]:
     """Счётчики для панели памяти."""
     out: dict[str, int] = {}
-    for table in ("messages", "facts", "activities", "game_sessions", "episodes", "tool_audit"):
+    for table in ("messages", "facts", "activities", "episodes", "tool_audit"):
         row = conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()
         out[table] = int(row["c"]) if row else 0
     return out

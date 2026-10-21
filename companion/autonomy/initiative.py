@@ -152,7 +152,6 @@ class Initiator:
         """Скучную рутину она пересказывать не станет. И вчерашнее — тоже."""
         target = str(activity.get("target") or "")
         if target not in {
-            "games.play",
             "projects.progress",
             "web.find_books",
             "web.read_news",
@@ -161,11 +160,6 @@ class Initiator:
             "browser.read",
             "self.reflect",
         }:
-            return False
-        if target == "games.play" and self._game_was_against_machine():
-            # Сыграть с компьютером — это её собственное занятие, а не новость
-            # для него. Раньше она пересказывала каждую партию, и это был
-            # самый частый повтор в её речи.
             return False
         if self._already_mentioned(activity):
             # Одну и ту же новость два раза пересказывать нельзя.
@@ -176,16 +170,6 @@ class Initiator:
             return False
         now_utc = datetime.now(UTC).replace(tzinfo=None)
         return (now_utc - when).total_seconds() <= 8 * 3600
-
-    def _game_was_against_machine(self) -> bool:
-        """Играла с компьютером, а не с ним."""
-        row = self.conn.execute(
-            "SELECT opponent FROM game_sessions ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if row is None:
-            return False
-        opponent = str(row["opponent"] or "").strip().casefold()
-        return opponent in {"компьютер", "машина", "computer", "machine", "cpu", "бот"}
 
     def _already_mentioned(self, activity: dict[str, Any]) -> bool:
         """Говорила ли она уже об этом занятии.

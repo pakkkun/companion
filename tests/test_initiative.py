@@ -64,7 +64,7 @@ def set_phase(db: sqlite3.Connection, phase: str, last_user_hours_ago: float | N
     )
 
 
-def add_activity(db: sqlite3.Connection, target: str = "games.play", result: str = "ничья") -> None:
+def add_activity(db: sqlite3.Connection, target: str = "web.read_news", result: str = "про анонсы") -> None:
     store.record_activity(db, "self", target=target, result=result, note="сама, без просьбы")
 
 
@@ -89,15 +89,15 @@ def test_recent_activity_is_a_reason(db, cfg):
     add_activity(db)
     ok, reason = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value)
     assert ok is True
-    assert "играла" in reason  # по-человечески, а не «games.play»
+    assert "читала" in reason  # по-человечески, а не «web.read_news»
 
 
 def test_yesterdays_activity_is_not_a_reason(db, cfg):
-    """Вчерашнюю партию пересказывать нечего: повод должен быть свежим."""
+    """Вчерашнее занятие пересказывать нечего: повод должен быть свежим."""
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=0.2)
     db.execute(
         "INSERT INTO activities(ts, kind, target, result) "
-        "VALUES (datetime('now', '-1 day'), 'self', 'games.play', 'ничья')"
+        "VALUES (datetime('now', '-1 day'), 'self', 'web.read_news', 'про анонсы')"
     )
     ok, reason = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value)
     assert ok is False
@@ -275,13 +275,13 @@ async def test_tick_can_trigger_a_message(db, cfg, monkeypatch):
 
     class Router(FakeRouter):
         async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
-            return {"action": "играть", "detail": "крестики", "mood": "скука"}
+            return {"action": "читать", "detail": "новости", "mood": "скука"}
 
     loop.router = Router()
     result = await loop.tick(force=True)
     assert result["wrote_first"]["wrote"] is True
     assert result["acted"] is True
-    assert result["tool"] == "games.play"
+    assert result["tool"] == "web.read_news"
 
 
 async def test_hourly_budget_is_the_limit(db, cfg, monkeypatch):

@@ -62,7 +62,6 @@ DECISION_SCHEMA: dict[str, Any] = {
 }
 
 ACTION_TO_TOOL = {
-    "играть": "games.play",
     "читать": "web.read_news",
     "твиттер": "web.read_twitter",
     "искать": "web.find_books",
@@ -868,8 +867,6 @@ class AutonomyLoop:
         if tool == "discord.read_channel":
             # Название канала — из её плана, если она его назвала.
             return {"channel": detail.strip(), "limit": 15}
-        if tool == "games.play":
-            return {"game": "tic_tac_toe"}
         if tool == "screen.watch":
             # Следить за экраном она может и сама: «следить_за_экраном» —
             # её собственное желание посмотреть, чем он занят.

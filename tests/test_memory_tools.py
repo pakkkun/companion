@@ -367,33 +367,6 @@ async def test_she_speaks_after_the_last_tool(db: sqlite3.Connection):
     assert "Посмотрела" in said[-1]
 
 
-async def test_game_move_is_not_applied_twice(db: sqlite3.Connection):
-    """Ход считает код. Если модель ещё раз попросит games.play — второй крестик
-    на доске был бы подменой, а партия поехала бы не туда."""
-    from companion.tools import games
-
-    class MoveRouter(_StubRouter):
-        def chain(self, *args, **kwargs):
-            return []
-
-        def in_slow_lane(self, threshold_ms: int) -> bool:
-            return False
-
-        async def stream(self, *args, **kwargs):
-            yield '{"tool": "games.play", "args": {"game": "tic_tac_toe", "move": 5}}'
-
-        async def structured(self, *args, **kwargs):
-            return {"label": "интерес", "deltas": [0.1, 0.2, 0.0], "significance": 0.3, "reason": "игра"}
-
-    games.start(db, "local")
-    dialogue = Dialogue(load_config(REPO_ROOT), db, MoveRouter())
-    dialogue.gateway = make_gateway(db)
-
-    await dialogue.handle("web", "local", "ставлю 5")
-
-    state = games.load(db, "local")
-    assert state.board.count(games.HE) == 1, "его ход должен быть ровно один"
-    assert state.board.count(games.SHE) == 1, "она отвечает один раз"
 
 
 async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):

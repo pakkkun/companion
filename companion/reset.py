@@ -24,7 +24,6 @@ CLEARED_TABLES = (
     "facts",
     "activities",
     "machine_observations",
-    "game_sessions",
     "projects",
     "episodes",
     "profile",

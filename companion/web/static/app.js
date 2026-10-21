@@ -618,12 +618,6 @@ async function refreshActivity() {
     { label: "цель", key: "target" },
     { label: "итог", key: "result" },
   ]);
-  $("#games").innerHTML = table(data.games, [
-    { label: "когда", get: (r) => localTime(r.ts, true) },
-    { label: "игра", key: "game" },
-    { label: "счёт", key: "score" },
-    { label: "итог", key: "result" },
-  ]);
   $("#projects").innerHTML = table(data.projects, [
     { label: "название", key: "title" },
     { label: "цель", key: "goal" },

@@ -125,7 +125,6 @@ autonomy:
   # Что она может делать сама без присмотра. Список совпадает с
   # companion/autonomy/activities.py: расхождение — ошибка, а не свобода.
   allowed_self_activity:
-    - games.play
     - web.read_news
     - web.read_twitter
     - web.find_books

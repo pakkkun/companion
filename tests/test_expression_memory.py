@@ -35,7 +35,7 @@ def test_clean_chat_text(raw: str, expected: str):
 
 def test_facts_fallback_when_nothing_found(db: sqlite3.Connection):
     """Если по запросу пусто, она всё равно знает базовый профиль."""
-    store.add_fact(db, "он любит крестики-нолики", subject="user", importance=0.8)
+    store.add_fact(db, "он любит крестики-нолики", subject="user", importance=0.8)  # его вкус, не наша игра
     found = retrieve(db, "что ты знаешь про меня", limit=5)
     assert any("крестики" in fragment.text for fragment in found)
 
@@ -61,9 +61,9 @@ def test_her_own_activities_become_recallable(db: sqlite3.Connection):
 
 def test_recent_activity_is_remembered_even_without_a_match(db: sqlite3.Connection):
     """На «а ты?» у неё должно быть что вспомнить, даже если слово не совпало."""
-    store.record_activity(db, kind="self", target="games.play", result="проиграла 12 ходов")
+    store.record_activity(db, kind="self", target="web.read_news", result="читала про Elden Ring")
     found = retrieve(db, "а ты?", limit=5)
-    assert any(f.kind == "activity" and "играла" in f.text for f in found)
+    assert any(f.kind == "activity" and "читала" in f.text for f in found)
 
 
 def test_journal_entries_read_like_a_day_not_a_dump():
@@ -88,6 +88,7 @@ def test_journal_entries_read_like_a_day_not_a_dump():
     assert "{" not in salvaged
     assert "читала новости" in salvaged and "В Белгородской" in salvaged
 
-    # партия тоже читается словами, а не «tic_tac_toe: lose»
-    assert describe_activity("tic_tac_toe", "lose") == "играла в крестики-нолики: проиграла"
+    assert describe_activity("web.read_news", "читала про Elden Ring") == (
+        "читала новости: читала про Elden Ring"
+    )
     assert describe_activity("initiative", "") == "написала первой"

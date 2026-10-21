@@ -42,27 +42,23 @@ def _her_message(conn, text: str) -> None:
     conn.commit()
 
 
-def _game(conn, opponent: str) -> None:
-    conn.execute(
-        "INSERT INTO game_sessions(ts, game, opponent, result) "
-        "VALUES (datetime('now'), 'tic_tac_toe', ?, 'win')",
-        (opponent,),
-    )
-    conn.commit()
+def _now() -> str:
+    """Текущее время в том же виде, что и в журнале: тест не должен зависеть от часов."""
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def test_a_game_with_the_machine_is_not_news(db, initiator):
-    """Сыграть с компьютером — её дело, а не новость для него."""
-    _activity(db, "games.play", "крестики-нолики; победа")
-    _game(db, "компьютер")
-    assert initiator._activity_is_worth_mentioning({"target": "games.play", "ts": "2026-10-21 00:00:00"}) is False
+def test_her_own_reading_is_not_news(db, initiator):
+    """Своё занятие — её дело, а не новость для него."""
+    _activity(db, "notes.write", "оставила себе заметку")
+    assert initiator._activity_is_worth_mentioning({"target": "notes.write", "ts": _now()}) is False
 
 
-def test_a_game_with_him_is_news(db, initiator):
-    """А вот партия с ним — это уже новость."""
-    _activity(db, "games.play", "крестики-нолики; победа")
-    _game(db, "он")
-    activity = {"target": "games.play", "result": "крестики-нолики; победа", "ts": "2026-10-21 00:00:00"}
+def test_something_new_is_news(db, initiator):
+    """А вот новости — это уже новость."""
+    _activity(db, "web.read_news", "про анонсы; победа")
+    activity = {"target": "web.read_news", "result": "про анонсы; победа", "ts": _now()}
     assert initiator._activity_is_worth_mentioning(activity) is True
 
 
@@ -84,6 +80,6 @@ def test_a_fresh_topic_is_still_worth_saying(db, initiator):
     activity = {
         "target": "web.find_books",
         "result": "искала книги",
-        "ts": "2026-10-21 00:00:00",
+        "ts": _now(),
     }
     assert initiator._activity_is_worth_mentioning(activity) is True

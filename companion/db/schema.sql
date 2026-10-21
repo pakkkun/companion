@@ -109,18 +109,6 @@ CREATE TABLE IF NOT EXISTS activities (
 CREATE INDEX IF NOT EXISTS idx_activities_ts   ON activities(ts);
 CREATE INDEX IF NOT EXISTS idx_activities_kind ON activities(kind, ts);
 
-CREATE TABLE IF NOT EXISTS game_sessions (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts       TEXT NOT NULL,
-    game     TEXT NOT NULL,
-    opponent TEXT,
-    score    TEXT,
-    result   TEXT,           -- win | lose | draw | abort
-    moves    INTEGER,
-    log      TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_games_ts ON game_sessions(ts);
-
 -- ---------------------------------------------------------------------------
 -- База знаний: то, что она подметила сама.
 -- Не то же, что факты о человеке: факт — «про него», знание — «про то, что

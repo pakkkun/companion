@@ -50,7 +50,7 @@ class FakeRouter:
     """Роутер-заглушка: решение и сводка не должны зависеть от сети."""
 
     def __init__(self, plan: dict | None = None) -> None:
-        self.plan = plan or {"action": "играть", "detail": "крестики-нолики", "mood": "скука"}
+        self.plan = plan or {"action": "читать", "detail": "новости", "mood": "скука"}
         self.calls: list[tuple[str, str]] = []
 
     async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
@@ -232,11 +232,11 @@ def test_policy_can_narrow_but_not_widen(db, cfg):
         cfg,
         tool_policy={
             **cfg.tool_policy,
-            "autonomy": {"allowed_self_activity": ["games.play", "shell.exec"]},
+            "autonomy": {"allowed_self_activity": ["web.read_news", "shell.exec"]},
         },
     )
     loop = make_loop(db, narrow)
-    assert loop.allowed == {"games.play"}  # shell.exec не в коде — в разрешение не попадает
+    assert loop.allowed == {"web.read_news"}  # shell.exec не в коде — в разрешение не попадает
 
 
 # --- тик автономии --------------------------------------------------------------
@@ -263,7 +263,7 @@ async def test_tick_performs_real_activity(db, cfg):
     _touch_all_projects(db)
     result = await loop.tick(force=True)
     assert result["acted"] is True
-    assert result["tool"] == "games.play"
+    assert result["tool"] == "web.read_news"
     rows = db.execute("SELECT * FROM activities WHERE kind='self'").fetchall()
     assert len(rows) == 1  # занятие попало в журнал, а не только в ответ
 
@@ -297,7 +297,7 @@ async def test_hourly_budget_counts_recent_activities(db, cfg):
     loop = make_loop(db, cfg)
     assert loop.budget_left() == cfg.autonomy.hourly_call_budget
     db.execute(
-        "INSERT INTO activities(ts, kind, target) VALUES (datetime('now'), 'self', 'games.play')"
+        "INSERT INTO activities(ts, kind, target) VALUES (datetime('now'), 'self', 'web.read_news')"
     )
     assert loop.budget_left() == cfg.autonomy.hourly_call_budget - 1
 
@@ -308,7 +308,7 @@ async def test_budget_blocks_autonomy(db, cfg):
     tiny = replace(cfg, autonomy=replace(cfg.autonomy, hourly_call_budget=1))
     loop = make_loop(db, tiny)
     db.execute(
-        "INSERT INTO activities(ts, kind, target) VALUES (datetime('now'), 'self', 'games.play')"
+        "INSERT INTO activities(ts, kind, target) VALUES (datetime('now'), 'self', 'web.read_news')"
     )
     assert loop.budget_left() == 0
     result = await loop.tick()
@@ -489,7 +489,7 @@ async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch)
 
     db.execute(
         "INSERT INTO activities(ts, kind, target, result) "
-        "VALUES (datetime('now'), 'self', 'games.play', 'крестики-нолики; она')"
+        "VALUES (datetime('now'), 'self', 'web.read_news', 'читала новости; она')"
     )
     store.save_message(db, channel="web", chat_id="local", role="her", text="я жду ответа")
     router = CapturingRouter()
@@ -497,7 +497,7 @@ async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch)
     result = await tool.handler(conn=db, ctx={"router": router})
     assert result["ok"] is True
     prompt = router.messages[1]["content"]
-    assert "крестики-нолики" in prompt  # журнал её настоящих дел
+    assert "читала новости" in prompt  # журнал её настоящих дел
     assert "я жду ответа" in prompt  # его слова
     assert "не выдумывай" in router.messages[0]["content"].lower()
     notes = list((tmp_path / "notes").glob("*.md"))
@@ -561,12 +561,9 @@ def test_journal_lines_read_like_her_day():
     assert "source" not in text
     assert describe_activity("web.read_news", text).startswith("читала новости")
 
-    game = summarize_result(
-        {"ok": True, "game": "tic_tac_toe", "board": "X O .", "moves": 3, "result": "win"}
-    )
-    assert "выиграла" in game
-    assert "tic_tac_toe" not in game
-    assert "board" not in game
+    note = summarize_result({"ok": True, "project": "разбор игр", "note": "сделала шаг"})
+    assert "разбор игр" in note
+    assert "note" not in note
 
 
 async def test_last_action_is_a_real_activity(db, cfg):
@@ -574,9 +571,9 @@ async def test_last_action_is_a_real_activity(db, cfg):
     loop = make_loop(db, cfg, FakeRouter())
     _touch_all_projects(db)
     await loop.tick(force=True)
-    assert loop.last_action["target"] == "games.play"
-    assert loop.last_action["action"] == "играла"
-    assert "играла" in loop.last_action["detail"]
+    assert loop.last_action["target"] == "web.read_news"
+    assert loop.last_action["action"] == "читала новости"
+    assert "читала" in loop.last_action["detail"]
 
 
 async def test_plan_is_not_reported_as_done(db, cfg):
@@ -608,7 +605,7 @@ async def test_last_action_is_known_after_restart(db, cfg):
     _touch_all_projects(db)
     await loop.tick(force=True)
     fresh = make_loop(db, cfg, FakeRouter())
-    assert fresh.last_action["target"] == "games.play"
+    assert fresh.last_action["target"] == "web.read_news"
 
 # --- сон как суточная сводка ----------------------------------------------------
 

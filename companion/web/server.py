@@ -570,7 +570,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn: sqlite3.Connection = state["conn"]
         return {
             "activities": store.list_activities(conn, limit=60),
-            "games": store.list_games(conn, limit=20),
             "projects": list_projects(conn),
         }
 
