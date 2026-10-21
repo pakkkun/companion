@@ -1268,6 +1268,9 @@ class DiscordBrowser:
         except Exception as exc:  # noqa: BLE001 - канал мог быть пустым
             log.debug("Discord: канал сервера не отрисовался: %s", exc)
         await page.wait_for_timeout(600)
+        # Наблюдатель в канале: иначе она открывает серверный канал, но
+        # не замечает ни слова в нём — а значит, не отвечает и на призыв.
+        await self.watch_chat(page, channel_id)
         return True
 
     async def list_guilds(self) -> list[dict[str, Any]]:
