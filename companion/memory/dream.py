@@ -50,13 +50,15 @@ class Dreamer:
         # когда никто не работает с базой.
         backup = self._backup()
         shots = self._prune_screenshots()
+        audit = self._audit_memory()
 
         from ..memory.store import record_activity
 
         record_activity(self.conn, "self", target="sleep", result="поспала и собрала день")
         log.info(
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, пометок убрано: %d, "
-            "перекрытых убрано: %d, копия: %s, снимков убрано: %d",
+            "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
+            "без свидетельств %d",
             today,
             stats["messages"],
             forgotten,
@@ -64,8 +66,33 @@ class Dreamer:
             retracted,
             backup or "не вышла",
             shots,
+            int(audit.get("duplicates", 0)),
+            int(audit.get("ungrounded", 0)),
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
+
+    def _audit_memory(self) -> dict[str, Any]:
+        """Ночная уборка памяти: дубли и факты без свидетельств.
+
+        Без модели и без вопроса человеку: подтверждённые факты остаются,
+        неподтверждённые уходят из памяти, дубли сливаются.
+        """
+        try:
+            from ..memory.audit import nightly_pass
+            from ..memory.store import list_facts
+
+            facts = list_facts(self.conn, limit=300)
+            report = nightly_pass(self.conn, facts, tiers=self.config.memory.tiers())
+            if report["duplicates"] or report["ungrounded"]:
+                log.info(
+                    "Память убрана ночью: дублей %d, без свидетельств %d",
+                    report["duplicates"],
+                    report["ungrounded"],
+                )
+            return report
+        except Exception as exc:  # noqa: BLE001 - сон не должен ломаться из-за уборки
+            log.info("Ночная уборка памяти не вышла: %s", exc)
+            return {}
 
     def _backup(self) -> str:
         """Копия базы: на живой базе она делается через SQLite, а не копированием файла."""

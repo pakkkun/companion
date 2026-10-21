@@ -695,12 +695,62 @@ def plan(
     }
 
 
+def nightly_pass(
+    conn: sqlite3.Connection,
+    facts: list[dict[str, Any]],
+    *,
+    tiers: Any = None,  # noqa: ANN401 - MemoryTiers
+) -> dict[str, Any]:
+    """Ночная уборка памяти: без модели и без его слов.
+
+    Два дела, которые не требуют спросить человека:
+    - дубли сливаются (одно и то же, сказанное разными словами);
+    - факты, которые держатся только на её словах, уходят из памяти: их
+      никто не подтверждал, а она их записала сама.
+
+    Факт, подтверждённый его словами или наблюдением, остаётся: даже если
+    он сейчас не звучит, он настоящий.
+    """
+    from .evidence import collect
+
+    report = {"duplicates": 0, "ungrounded": 0, "kept": 0, "ungrounded_ids": []}
+    if not facts:
+        return report
+
+    # 1. Дубли.
+    groups = plan(facts)["groups"]
+    if groups:
+        # apply_decisions ждёт пары: (кто остаётся, кого убираем).
+        pairs = []
+        for group in groups:
+            keeper = pick_keeper(facts, group)
+            pairs.append((keeper, [fid for fid in group if fid != keeper]))
+        apply_decisions(conn, facts, {}, duplicates=pairs, tiers=tiers)
+        report["duplicates"] = sum(len(dups) for _, dups in pairs)
+
+    # 2. Факты без свидетельств.
+    evidence = collect(conn, facts)
+    for fact in facts:
+        item = evidence.get(int(fact["id"]))
+        if item is not None and item.grounded:
+            report["kept"] += 1
+            continue
+        conn.execute(
+            "UPDATE facts SET pinned = 0, retracted = 1 WHERE id = ? AND retracted = 0",
+            (int(fact["id"]),),
+        )
+        report["ungrounded"] += 1
+        report["ungrounded_ids"].append(int(fact["id"]))
+    return report
+
+
 __all__ = [
     "MemoryAuditor",
     "apply_decisions",
     "find_duplicates",
     "is_duplicate",
     "merge_groups",
+    "nightly_pass",
     "pick_keeper",
     "plan",
     "reconcile_duplicates",
