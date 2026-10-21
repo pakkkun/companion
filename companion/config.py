@@ -382,6 +382,9 @@ class VisionConfig:
     live_describe_seconds: int = 30
     # Сколько живёт включённый режим, если его не выключили: не вечно же.
     live_ttl_minutes: int = 30
+    # Минимум секунд между её реакциями на увиденное: отвечать сразу — да,
+    # заваливать сообщениями — нет.
+    live_react_seconds: int = 120
 
 
 @dataclass(frozen=True)

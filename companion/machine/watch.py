@@ -45,6 +45,10 @@ ROLE_WATCH = "vision_watch"
 # Перечитывание кадра в натуральную величину: точнее и медленнее.
 ROLE_PRECISE = "vision_precise"
 
+# Отказ апстрима: насколько замедлиться. Начинаем с двух минут и не торопимся.
+BACKOFF_MIN = 120
+BACKOFF_MAX = 600
+
 # Слова, которыми модель признаётся, что не разобрала кадр.
 UNCLEAR_MARKERS = (
     "неразборчив",
@@ -60,9 +64,9 @@ UNCLEAR_MARKERS = (
 
 
 def watch_mode(conn: Any) -> dict[str, Any]:  # noqa: ANN401 - sqlite3.Connection
-    """Включён ли режим слежения и до какого времени."""
+    """Включён ли режим слежения, до какого времени и за каким окном."""
     if conn is None:
-        return {"on": False, "until": 0.0}
+        return {"on": False, "until": 0.0, "window": ""}
     from ..db.db import get_kv
 
     try:
@@ -72,29 +76,39 @@ def watch_mode(conn: Any) -> dict[str, Any]:  # noqa: ANN401 - sqlite3.Connectio
     if not isinstance(data, dict):
         data = {}
     until = float(data.get("until") or 0.0)
-    return {"on": bool(data.get("on")) and until > time.time(), "until": until}
+    return {
+        "on": bool(data.get("on")) and until > time.time(),
+        "until": until,
+        "window": str(data.get("window") or ""),
+    }
 
 
 def set_watch_mode(
     conn: Any,  # noqa: ANN401 - sqlite3.Connection
     on: bool,
     minutes: float = 30.0,
+    window: str = "",
 ) -> dict[str, Any]:
     """Включить или выключить слежение.
 
     Включается сроком: забытый режим должен когда-то кончиться, иначе она
-    смотрит в экран до утра без причины.
+    смотрит в экран до утра без причины. Окно — то, за которым она следит:
+    пусто значит активное.
     """
     if conn is None:
         return {"ok": False, "reason": "нет базы"}
     from ..db.db import set_kv
 
     if not on:
-        set_kv(conn, MODE_KEY, json.dumps({"on": False, "until": 0.0}))
-        return {"ok": True, "on": False, "until": 0.0}
+        set_kv(conn, MODE_KEY, json.dumps({"on": False, "until": 0.0, "window": ""}))
+        return {"ok": True, "on": False, "until": 0.0, "window": ""}
     until = time.time() + max(60.0, float(minutes) * 60)
-    set_kv(conn, MODE_KEY, json.dumps({"on": True, "until": until}))
-    return {"ok": True, "on": True, "until": until}
+    set_kv(
+        conn,
+        MODE_KEY,
+        json.dumps({"on": True, "until": until, "window": str(window or "")}, ensure_ascii=False),
+    )
+    return {"ok": True, "on": True, "until": until, "window": str(window or "")}
 
 
 class ScreenWatcher:
@@ -110,6 +124,9 @@ class ScreenWatcher:
         self._last_digest = ""
         self._last_look = 0.0
         self._last_describe = 0.0
+        # Насколько замедлиться после отказа апстрима.
+        self.backoff_seconds = 0.0
+        self.last_error = ""
 
     # --- режим слежения -----------------------------------------------------
 
@@ -121,11 +138,31 @@ class ScreenWatcher:
         """Слежение включено и ещё не истекло."""
         return bool(self.mode().get("on"))
 
-    def set_mode(self, on: bool, minutes: float | None = None) -> dict[str, Any]:
+    def set_mode(self, on: bool, minutes: float | None = None, window: str = "") -> dict[str, Any]:
         """Включить или выключить слежение."""
         if minutes is None:
             minutes = float(self._setting("live_ttl_minutes", 30) or 30)
-        return set_watch_mode(self.conn, on, minutes)
+        return set_watch_mode(self.conn, on, minutes, window)
+
+    def _target_region(self) -> tuple[tuple[int, int, int, int], str] | None:
+        """Что снимать: окно, за которым она следит, или активное.
+
+        Следить можно за конкретным окном («следи за Discord»), а не за тем,
+        что сейчас наверху: так она видит то, о чём её просили.
+        """
+        wanted = str(self.mode().get("window") or "").strip()
+        if wanted:
+            from .screen import find_window, window_rect
+
+            found = find_window(wanted)
+            if found is not None:
+                hwnd, title = found
+                rect = window_rect(hwnd)
+                if rect is not None:
+                    return rect, title
+            # Окна с таким названием нет: лучше активное, чем пустота.
+            log.info("Слежение: окна «%s» не найдено, смотрю активное", wanted)
+        return active_window_region()
 
     # --- правила ------------------------------------------------------------
 
@@ -153,6 +190,21 @@ class ScreenWatcher:
             return False
         return (time.monotonic() - self._last_look) < gap
 
+    def _note_failure(self, exc: Exception) -> None:
+        """Апстрим отказал: отходим назад.
+
+        Бесплатный пул отвечает 429, когда к нему идут часто. Долбить его
+        дальше — значит выжечь квоту до конца: поэтому после отказа темп
+        падает вдвое, а после удачного кадра возвращается.
+        """
+        text = str(exc).lower()
+        if "429" not in text and "rate" not in text and "лимит" not in text:
+            return
+        self.backoff_seconds = min(
+            max(self.backoff_seconds * 2, BACKOFF_MIN), BACKOFF_MAX
+        )
+        log.info("Апстрим отказал: взгляд замедляю до %s с", self.backoff_seconds)
+
     def _ask(self, *, precise: bool) -> str:
         """Вопрос к модели: коротко и без домыслов."""
         words = int(self._setting("max_words", 40) or 40)
@@ -171,7 +223,10 @@ class ScreenWatcher:
             "текста и без догадок. "
             "Не пересказывай разговор: по окну переписки не видно, о чём там спор и кто "
             "с кем говорит, — скажи только, что окно открыто и какие отдельные слова "
-            "различимы. " + READ_SCREEN_RULES
+            "различимы. "
+            "Имена переписывай дословно, но не делай из них людей: ник в игре или "
+            "позывной в чате — это строка на экране, а не человек рядом с ним. "
+            + READ_SCREEN_RULES
         )
 
     def _ask_with_truth(self, *, precise: bool, window: str, known: list[str]) -> str:
@@ -306,7 +361,7 @@ class ScreenWatcher:
         gap = float(self._setting("live_describe_seconds", 30) or 0)
         if gap > 0 and (time.monotonic() - self._last_describe) < gap:
             return {"ok": False, "reason": "недавно описывала"}
-        active = active_window_region()
+        active = self._target_region()
         if active is None:
             return {"ok": False, "reason": "нет активного окна"}
         region, title = active
@@ -385,10 +440,15 @@ class ScreenWatcher:
             )
         except TimeoutError:
             log.info("Взгляд на экран: модель не ответила за %s с", timeout)
+            self.last_error = "модель не ответила вовремя"
             return ""
         except Exception as exc:  # noqa: BLE001 - взгляд не обязан получаться
             log.info("Взгляд на экран не удался: %s", exc)
+            self.last_error = str(exc)
+            self._note_failure(exc)
             return ""
+        self.last_error = ""
+        self.backoff_seconds = 0.0
         return str(description or "").strip()
 
     def _unclear(self, text: str) -> bool:

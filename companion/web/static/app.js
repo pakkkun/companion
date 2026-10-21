@@ -496,6 +496,7 @@ async function refreshMemory(query) {
       raw: true,
       get: (r) =>
         `<span class="fact-actions">` +
+        `<button data-pin="${r.id}" data-pinned="${r.pinned ? 1 : 0}" title="${r.pinned ? "снять закрепление: факт больше не всегда перед глазами" : "закрепить: факт всегда перед глазами"}">📌</button>` +
         `<button data-del="${r.id}" title="перекрыть: факт останется в базе, но уйдёт из памяти">✕</button>` +
         `<button data-purge="${r.id}" title="удалить насовсем: стереть из базы и из памяти">🗑</button>` +
         `</span>`,
@@ -523,6 +524,13 @@ async function refreshMemory(query) {
       { label: "текст", key: "text" },
     ]);
   }
+  $$("[data-pin]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const value = btn.dataset.pinned === "1" ? false : true;
+      await api.post(`/api/facts/${btn.dataset.pin}/pin`, { pinned: value });
+      refreshMemory();
+    }),
+  );
   $$("[data-del]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       await api.del(`/api/facts/${btn.dataset.del}`);

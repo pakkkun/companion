@@ -127,6 +127,9 @@ class AutonomyLoop:
         self._task: asyncio.Task | None = None
         # Режим слежения за экраном: своя задача, свой такт (секунды, а не минуты).
         self._watch_task: asyncio.Task | None = None
+        # Когда она последний раз реагировала на увиденное: между реакциями
+        # нужен зазор, иначе она завалит его сообщениями.
+        self._last_react = 0.0
         self.last_action: dict[str, Any] = {}
         # Последний срез: он сейчас за компьютером или отошёл. От этого зависит,
         # спит ли она и пишет ли первой.
@@ -193,9 +196,12 @@ class AutonomyLoop:
         Тик автономии для этого слишком медленный: там минуты, а тут секунды.
         Описание кадра — отдельный вызов модели со своей квотой.
         """
-        interval = max(5, int(getattr(self.config.vision, "live_interval_seconds", 10)))
+        base = max(5, int(getattr(self.config.vision, "live_interval_seconds", 10)))
         while True:
             try:
+                # После отказа апстрима темп падает: долбить бесплатный пул
+                # нельзя, иначе квота кончится совсем.
+                interval = max(base, int(self.watcher.backoff_seconds))
                 await asyncio.sleep(interval)
                 await self._live_watch()
             except asyncio.CancelledError:
@@ -238,6 +244,26 @@ class AutonomyLoop:
         note = f"увидела в окне «{look.get('window') or ''}»: {look.get('text')}"
         self.noticer.record(note, kind=WATCH_KIND)
         log.info("Слежение: %s", note[:140])
+        await self._react_to_look()
+
+    async def _react_to_look(self) -> None:
+        """Отреагировать на увиденное сразу, а не на ближайшем тике.
+
+        Тик автономии — раз в три минуты, а в режиме слежения она ждать не
+        обязана. Но и заваливать его сообщениями нельзя: между реакциями
+        проходит минимум live_react_seconds, а сверху работает часовой бюджет.
+        """
+        gap = float(getattr(self.config.vision, "live_react_seconds", 120) or 0)
+        if gap <= 0:
+            return
+        now = time.monotonic()
+        if (now - self._last_react) < gap:
+            return
+        self._last_react = now
+        try:
+            await self._notice(around=True)
+        except Exception as exc:  # noqa: BLE001 - реакция не должна ронять слежение
+            log.info("Слежение: реакция не получилась: %s", exc)
 
     # --- бюджет --------------------------------------------------------------
 

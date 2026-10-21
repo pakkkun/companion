@@ -563,19 +563,95 @@ class Dialogue:
         return None
 
     def tool_catalog(self) -> str:
-        """Каталог действий в промпте: без него она имитирует действия словами."""
+        """Каталог действий в промпте: без него она имитирует действия словами.
+
+        Инструменты канала, которого нет, в промпте не нужны: в панели Discord
+        не настроен, и строки про него только занимают место.
+        """
         if not self.registry:
             return ""
+        tools = [
+            tool
+            for tool in self.registry.all()
+            if not tool.name.startswith("discord.") or self.config.channel("discord").enabled
+        ]
+        catalog = "\n".join(f"- {tool.catalog_line()}" for tool in tools)
         return (
             "Если тебе нужно действие (запомнить, найти в памяти, узнать время, "
             "сыграть, посмотреть, что происходит на компьютере) — ответь ОДНИМ JSON "
             'вида {"tool": "имя", "args": {...}} и ничего больше. '
-            f"Доступно:\n{self.registry.catalog()}\n"
+            f"Доступно:\n{catalog}\n"
             "Никогда не выдумывай, что сделала действие: если нужно действие — вызови его. "
             "Прошедшее время «переключилась», «открыла», «посмотрела», «написала» "
             "уместно ТОЛЬКО после того, как инструмент вернул результат. Не было "
             "вызова — не было и действия: тогда говори «сейчас переключусь» и вызывай."
         )
+
+    # --- проверка имён ---------------------------------------------------------
+
+    async def _known_names(self) -> list[str]:
+        """Настоящие названия: окна, серверы и каналы Discord."""
+        from .machine.verify import known_windows
+
+        names = [title for title in known_windows() if title]
+        if self.discord is not None:
+            try:
+                servers = await self.discord.list_servers()
+                for server in servers.get("servers") or []:
+                    names.append(str(server.get("server") or ""))
+                    for channel in server.get("channels") or []:
+                        names.append(str(channel.get("channel") or ""))
+                chats = await self.discord.list_chats()
+                for chat in chats.get("chats") or []:
+                    names.append(str(chat.get("name") or ""))
+            except Exception as exc:  # noqa: BLE001 - список имён не критичен
+                log.debug("Список Discord не получился: %s", exc)
+        return [name for name in names if name]
+
+    async def _fix_false_names(
+        self, text: str, messages: list[dict[str, Any]], conversation: str
+    ) -> str:
+        """Убрать из реплики названия, которых нет.
+
+        Сначала пробуем переписать: модель, увидев подсказку, обычно называет
+        правильно. Если и после этого имя выдуманное — реплика не уходит
+        вовсе: лучше тишина, чем сервер, которого не существует.
+        """
+        from .machine.verify import suspect_names
+
+        if not text:
+            return text
+        known = await self._known_names()
+        if not known:
+            return text
+        suspects = suspect_names(text, known)
+        if not suspects:
+            return text
+        log.info("В реплике названы несуществующие имена: %s", ", ".join(suspects))
+        listed = ", ".join(f"«{name}»" for name in suspects[:5])
+        hint = {
+            "role": "user",
+            "content": (
+                f"Ты назвала {listed} — такого здесь нет. Настоящие названия: "
+                f"{'; '.join(known[:12])}. Перепиши реплику без этих названий, "
+                "своими словами. Если не знаешь, что там, — так и напиши «не вижу»."
+            ),
+        }
+        try:
+            fixed = await self._stream_text([*messages, hint], conversation, None)
+        except LLMError as exc:
+            log.info("Переписать реплику не вышло: %s", exc)
+            return ""
+        if not fixed:
+            return ""
+        if suspect_names(fixed, known):
+            log.info("Реплика с выдуманными именами не отправлена")
+            return ""
+        return fixed
+
+    def _no_names_text(self) -> str:
+        """Что сказать вместо реплики с выдуманным названием."""
+        return "Я не стану называть то, чего нет. Лучше промолчу, чем совру."
 
     # --- основной ход --------------------------------------------------------
 
@@ -883,6 +959,11 @@ class Dialogue:
             # Служебный мусор не показываем: вместо него — честная фраза.
             log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
             text = self._no_words_text()
+        # Проверка имён перед отправкой: выдуманный сервер или канал уходит
+        # в чат только один раз — и возвращается потом как правда.
+        text = await self._fix_false_names(text, messages, conversation)
+        if not text:
+            text = self._no_names_text()
         if not text:
             text = "…"
 

@@ -169,6 +169,8 @@ def _fact_fragment(fact: Any, score: float) -> MemoryFragment:
     # вещи, и в разговоре она должна говорить об этом по-разному.
     source = str(fact["source"] or "") if _has_source(fact) else ""
     mark = " · с экрана" if source == "screen" else ""
+    if _is_pinned(fact):
+        mark += " 📌"
     return MemoryFragment(
         kind="fact",
         text=f"[{fact['subject']}{mark}] {fact['text']}",
@@ -186,11 +188,19 @@ def _has_source(fact: Any) -> bool:
         return False
 
 
+def _is_pinned(fact: Any) -> bool:
+    """Закреплён ли факт: такие всегда перед глазами."""
+    try:
+        return bool(fact["pinned"])  # type: ignore[index]
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
 def _always_facts(conn: sqlite3.Connection, tiers: MemoryTiers) -> list[MemoryFragment]:
     """Факты, которые она помнит всегда: они в промпте независимо от запроса."""
     rows = conn.execute(
         """
-        SELECT id, ts, text, subject, importance, source FROM facts
+        SELECT id, ts, text, subject, importance, source, pinned FROM facts
         WHERE superseded_by IS NULL AND subject != 'correction' AND retracted = 0
           AND (pinned = 1 OR importance >= ?)
         ORDER BY pinned DESC, importance DESC, id DESC LIMIT ?
@@ -243,7 +253,7 @@ def retrieve(
         like = f"%{stem}%"
         facts = conn.execute(
             """
-            SELECT id, ts, text, subject, importance, confidence, source
+            SELECT id, ts, text, subject, importance, confidence, source, pinned
             FROM facts
             WHERE superseded_by IS NULL AND subject != 'correction' AND retracted = 0
               AND importance >= ? AND (text LIKE ? OR subject LIKE ?)

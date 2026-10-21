@@ -83,6 +83,12 @@ class FactRequest(BaseModel):
     importance: float = 0.6
 
 
+class PinRequest(BaseModel):
+    """Закрепить факт (или снять закрепление)."""
+
+    pinned: bool = True
+
+
 class ApprovalRequest(BaseModel):
     approved: bool = True
 
@@ -491,6 +497,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not store.purge_fact(conn, fact_id):
             return {"ok": False, "error": "нет такого факта"}
         return {"ok": True, "purged": fact_id}
+
+    @app.post("/api/facts/{fact_id}/pin")
+    async def api_pin_fact(fact_id: int, request: PinRequest) -> dict[str, Any]:
+        """Закрепить факт: он всегда перед глазами, независимо от важности."""
+        conn: sqlite3.Connection = state["conn"]
+        if not store.pin_fact(conn, fact_id, request.pinned):
+            return {"ok": False, "error": "нет такого факта"}
+        return {"ok": True, "pinned": fact_id, "value": request.pinned}
 
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:

@@ -73,9 +73,8 @@ def _register_clock(registry: Registry) -> None:
 def _register_memory(registry: Registry) -> None:
     @registry.tool(
         "memory.remember",
-        "Запомнить факт о пользователе или об отношениях. importance — насколько это "
-        "важно: от 0.6 и выше она помнит это всегда, от 0.3 до 0.6 — находит по "
-        "запросу, ниже 0.3 — вовсе не хранит.",
+        "Запомнить факт о нём. importance: от 0.6 — помнит всегда, 0.3–0.6 — "
+        "найдёт по запросу, ниже 0.3 — не хранит вовсе.",
         {
             "type": "object",
             "properties": {
@@ -108,8 +107,7 @@ def _register_memory(registry: Registry) -> None:
 
     @registry.tool(
         "memory.recall",
-        "Найти в памяти то, что она помнит по запросу. Находит и то, что она помнит "
-        "всегда, и маловажное — то, что лежит ниже и в промпте не лежит.",
+        "Найти в памяти по запросу: и то, что помнит всегда, и маловажное.",
         {
             "type": "object",
             "properties": {
@@ -129,10 +127,47 @@ def _register_memory(registry: Registry) -> None:
         return [fragment.to_dict() for fragment in fragments]
 
     @registry.tool(
+        "memory.pin",
+        "Закрепить факт: всегда перед глазами. fact_id — из memory.recall. "
+        "pinned=false снимает закрепление.",
+        {
+            "type": "object",
+            "properties": {
+                "fact_id": {"type": "integer", "description": "id факта из memory.recall"},
+                "pinned": {
+                    "type": "boolean",
+                    "description": "true — закрепить, false — снять закрепление",
+                },
+            },
+            "required": ["fact_id"],
+        },
+        policy=WRITE,
+    )
+    async def memory_pin(
+        fact_id: int, pinned: bool = True, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.store import pin_fact, record_activity
+
+        row = conn.execute(
+            "SELECT id, text FROM facts WHERE id = ? AND retracted = 0", (int(fact_id),)
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "нет такого факта"}
+        if not pin_fact(conn, int(fact_id), bool(pinned)):
+            return {"ok": False, "error": "не вышло закрепить"}
+        record_activity(
+            conn,
+            "notes",
+            target="facts",
+            result=("закрепила факт" if pinned else "сняла закрепление") + f" #{row['id']}",
+            note="решила сама",
+        )
+        return {"ok": True, "fact_id": row["id"], "pinned": bool(pinned), "text": row["text"]}
+
+    @registry.tool(
         "memory.retract",
-        "Перекрыть прежний факт, который оказался ложным или устаревшим. "
-        "Факт не удаляется, а перестаёт попадать в память — оригинал остаётся. "
-        "fact_id берётся из memory.recall (поле id). Удалить нельзя, только перекрыть.",
+        "Перекрыть ложный или устаревший факт: он остаётся в базе, но уходит "
+        "из памяти. fact_id — из memory.recall.",
         {
             "type": "object",
             "properties": {
@@ -178,9 +213,7 @@ def _register_memory(registry: Registry) -> None:
 def _register_empathy(registry: Registry) -> None:
     @registry.tool(
         "emotions.read",
-        "Прочитать, что чувствуют люди в тексте: в отрывке книги, в новости, в чужом "
-        "сообщении. Возвращает по каждому: кто, что чувствует, насколько сильно и по каким "
-        "словам это видно. Работает и на вымышленных персонажах.",
+        "Прочитать чувства людей в тексте: кто, что чувствует, насколько сильно.",
         {
             "type": "object",
             "properties": {
@@ -284,8 +317,8 @@ def _play_tic_tac_toe() -> dict[str, Any]:
 def _register_games(registry: Registry) -> None:
     @registry.tool(
         "games.play",
-        "Сыграть партию: tic_tac_toe (с ним по очереди, поле передаётся по номерам клеток), "
-        "coin_flip, dice. В чате его ход ставится по его словам, а не через этот инструмент.",
+        "Сыграть партию: tic_tac_toe, coin_flip, dice. Его ход ставится по его "
+        "словам, а не этим инструментом.",
         {
             "type": "object",
             "properties": {
@@ -502,8 +535,7 @@ def _register_web(registry: Registry) -> None:
 
     @registry.tool(
         "web.read_page",
-        "Открыть страницу в браузере и прочитать её: заголовки или текст. "
-        "Так читается лента X (Twitter) и страницы без RSS",
+        "Открыть страницу в браузере и прочитать её: заголовки или текст.",
         {
             "type": "object",
             "properties": {
@@ -908,8 +940,8 @@ def _register_discord(registry: Registry) -> None:
 
     @registry.tool(
         "discord.send_file",
-        "Отправить файл или картинку в Discord: снимок экрана, обрезанный кусок, "
-        "файл, который он назвал, или скачанный из интернета",
+        "Отправить файл в Discord: свой снимок, обрезок, скачанное или то, "
+        "что он назвал. Подпись — коротко, своими словами.",
         {
             "type": "object",
             "properties": {
@@ -1193,6 +1225,13 @@ def _register_screen(registry: Registry) -> None:
                     "type": "string",
                     "description": "включить | выключить | статус",
                 },
+                "window": {
+                    "type": "string",
+                    "description": (
+                        "окно, за которым следить (например, «Discord»). "
+                        "Пусто — следить за активным"
+                    ),
+                },
                 "minutes": {
                     "type": "integer",
                     "description": "на сколько минут включить (по умолчанию — на полчаса)",
@@ -1206,6 +1245,7 @@ def _register_screen(registry: Registry) -> None:
     )
     async def screen_watch(
         state: str = "статус",
+        window: str = "",
         minutes: int = 0,
         conn: Any = None,
         ctx: Any = None,
@@ -1221,9 +1261,10 @@ def _register_screen(registry: Registry) -> None:
         action = str(state or "статус").strip().lower()
         if action in ("включить", "on", "вкл", "да", "start"):
             ttl = float(minutes) if int(minutes or 0) > 0 else 30.0
-            result = set_watch_mode(conn, True, ttl)
+            result = set_watch_mode(conn, True, ttl, str(window or "").strip())
+            where = f" за окном «{window}»" if window else ""
             result["description"] = (
-                f"слежу за экраном, пока не выключу сама (до {result.get('until')})"
+                f"слежу за экраном{where}, пока не выключу сама"
             )
             return result
         if action in ("выключить", "off", "выкл", "нет", "stop"):
@@ -1377,8 +1418,7 @@ def _register_screen(registry: Registry) -> None:
 
     @registry.tool(
         "screen.capture",
-        "Сделать снимок экрана и сохранить его в файл: можно обрезать кусок "
-        "экрана или снять одно окно",
+        "Снимок экрана в файл: кусок экрана или одно окно.",
         {
             "type": "object",
             "properties": {

@@ -363,6 +363,19 @@ def retract_fact(conn: sqlite3.Connection, fact_id: int) -> bool:
 def purge_fact(conn: sqlite3.Connection, fact_id: int) -> bool:
     """Удалить факт насовсем: из базы и из памяти."""
     cur = conn.execute("DELETE FROM facts WHERE id = ?", (int(fact_id),))
+    return bool(cur.lastrowid or cur.rowcount)
+
+
+def pin_fact(conn: sqlite3.Connection, fact_id: int, pinned: bool = True) -> bool:
+    """Закрепить факт: он всегда перед глазами, независимо от важности.
+
+    Без этого полка «помнит всегда» наполняется только порогом, а важное
+    остаётся на полке «найдёт по запросу».
+    """
+    cur = conn.execute(
+        "UPDATE facts SET pinned = ? WHERE id = ? AND retracted = 0",
+        (1 if pinned else 0, int(fact_id)),
+    )
     return bool(cur.rowcount)
 
 
