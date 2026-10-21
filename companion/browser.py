@@ -168,6 +168,17 @@ async def page_body(page: Any, limit: int = TEXT_LIMIT) -> str:
     return str(text or "")[:limit]
 
 
+async def settle_page(page: Any, wait_selector: str) -> None:
+    """Дождаться содержимого: страница могла дорисовываться."""
+    if wait_selector:
+        try:
+            await page.wait_for_selector(wait_selector, timeout=WAIT_TIMEOUT_MS)
+            return
+        except Exception:  # noqa: BLE001 - элемента могло не быть
+            log.debug("Не дождались элемента %s", wait_selector)
+    await page.wait_for_timeout(SETTLE_MS)
+
+
 class PageReader:
     """Читает страницу в уже открытом браузере.
 
@@ -231,7 +242,7 @@ class PageReader:
         if page is None:
             return {"ok": False, "reason": "не открылась вкладка"}
         await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
-        await self._settle(page, wait_selector)
+        await settle_page(page, wait_selector)
         title = ""
         try:
             title = (await page.title()) or ""
@@ -279,16 +290,6 @@ class PageReader:
                 log.info("Не открылась рабочая вкладка: %s", exc)
                 return None
         return self._scratch
-
-    async def _settle(self, page: Any, wait_selector: str) -> None:
-        """Дождаться содержимого: страница могла дорисовываться."""
-        if wait_selector:
-            try:
-                await page.wait_for_selector(wait_selector, timeout=WAIT_TIMEOUT_MS)
-                return
-            except Exception:  # noqa: BLE001 - элемента могло не быть
-                log.debug("Не дождались элемента %s", wait_selector)
-        await page.wait_for_timeout(SETTLE_MS)
 
     async def _extract(self, page: Any, extract_js: str, raw: bool = False) -> list[Any]:
         try:
@@ -424,7 +425,7 @@ class TabManager:
         items: list[Any] = []
         if extract_js:
             if wait_selector:
-                await self._settle(page, wait_selector)
+                await settle_page(page, wait_selector)
             for attempt in range(RETRY_ATTEMPTS):
                 items = await self._extract(page, extract_js, raw=True)
                 if items or attempt == RETRY_ATTEMPTS - 1:
