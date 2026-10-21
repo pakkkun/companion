@@ -460,6 +460,9 @@ class AutonomyLoop:
             # Одно дело за тик: сказала — значит, не занимается ничем другим.
             return {**lifecycle, "acted": True, "reason": noticed.get("reason", ""), "noticed": noticed}
 
+        # База знаний: разбирает она сама, когда ей нечем заняться.
+        await self._tidy_knowledge()
+
         plan = await self.decide()
         action = str(plan.get("action", "ничего")).lower().strip()
         detail = str(plan.get("detail", ""))[:PLAN_DETAIL_LIMIT]
@@ -528,6 +531,34 @@ class AutonomyLoop:
         self.last_plan = {}
         log.info("Автономия: %s (%s) -> %s", action, tool, str(tool_result)[:80])
         return result
+
+    async def _tidy_knowledge(self) -> None:
+        """Разобрать базу знаний — когда ей нечем заняться.
+
+        Ночью это делает сон, а в досуге — она сама: раз в несколько часов
+        база проверяется на актуальность и раскладывается по вкладкам.
+        """
+        from ..memory.knowledge import list_records, organize
+
+        try:
+            if not list_records(self.conn, limit=1):
+                return
+            last = float(get_kv(self.conn, "knowledge:last_tidy", "0") or 0)
+            if time.time() - last < float(self.config.knowledge.tidy_every_minutes) * 60:
+                return
+            set_kv(self.conn, "knowledge:last_tidy", str(time.time()))
+            report = await organize(self.conn, self.router)
+            if report.get("ok") and any(
+                report.get(key) for key in ("updated", "moved", "deleted")
+            ):
+                log.info(
+                    "База знаний прибрана: обновлено %d, перенесено %d, снято %d",
+                    report.get("updated", 0),
+                    report.get("moved", 0),
+                    report.get("deleted", 0),
+                )
+        except Exception as exc:  # noqa: BLE001 - уборка не должна ломать тик
+            log.info("Базу знаний прибрать не вышло: %s", exc)
 
     def _load_last_action(self) -> None:
         """После перезапуска панель всё равно должна знать, чем она занималась.

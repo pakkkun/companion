@@ -121,6 +121,33 @@ CREATE TABLE IF NOT EXISTS game_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_games_ts ON game_sessions(ts);
 
+-- ---------------------------------------------------------------------------
+-- База знаний: то, что она подметила сама.
+-- Не то же, что факты о человеке: факт — «про него», знание — «про то, что
+-- она увидела и записала». Вкладки (категории) — дерево: категория может
+-- лежать в другой категории, как папка в папке.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS knowledge_categories (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id  INTEGER REFERENCES knowledge_categories(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    ts         TEXT NOT NULL,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_categories_parent ON knowledge_categories(parent_id);
+
+CREATE TABLE IF NOT EXISTS knowledge (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id INTEGER REFERENCES knowledge_categories(id) ON DELETE SET NULL,
+    title       TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT '',   -- откуда узнала: экран, разговор, игра
+    confidence  REAL    NOT NULL DEFAULT 0.6,
+    checked_at  TEXT,                       -- когда в последний раз проверяла
+    ts          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge(category_id);
+
 CREATE TABLE IF NOT EXISTS projects (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     title            TEXT NOT NULL,

@@ -255,10 +255,46 @@ class Dialogue:
             # она должна видеть, что он писал в другом месте.
             elsewhere=self._elsewhere_lines(channel, chat_id),
             gap=self._channel_gap(channel, chat_id),
+            x_accounts=self._x_accounts(),
+            knowledge=self._knowledge_lines(),
             thoughts=thought_texts(
                 self.conn, limit=self.config.solo.thoughts_in_prompt
             ),
         )
+
+    def _knowledge_lines(self) -> list[str]:
+        """Её собственные заметки: несколько последних, чтобы помнила.
+
+        Вся база не влезет в промпт — за ней идёт инструмент `knowledge.recall`.
+        """
+        from .memory.knowledge import list_records
+
+        try:
+            records = list_records(self.conn, limit=self.config.knowledge.prompt_items)
+        except Exception as exc:  # noqa: BLE001 - заметки не должны ломать диалог
+            log.debug("диалог: не прочитал свою базу знаний: %s", exc)
+            return []
+        lines: list[str] = []
+        for item in records:
+            path = str(item.get("category_path") or "")
+            prefix = f"[{path}] " if path else ""
+            lines.append(f"{prefix}#{item['id']} {item['title']}")
+        return lines
+
+    def _x_accounts(self) -> str:
+        """Аккаунты X, которые она читает: список виден прямо в промпте.
+
+        В описании инструмента список тоже есть, но он — одна длинная строка
+        среди многих, и в него она не добиралась: спрашивала «где он лежит».
+        """
+        from .config import load_config
+
+        try:
+            accounts = list(load_config().news.twitter_accounts)
+        except Exception as exc:  # noqa: BLE001 - конфиг читается всегда, но пусть
+            log.debug("диалог: не прочитал список аккаунтов X: %s", exc)
+            return ""
+        return ", ".join(accounts)
 
     def _channel_gap(self, channel: str, chat_id: str, hours: float = 1.0) -> str:
         """Он давно не писал в этот канал — и это важно сказать прямо.

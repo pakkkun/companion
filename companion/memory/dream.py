@@ -51,6 +51,7 @@ class Dreamer:
         backup = self._backup()
         shots = self._prune_screenshots()
         audit = self._audit_memory()
+        knowledge = await self._organize_knowledge()
 
         from ..memory.store import record_activity
 
@@ -58,7 +59,7 @@ class Dreamer:
         log.info(
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, пометок убрано: %d, "
             "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
-            "без свидетельств %d",
+            "без свидетельств %d, знаний: %d",
             today,
             stats["messages"],
             forgotten,
@@ -68,8 +69,31 @@ class Dreamer:
             shots,
             int(audit.get("duplicates", 0)),
             int(audit.get("ungrounded", 0)),
+            int(knowledge.get("updated", 0)) + int(knowledge.get("moved", 0)),
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
+
+    async def _organize_knowledge(self) -> dict[str, Any]:
+        """Ночной разбор базы знаний: что устарело, что лежит не там.
+
+        Разбирает она сама: модель предлагает, код переносит и правит.
+        """
+        from .knowledge import organize
+
+        try:
+            report = await organize(self.conn, self.router)
+        except Exception as exc:  # noqa: BLE001 - сон не должен ломаться
+            log.info("Разбор базы знаний не вышел: %s", exc)
+            return {}
+        if report.get("ok") and any(report.get(key) for key in ("updated", "moved", "deleted")):
+            log.info(
+                "База знаний разобрана: обновлено %d, перенесено %d, снято %d, вкладок %d",
+                report.get("updated", 0),
+                report.get("moved", 0),
+                report.get("deleted", 0),
+                report.get("categories", 0),
+            )
+        return report
 
     def _audit_memory(self) -> dict[str, Any]:
         """Ночная уборка памяти: дубли и факты без свидетельств.

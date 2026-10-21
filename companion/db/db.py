@@ -16,6 +16,30 @@ log = logging.getLogger(__name__)
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_VERSION = 1
 
+# База знаний: та же схема, что и в schema.sql, но отдельной строкой — ею
+# пользуется миграция для старых баз, где её ещё нет.
+_KNOWLEDGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS knowledge_categories (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id  INTEGER REFERENCES knowledge_categories(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    ts         TEXT NOT NULL,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_categories_parent ON knowledge_categories(parent_id);
+CREATE TABLE IF NOT EXISTS knowledge (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id INTEGER REFERENCES knowledge_categories(id) ON DELETE SET NULL,
+    title       TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT '',
+    confidence  REAL    NOT NULL DEFAULT 0.6,
+    checked_at  TEXT,
+    ts          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge(category_id);
+"""
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     """Открыть БД с настройками, нужными для одного процесса-сервиса."""
@@ -69,6 +93,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # Откуда факт: разговор, экран или её собственное решение.
         conn.execute("ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT ''")
         log.info("База обновлена: в facts добавлена колонка source")
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "knowledge" not in tables:
+        # База знаний появилась позже: у старой базы её просто нет.
+        conn.executescript(_KNOWLEDGE_SCHEMA)
+        log.info("База обновлена: добавлена база знаний")
 
 
 @contextmanager

@@ -402,6 +402,24 @@ class VisionConfig:
 
 
 @dataclass(frozen=True)
+class KnowledgeConfig:
+    """База знаний: то, что она подметила сама.
+
+    Отдельная от фактов: факт — «про него», знание — «про то, что она увидела».
+    Вкладки — дерево, и разбирает базу она сама: ночью (сон) и в досуге.
+    """
+
+    # Записывать ли знания вообще.
+    enabled: bool = True
+    # Как часто в досуге прибирать базу, минут.
+    tidy_every_minutes: int = 180
+    # Сколько записей разбирать за раз.
+    tidy_limit: int = 60
+    # Сколько своих заметок показывать в промпте.
+    prompt_items: int = 8
+
+
+@dataclass(frozen=True)
 class SleepConfig:
     idle_hours_before_sleep: float = 8.0
     wake_on_message: bool = True
@@ -428,6 +446,7 @@ class AppConfig:
     autonomy: AutonomyConfig
     solo: SoloConfig
     vision: VisionConfig
+    knowledge: KnowledgeConfig
     sleep: SleepConfig
     models: dict[str, Any]
     tool_policy: dict[str, Any]
@@ -659,6 +678,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             panel_limit=int(_sub(raw, "solo").get("panel_limit", 40)),
         ),
         vision=VisionConfig(**{**_sub(raw, "vision")}),
+        knowledge=KnowledgeConfig(**{**_sub(raw, "knowledge")}),
         sleep=SleepConfig(**{**_sub(raw, "sleep")}),
         models=models,
         tool_policy=tool_policy,

@@ -49,6 +49,11 @@ class ContextBundle:
     elsewhere: str = ""
     # Пауза в этом канале: сколько он не писал сюда.
     gap: str = ""
+    # Что она может читать в X: список аккаунтов. В описании инструмента он
+    # тоже есть, но там длинная строка, и до неё она не добирается.
+    x_accounts: str = ""
+    # Её собственные заметки: то, что она подметила сама.
+    knowledge: list[str] = field(default_factory=list)
     # Чем она думала недавно — чтобы не повторяться и не забывать.
     thoughts: list[str] = field(default_factory=list)
 
@@ -69,6 +74,8 @@ class ContextBundle:
             # Пауза именно в этом канале: без неё модель отвечает на старую
             # ветку разговора, будто он только что был.
             lines.append(self.gap)
+        if self.x_accounts:
+            lines.append(f"Аккаунты X, которые ты читаешь: {self.x_accounts}")
         if self.machine:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.seen:
@@ -77,6 +84,11 @@ class ContextBundle:
             lines.append(f"Что ты видела на экране недавно: {self.seen}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+        if self.knowledge:
+            # Её собственная база знаний: то, что она подметила сама. Без неё
+            # она повторяет то, что уже делала, — потому что не помнит.
+            lines.append("Твои заметки (своя база знаний):")
+            lines.extend(f"- {item}" for item in self.knowledge)
         if self.thought:
             lines.append(f"Ты только что подумала: {self.thought}")
         if self.elsewhere:
@@ -138,6 +150,8 @@ class ContextBundle:
             "thought": self.thought,
             "elsewhere": self.elsewhere,
             "gap": self.gap,
+            "x_accounts": self.x_accounts,
+            "knowledge": list(self.knowledge),
             "thoughts": self.thoughts,
             "text": self.as_text(),
         }

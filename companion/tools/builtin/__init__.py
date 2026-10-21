@@ -169,6 +169,144 @@ def _register_memory(registry: Registry) -> None:
         return {"ok": True, "fact_id": fact_id, "text": lesson}
 
     @registry.tool(
+        "knowledge.remember",
+        "Записать то, что ты подметила сама: своя база знаний, не факты о нём. "
+        "Вкладка (category) — путь, вложенность через «/»: «Игры / Elden Ring». "
+        "Если такая запись уже есть — она обновится, а не задвоится. Если знание "
+        "больше не верно — передай record_id и updated=0.",
+        {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "заголовок коротко"},
+                "text": {"type": "string", "description": "что именно ты узнала"},
+                "category": {
+                    "type": "string",
+                    "description": "путь вкладки: «Игры / Elden Ring»",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "откуда узнала: экран, разговор, игра",
+                },
+                "record_id": {
+                    "type": "integer",
+                    "description": "если обновляешь или снимаешь запись — её номер",
+                },
+                "updated": {
+                    "type": "integer",
+                    "description": "1 — обновить запись, 0 — снять её",
+                },
+            },
+            "required": ["title", "text"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def knowledge_remember(
+        title: str = "",
+        text: str = "",
+        category: str = "",
+        source: str = "",
+        record_id: int = 0,
+        updated: int = 1,
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...memory import knowledge
+
+        title = str(title or "").strip()[:120]
+        text = str(text or "").strip()[:600]
+        if not title and not text:
+            return {"ok": False, "reason": "пустое знание"}
+        if record_id and not updated:
+            if knowledge.delete_record(conn, int(record_id)):
+                return {"ok": True, "deleted": int(record_id)}
+            return {"ok": False, "reason": "нет такой записи"}
+        category_row = knowledge.ensure_category(conn, category) if category else None
+        # Такая запись уже есть? Ищем по смыслу: записи короткие, и слово в слово
+        # они не совпадают никогда.
+        existing = await _same_knowledge(conn, title, text, (ctx or {}).get("router"))
+        if existing and not record_id:
+            result = knowledge.write_record(
+                conn,
+                title=title or str(existing.get("title") or ""),
+                text=text,
+                category_id=int(existing.get("category_id") or 0) or None,
+                source=source or str(existing.get("source") or ""),
+                record_id=int(existing["id"]),
+            )
+            return {**result, "replaced": int(existing["id"])}
+        result = knowledge.write_record(
+            conn,
+            title=title,
+            text=text,
+            category_id=int(category_row["id"]) if category_row else None,
+            source=source,
+            record_id=int(record_id) if record_id else None,
+        )
+        return result
+
+    @registry.tool(
+        "knowledge.recall",
+        "Найти в своей базе знаний: записи и вкладки.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "что ищем"},
+                "category": {"type": "string", "description": "путь вкладки"},
+                "limit": {"type": "integer", "description": "сколько записей, по умолчанию 10"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def knowledge_recall(
+        query: str = "",
+        category: str = "",
+        limit: int = 10,
+        conn: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...memory import knowledge
+
+        if category:
+            found = knowledge.find_category(conn, category)
+            if found is None:
+                return {"ok": False, "reason": f"нет вкладки «{category}»"}
+            records = knowledge.list_records(
+                conn, category_id=int(found["id"]), limit=int(limit)
+            )
+            return {"ok": True, "category": found["path"], "items": records}
+        records = knowledge.search_records(conn, query, limit=int(limit))
+        return {
+            "ok": True,
+            "items": records,
+            "categories": knowledge.list_categories(conn),
+        }
+
+    @registry.tool(
+        "knowledge.organize",
+        "Разобрать свою базу знаний: что устарело, что лежит не в той вкладке, "
+        "какие вкладки пора переименовать.",
+        {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "сколько записей разбирать"},
+            },
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def knowledge_organize(
+        limit: int = 60, conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory import knowledge
+
+        router = (ctx or {}).get("router")
+        report = await knowledge.organize(conn, router, limit=int(limit))
+        return report
+
+    @registry.tool(
         "memory.pin",
         "Закрепить факт: всегда перед глазами. fact_id — из memory.recall. "
         "pinned=false снимает закрепление.",
@@ -572,6 +710,68 @@ def _selector_hint(selector: str) -> str:
     return "Подсказка: " + "; ".join(hints) + "."
 
 
+async def _same_knowledge(
+    conn: Any, title: str, text: str, router: Any = None
+) -> dict[str, Any] | None:
+    """Такая запись уже есть? Ищем по смыслу, а не по словам.
+
+    Записи короткие, и слово в слово они не совпадают никогда: «оружие
+    пепельное» и «в руках огненное копьё» — одно и то же знание. Сначала
+    спросим модель, а если её нет — сравним по словам: грубо, но честно.
+    """
+    from ...memory import knowledge
+
+    records = knowledge.list_records(conn, limit=60)
+    if not records:
+        return None
+    if router is not None:
+        try:
+            data = await router.structured(
+                "autonomy",
+                [
+                    {"role": "system", "content": "Отвечай по-русски, только JSON."},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Новое знание:\n"
+                            f"{title} — {text}\n\n"
+                            "Уже записано:\n"
+                            + "\n".join(f"#{r['id']} {r['title']} — {r['text']}" for r in records)
+                            + "\n\nЭто то же самое знание или другое? Ответь одним JSON: "
+                            '{"same_id": номер записи, если это то же самое, иначе 0}'
+                        ),
+                    },
+                ],
+                {
+                    "type": "object",
+                    "properties": {"same_id": {"type": "integer"}},
+                    "required": ["same_id"],
+                },
+                {"conversation": "knowledge-check"},
+            )
+            same_id = int(data.get("same_id") or 0)
+            if same_id:
+                for item in records:
+                    if int(item["id"]) == same_id:
+                        return item
+        except Exception as exc:  # noqa: BLE001 - сравнение не обязано быть умным
+            log.info("Сравнение знаний не вышло: %s", exc)
+    words = {word for word in f"{title} {text}".lower().split() if len(word) >= 4}
+    if not words:
+        return None
+    best: tuple[float, dict[str, Any]] | None = None
+    for item in records:
+        other = {word for word in f"{item['title']} {item['text']}".lower().split() if len(word) >= 4}
+        if not other:
+            continue
+        share = len(words & other) / len(words | other)
+        if best is None or share > best[0]:
+            best = (share, item)
+    if best and best[0] >= 0.5:
+        return best[1]
+    return None
+
+
 def _register_web(registry: Registry) -> None:
     import httpx
 
@@ -718,6 +918,27 @@ def _register_web(registry: Registry) -> None:
             if not accounts:
                 return {"ok": False, "reason": "не заданы аккаунты X для чтения"}
             name = random.choice(accounts)
+        # Её собственный аккаунт в X — это её же имя, и такой страницы у неё
+        # нет: чужой с тем же именем отвечает чужими постами. Сказать про это
+        # прямо лучше, чем молча открыть чужую страницу.
+        own = ""
+        try:
+            from ...config import load_config
+
+            own = str(load_config().channel("discord").self_name or "").strip()
+        except Exception:  # noqa: BLE001 - без конфига просто пропустим проверку
+            own = ""
+        if own and name.casefold() == own.casefold():
+            return {
+                "ok": False,
+                "reason": (
+                    f"«{name}» — это твоё имя, а своего аккаунта в X у тебя нет: "
+                    "страница с таким именем чужая, и постов там не твоих. "
+                    "Ленты у тебя тоже нет. Читай аккаунты из списка: "
+                    + " | ".join(accounts[:10])
+                ),
+                "accounts": accounts,
+            }
         count = max(1, min(int(limit), 20))
         url = f"https://x.com/{name}"
         # Разбор свой: к постам нужны ещё и картинки.
