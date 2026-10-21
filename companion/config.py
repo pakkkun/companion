@@ -103,8 +103,14 @@ class ChannelConfig:
     use_token: bool = False
     # Читать через API можно всегда: чтение Discord не метит как спам.
     # Это позволяет замечать новое во всех личных беседах сразу, а не только
-    # в той, на которую сейчас смотрит окно.
+    # в той, на которую сейчас смотрит окно. Но чтение токеном человека —
+    # это всё же самостоятельный доступ, поэтому по умолчанию выключено:
+    # без него она читает и замечает новое из окна браузера.
     use_token_for_reads: bool = False
+    # Шлюз (websocket) с токеном аккаунта — самое заметное место, где Discord
+    # может счесть аккаунт роботом. По умолчанию выключено: входящие она
+    # берёт из окна, где сидит живой человек.
+    use_gateway: bool = False
     # Кому можно писать в канал: пустой список — кому угодно, кто дотянется.
     # В личных каналах лучше ограничить себя одним id.
     allowed_user_ids: tuple[str, ...] = ()
@@ -523,7 +529,10 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             enabled=bool(_sub(channels_raw, name).get("enabled", False)),
             token_env=_sub(channels_raw, name).get("token_env"),
             use_token=bool(_sub(channels_raw, name).get("use_token", False)),
-            use_token_for_reads=bool(_sub(channels_raw, name).get("use_token_for_reads", False)),
+            use_token_for_reads=bool(
+                _sub(channels_raw, name).get("use_token_for_reads", False)
+            ),
+            use_gateway=bool(_sub(channels_raw, name).get("use_gateway", False)),
             allowed_user_ids=tuple(
                 str(uid) for uid in (_sub(channels_raw, name).get("allowed_user_ids") or [])
             ),

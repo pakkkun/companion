@@ -1497,11 +1497,23 @@ async def test_reaction_resolves_approval():
 
 @pytest.mark.asyncio()
 async def test_start_logs_in_and_opens_gateway():
+    """Шлюз по умолчанию выключен: входящие она берёт из окна."""
     connection = FakeConnection()
     bot = make_bot(connection=connection)
+    bot.use_gateway = True
     await bot.start()
     assert connection.started is True
     assert bot._user_id == "42"
+
+
+@pytest.mark.asyncio()
+async def test_without_the_gateway_the_window_carries_the_incoming():
+    """Без шлюза канал всё равно живой: сообщения приходят из окна."""
+    connection = FakeConnection()
+    bot = make_bot(connection=connection)
+    bot.use_gateway = False
+    await bot.start()
+    assert connection.started is False
 
 
 @pytest.mark.asyncio()

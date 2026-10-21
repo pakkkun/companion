@@ -185,6 +185,11 @@ class DiscordCompanion:
         self.self_name = self_name.strip()
         # Пауза между её сообщениями: частые реплики Discord считает спамом.
         channel_cfg = getattr(config, "channels", {}).get(CHANNEL_NAME)
+        # Через API она читает только если так решено в конфиге: по умолчанию
+        # всё идёт через окно, где сидит живой человек. Так её аккаунт в API
+        # не ходит вовсе, и её можно позвать на любой сервер.
+        self.use_api_reads = bool(getattr(channel_cfg, "use_token_for_reads", False))
+        self.use_gateway = bool(getattr(channel_cfg, "use_gateway", False))
         # Главный собеседник: его личка закреплена за первой вкладкой, чтобы
         # входящие в неё нельзя было потерять, переключившись на другую беседу.
         self.primary_user_id = str(getattr(channel_cfg, "primary_user_id", "") or "").strip()
@@ -210,8 +215,7 @@ class DiscordCompanion:
         # Отправки — строго по очереди: поле ввода в браузере одно на всех.
         self._send_lock = asyncio.Lock()
         self.api = api or DiscordApi(token or self.read_token)
-        self.connection = connection or DiscordGateway(token, self._handle_event)
-        # Окно браузера: в нём она читает и пишет сама. Это основной путь:
+        self.connection = connection or DiscordGateway(token, self._handle_event)        # Окно браузера: в нём она читает и пишет сама. Это основной путь:
         # токен тут не нужен, а Discord такие запросы метит как спам.
         self.browser = browser
         if browser is not None:
@@ -253,7 +257,7 @@ class DiscordCompanion:
         self._restore_last_chat()
         self._restore_restriction()
         await self._start_browser()
-        if self.read_token:
+        if self.read_token and self.use_api_reads:
             # Через API видно новое во всех личных беседах сразу.
             await self._start_polling()
         if not self.token:
@@ -283,7 +287,11 @@ class DiscordCompanion:
             log.warning(
                 "Discord: список allowed_user_ids пуст — она ответит любому, кто напишет"
             )
-        await self.connection.start()
+        if self.use_gateway:
+            await self.connection.start()
+        else:
+            # Без шлюза входящие она берёт из окна: там тот же человек, а не робот.
+            log.info("Discord: шлюз выключен — входящие беру из окна")
 
     async def _learn_identity(self) -> None:
         """Узнать свой id и имя: по ним она замечает упоминания.
