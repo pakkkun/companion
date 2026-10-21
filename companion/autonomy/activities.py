@@ -155,6 +155,46 @@ def daily_note(conn: sqlite3.Connection, lines: list[str]) -> str:
     return str(path)
 
 
+def cross_out_note(fragment: str, reason: str = "") -> dict[str, Any]:
+    """Перечеркнуть запись в дневнике — как зачёркивают ручкой.
+
+    Запись остаётся на месте: видно, что она была, что её перечеркнули и
+    почему. Удалять нельзя: дневник — это её собственная история, и вычеркнутое
+    в нём — тоже часть.
+    """
+    from ..config import load_config
+
+    needle = str(fragment or "").strip()
+    if not needle:
+        return {"ok": False, "reason": "не указано, что перечеркнуть"}
+    notes_dir = load_config().paths.data_dir / "notes"
+    if not notes_dir.exists():
+        return {"ok": False, "reason": "дневника ещё нет"}
+    files = sorted(notes_dir.glob("*.md"))
+    # Сначала самые свежие: перечёркивают обычно свежее.
+    for path in reversed(files):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for index in range(len(lines) - 1, -1, -1):
+            line = lines[index]
+            if not line.startswith("- ") or needle not in line:
+                continue
+            if line.lstrip().startswith("- ~~"):
+                return {"ok": False, "reason": "эта запись уже перечёркнута"}
+            body = line[2:].strip()
+            why = str(reason or "").strip()
+            suffix = f" (перечёркнула: {why})" if why else " (перечёркнула)"
+            lines[index] = f"- ~~{body}~~{suffix}"
+            try:
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except OSError as exc:
+                return {"ok": False, "reason": f"не записалось: {exc}"}
+            return {"ok": True, "file": str(path), "text": lines[index]}
+    return {"ok": False, "reason": "не нашла такой записи"}
+
+
 def notes_updated_at() -> str:
     """Когда дневник обновлялся последний раз — чтобы было видно, что он живой."""
     from ..config import load_config

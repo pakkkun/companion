@@ -65,6 +65,46 @@ class BrokenRouter:
         raise RuntimeError("квота кончилась")
 
 
+async def test_she_names_the_topic_of_her_own_thought(db, cfg):
+    """Тему мысли выбирает она: в панели видно, над чем она думает."""
+    chat = SoloChat(cfg, db, FakeRouter({"thought": "хочу нарисовать закат", "verdict": "skip", "place": "", "topic": "свой холст"}))
+    result = await chat.think(topic="", context="её проекты: холст")
+    assert result["ok"] is True
+    assert result["topic"] == "свой холст"
+    stored = recent_thoughts(db)
+    assert stored[0]["topic"] == "свой холст"
+
+
+async def test_the_prompt_asks_her_to_choose_the_topic(db, cfg):
+    """Темы нет — значит, выбирает она, а не зашитая строка про него."""
+    chat = SoloChat(cfg, db, FakeRouter())
+    prompt = chat._think_prompt("", "её проекты: холст")
+    assert "Выбери сама" in prompt
+    assert "Подумать о нём" not in prompt
+    # С заданной темой — просто думает о ней.
+    given = chat._think_prompt("свой проект", "")
+    assert "О чём думаешь: свой проект" in given
+
+
+def test_the_thought_context_has_her_world(db, cfg):
+    """В мысли — её проекты и её заметки, а не только его компьютер."""
+    from companion.autonomy.loop import AutonomyLoop
+    from companion.autonomy.projects import create_project
+    from companion.memory.knowledge import ensure_category, write_record
+
+    create_project(db, "разбор его игр", "смотреть и записывать")
+    category = ensure_category(db, "Игры / Elden Ring")
+    write_record(db, title="Пепельное копьё", text="в руках огненное копьё", category_id=int(category["id"]))
+    loop = AutonomyLoop.__new__(AutonomyLoop)
+    loop.conn = db
+    loop.config = cfg
+    loop.last_action = {}
+    topic, context = loop._think_topic()
+    assert topic == ""
+    assert "разбор его игр" in context
+    assert "Пепельное копьё" in context
+
+
 # --- хранение ------------------------------------------------------------------
 
 

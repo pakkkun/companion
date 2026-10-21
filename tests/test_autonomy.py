@@ -511,17 +511,15 @@ async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch)
     assert result["ok"] is True
     prompt = router.messages[1]["content"]
     assert "читала новости" in prompt  # журнал её настоящих дел
-    assert "я жду ответа" in prompt  # его слова
     assert "не выдумывай" in router.messages[0]["content"].lower()
     notes = list((tmp_path / "notes").glob("*.md"))
     assert notes and "мысль:" in notes[0].read_text(encoding="utf-8")
 
 
-async def test_reflect_prompt_says_whose_words_are_whose(db, cfg, tmp_path, monkeypatch):
-    """Она не должна принимать свои реплики за слова собеседника.
+async def test_reflect_prompt_is_about_her(db, cfg, tmp_path, monkeypatch):
+    """Дневник — про неё: её дела, её проекты и её заметки.
 
-    Реальный случай: в дневнике появилось «ты мне рассказала, что ведёшь
-    дневник» — она прочитала собственную реплику как его слова.
+    Раньше в запись шла переписка, и каждая мысль выходила «про него».
     """
     from dataclasses import replace
 
@@ -535,20 +533,20 @@ async def test_reflect_prompt_says_whose_words_are_whose(db, cfg, tmp_path, monk
 
         async def complete(self, role, messages, params=None):  # noqa: ANN001
             self.messages = messages
-            return "думаю"
+            return "думаю о своём"
 
     store.save_message(db, channel="web", chat_id="local", role="user", text="Привет. Кто ты?")
-    store.save_message(
-        db, channel="web", chat_id="local", role="her", text="Зера. Девушка, которая ведёт дневник."
-    )
+    projects.create_project(db, "разбор его игр", "смотреть и записывать")
     router = CapturingRouter()
     tool = register_all(Registry()).get("self.reflect")
     result = await tool.handler(conn=db, ctx={"router": router})
     assert result["ok"] is True
     prompt = router.messages[1]["content"]
-    assert "Он: Привет. Кто ты?" in prompt
-    assert "Ты: Зера." in prompt
-    assert "не выдавай свои реплики за его" in router.messages[0]["content"].lower()
+    assert "разбор его игр" in prompt
+    assert "твои проекты" in prompt.lower()
+    assert "о себе" in prompt.lower()
+    # Его слова в дневник больше не идут: мысль должна быть о ней.
+    assert "Привет. Кто ты?" not in prompt
 
 
 def test_memory_fragments_say_whose_words_are_whose(db):

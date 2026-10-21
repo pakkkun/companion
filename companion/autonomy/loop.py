@@ -641,9 +641,13 @@ class AutonomyLoop:
     def _think_topic(self) -> tuple[str, str]:
         """О чём ей думать и что она об этом знает.
 
-        Только то, что правда: что видно на его компьютере, чем она сама
-        занималась и о чём думала в прошлый раз.
+        Тема пустая: выбирает она сама. А вот знание о её мире — её проекты,
+        её заметки, её дела и её прошлая мысль. Раньше здесь был только его
+        компьютер, и каждая мысль выходила «о нём».
         """
+        from ..autonomy.projects import list_projects
+        from ..memory.knowledge import list_records
+
         parts: list[str] = []
         try:
             machine = sensors.snapshot(
@@ -658,14 +662,27 @@ class AutonomyLoop:
         )
         if activity:
             parts.append(f"Чем ты занималась последней: {activity}")
+        projects = list_projects(self.conn, only_active=True)[:5]
+        if projects:
+            parts.append(
+                "Твои проекты: "
+                + "; ".join(
+                    f"«{item['title']}» ({item.get('goal') or 'цель не названа'})"
+                    for item in projects
+                )
+            )
+        try:
+            records = list_records(self.conn, limit=6)
+        except Exception:  # noqa: BLE001 - база знаний не должна ломать мысль
+            records = []
+        if records:
+            parts.append(
+                "Что ты подметила и записала: " + "; ".join(str(item["title"]) for item in records)
+            )
         last = last_thought(self.conn)
         if last:
             parts.append(f"Ты уже думала: {str(last.get('text') or '')[:200]}")
-        topic = (
-            "Подумать о нём: чем он занят, что ему нужно от тебя и не пора ли тебе "
-            "самой что-то сказать."
-        )
-        return topic, "; ".join(parts)
+        return "", "; ".join(parts)
 
     async def _maybe_write_first(self, *, force: bool = False, around: bool = True) -> dict[str, Any]:
         """Попытка написать первой по делу. Правила живут в инициативе.

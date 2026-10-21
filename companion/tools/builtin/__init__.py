@@ -1302,6 +1302,35 @@ def _register_notes(registry: Registry) -> None:
         return {"saved": text, "file": path}
 
     @registry.tool(
+        "notes.cross_out",
+        "Перечеркнуть запись в своём дневнике. Запись остаётся на месте — видно, "
+        "что она была и почему её перечеркнули. Удалять записи нельзя, только "
+        "зачёркивать.",
+        {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "кусок записи, которую перечёркиваешь (достаточно начало)",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "почему перечёркиваешь: обиделась, передумала, запись неактуальна",
+                },
+            },
+            "required": ["text"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def notes_cross_out(
+        text: str = "", reason: str = "", conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...autonomy.activities import cross_out_note
+
+        return cross_out_note(text, reason)
+
+    @registry.tool(
         "projects.start",
         "Звести свой проект: то, чем ты собираешься заниматься сама. Тему "
         "придумываешь ты — та, которая тебе действительно интересна. Цель — "
@@ -1365,17 +1394,6 @@ def _register_notes(registry: Registry) -> None:
         router = (ctx or {}).get("router")
         if router is None:
             return {"ok": False, "reason": "модель недоступна"}
-        # Переписка целиком и с указанием, чьи это слова. Без пометок она
-        # читала собственные реплики как слова собеседника и в дневнике
-        # писала: «ты мне рассказала, что ведёшь дневник».
-        rows = conn.execute(
-            "SELECT role, text FROM messages ORDER BY id DESC LIMIT 12"
-        ).fetchall()
-        if not rows:
-            return {"ok": False, "reason": "пока нечего обдумывать"}
-        transcript = "\n".join(
-            f"{'Он' if row['role'] == 'user' else 'Ты'}: {row['text']}" for row in rows
-        )
         # Журнал её собственных дел: мысль должна быть о том, что правда было.
         # Без этого она сочиняет прошлое («вчера вечером ты был занят»).
         journal_rows = conn.execute(
@@ -1385,26 +1403,45 @@ def _register_notes(registry: Registry) -> None:
             f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {clamp(str(row['result']), activity_result_limit())}"
             for row in journal_rows
         ) or "пока ничего"
+        # Её проекты: что она сама завела и над чем работает.
+        from ...autonomy.projects import list_projects
+
+        projects = list_projects(conn, only_active=True)[:6]
+        project_lines = "\n".join(
+            f"- «{item['title']}»: {item.get('goal') or 'цель не названа'}" for item in projects
+        ) or "проектов пока нет"
+        # Что она сама подметила: её база знаний.
+        from ...memory.knowledge import list_records
+
+        notes_rows = list_records(conn, limit=6)
+        knowledge_lines = "\n".join(
+            f"- {item['title']}" for item in notes_rows
+        ) or "пока ничего"
+        # Прошлые записи дневника: чтобы мысль не повторяла вчерашнюю.
+        from ...autonomy.activities import recent_notes
+
+        past = "\n".join(recent_notes(lines=4)) or "дневник пока пуст"
         text = await router.complete(
             "summary",
             [
                 {
                     "role": "system",
                     "content": (
-                        "Ты — девушка, ИИ-компаньон. Отвечай по-русски, от первого лица "
-                        "женского рода, 1–2 предложения, без списков. Не выдумывай: пиши "
-                        "только о том, что есть в списке дел и в его словах. Прошедшее "
-                        "не придумывай — вчерашнего дня в списке нет. Строки «Он:» — это "
-                        "его слова, строки «Ты:» — твои собственные: не выдавай свои "
-                        "реплики за его."
+                        "Ты — девушка, ИИ-компаньон. Это твой личный дневник: пиши о "
+                        "себе — о своих делах, своих мыслях, о том, что захотелось и что "
+                        "мешает. От первого лица женского рода, 1–2 предложения, без "
+                        "списков. Не выдумывай: пиши только о том, что есть в списке дел, "
+                        "в проектах и в заметках. Прошедшее не придумывай."
                     ),
                 },
                 {
                     "role": "user",
                     "content": (
                         f"Вот что ты на самом деле делала сегодня:\n{journal}\n\n"
-                        f"Вот слова переписки (в начале строки — чья реплика):\n{transcript}\n\n"
-                        "О чём ты сейчас думаешь?"
+                        f"Вот твои проекты:\n{project_lines}\n\n"
+                        f"Вот что ты сама подметила и записала:\n{knowledge_lines}\n\n"
+                        f"Вот что ты писала в дневнике недавно (не повторяй это):\n{past}\n\n"
+                        "О чём ты сейчас думаешь? О себе."
                     ),
                 },
             ],

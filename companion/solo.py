@@ -41,6 +41,9 @@ THOUGHT_SCHEMA: dict[str, Any] = {
         "thought": {"type": "string", "description": "мысль от первого лица, 1-3 предложения"},
         "verdict": {"type": "string", "enum": list(VERDICTS)},
         "place": {"type": "string", "description": "где и когда она собирается писать"},
+        # Тема мысли: если её не задали, она выбирает сама. Без этого поля
+        # каждая мысль выходила «о нём» — тема была зашита в код.
+        "topic": {"type": "string", "description": "о чём эта мысль, своими словами"},
     },
     "required": ["thought", "verdict", "place"],
 }
@@ -202,10 +205,13 @@ class SoloChat:
         if verdict not in VERDICTS:
             verdict = VERDICT_ANSWER
         place = str(data.get("place") or "").strip()
+        # Тему она называет сама, если её не задали: в панели видно, над чем
+        # она думает, — а не одну и ту же строку про него.
+        chosen = str(data.get("topic") or "").strip() or topic
 
         saved = self.note(
             thought,
-            topic=topic,
+            topic=chosen,
             verdict=verdict,
             place=place,
             source=source,
@@ -219,6 +225,7 @@ class SoloChat:
             "thought": thought,
             "verdict": verdict,
             "place": place,
+            "topic": chosen,
         }
 
     def _think_system(self) -> str:
@@ -233,7 +240,17 @@ class SoloChat:
         )
 
     def _think_prompt(self, topic: str, context: str) -> str:
-        lines = [f"О чём думаешь: {topic}"]
+        lines: list[str] = []
+        if topic:
+            lines.append(f"О чём думаешь: {topic}")
+        else:
+            # Тему выбирает она сама: раньше она была зашита в коде, и каждая
+            # мысль выходила «о нём».
+            lines.append(
+                "Выбери сама, о чём сейчас думать. Это может быть твой проект, то, "
+                "что ты подметила и записала, то, что ты читала, то, что ты хочешь "
+                "сделать, мысль, которая возвращается, или то, что происходит у него."
+            )
         if context:
             lines.append(f"Что известно: {context}")
         lines.append(f"Сейчас {datetime.now():%H:%M}.")
@@ -243,6 +260,10 @@ class SoloChat:
             "Отдельно реши, стоит ли отвечать на это сообщение: answer — да, стоит, "
             "skip — промолчать, ответ не нужен. Отдельно скажи, где и когда собираешься "
             "писать, если писать. Не выдумывай события: опирайся только на то, что перечислено."
+        )
+        lines.append(
+            "Тему своей мысли назови сама, коротко: она видна в панели, и по ней видно, "
+            "над чем ты думаешь."
         )
         lines.append(
             "Если видно, что он ещё пишет или сообщение не дописано, — это не повод "
