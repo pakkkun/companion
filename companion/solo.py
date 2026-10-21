@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .core.chronology import Timeline, build_timeline, timeline_text, unsupported_period
 from .text import clamp
 
 log = logging.getLogger(__name__)
@@ -184,7 +185,8 @@ class SoloChat:
         она собирается писать. Если модель не ответила — мысли не будет: выдумывать
         её размышления нельзя.
         """
-        prompt = self._think_prompt(topic, context)
+        timeline = build_timeline(self.conn)
+        prompt = self._think_prompt(topic, context, timeline)
         try:
             data = await self.router.structured(
                 "thinking",
@@ -201,6 +203,15 @@ class SoloChat:
         thought = str(data.get("thought") or "").strip()
         if not thought:
             return {"ok": False, "reason": "модель промолчала"}
+        # Срок, которого нет в данных, — это выдумка: «вторую неделю обещаю
+        # себе», хотя проект заведён сегодня утром. Такую мысль она переписывает
+        # сама, иначе мысль не сохраняется.
+        claim = unsupported_period(thought, timeline)
+        if claim:
+            fixed = await self._repair_period(thought, claim, timeline)
+            if not fixed:
+                return {"ok": False, "reason": f"в мысли неподтверждённый срок: {claim}"}
+            thought = fixed
         verdict = str(data.get("verdict") or VERDICT_ANSWER).strip().lower()
         if verdict not in VERDICTS:
             verdict = VERDICT_ANSWER
@@ -243,7 +254,7 @@ class SoloChat:
             "тема: о нём в мысли — только если это и правда твоя мысль."
         )
 
-    def _think_prompt(self, topic: str, context: str) -> str:
+    def _think_prompt(self, topic: str, context: str, timeline: Timeline | None = None) -> str:
         lines: list[str] = []
         if topic:
             lines.append(f"О чём думаешь: {topic}")
@@ -258,6 +269,11 @@ class SoloChat:
             )
         if context:
             lines.append(f"Что известно: {context}")
+        if timeline is not None:
+            # Правда о времени. Без неё модель не знает, сколько прошло, и
+            # называет срок наугад: «вторую неделю обещаю себе», хотя проект
+            # заведён сегодня утром.
+            lines.append(f"Сколько прошло: {timeline_text(timeline)}")
         lines.append(f"Сейчас {datetime.now():%H:%M}.")
         lines.append("")
         lines.append(
@@ -265,6 +281,11 @@ class SoloChat:
             "Отдельно реши, стоит ли отвечать на это сообщение: answer — да, стоит, "
             "skip — промолчать, ответ не нужен. Отдельно скажи, где и когда собираешься "
             "писать, если писать. Не выдумывай события: опирайся только на то, что перечислено."
+        )
+        lines.append(
+            "Сроков не выдумывай: называй только те, что видны в строке «Сколько прошло». "
+            "Если там нет даты — не говори «вторую неделю», «три дня», «месяц»: скажи "
+            "«давно» или не называй срок вовсе."
         )
         lines.append(
             "Не повторяй то, о чём уже думала: если та же мысль — найди другой угол, "
@@ -280,6 +301,35 @@ class SoloChat:
             "только тогда, когда отвечать и правда не нужно."
         )
         return "\n".join(lines)
+
+    async def _repair_period(self, thought: str, claim: str, timeline: Timeline) -> str:
+        """Переписать мысль без срока, которого нет в данных.
+
+        Не обрывать мысль и не молчать: сказать ей, что срок не подтверждается,
+        и дать переписать. Если и переписанная мысль держит неподтверждённый
+        срок — мысль не сохраняется вовсе.
+        """
+        prompt = (
+            f"Ты написала: «{thought}»\n\n"
+            f"Срок «{claim}» в мысли не подтверждается тем, что ты знаешь: "
+            f"{timeline_text(timeline)}\n\n"
+            "Перепиши мысль своими словами без этого срока: можно сказать «давно», "
+            "«с утра», «вчера» или не называть срок вовсе. Смысл сохрани, нового "
+            "ничего не выдумывай. Верни только текст мысли, без кавычек и пояснений."
+        )
+        try:
+            raw = await self.router.complete("thinking", [{"role": "user", "content": prompt}])
+        except Exception as exc:  # noqa: BLE001 - без переписки мысли не будет
+            log.info("Мысль не переписалась (%s): %s", type(exc).__name__, exc)
+            return ""
+        clean = str(raw or "").strip().strip("«»\"'").strip()
+        clean = clean.splitlines()[0].strip() if clean else ""
+        if not clean:
+            return ""
+        if unsupported_period(clean, timeline):
+            log.info("В переписанной мысли срок остался: %s", claim)
+            return ""
+        return clamp(clean, MAX_THOUGHT)
 
     # --- взгляд на экран ------------------------------------------------------
 
