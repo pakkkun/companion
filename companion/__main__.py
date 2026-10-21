@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from .config import load_config, load_env
 from .logging_setup import setup_logging
@@ -77,6 +78,14 @@ def main(argv: list[str] | None = None) -> int:
     p_backup.add_argument("--list", action="store_true", help="показать, что есть")
     p_backup.add_argument("--keep", type=int, default=7, help="сколько копий хранить")
     p_backup.set_defaults(func=_backup)
+
+    p_check = sub.add_parser(
+        "memory-check", help="учебник по его словам: перечитать и сравнить с памятью"
+    )
+    p_check.add_argument("--build", action="store_true", help="собрать набор из живой базы")
+    p_check.add_argument("--dataset", help="путь к набору (по умолчанию — в data/)")
+    p_check.add_argument("--messages", type=int, default=60, help="сколько его реплик взять")
+    p_check.set_defaults(func=_memory_check)
 
     p_probe = sub.add_parser("probe", help="проверить, что модели реально умеют")
     p_probe.add_argument("--role", help="ограничить пробу одной ролью")
@@ -160,6 +169,61 @@ def _reset(args: argparse.Namespace) -> int:
     if report["notes"]:
         print(f"  дневник: убрано файлов {len(report['notes'])}")
     return 0
+
+
+def _memory_check(args: argparse.Namespace) -> int:
+    """Учебник по его словам: перечитать и сравнить с тем, что она вывела."""
+    import asyncio
+    import tempfile
+
+    from .db.db import connect, init_db
+    from .llm.router import Router
+    from .memory.check import build_from_db, dataset_path, load_cases, run_case, save_cases
+
+    load_env()
+    cfg = load_config()
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    path = Path(args.dataset) if args.dataset else dataset_path(cfg.root)
+    try:
+        router = Router(cfg)
+        router.load_probes(conn)
+        if args.build:
+            case = asyncio.run(build_from_db(conn, router, messages=int(args.messages)))
+            save_cases(path, [case])
+            print(f"Набор собран: {path}")
+            print(f"  его реплик: {len(case.messages)}")
+            print(f"  фактов, которые из них выходят: {len(case.expected)}")
+            for item in case.expected[:12]:
+                print(f"    - {item['text'][:100]}")
+            return 0
+
+        cases = load_cases(path)
+        if not cases:
+            print(f"Набора нет: {path}")
+            print("Собери его: python -m companion memory-check --build")
+            return 1
+
+        failed = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in cases:
+                report = asyncio.run(run_case(router, case, Path(tmp)))
+                share = report.get("share")
+                status = "ок" if report["ok"] else "НЕ СОВПАЛО"
+                print(f"\n[{status}] {report['name']}" + (f" (совпало {share})" if share is not None else ""))
+                print(f"  пропало: {len(report['missing'])}, лишнего: {len(report['extra'])}")
+                for text in report["missing"]:
+                    print(f"  не вывела: {text[:120]}")
+                for text in report["extra"][:5]:
+                    print(f"  вывела лишнее: {text[:120]}")
+                if not report["ok"]:
+                    failed += 1
+        print(f"\nСлучаев: {len(cases)}, с расхождениями: {failed}")
+        return 1 if failed else 0
+    finally:
+        conn.close()
 
 
 def _memory_audit(args: argparse.Namespace) -> int:

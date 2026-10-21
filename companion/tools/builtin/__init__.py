@@ -128,6 +128,47 @@ def _register_memory(registry: Registry) -> None:
         return [fragment.to_dict() for fragment in fragments]
 
     @registry.tool(
+        "memory.lesson",
+        "Запомнить урок: как на самом деле обстоят дела, когда ты ошиблась. "
+        "Правило держится всегда — на случай, когда тема повторится.",
+        {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "урок своими словами: «в этом доме Миледи — это меч»",
+                },
+                "subject": {
+                    "type": "string",
+                    "description": "user | her | relationship | project",
+                },
+            },
+            "required": ["text"],
+        },
+        policy=WRITE,
+    )
+    async def memory_lesson(
+        text: str, subject: str = "relationship", conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.store import add_fact, record_activity
+
+        lesson = (text or "").strip()[:300]
+        if not lesson:
+            return {"ok": False, "error": "пустой урок"}
+        # Урок держится всегда: это правило, а не деталь момента.
+        fact_id = add_fact(
+            conn,
+            lesson,
+            subject=subject or "relationship",
+            importance=0.7,
+            source="lesson",
+        )
+        record_activity(
+            conn, "notes", target="memory", result=lesson[:200], note="урок на будущее"
+        )
+        return {"ok": True, "fact_id": fact_id, "text": lesson}
+
+    @registry.tool(
         "memory.pin",
         "Закрепить факт: всегда перед глазами. fact_id — из memory.recall. "
         "pinned=false снимает закрепление.",
