@@ -555,6 +555,23 @@ async def _posts_with_images(
     return out
 
 
+def _selector_hint(selector: str) -> str:
+    """Подсказка, какой селектор бы сработал.
+
+    Модель сама придумывает селекторы и молча получает пустоту. Одна строка
+    экономит ей круг и убирает целый класс бессмысленных ответов.
+    """
+    known = {
+        "discord": "для Discord: «[data-list-item-id]»",
+        "x.com": "для X: «article»",
+        "twitter": "для X: «article»",
+    }
+    hints = [text for key, text in known.items() if key in selector.lower()]
+    if not hints:
+        hints = ["для Discord: «[data-list-item-id]», для X: «article»"]
+    return "Подсказка: " + "; ".join(hints) + "."
+
+
 def _register_web(registry: Registry) -> None:
     import httpx
 
@@ -844,7 +861,10 @@ def _register_browser(registry: Registry) -> None:
                 "tab": {"type": "integer", "description": "номер вкладки; 0 — последняя"},
                 "selector": {
                     "type": "string",
-                    "description": "необязательно: css-селектор карточек вместо article",
+                    "description": (
+                        "необязательно: css-селектор карточек вместо article. "
+                        "Для Discord — «[data-list-item-id]», для X — «article»"
+                    ),
                 },
                 "limit": {"type": "integer", "description": "сколько карточек, по умолчанию 10"},
             },
@@ -858,7 +878,26 @@ def _register_browser(registry: Registry) -> None:
         tabs = _tabs(ctx)
         if tabs is None or not getattr(tabs, "available", False):
             return {"ok": False, "reason": "браузер не открыт"}
-        return await tabs.read(tab=int(tab or 0), selector=selector, limit=limit)
+        data = await tabs.read(tab=int(tab or 0), selector=selector, limit=limit)
+        if not data.get("ok"):
+            return data
+        items = list(data.get("items") or [])
+        if items:
+            return data
+        # Пусто — это не «прочитала»: страница может быть пустой, а может
+        # не подошёл селектор. Молчаливый пустой список она принимала за
+        # прочитанное и отвечала не по тому разговору.
+        return {
+            "ok": False,
+            "reason": (
+                "прочитать не вышло: по этому селектору ничего не нашлось. "
+                "Страница может быть пустой, а может селектор не подошёл. "
+                + _selector_hint(str(selector or ""))
+            ),
+            "title": str(data.get("title") or ""),
+            "text": str(data.get("text") or "")[:400],
+            "hint": _selector_hint(str(selector or "")),
+        }
 
     @registry.tool(
         "browser.focus",

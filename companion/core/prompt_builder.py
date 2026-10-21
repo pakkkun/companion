@@ -45,6 +45,10 @@ class ContextBundle:
     mention: str = ""
     # Её собственные размышления: о чём она подумала перед этим ответом.
     thought: str = ""
+    # Что было сказано в других беседах: разговор не рвётся на каналы.
+    elsewhere: str = ""
+    # Пауза в этом канале: сколько он не писал сюда.
+    gap: str = ""
     # Чем она думала недавно — чтобы не повторяться и не забывать.
     thoughts: list[str] = field(default_factory=list)
 
@@ -61,6 +65,10 @@ class ContextBundle:
             # «Чем занят — неизвестно» — чтобы молчание не превращалось в
             # придуманную историю: раньше она дописывала «пока ты был в ванной».
             lines.append(f"Он не появлялся: {self.absence} (чем занят — неизвестно)")
+        if self.gap:
+            # Пауза именно в этом канале: без неё модель отвечает на старую
+            # ветку разговора, будто он только что был.
+            lines.append(self.gap)
         if self.machine:
             lines.append(f"Что видно на его компьютере: {self.machine}")
         if self.seen:
@@ -71,6 +79,8 @@ class ContextBundle:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
         if self.thought:
             lines.append(f"Ты только что подумала: {self.thought}")
+        if self.elsewhere:
+            lines.append(self.elsewhere)
         if self.thoughts:
             lines.append("О чём ты думала недавно:")
             lines += [f"- {item}" for item in self.thoughts]
@@ -126,6 +136,8 @@ class ContextBundle:
             "preferences": self.preferences,
             "mention": self.mention,
             "thought": self.thought,
+            "elsewhere": self.elsewhere,
+            "gap": self.gap,
             "thoughts": self.thoughts,
             "text": self.as_text(),
         }

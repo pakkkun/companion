@@ -251,10 +251,64 @@ class Dialogue:
             place=note,
             mention=mention,
             thought=thought,
+            # Разговор не рвётся на каналы: если в этом канале была пауза,
+            # она должна видеть, что он писал в другом месте.
+            elsewhere=self._elsewhere_lines(channel, chat_id),
+            gap=self._channel_gap(channel, chat_id),
             thoughts=thought_texts(
                 self.conn, limit=self.config.solo.thoughts_in_prompt
             ),
         )
+
+    def _channel_gap(self, channel: str, chat_id: str, hours: float = 1.0) -> str:
+        """Он давно не писал в этот канал — и это важно сказать прямо.
+
+        Без этого модель принимает новое сообщение за продолжение старой
+        ветки: в канале молчали четыре часа, а в панели переписка шла — и она
+        отвечала на «свежий» старый спор.
+        """
+        from .core.clock import seconds_since
+
+        rows = self.conn.execute(
+            "SELECT MAX(ts) AS ts FROM messages WHERE channel = ? AND chat_id = ? AND role = 'user'",
+            (channel, chat_id),
+        ).fetchone()
+        if rows is None or not rows["ts"]:
+            return ""
+        elapsed = seconds_since(str(rows["ts"]))
+        if not elapsed or elapsed < hours * 3600:
+            return ""
+        return (
+            f"В этом канале он не писал {int(elapsed // 3600)} ч "
+            f"{int((elapsed % 3600) // 60)} мин — это новое сообщение, "
+            "а не продолжение старого разговора."
+        )
+
+    def _elsewhere_lines(self, channel: str, chat_id: str, limit: int = 4) -> str:
+        """Что было сказано в других беседах незадолго до этого.
+
+        Без этого выходит так: в этом канале молчали четыре часа, а в панели
+        переписка шла — и модель отвечала на старый разговор этого канала,
+        будто он только что был.
+        """
+        from .memory.store import recent_messages_anywhere
+
+        try:
+            rows = recent_messages_anywhere(self.conn, limit=40)
+        except Exception as exc:  # noqa: BLE001 - история не должна ломать диалог
+            log.debug("диалог: не получилось посмотреть другие беседы: %s", exc)
+            return ""
+        lines: list[str] = []
+        for row in rows:
+            if str(row["channel"]) == str(channel) and str(row["chat_id"]) == str(chat_id):
+                continue
+            who = "он" if row["role"] == "user" else "она"
+            lines.append(f"[{row['channel']}] {who}: {str(row['text'])[:160]}")
+            if len(lines) >= limit:
+                break
+        if not lines:
+            return ""
+        return "В других беседах недавно:\n" + "\n".join(lines)
 
     # --- одиночный чат --------------------------------------------------------
 
