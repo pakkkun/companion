@@ -51,6 +51,9 @@ class PathsConfig:
     db_file: Path
     logs_dir: Path
     screenshots_dir: Path
+    # Сколько снимков экрана хранить. Старые — в мусор: они не нужны ей,
+    # а папка растёт без удержания.
+    screenshots_keep: int = 40
 
 
 @dataclass(frozen=True)
@@ -492,6 +495,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
         db_file=_resolve(root, str(paths_raw.get("db_file", "data/companion.db"))),
         logs_dir=_resolve(root, str(paths_raw.get("logs_dir", "data/logs"))),
         screenshots_dir=_resolve(root, str(paths_raw.get("screenshots_dir", "data/screenshots"))),
+        screenshots_keep=int(paths_raw.get("screenshots_keep", 40)),
     )
 
     channels_raw = _sub(raw, "channels")

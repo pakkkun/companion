@@ -23,6 +23,13 @@ def _serve(args: argparse.Namespace) -> int:
 
     host = args.host or cfg.service.host
     port = args.port or cfg.service.port
+    # Старые снимки — в мусор: папка иначе растёт месяцами.
+    try:
+        from .machine.screen import prune_screenshots
+
+        prune_screenshots(cfg.paths.screenshots_dir, keep=cfg.paths.screenshots_keep)
+    except Exception as exc:  # noqa: BLE001 - уборка не должна мешать старту
+        print(f"Старые снимки не убраны: {exc}")
     print(f"Companion v{__version__}: http://{host}:{port}")
     print(f"Панель: http://{host}:{port}/   Health: http://{host}:{port}/api/health")
     uvicorn.run(
@@ -66,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
     p_info = sub.add_parser("info", help="показать загруженную конфигурацию")
     p_info.set_defaults(func=_info)
 
+    p_backup = sub.add_parser("backup", help="копия базы (с журналом, целиком)")
+    p_backup.add_argument("--list", action="store_true", help="показать, что есть")
+    p_backup.add_argument("--keep", type=int, default=7, help="сколько копий хранить")
+    p_backup.set_defaults(func=_backup)
+
     p_probe = sub.add_parser("probe", help="проверить, что модели реально умеют")
     p_probe.add_argument("--role", help="ограничить пробу одной ролью")
     p_probe.add_argument("--alias", help="проверить конкретную модель из models.yaml")
@@ -96,6 +108,25 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 1
     return int(args.func(args) or 0)
+
+
+def _backup(args: argparse.Namespace) -> int:
+    """Копия базы: вместе с журналом, иначе часть данных теряется."""
+    from .backup import backup_now, list_backups
+
+    load_env()
+    cfg = load_config()
+    if args.list:
+        items = list_backups(cfg.root)
+        if not items:
+            print("Копий нет.")
+            return 0
+        for item in items:
+            print(f"  {item['when']}  {item['size_mb']} МБ  {item['file']}")
+        return 0
+    target = backup_now(cfg.root, keep=int(args.keep))
+    print(f"Готово: {target}")
+    return 0
 
 
 def _reset(args: argparse.Namespace) -> int:

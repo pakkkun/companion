@@ -168,6 +168,33 @@ def capture_screen(
     return dest
 
 
+def prune_screenshots(folder: Path, *, keep: int = 40) -> int:
+    """Убрать старые снимки экрана, оставив последние.
+
+    Снимки копятся: каждый взгляд — файл в data/screenshots, а папка за
+    месяц становится тяжёлой и бесполезной. Свежие нужны для «посмотреть
+    ещё раз», старые — нет.
+    """
+    folder = Path(folder)
+    if not folder.exists() or keep <= 0:
+        return 0
+    shots = sorted(
+        (p for p in folder.glob("*.png") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for old in shots[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError as exc:  # noqa: BLE001 - чистка не критична
+            log.debug("Старый снимок не убран: %s", exc)
+    if removed:
+        log.info("Снимков убрано: %d (осталось %d)", removed, min(keep, len(shots)))
+    return removed
+
+
 def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """Прямоугольник окна: (лево, верх, ширина, высота)."""
     if not IS_WINDOWS:

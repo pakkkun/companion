@@ -149,7 +149,10 @@ roles:
     primary: zen-minimax
     fallbacks: [zen-beam, zen-deepseek, minimax-m3.1-flash, gemini-flash, groq-fast, glm-5.3-flash]
     requires: [stream, tool_call]
-    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 400 }
+    # Лимит ответа — 1000, а не 400: модель на длинном промпте часть лимита
+    # съедает размышлениями, и до текста не доходит (в логах было видно
+    # «поток без текста»). Запас стоит нескольких лишних каскадов.
+    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 1000 }
     # Бесплатный апстрим иногда уходит в медную полосу: 35–45 с на ответ.
     # Таймауты держим с запасом, иначе каскад свалится на следующую модель.
     timeout_ms: 90000

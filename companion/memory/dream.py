@@ -46,20 +46,49 @@ class Dreamer:
         forgotten = self._forget_low()
         corrections = self._purge_corrections()
         retracted = self._purge_retracted()
+        # Ночная копия базы и уборка старых снимков: сон — единственный момент,
+        # когда никто не работает с базой.
+        backup = self._backup()
+        shots = self._prune_screenshots()
 
         from ..memory.store import record_activity
 
         record_activity(self.conn, "self", target="sleep", result="поспала и собрала день")
         log.info(
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, пометок убрано: %d, "
-            "перекрытых убрано: %d",
+            "перекрытых убрано: %d, копия: %s, снимков убрано: %d",
             today,
             stats["messages"],
             forgotten,
             corrections,
             retracted,
+            backup or "не вышла",
+            shots,
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
+
+    def _backup(self) -> str:
+        """Копия базы: на живой базе она делается через SQLite, а не копированием файла."""
+        try:
+            from ..backup import backup_now
+
+            return backup_now(self.config.root).name
+        except Exception as exc:  # noqa: BLE001 - сон не должен ломаться из-за копии
+            log.info("Копия базы не вышла: %s", exc)
+            return ""
+
+    def _prune_screenshots(self) -> int:
+        """Убрать старые снимки экрана: папка растёт без удержания."""
+        try:
+            from ..machine.screen import prune_screenshots
+
+            return prune_screenshots(
+                self.config.paths.screenshots_dir,
+                keep=int(getattr(self.config.paths, "screenshots_keep", 40)),
+            )
+        except Exception as exc:  # noqa: BLE001 - уборка не критична
+            log.info("Старые снимки не убраны: %s", exc)
+            return 0
 
     # --- сбор данных ---------------------------------------------------------
 
