@@ -137,6 +137,21 @@ def test_empty_fact_is_not_stored(db, cfg):
     assert db.execute("SELECT COUNT(*) AS c FROM facts").fetchone()["c"] == 0
 
 
+def test_the_autonomy_passes_the_policy_to_the_tools(cfg):
+    """Инструменты должны видеть политику: иначе «снимки запрещены» там, где можно."""
+    from companion.autonomy.loop import AutonomyLoop
+
+    loop = AutonomyLoop.__new__(AutonomyLoop)
+    loop.config = cfg
+    loop.router = None
+    loop.reader = None
+    loop.tabs = None
+    loop.discord = None
+    ctx = loop._tool_ctx()
+    assert ctx["policy"] is cfg.tool_policy
+    assert "screenshot" in (ctx["policy"]["machine_observation"]["allowed"])
+
+
 # --- что она разобрала ----------------------------------------------------------
 
 
