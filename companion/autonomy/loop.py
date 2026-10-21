@@ -141,6 +141,21 @@ class AutonomyLoop:
         if self.config.autonomy.starter_projects:
             projects.ensure_starter_projects(conn)
 
+    def _tool_ctx(self) -> dict[str, Any]:
+        """Что инструменты видят из мира.
+
+        Политика — обязательно: без неё инструмент, спрашивающий разрешения
+        (например, слежение за экраном), отвечает «запрещено политикой»,
+        хотя она разрешена.
+        """
+        return {
+            "router": self.router,
+            "reader": self.reader,
+            "tabs": self.tabs,
+            "discord": self.discord,
+            "policy": self.config.tool_policy,
+        }
+
     def _allowed_from_policy(self) -> set[str]:
         """Пересечение кода и политики.
 
@@ -762,7 +777,7 @@ class AutonomyLoop:
                 self.gateway,
                 self.conn,
                 args=args,
-                ctx={"router": self.router, "reader": self.reader, "tabs": self.tabs, "discord": self.discord},
+                ctx=self._tool_ctx(),
             )
             self._remember_action(tool_result)
             return {
