@@ -746,23 +746,30 @@ def _register_web(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...browser import SEARCH_RESULTS_JS
 
-        reader = (ctx or {}).get("reader")
-        if reader is None or not getattr(reader, "available", False):
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
             return {"ok": False, "reason": "браузер не открыт"}
         text = str(query or "").strip()
         if not text:
             return {"ok": False, "reason": "нечего искать"}
         url = f"https://duckduckgo.com/?q={quote_plus(text)}"
-        data = await reader.read(
-            url,
+        # Рабочая вкладка: одна на всё время. Через PageReader каждая выдача
+        # открывала и закрывала вкладку — окно дёргалось на глазах.
+        tab = await tabs.scratch()
+        if tab is None:
+            return {"ok": False, "reason": "не открылась рабочая вкладка"}
+        opened = await tabs.open(url, tab=tab)
+        if not opened.get("ok"):
+            return opened
+        data = await tabs.read(
+            tab=tab,
             extract_js=SEARCH_RESULTS_JS,
             wait_selector="[data-testid='result']",
             limit=max(1, min(int(limit), 20)),
-            raw=True,
         )
         if not data.get("ok"):
             return data
-        items = list(data.get("items") or [])
+        items = list(data.get("items") or data.get("cards") or [])
         if not items:
             return {
                 "ok": False,

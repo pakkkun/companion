@@ -169,10 +169,15 @@ async def page_body(page: Any, limit: int = TEXT_LIMIT) -> str:
 
 
 class PageReader:
-    """Читает страницу в уже открытом браузере."""
+    """Читает страницу в уже открытом браузере.
+
+    Работает в одной вкладке: иначе каждое чтение открывало и закрывало
+    вкладку, и окно дёргалось на глазах.
+    """
 
     def __init__(self, context: Any = None) -> None:
         self._context = context
+        self._scratch: Any = None
 
     @property
     def available(self) -> bool:
@@ -222,48 +227,58 @@ class PageReader:
         wait_selector: str,
         raw: bool = False,
     ) -> dict[str, Any]:
-        page = await self._context.new_page()
+        page = await self._scratch_page()
+        if page is None:
+            return {"ok": False, "reason": "не открылась вкладка"}
+        await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+        await self._settle(page, wait_selector)
+        title = ""
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
-            await self._settle(page, wait_selector)
+            title = (await page.title()) or ""
+        except Exception:  # noqa: BLE001 - заголовок не обязателен
             title = ""
+        items: list[Any] = []
+        # Тяжёлые страницы рисуются долго: элемент появляется раньше
+        # текста. Поэтому пустой результат — это «ещё не догрузилось»,
+        # а не «ничего нет»: пробуем ещё несколько раз.
+        for attempt in range(RETRY_ATTEMPTS):
+            if extract_js:
+                items = await self._extract(page, extract_js, raw=raw)
+            else:
+                selectors = [selector] if selector else list(HEADLINE_SELECTORS)
+                for sel in selectors:
+                    items = await self._texts(page, sel)
+                    if items:
+                        break
+            if items or attempt == RETRY_ATTEMPTS - 1:
+                break
+            await page.wait_for_timeout(RETRY_MS)
+        text = ""
+        if not items:
+            text = (await self._body(page))[:TEXT_LIMIT]
+        return {
+            "ok": True,
+            "url": url,
+            "title": title,
+            "items": items[: max(1, min(int(limit), 50))],
+            "text": text,
+        }
+
+    async def _scratch_page(self) -> Any:
+        """Рабочая вкладка читателя: одна на всё время.
+
+        Раньше каждое чтение открывало вкладку и сразу закрывало её: окно
+        дёргалось на глазах. Теперь вкладка одна и переиспользуется.
+        """
+        if self._context is None:
+            return None
+        if self._scratch is None:
             try:
-                title = (await page.title()) or ""
-            except Exception:  # noqa: BLE001 - заголовок не обязателен
-                title = ""
-            items: list[Any] = []
-            # Тяжёлые страницы рисуются долго: элемент появляется раньше
-            # текста. Поэтому пустой результат — это «ещё не догрузилось»,
-            # а не «ничего нет»: пробуем ещё несколько раз.
-            for attempt in range(RETRY_ATTEMPTS):
-                if extract_js:
-                    items = await self._extract(page, extract_js, raw=raw)
-                else:
-                    selectors = [selector] if selector else list(HEADLINE_SELECTORS)
-                    for sel in selectors:
-                        items = await self._texts(page, sel)
-                        if items:
-                            break
-                if items or attempt == RETRY_ATTEMPTS - 1:
-                    break
-                await page.wait_for_timeout(RETRY_MS)
-            text = ""
-            if not items:
-                text = (await self._body(page))[:TEXT_LIMIT]
-            return {
-                "ok": True,
-                "url": url,
-                "title": title,
-                "items": items[: max(1, min(int(limit), 50))],
-                "text": text,
-            }
-        finally:
-            # Вкладка закрывается сразу: окно пользователя не должно остаться
-            # на чужой странице.
-            try:
-                await page.close()
-            except Exception as exc:  # noqa: BLE001 - вкладка могла закрыться сама
-                log.debug("Не удалось закрыть вкладку: %s", exc)
+                self._scratch = await self._context.new_page()
+            except Exception as exc:  # noqa: BLE001 - окно могли закрыть
+                log.info("Не открылась рабочая вкладка: %s", exc)
+                return None
+        return self._scratch
 
     async def _settle(self, page: Any, wait_selector: str) -> None:
         """Дождаться содержимого: страница могла дорисовываться."""
@@ -331,12 +346,28 @@ class TabManager:
         # вдруг оказаться другой страницей.
         self._numbers: dict[int, int] = {}
         self._mine: dict[int, Any] = {}
+        # Рабочая вкладка: одна на всё время. Иначе каждый поиск открывал бы
+        # и закрывал вкладку — окно дёргалось на глазах.
+        self._scratch: Any = None
         self._counter = 0
         self._current = 0
 
     @property
     def available(self) -> bool:
         return self._context is not None
+
+    async def scratch(self) -> int | None:
+        """Номер рабочей вкладки: открывается один раз и переиспользуется."""
+        if self._context is None:
+            return None
+        if self._scratch is None:
+            try:
+                self._scratch = await self._context.new_page()
+            except Exception as exc:  # noqa: BLE001 - окно могли закрыть
+                log.info("Не открылась рабочая вкладка: %s", exc)
+                return None
+            self._mine[id(self._scratch)] = self._scratch
+        return self._number(self._scratch)
 
     async def list_tabs(self) -> list[dict[str, Any]]:
         """Все вкладки окна: номер, заголовок, адрес."""
@@ -374,21 +405,43 @@ class TabManager:
         self._current = number
         return {"ok": True, "tab": number, "url": self._url(page)}
 
-    async def read(self, tab: int = 0, selector: str = "", limit: int = 20) -> dict[str, Any]:
-        """Прочитать вкладку: заголовок страницы и её карточки."""
+    async def read(
+        self,
+        tab: int = 0,
+        selector: str = "",
+        limit: int = 20,
+        extract_js: str = "",
+        wait_selector: str = "",
+    ) -> dict[str, Any]:
+        """Прочитать вкладку: заголовок страницы и её карточки.
+
+        extract_js — свой разбор страницы (как у выдачи поиска); wait_selector —
+        чего ждать, прежде чем разбирать.
+        """
         page = await self._find(tab)
         if page is None:
             return {"ok": False, "reason": "вкладка не найдена"}
-        cards = await page_cards(page, selector, limit)
-        if not cards and not selector:
-            # Селектор не задали: пробуем общие — заголовки, куски статьи.
-            # Раньше этого шага не было, и чтение почти всегда заканчивалось
-            # пустотой: на странице без «article» нечего было найти.
-            for sel in HEADLINE_SELECTORS:
-                cards = await page_cards(page, sel, limit)
-                if cards:
+        items: list[Any] = []
+        if extract_js:
+            if wait_selector:
+                await self._settle(page, wait_selector)
+            for attempt in range(RETRY_ATTEMPTS):
+                items = await self._extract(page, extract_js, raw=True)
+                if items or attempt == RETRY_ATTEMPTS - 1:
                     break
-        text = "" if cards else await page_body(page)
+                await page.wait_for_timeout(RETRY_MS)
+        else:
+            cards = await page_cards(page, selector, limit)
+            if not cards and not selector:
+                # Селектор не задали: пробуем общие — заголовки, куски статьи.
+                # Раньше этого шага не было, и чтение почти всегда заканчивалось
+                # пустотой: на странице без «article» нечего было найти.
+                for sel in HEADLINE_SELECTORS:
+                    cards = await page_cards(page, sel, limit)
+                    if cards:
+                        break
+            items = cards
+        text = "" if items else await page_body(page)
         number = self._number(page)
         self._current = number
         return {
@@ -396,7 +449,8 @@ class TabManager:
             "tab": number,
             "title": await self._title(page),
             "url": self._url(page),
-            "cards": cards,
+            "cards": items,
+            "items": items,
             "text": text,
         }
 
