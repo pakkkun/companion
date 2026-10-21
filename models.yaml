@@ -193,18 +193,21 @@ roles:
     # Быстрая модель идёт первой, точная — запасной.
     # Gemini (free_tier) может улучшать свои модели на диалогах, поэтому он
     # только в самом конце.
-    primary: zen-glm
-    fallbacks: [zen-minimax, zen-nemotron, minimax-m3.1-flash, gemini-flash]
+    # 21.10: zen-glm стал принимать запрос и не отвечать — ждать его 60 секунд
+    # нельзя, до резервных моделей не дойти. Основным стоит minimax, таймаут
+    # короткий: зависшая модель не должна съедать весь вызов.
+    primary: zen-minimax
+    fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
     params: { temperature: 0.3 }
-    timeout_ms: 60000
+    timeout_ms: 20000
     retries: 1
 
   vision_precise:
     # Перечитывание кадра в натуральную величину, когда текст не разобрался.
     # Точная модель отвечает дольше, но читает дословно.
     primary: zen-minimax
-    fallbacks: [zen-glm, zen-nemotron, minimax-m3.1-flash, gemini-flash]
+    fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
     params: { temperature: 0.2 }
     timeout_ms: 90000
@@ -213,11 +216,13 @@ roles:
   vision_watch:
     # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
     # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
-    primary: zen-glm
-    fallbacks: [zen-minimax, zen-nemotron, minimax-m3.1-flash, gemini-flash]
+    primary: zen-minimax
+    fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
     params: { temperature: 0.3 }
-    timeout_ms: 30000
+    # Слежение берёт кадр каждые несколько секунд: зависшая модель здесь
+    # дороже всего.
+    timeout_ms: 15000
     retries: 0
 
   thinking:
