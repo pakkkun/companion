@@ -51,7 +51,8 @@ DECISION_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": (
                 "ничего | играть | читать | твиттер | искать | смотреть | вкладка | "
-                "следить | работать | думать | спать | сервер | серверы | друзья | чат | чаты"
+                "следить | следить_за_экраном | работать | думать | спать | сервер | "
+                "серверы | друзья | чат | чаты"
             ),
         },
         "detail": {"type": "string", "description": "что именно, по-русски"},
@@ -68,6 +69,7 @@ ACTION_TO_TOOL = {
     "смотреть": "browser.open",
     "вкладка": "browser.read",
     "следить": "machine.observe",
+    "следить_за_экраном": "screen.watch",
     "работать": "projects.progress",
     "думать": "self.reflect",
     "серверы": "discord.servers",
@@ -111,7 +113,7 @@ class AutonomyLoop:
         # Взгляд на экран: снимок активного окна и короткий разбор кадра,
         # когда картинка изменилась. Модель зовётся редко — на каждый кадр
         # её бюджет не рассчитан.
-        self.watcher = ScreenWatcher(config, router)
+        self.watcher = ScreenWatcher(config, router, conn)
         # Одиночный чат: там она думает вслух, сама с собой.
         self.solo = SoloChat(config, conn, router)
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
@@ -121,6 +123,8 @@ class AutonomyLoop:
         # инициатива осталась бы в памяти, но никто бы её не увидел.
         self.deliver: Callable[[str, str], Awaitable[bool]] | None = None
         self._task: asyncio.Task | None = None
+        # Режим слежения за экраном: своя задача, свой такт (секунды, а не минуты).
+        self._watch_task: asyncio.Task | None = None
         self.last_action: dict[str, Any] = {}
         # Последний срез: он сейчас за компьютером или отошёл. От этого зависит,
         # спит ли она и пишет ли первой.
@@ -155,15 +159,20 @@ class AutonomyLoop:
             return
         self._task = asyncio.create_task(self.run(), name="autonomy")
         log.info("Автономия включена: тик каждые %s c", self.config.autonomy.tick_seconds)
+        if bool(getattr(self.config.vision, "live_enabled", True)):
+            self._watch_task = asyncio.create_task(self._watch_loop(), name="vision-watch")
 
     async def stop(self) -> None:
-        if self._task:
-            self._task.cancel()
+        for task in (self._task, self._watch_task):
+            if not task:
+                continue
+            task.cancel()
             try:
-                await self._task
+                await task
             except (asyncio.CancelledError, Exception):  # noqa: B014
                 pass
-            self._task = None
+        self._task = None
+        self._watch_task = None
 
     async def run(self) -> None:
         interval = max(30, int(self.config.autonomy.tick_seconds))
@@ -175,6 +184,36 @@ class AutonomyLoop:
                 raise
             except Exception as exc:  # noqa: BLE001 - фоновая задача не должна умирать
                 log.warning("Тик автономии упал: %s", exc)
+
+    async def _watch_loop(self) -> None:
+        """Режим слежения: снимок экрана каждые несколько секунд.
+
+        Тик автономии для этого слишком медленный: там минуты, а тут секунды.
+        Описание кадра — отдельный вызов модели со своей квотой.
+        """
+        interval = max(5, int(getattr(self.config.vision, "live_interval_seconds", 10)))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await self._live_watch()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - фоновая задача не должна умирать
+                log.info("Режим слежения упал: %s", exc)
+
+    async def _live_watch(self) -> None:
+        """Один шаг слежения: снимок, описание, запись наблюдения."""
+        if not self.watcher.mode_on():
+            return
+        if not self.presence.get("around"):
+            # Его нет рядом: экран всё равно стоит, а звать модель незачем.
+            return
+        look = await self.watcher.look_live()
+        if not look.get("ok"):
+            return
+        note = f"увидела в окне «{look.get('window') or ''}»: {look.get('text')}"
+        self.noticer.record(note, kind=WATCH_KIND)
+        log.info("Слежение: %s", note[:140])
 
     # --- бюджет --------------------------------------------------------------
 
@@ -728,8 +767,12 @@ class AutonomyLoop:
             return {"channel": detail.strip(), "limit": 15}
         if tool == "games.play":
             return {"game": "tic_tac_toe"}
-        if tool == "projects.progress":
-            # Если долг назвал конкретный проект, работаем именно с ним:
+        if tool == "screen.watch":
+            # Следить за экраном она может и сама: «следить_за_экраном» —
+            # её собственное желание посмотреть, чем он занят.
+            state = "выключить" if "выкл" in detail.lower() or "стоп" in detail.lower() else "включить"
+            return {"state": state}
+        if tool == "projects.progress":            # Если долг назвал конкретный проект, работаем именно с ним:
             # иначе заметка расскажет об одном, а шаг будет сделан в другом.
             target = None
             if project_id:

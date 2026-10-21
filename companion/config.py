@@ -374,6 +374,14 @@ class VisionConfig:
     look_timeout_seconds: float = 25.0
     # Перечитывать ли кадр в натуральную величину, если текст не разобрался.
     escalate: bool = True
+    # Режим слежения: она смотрит на экран сама, непрерывно, пока он включён.
+    live_enabled: bool = True
+    # Как часто в этом режиме снимать экран, секунд.
+    live_interval_seconds: int = 10
+    # Как часто описывать изменившееся: не чаще, чем раз в столько секунд.
+    live_describe_seconds: int = 30
+    # Сколько живёт включённый режим, если его не выключили: не вечно же.
+    live_ttl_minutes: int = 30
 
 
 @dataclass(frozen=True)

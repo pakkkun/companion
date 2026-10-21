@@ -29,6 +29,8 @@ class ContextBundle:
     memories: list[MemoryFragment] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
     machine: str = ""
+    # Что она видела на экране сама, своими глазами: недавний взгляд.
+    seen: str = ""
     activity: str = ""
     absence: str = ""
     game: str = ""
@@ -61,6 +63,10 @@ class ContextBundle:
             lines.append(f"Он не появлялся: {self.absence} (чем занят — неизвестно)")
         if self.machine:
             lines.append(f"Что видно на его компьютере: {self.machine}")
+        if self.seen:
+            # Её собственный взгляд на экран: она видела это своими глазами,
+            # и в разговоре это её опыт, а не догадка.
+            lines.append(f"Что ты видела на экране недавно: {self.seen}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
         if self.thought:
@@ -109,6 +115,7 @@ class ContextBundle:
             "memories": [fragment.to_dict() for fragment in self.memories],
             "history": self.history,
             "machine": self.machine,
+            "seen": self.seen,
             "activity": self.activity,
             "game": self.game,
             "absence": self.absence,

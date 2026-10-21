@@ -179,6 +179,16 @@ roles:
     timeout_ms: 60000
     retries: 1
 
+  vision_watch:
+    # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
+    # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
+    primary: zen-minimax
+    fallbacks: [minimax-m3.1-flash, gemini-flash]
+    requires: [vision]
+    params: { temperature: 0.3 }
+    timeout_ms: 30000
+    retries: 0
+
   thinking:
     # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
     # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
@@ -202,9 +212,13 @@ budgets:
     summary: 20
     thinking: 40
     vision: 12
+    # Режим слежения за экраном: снимок каждые 10 секунд, описание — когда
+    # картинка изменилась. Свой счётчик, разовые взгляды его не трогают.
+    vision_watch: 240
   per_day:
     dialog: 800
     thinking: 300
+    vision_watch: 2000
 
 privacy:
   personal_channels: [telegram, discord, web]

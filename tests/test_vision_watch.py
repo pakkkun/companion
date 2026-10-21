@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from pathlib import Path
 
 import pytest
 
+from companion.db.db import connect, init_db, set_kv
 from companion.machine import watch as watch_mod
 from companion.machine.watch import ScreenWatcher
 
@@ -23,9 +26,11 @@ class FakeRouter:
         self.answers = list(answers or ["окно открыто"])
         self.hang = hang
         self.calls: list[bytes] = []
+        self.roles: list[str] = []
 
     async def describe_image(self, role: str, image: bytes, prompt: str) -> str:
         self.calls.append(image)
+        self.roles.append(role)
         if self.hang:
             await asyncio.sleep(10)
         if len(self.answers) > 1:
@@ -152,3 +157,103 @@ async def test_no_active_window_means_no_look(shots: Path, tmp_path: Path, monke
     result = await watcher.look()
     assert result["ok"] is False
     assert router.calls == []
+
+
+# --- режим слежения ---------------------------------------------------------------
+
+
+def test_the_watch_mode_is_off_by_default(tmp_path: Path):
+    """Никто не включал — значит и не смотрит."""
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    assert watch_mod.watch_mode(conn)["on"] is False
+    conn.close()
+
+
+def test_the_watch_mode_can_be_switched_on_and_off(tmp_path: Path):
+    """Включил — включено; выключил — выключено."""
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    result = watch_mod.set_watch_mode(conn, True, 10)
+    assert result["ok"] is True
+    assert watch_mod.watch_mode(conn)["on"] is True
+    watch_mod.set_watch_mode(conn, False)
+    assert watch_mod.watch_mode(conn)["on"] is False
+    conn.close()
+
+
+def test_the_watch_mode_expires(tmp_path: Path):
+    """Забытый режим должен кончиться сам."""
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    watch_mod.set_watch_mode(conn, True, 10)
+    # Отмотаем срок: режим, который живёт вечно, — это шпион.
+    set_kv(conn, watch_mod.MODE_KEY, json.dumps({"on": True, "until": time.time() - 1}))
+    assert watch_mod.watch_mode(conn)["on"] is False
+    conn.close()
+
+
+async def test_the_live_look_uses_its_own_budget(shots: Path, tmp_path: Path):
+    """Режим слежения не трогает квоту разовых взглядов: у него своя роль."""
+    router = FakeRouter(["он играет в Heroes"])
+    watcher = ScreenWatcher(FakeConfig(tmp_path), router)
+    result = await watcher.look_live()
+    assert result["ok"] is True
+    assert router.roles == ["vision_watch"]
+
+
+async def test_the_live_look_waits_between_descriptions(shots: Path, tmp_path: Path):
+    """Описание — не на каждый кадр: картинка меняется, а слова не нужны."""
+    config = FakeConfig(tmp_path)
+    config.vision.live_describe_seconds = 60
+    router = FakeRouter(["он играет в Heroes"])
+    watcher = ScreenWatcher(config, router)
+    assert (await watcher.look_live())["ok"] is True
+    shots.content = "другая картинка"
+    second = await watcher.look_live()
+    assert second["ok"] is False
+    assert second["reason"] == "недавно описывала"
+    assert len(router.calls) == 1
+
+
+# --- инструмент ------------------------------------------------------------------
+
+
+async def test_the_tool_switches_the_mode(tmp_path: Path):
+    """Инструмент: включить, выключить, спросить."""
+    from companion.tools.builtin import register_all
+    from companion.tools.registry import Registry
+
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    tool = register_all(Registry()).get("screen.watch")
+    assert tool is not None
+    policy = {"machine_observation": {"allowed": ["screenshot"]}}
+    ctx = {"policy": policy}
+
+    turned_on = await tool.handler(state="включить", minutes=5, conn=conn, ctx=ctx)
+    assert turned_on["on"] is True
+    assert watch_mod.watch_mode(conn)["on"] is True
+
+    status = await tool.handler(state="статус", conn=conn, ctx=ctx)
+    assert status["on"] is True
+
+    turned_off = await tool.handler(state="выключить", conn=conn, ctx=ctx)
+    assert turned_off["on"] is False
+    conn.close()
+
+
+async def test_the_tool_refuses_when_screenshots_are_forbidden(tmp_path: Path):
+    """Политика запрещает снимки — режим слежения не включается."""
+    from companion.tools.builtin import register_all
+    from companion.tools.registry import Registry
+
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    tool = register_all(Registry()).get("screen.watch")
+    result = await tool.handler(
+        state="включить", conn=conn, ctx={"policy": {"machine_observation": {"allowed": []}}}
+    )
+    assert result["ok"] is False
+    assert watch_mod.watch_mode(conn)["on"] is False
+    conn.close()

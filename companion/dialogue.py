@@ -150,6 +150,21 @@ class Dialogue:
         data = sensors.snapshot(obs_policy)
         return data.get("summary", "")
 
+    def _seen_line(self) -> str:
+        """Её собственный последний взгляд на экран: что она видела глазами.
+
+        Это не пересказ чужой модели в истории, а её собственный взгляд:
+        в разговоре она может опираться на него как на увиденное.
+        """
+        row = self.conn.execute(
+            "SELECT payload, ts FROM machine_observations WHERE kind = 'screen' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return ""
+        text = str(row["payload"] or "").strip()
+        return text[:400]
+
     def _activity_line(self) -> str:
         rows = list_activities(self.conn, limit=3)
         if not rows:
@@ -212,6 +227,7 @@ class Dialogue:
             memories=memories,
             history=history,
             machine=self._machine_line(),
+            seen=self._seen_line(),
             activity=self._activity_line(),
             absence=describe_absence(absence_seconds),
             game=game,

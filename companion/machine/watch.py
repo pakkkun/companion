@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from pathlib import Path
@@ -32,6 +33,14 @@ log = logging.getLogger(__name__)
 
 # Как выглядит её собственный взгляд на экран в журнале наблюдений.
 WATCH_KIND = "screen"
+
+# Ключ в kv: включён ли режим слежения.
+MODE_KEY = "vision:watch:mode"
+
+# Роль зрения для разовых взглядов и для режима слежения — разные:
+# у слежения своя квота, разовые взгляды её не трогают.
+ROLE_LOOK = "vision"
+ROLE_WATCH = "vision_watch"
 
 # Слова, которыми модель признаётся, что не разобрала кадр.
 UNCLEAR_MARKERS = (
@@ -47,14 +56,70 @@ UNCLEAR_MARKERS = (
 )
 
 
+def watch_mode(conn: Any) -> dict[str, Any]:  # noqa: ANN401 - sqlite3.Connection
+    """Включён ли режим слежения и до какого времени."""
+    if conn is None:
+        return {"on": False, "until": 0.0}
+    from ..db.db import get_kv
+
+    try:
+        data = json.loads(get_kv(conn, MODE_KEY, "{}") or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    until = float(data.get("until") or 0.0)
+    return {"on": bool(data.get("on")) and until > time.time(), "until": until}
+
+
+def set_watch_mode(
+    conn: Any,  # noqa: ANN401 - sqlite3.Connection
+    on: bool,
+    minutes: float = 30.0,
+) -> dict[str, Any]:
+    """Включить или выключить слежение.
+
+    Включается сроком: забытый режим должен когда-то кончиться, иначе она
+    смотрит в экран до утра без причины.
+    """
+    if conn is None:
+        return {"ok": False, "reason": "нет базы"}
+    from ..db.db import set_kv
+
+    if not on:
+        set_kv(conn, MODE_KEY, json.dumps({"on": False, "until": 0.0}))
+        return {"ok": True, "on": False, "until": 0.0}
+    until = time.time() + max(60.0, float(minutes) * 60)
+    set_kv(conn, MODE_KEY, json.dumps({"on": True, "until": until}))
+    return {"ok": True, "on": True, "until": until}
+
+
 class ScreenWatcher:
     """Она смотрит на его экран — но только когда картинка изменилась."""
 
-    def __init__(self, config: Any, router: Any) -> None:  # noqa: ANN401 - AppConfig и Router
+    def __init__(self, config: Any, router: Any, conn: Any = None) -> None:  # noqa: ANN401
         self.config = config
         self.router = router
+        self.conn = conn
         self._last_digest = ""
         self._last_look = 0.0
+        self._last_describe = 0.0
+
+    # --- режим слежения -----------------------------------------------------
+
+    def mode(self) -> dict[str, Any]:
+        """Включён ли режим слежения и до какого времени."""
+        return watch_mode(self.conn)
+
+    def mode_on(self) -> bool:
+        """Слежение включено и ещё не истекло."""
+        return bool(self.mode().get("on"))
+
+    def set_mode(self, on: bool, minutes: float | None = None) -> dict[str, Any]:
+        """Включить или выключить слежение."""
+        if minutes is None:
+            minutes = float(self._setting("live_ttl_minutes", 30) or 30)
+        return set_watch_mode(self.conn, on, minutes)
 
     # --- правила ------------------------------------------------------------
 
@@ -125,7 +190,7 @@ class ScreenWatcher:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "экран не изменился"}
 
-        text = await self._describe(shot, precise=False)
+        text = await self._describe(shot, role=ROLE_LOOK, precise=False)
         if not text:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "модель не описала кадр"}
@@ -134,12 +199,49 @@ class ScreenWatcher:
             # величину. Дороже, но зато не остаётся с догадкой.
             precise_shot = self._capture_precise(shots_dir, region)
             if precise_shot is not None:
-                precise_text = await self._describe(precise_shot, precise=True)
+                precise_text = await self._describe(
+                    precise_shot, role=ROLE_LOOK, precise=True
+                )
                 if precise_text:
                     text = precise_text
                     shot = precise_shot
         self._last_digest = digest
         self._last_look = time.monotonic()
+        self._last_describe = self._last_look
+        self._forget_old(shots_dir, keep=shot)
+        return {"ok": True, "text": text, "window": title, "image": str(shot)}
+
+    async def look_live(self) -> dict[str, Any]:
+        """Взгляд в режиме слежения: снимок часто, описание — когда изменилось.
+
+        Счётчик у этого режима свой (`vision_watch`), поэтому он не съедает
+        квоту разовых взглядов.
+        """
+        if not bool(self._setting("live_enabled", True)):
+            return {"ok": False, "reason": "режим слежения выключен"}
+        if not self.enabled():
+            return {"ok": False, "reason": "снимки запрещены политикой"}
+        gap = float(self._setting("live_describe_seconds", 30) or 0)
+        if gap > 0 and (time.monotonic() - self._last_describe) < gap:
+            return {"ok": False, "reason": "недавно описывала"}
+        active = active_window_region()
+        if active is None:
+            return {"ok": False, "reason": "нет активного окна"}
+        region, title = active
+        shots_dir = Path(self.config.paths.screenshots_dir)
+        digest, shot = self._capture(shots_dir, region)
+        if shot is None:
+            return {"ok": False, "reason": "снимок не получился"}
+        if digest == self._last_digest:
+            self._forget_old(shots_dir, keep=shot)
+            return {"ok": False, "reason": "экран не изменился"}
+        text = await self._describe(shot, role=ROLE_WATCH, precise=False)
+        if not text:
+            self._forget_old(shots_dir, keep=shot)
+            return {"ok": False, "reason": "модель не описала кадр"}
+        self._last_digest = digest
+        self._last_look = time.monotonic()
+        self._last_describe = self._last_look
         self._forget_old(shots_dir, keep=shot)
         return {"ok": True, "text": text, "window": title, "image": str(shot)}
 
@@ -161,13 +263,13 @@ class ScreenWatcher:
         path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}-full.png"
         return capture_screen(path, region=region)
 
-    async def _describe(self, shot: Path, *, precise: bool) -> str:
+    async def _describe(self, shot: Path, *, role: str, precise: bool) -> str:
         """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
         try:
             data = await asyncio.to_thread(shot.read_bytes)
             description = await asyncio.wait_for(
-                self.router.describe_image("vision", data, self._ask(precise=precise)),
+                self.router.describe_image(role, data, self._ask(precise=precise)),
                 timeout=timeout,
             )
         except TimeoutError:

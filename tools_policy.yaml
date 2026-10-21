@@ -133,6 +133,7 @@ autonomy:
     - browser.read
     - notes.write
     - machine.observe
+    - screen.watch
     - projects.progress
     - self.reflect
     - discord.servers

@@ -1183,6 +1183,60 @@ def _register_solo(registry: Registry) -> None:
 
 def _register_screen(registry: Registry) -> None:
     @registry.tool(
+        "screen.watch",
+        "Включить или выключить режим слежения за экраном: снимок каждые "
+        "несколько секунд, описание — когда картинка изменилась",
+        {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "description": "включить | выключить | статус",
+                },
+                "minutes": {
+                    "type": "integer",
+                    "description": "на сколько минут включить (по умолчанию — на полчаса)",
+                },
+            },
+            "required": ["state"],
+        },
+        policy=READ,
+        cooldown_s=5.0,
+        tags=["autonomy"],
+    )
+    async def screen_watch(
+        state: str = "статус",
+        minutes: int = 0,
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...machine.watch import set_watch_mode, watch_mode
+        from ...solo import screenshot_allowed_in
+
+        context = ctx or {}
+        policy = context.get("policy") or {}
+        if not screenshot_allowed_in(policy):
+            return {"ok": False, "reason": "снимки запрещены политикой"}
+        action = str(state or "статус").strip().lower()
+        if action in ("включить", "on", "вкл", "да", "start"):
+            ttl = float(minutes) if int(minutes or 0) > 0 else 30.0
+            result = set_watch_mode(conn, True, ttl)
+            result["description"] = (
+                f"слежу за экраном, пока не выключу сама (до {result.get('until')})"
+            )
+            return result
+        if action in ("выключить", "off", "выкл", "нет", "stop"):
+            result = set_watch_mode(conn, False)
+            result["description"] = "больше не смотрю на экран сама"
+            return result
+        current = watch_mode(conn)
+        current["description"] = (
+            "слежу за экраном" if current.get("on") else "не слежу за экраном"
+        )
+        return current
+
+    @registry.tool(
         "screen.look",
         "Посмотреть на экран своими глазами и сказать, что там происходит",
         {
