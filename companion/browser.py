@@ -72,8 +72,10 @@ CARDS_JS = r"""
 """
 
 
-SEARCH_RESULTS_JS = r"""
-(sel) => {
+# Рисование: скрипт холста. Штрихи приходят от модели, геометрия — здесь.
+CANVAS_DRAW_JS = "(plan) => window.__draw(plan)"
+
+SEARCH_RESULTS_JS = r"""(sel) => {
   const out = [];
   for (const card of Array.from(document.querySelectorAll(sel || 'div.result'))) {
     const link = card.querySelector('a.result__a') || card.querySelector('a');
@@ -425,6 +427,28 @@ class TabManager:
         return {"ok": True, "tab": number}
 
     # --- внутреннее ---------------------------------------------------------
+
+    async def evaluate(self, tab: int = 0, js: str = "", arg: Any = None) -> dict[str, Any]:
+        """Выполнить скрипт на вкладке: так рисует холст."""
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        try:
+            value = await page.evaluate(js, arg)
+        except Exception as exc:  # noqa: BLE001 - скрипт мог упасть
+            return {"ok": False, "reason": f"не выполнилось: {exc}"}
+        return {"ok": True, "value": value}
+
+    async def screenshot(self, tab: int = 0) -> dict[str, Any]:
+        """Снимок вкладки: чтобы посмотреть на свой холст."""
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        try:
+            data = await page.screenshot(type="png")
+        except Exception as exc:  # noqa: BLE001 - снимок мог не выйти
+            return {"ok": False, "reason": f"снимок не получился: {exc}"}
+        return {"ok": True, "image": data, "tab": self._number(page)}
 
     def _pages(self) -> list[Any]:
         if self._context is None:

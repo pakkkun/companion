@@ -207,6 +207,8 @@ class LimitsConfig:
     # Инициативная реплика: сколько символов. Длиннее — она начинает
     # рассказывать вместо того, чтобы сказать.
     initiative_max_chars: int = 220
+    # Мысль в дневнике: короче этого — не мысль, а шум, и писать её незачем.
+    thought_min_chars: int = 24
 
 
 @dataclass(frozen=True)
@@ -340,6 +342,17 @@ class ToolsConfig:
 
 
 @dataclass(frozen=True)
+class CanvasConfig:
+    """Холст, на котором она рисует.
+
+    Размер — в конфиге: по нему модель считает координаты штрихов, и он же
+    подставляется в страницу холста. Разойдутся — и она будет рисовать мимо.
+    """
+
+    width: int = 900
+    height: int = 600
+
+@dataclass(frozen=True)
 class AutonomyConfig:
     enabled: bool = False
     tick_seconds: int = 180
@@ -450,12 +463,18 @@ class AppConfig:
     solo: SoloConfig
     vision: VisionConfig
     knowledge: KnowledgeConfig
+    canvas: CanvasConfig
     sleep: SleepConfig
     models: dict[str, Any]
     tool_policy: dict[str, Any]
 
     def channel(self, name: str) -> ChannelConfig:
         return self.channels.get(name, ChannelConfig(name=name))
+
+    @property
+    def canvas_size(self) -> tuple[int, int]:
+        """Размер холста: модель считает по нему координаты."""
+        return int(self.canvas.width), int(self.canvas.height)
 
     def role_models(self) -> dict[str, dict[str, Any]]:
         """Роли -> {primary, fallbacks} из models.yaml. Основа роутера."""
@@ -685,6 +704,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
         ),
         vision=VisionConfig(**{**_sub(raw, "vision")}),
         knowledge=KnowledgeConfig(**{**_sub(raw, "knowledge")}),
+        canvas=CanvasConfig(**{**_sub(raw, "canvas")}),
         sleep=SleepConfig(**{**_sub(raw, "sleep")}),
         models=models,
         tool_policy=tool_policy,

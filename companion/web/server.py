@@ -860,6 +860,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(path, headers=_NO_CACHE)
 
+    @app.get("/canvas")
+    async def canvas_page() -> HTMLResponse:
+        """Холст: страница, на которой она рисует.
+
+        Размер холста — из конфига, и подставляется сюда: иначе модель
+        рисовала бы по одним координатам, а программа считала бы по другим.
+        """
+        cfg = load_config()
+        width, height = cfg.canvas_size
+        html = (STATIC_DIR / "canvas.html").read_text(encoding="utf-8")
+        html = html.replace("__CANVAS_WIDTH__", str(width)).replace(
+            "__CANVAS_HEIGHT__", str(height)
+        )
+        return HTMLResponse(html, headers=_NO_CACHE)
+
     return app
 
 
