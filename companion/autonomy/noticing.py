@@ -36,6 +36,9 @@ BACK_SECONDS = 120.0
 PENDING_LIMIT = 6
 # Старые наблюдения она не комментирует: «он вернулся» три часа назад — не новость.
 FRESH_SECONDS = 2 * 3600
+# Экранное наблюдение стареет быстрее: то, что было на экране пятнадцать минут
+# назад, уже не повод говорить. Иначе она пересказывает старый кадр как свежий.
+SCREEN_FRESH_SECONDS = 15 * 60
 # Насколько длинным может быть факт о нём.
 FACT_LIMIT = 200
 
@@ -202,15 +205,19 @@ class Noticer:
         ).fetchall()
         fresh: list[dict[str, Any]] = []
         for row in rows:
-            if self._is_fresh(str(row["ts"] or "")):
-                fresh.append(
-                    {
-                        "id": int(row["id"]),
-                        "text": str(row["payload"] or ""),
-                        "kind": str(row["kind"] or OBSERVATION_KIND),
-                        "age": _age_seconds(str(row["ts"] or "")),
-                    }
-                )
+            kind = str(row["kind"] or OBSERVATION_KIND)
+            limit = SCREEN_FRESH_SECONDS if kind == WATCH_KIND else FRESH_SECONDS
+            age = _age_seconds(str(row["ts"] or ""))
+            if age > limit:
+                continue
+            fresh.append(
+                {
+                    "id": int(row["id"]),
+                    "text": str(row["payload"] or ""),
+                    "kind": kind,
+                    "age": age,
+                }
+            )
         return fresh
 
     def _is_fresh(self, ts: str) -> bool:

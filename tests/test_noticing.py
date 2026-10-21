@@ -161,6 +161,28 @@ def test_pending_ignores_old_observations(db, cfg):
     assert noticer.pending() == []
 
 
+def test_pending_ignores_old_screen_looks(db, cfg):
+    """Экранный взгляд стареет быстрее: старый кадр — не повод говорить."""
+    noticer = make_noticer(db, cfg)
+    db.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) "
+        "VALUES (datetime('now', '-30 minutes'), 'screen', 'увидела в окне «X»: старое')"
+    )
+    assert noticer.pending() == []
+
+
+def test_a_fresh_screen_look_is_pending(db, cfg):
+    """Свежий взгляд — повод."""
+    noticer = make_noticer(db, cfg)
+    db.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) "
+        "VALUES (datetime('now', '-1 minutes'), 'screen', 'увидела в окне «X»: свежее')"
+    )
+    pending = noticer.pending()
+    assert pending[0]["kind"] == "screen"
+    assert pending[0]["age"] < 120
+
+
 # --- её решение -----------------------------------------------------------------
 
 
