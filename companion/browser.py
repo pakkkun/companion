@@ -82,6 +82,9 @@ SEARCH_RESULTS_JS = r"""(sel) => {
   for (const card of Array.from(document.querySelectorAll(sel || "[data-testid='result']"))) {
     const link = card.querySelector('a.result__a') || card.querySelector('a');
     if (!link) continue;
+    // Служебные виджеты DuckDuckGo («включать только результаты с этого сайта»)
+    // тоже лежат в result: у настоящей выдачи есть ссылка result__a.
+    if (!link.classList.contains('result__a')) continue;
     const title = (link.innerText || link.textContent || '').replace(/\s+/g, ' ').trim();
     if (!title) continue;
     const snippetEl = card.querySelector('.result__snippet') || card.querySelector('a.result__snippet');
