@@ -14,6 +14,7 @@ from typing import Any
 from ...browser import CARDS_JS
 from ...config import load_limits
 from ...machine.screen import READ_SCREEN_RULES
+from ...machine.verify import suspect_names
 from ...text import clamp
 from ..registry import ATTACH, READ, WRITE, Registry
 
@@ -1213,6 +1214,33 @@ def _register_solo(registry: Registry) -> None:
 # --- экран и окна -----------------------------------------------------------
 
 
+async def _known_screen_names(ctx: Any) -> list[str]:
+    """Настоящие названия для сверки: окна на экране и то, что есть в Discord.
+
+    Сверять прочитанное не с чем, кроме как с этим списком: без него любое
+    слово в кавычках выглядело бы выдумкой.
+    """
+    from ...machine.verify import known_windows
+
+    names = [title for title in known_windows() if title]
+    context = ctx or {}
+    discord = context.get("discord")
+    if discord is None:
+        return names
+    try:
+        servers = await discord.list_servers()
+        for server in servers.get("servers") or []:
+            names.append(str(server.get("server") or ""))
+            for channel in server.get("channels") or []:
+                names.append(str(channel.get("channel") or ""))
+        chats = await discord.list_chats()
+        for chat in chats.get("chats") or []:
+            names.append(str(chat.get("name") or ""))
+    except Exception as exc:  # noqa: BLE001 - список имён не критичен
+        log.debug("Список Discord не получился: %s", exc)
+    return [name for name in names if name]
+
+
 def _register_screen(registry: Registry) -> None:
     @registry.tool(
         "screen.watch",
@@ -1403,14 +1431,37 @@ def _register_screen(registry: Registry) -> None:
                 "screen": screen,
                 "reason": str(exc),
             }
+        text = (description or "").strip()
+        # Сверка прочитанного: названные серверы и каналы сверяются с
+        # настоящими. Не совпало — модель перечитывает кадр с подсказкой.
+        known = await _known_screen_names(ctx)
+        suspects = suspect_names(text, known) if known else []
+        if suspects:
+            listed = ", ".join(f"«{name}»" for name in suspects[:5])
+            hint = (
+                f"{ask}\n\nТы назвала {listed} — таких здесь нет. Настоящие названия: "
+                f"{'; '.join(known[:12])}. Перечитай кадр и скажи без этих названий; "
+                "если не уверена в слове — так и напиши «не уверена»."
+            )
+            try:
+                fixed = await router.describe_image("vision", path.read_bytes(), hint)
+            except Exception as exc:  # noqa: BLE001 - останется первый ответ
+                log.info("Перечитать кадр с подсказкой не вышло: %s", exc)
+                fixed = ""
+            if fixed:
+                text = str(fixed).strip()
+                suspects = suspect_names(text, known)
         return {
             "ok": True,
             "image": str(path),
-            "description": (description or "").strip(),
+            "description": text,
             "screen": screen,
             # Широкий снимок: текст на нём половина — догадка. Такое нельзя
             # класть в память как факт.
             "unverified": wide,
+            # Названные имена, которых нет: она о них узнает, и это повод
+            # не путать выдумку с правдой.
+            "suspects": suspects,
             # Заголовки открытых окон — настоящие данные. Ими она отвечает
             # на вопрос «что у тебя открыто», не додумывая по мелкой картинке.
             "windows": [str(item.get("title") or "") for item in list_windows(limit=12)],
