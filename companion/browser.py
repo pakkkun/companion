@@ -76,22 +76,28 @@ CARDS_JS = r"""
 CANVAS_DRAW_JS = "(plan) => window.__draw(plan)"
 
 SEARCH_RESULTS_JS = r"""(sel) => {
+  const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
   const out = [];
-  // Селектор выдачи DuckDuckGo: проверен на живой странице — «div.result»
-  // не срабатывает, карточки лежат в [data-testid='result'].
-  for (const card of Array.from(document.querySelectorAll(sel || "[data-testid='result']"))) {
-    const link = card.querySelector('a.result__a') || card.querySelector('a');
+  // Выдачу DuckDuckGo перерисовали: результат — это article с data-testid='result',
+  // заголовок лежит в a[data-testid='result-title-a'], сниппет — в [data-result='snippet'].
+  // Старая разметка (без React) — это div.result с a.result__a и .result__snippet.
+  let cards = Array.from(document.querySelectorAll(sel || "[data-testid='result']"));
+  if (!cards.length) {
+    cards = Array.from(document.querySelectorAll('div.result, li[data-layout="organic"]'));
+  }
+  const seen = new Set();
+  for (const card of cards) {
+    const link = card.querySelector('a[data-testid="result-title-a"]') || card.querySelector('a.result__a');
     if (!link) continue;
-    // Служебные виджеты DuckDuckGo («включать только результаты с этого сайта»)
-    // тоже лежат в result: у настоящей выдачи есть ссылка result__a.
-    if (!link.classList.contains('result__a')) continue;
-    const title = (link.innerText || link.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!title) continue;
-    const snippetEl = card.querySelector('.result__snippet') || card.querySelector('a.result__snippet');
-    const snippet = snippetEl
-      ? (snippetEl.innerText || snippetEl.textContent || '').replace(/\s+/g, ' ').trim()
-      : '';
-    out.push({title: title, url: link.href || '', text: snippet});
+    const url = link.href || '';
+    // «Похожие запросы» — подсказки поиска, а не результаты.
+    if (!url || url.includes('origin=related')) continue;
+    const title = clean(link.innerText || link.textContent);
+    if (!title || seen.has(url)) continue;
+    seen.add(url);
+    const snippetEl = card.querySelector('[data-result="snippet"]') || card.querySelector('.result__snippet');
+    const snippet = clean(snippetEl && (snippetEl.innerText || snippetEl.textContent));
+    out.push({title: title, url: url, text: snippet});
   }
   return out;
 }
@@ -337,7 +343,6 @@ class PageReader:
         return self._scratch
 
 
-
 class TabManager:
     """Живые вкладки браузера: открыть, переключиться, прочитать, закрыть.
 
@@ -465,6 +470,8 @@ class TabManager:
                 if items or attempt == RETRY_ATTEMPTS - 1:
                     break
                 await page.wait_for_timeout(RETRY_MS)
+            # Свой разбор отдаёт всё, что нашёл: limit — это сколько показываем.
+            items = items[: max(1, min(int(limit), 50))]
         else:
             cards = await page_cards(page, selector, limit)
             if not cards and not selector:
