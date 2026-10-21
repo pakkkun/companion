@@ -282,6 +282,8 @@ class _ToolObsessedRouter(_StubRouter):
 
     def __init__(self) -> None:
         self.calls = 0
+        # Круги, на которых она просила инструмент: их должно быть конечное число.
+        self.tool_calls = 0
         # Размышление — отдельный вызов модели, к кругам инструментов он не относится.
         self.thinking_calls = 0
 
@@ -293,6 +295,7 @@ class _ToolObsessedRouter(_StubRouter):
 
     async def stream(self, *args, **kwargs):
         self.calls += 1
+        self.tool_calls += 1
         yield '{"tool": "clock.now", "args": {}}'
 
     async def structured(self, role: str, *args, **kwargs):
@@ -314,8 +317,54 @@ async def test_tool_call_never_reaches_the_user(db: sqlite3.Connection):
     said = [row["text"] for row in store.recent_messages(db, "web", "local", limit=10) if row["role"] == "her"]
     assert said
     assert all("{" not in text for text in said), f"в реплику попал служебный JSON: {said}"
-    assert router.calls <= MAX_TOOL_ROUNDS + 1, "она не должна бесконечно просить инструменты"
+    assert router.tool_calls <= MAX_TOOL_ROUNDS + 1, "она не должна бесконечно просить инструменты"
     assert router.thinking_calls <= 1, "мысль перед ответом — одна, а не по кругу"
+
+
+class _LateTalkerRouter(_StubRouter):
+    """Модель, которая просит инструменты до последнего, но слова сказать может."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.thinking_calls = 0
+
+    def chain(self, *args, **kwargs):
+        return []
+
+    def in_slow_lane(self, threshold_ms: int) -> bool:
+        return False
+
+    async def stream(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls <= MAX_TOOL_ROUNDS:
+            yield '{"tool": "clock.now", "args": {}}'
+        else:
+            yield "Посмотрела, вот что там было."
+
+    async def structured(self, role: str, *args, **kwargs):
+        if role == "thinking":
+            self.thinking_calls += 1
+            return {"thought": "посмотрю", "verdict": "answer", "place": ""}
+        self.calls += 1
+        return {"label": "спокойно", "deltas": [0, 0, 0], "significance": 0.2, "reason": ""}
+
+
+async def test_she_speaks_after_the_last_tool(db: sqlite3.Connection):
+    """Круги кончились на инструментах — она всё равно отвечает словами.
+
+    Раньше в этом случае человек получал «я так и не смогла это сказать
+    словами»: она сделала всё, что просили, и промолчала.
+    """
+    router = _LateTalkerRouter()
+    dialogue = Dialogue(load_config(REPO_ROOT), db, router)
+    dialogue.gateway = make_gateway(db)
+
+    await dialogue.handle("web", "local", "проверь твиттер")
+
+    said = [row["text"] for row in store.recent_messages(db, "web", "local", limit=10) if row["role"] == "her"]
+    assert said
+    assert "не смогла это сказать словами" not in said[-1]
+    assert "Посмотрела" in said[-1]
 
 
 async def test_game_move_is_not_applied_twice(db: sqlite3.Connection):

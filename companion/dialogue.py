@@ -1117,9 +1117,28 @@ class Dialogue:
             ]
 
         if self.parse_tool_call(text) or NATIVE_TOOL_MARKERS.search(text or ""):
-            # Служебный мусор не показываем: вместо него — честная фраза.
-            log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
-            text = self._no_words_text()
+            # Модель до последнего круга просит инструменты и так и не сказала
+            # ни слова. Ещё один круг — только слова: иначе человек получит
+            # «не смогла это сказать словами» вместо ответа.
+            log.info("Модель кончила круги на инструментах — спрашиваю словами")
+            try:
+                final = await self._stream_text(
+                    [
+                        *messages,
+                        {"role": "user", "content": self._tool_hint(tool_notes, strict=True)},
+                    ],
+                    conversation,
+                    stream,
+                )
+            except LLMError as exc:
+                log.warning("Диалог: не вышло добиться слов: %s", exc)
+                final = ""
+            if final and not self.parse_tool_call(final) and not NATIVE_TOOL_MARKERS.search(final):
+                text = final
+            else:
+                # Служебный мусор не показываем: вместо него — честная фраза.
+                log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
+                text = self._no_words_text()
         # Проверка имён перед отправкой: выдуманный сервер или канал уходит
         # в чат только один раз — и возвращается потом как правда.
         text = await self._fix_false_names(text, messages, conversation)
