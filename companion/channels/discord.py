@@ -786,6 +786,11 @@ class DiscordCompanion:
             # позвали — это уже к ней, и она отвечает там же.
             log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
             return
+        guild_id = str(data.get("guild") or "").strip()
+        if guild_id:
+            # Какому серверу принадлежит канал: без этого ответ ушёл бы в
+            # личку вместо того канала, где её позвали.
+            self._channel_guild[channel_id] = guild_id
         if self.self_name and author.casefold() == self.self_name.casefold():
             return  # это она сама
         if not mentioned and not self._is_allowed_name(author):

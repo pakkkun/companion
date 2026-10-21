@@ -875,20 +875,26 @@ class DiscordBrowser:
         Вкладку может открыть и сама (через browser.open) — тогда входящие из
         неё тоже должны долетать до диалога, иначе переключение на другую
         беседу означало бы, что она перестала слышать её.
+
+        Серверные каналы тоже слушаем: из них в чат идёт только призыв по
+        имени, но если вкладка уже открыта, упоминание в ней должно её
+        дозвать. Раньше такие призывы приносил опрос по API; теперь, когда
+        он выключен, это единственный способ их услышать.
         """
         if self._message_handler is None:
             return
-        for page in self._context.pages if self._context is not None else []:
+        for page in self._pages():
             try:
                 url = str(page.url or "")
             except Exception:  # noqa: BLE001 - вкладку могли закрыть
                 continue
             if "discord.com/channels" not in url:
                 continue
-            if self.current_location(page)[0]:
-                continue  # серверный канал: в чат он всё равно не несёт
+            if not self.current_location(page)[1]:
+                continue  # список бесед, а не переписка: слушать нечего
             if await page.evaluate("() => Boolean(window.__companionWatch)") is True:
                 continue  # уже слежу
+            log.info("Discord: беру под наблюдение вкладку %s", url[:90])
             await self.watch_chat(page)
 
     async def list_dms(self) -> list[dict[str, Any]]:

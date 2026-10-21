@@ -1069,7 +1069,9 @@ async def test_mention_from_a_server_channel_is_answered():
         )
     )
     assert len(dialogue.calls) == 1
-    assert browser.sent == [("77", ["Слушаю"])]
+    # Ответ идёт туда же, где её позвали, — в серверный канал, а не в личку.
+    assert browser.sent_to == [("1561863508713283626", "77", ["Слушаю"])]
+    assert browser.sent == []
 
 
 @pytest.mark.asyncio()

@@ -264,11 +264,12 @@ async def test_list_dms_reads_the_sidebar(tmp_path):
     assert [chat["name"] for chat in await browser.list_dms()] == ["Nozeru"]
 
 
-async def test_adopt_takes_only_personal_chats(tmp_path):
-    """Подхватываются только личные беседы: сервер в чат не идёт.
+async def test_adopt_takes_the_open_chats(tmp_path):
+    """Подхватываются все открытые беседы, включая серверный канал.
 
-    Наблюдение в серверном канале ничего не даёт — обработчик всё равно
-    отбрасывает такие сообщения, — а времени на взвод тратит.
+    Из серверного канала в чат идёт только призыв по имени, но если вкладка
+    уже открыта, упоминание в ней должно её дозвать. Опрос по API, который
+    раньше приносил такие призывы, теперь выключен.
     """
     browser = make_browser(tmp_path)
     personal = FakeWatchPage("https://discord.com/channels/@me/5")
@@ -276,7 +277,7 @@ async def test_adopt_takes_only_personal_chats(tmp_path):
     browser._context.pages = [personal, server]
     await browser.adopt_pages()
     assert personal.watching is True
-    assert server.watching is False
+    assert server.watching is True
 
 
 # --- упоминания и переписка выше -------------------------------------------------
