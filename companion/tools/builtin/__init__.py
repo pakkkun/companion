@@ -909,9 +909,6 @@ def _register_web(registry: Registry) -> None:
         ctx: Any = None,
         **_: Any,
     ) -> dict[str, Any]:
-        reader = (ctx or {}).get("reader")
-        if reader is None or not getattr(reader, "available", False):
-            return {"ok": False, "reason": "браузер не открыт"}
         accounts = list(twitter_accounts())
         name = _clean_handle(account)
         if not name:
@@ -920,7 +917,8 @@ def _register_web(registry: Registry) -> None:
             name = random.choice(accounts)
         # Её собственный аккаунт в X — это её же имя, и такой страницы у неё
         # нет: чужой с тем же именем отвечает чужими постами. Сказать про это
-        # прямо лучше, чем молча открыть чужую страницу.
+        # прямо лучше, чем молча открыть чужую страницу. Проверка идёт до
+        # браузера: ответ «у тебя нет своего аккаунта» верен всегда.
         own = ""
         try:
             from ...config import load_config
@@ -939,6 +937,9 @@ def _register_web(registry: Registry) -> None:
                 ),
                 "accounts": accounts,
             }
+        reader = (ctx or {}).get("reader")
+        if reader is None or not getattr(reader, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
         count = max(1, min(int(limit), 20))
         url = f"https://x.com/{name}"
         # Разбор свой: к постам нужны ещё и картинки.

@@ -98,3 +98,19 @@ def test_the_leisure_list_is_broad():
     assert "pixiv" in accounts
     assert "IGN" in accounts
     assert "Crunchyroll" in accounts
+
+
+async def test_her_own_name_is_not_read(tool):
+    """Своего аккаунта в X у неё нет — и она это знает.
+
+    Страница с её именем чужая, и посты там не её. Вместо чужой страницы
+    инструмент говорит прямо и показывает список аккаунтов, которые читать
+    можно.
+    """
+    own = load_config(REPO_ROOT).channel("discord").self_name
+    reader = FakeReader()
+    result = await tool.handler(account=own, ctx={"reader": reader, "router": None})
+    assert result["ok"] is False
+    assert reader.url == ""
+    assert "своего аккаунта" in result["reason"]
+    assert result["accounts"]
