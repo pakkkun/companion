@@ -77,7 +77,9 @@ CANVAS_DRAW_JS = "(plan) => window.__draw(plan)"
 
 SEARCH_RESULTS_JS = r"""(sel) => {
   const out = [];
-  for (const card of Array.from(document.querySelectorAll(sel || 'div.result'))) {
+  // Селектор выдачи DuckDuckGo: проверен на живой странице — «div.result»
+  // не срабатывает, карточки лежат в [data-testid='result'].
+  for (const card of Array.from(document.querySelectorAll(sel || "[data-testid='result']"))) {
     const link = card.querySelector('a.result__a') || card.querySelector('a');
     if (!link) continue;
     const title = (link.innerText || link.textContent || '').replace(/\s+/g, ' ').trim();

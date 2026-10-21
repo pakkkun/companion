@@ -756,7 +756,7 @@ def _register_web(registry: Registry) -> None:
         data = await reader.read(
             url,
             extract_js=SEARCH_RESULTS_JS,
-            wait_selector="div.result",
+            wait_selector="[data-testid='result']",
             limit=max(1, min(int(limit), 20)),
             raw=True,
         )
