@@ -130,6 +130,8 @@ class ChannelConfig:
     # и отвечать на каждое сообщение — значит повторяться и выглядеть так,
     # будто она не поняла вопрос.
     bundle_wait_seconds: float = 4.0
+    # Сколько ждать, пока он дописывает: индикатор Discord говорит прямо.
+    typing_wait_seconds: float = 12.0
     # Минимальный интервал между её сообщениями, с. Discord считает частые
     # реплики в одну минуту спамом, даже если каждая по отдельности живая.
     min_send_interval_seconds: float = 20.0
@@ -549,6 +551,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             bundle_wait_seconds=float(
                 _sub(channels_raw, name).get("bundle_wait_seconds", 4.0)
+            ),
+            typing_wait_seconds=float(
+                _sub(channels_raw, name).get("typing_wait_seconds", 12.0)
             ),
             min_send_interval_seconds=float(
                 _sub(channels_raw, name).get("min_send_interval_seconds", 20.0)

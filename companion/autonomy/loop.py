@@ -513,7 +513,7 @@ class AutonomyLoop:
                 self.gateway,
                 self.conn,
                 args=args,
-                ctx={"router": self.router, "reader": self.reader, "tabs": self.tabs, "discord": self.discord},
+                ctx=self._tool_ctx(),
         )
         result.update(
             {

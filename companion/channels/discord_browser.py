@@ -1602,6 +1602,32 @@ class DiscordBrowser:
             return []
         return [item for item in (found or []) if isinstance(item, dict)]
 
+    async def someone_typing(self, page: Any = None) -> bool:
+        """Печатает ли сейчас собеседник.
+
+        Индикатор Discord виден прямо в окне, и он честнее любого таймера:
+        человек дробит ответ на части — и между частями он печатает. Увидев
+        это, она понимает, что контекст неполон, и ждёт, а не отвечает в пустоту.
+        """
+        target = page or self._page
+        if target is None:
+            return False
+        try:
+            return bool(
+                await target.evaluate(
+                    """() => {
+                        const el = document.querySelector(
+                            '[data-testid="channel-typing-indicator"], '
+                            + '[data-testid="typing-indicator"]'
+                        );
+                        return !!(el && (el.innerText || '').trim());
+                    }"""
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - вкладку могли переключить
+            log.debug("Discord: не поняла, печатает ли собеседник: %s", exc)
+            return False
+
     async def show_typing(self, channel_id: str) -> bool:
         """Показать «печатает…» как человек: просто коснуться поля ввода.
 

@@ -239,6 +239,9 @@ class DiscordCompanion:
         self._incoming_task: dict[str, asyncio.Task[None]] = {}
         # Если к ней обратились — что было в беседе до призыва.
         self._incoming_mention: dict[str, str] = {}
+        # Кто печатает: беседа -> когда видели индикатор. Из размышления нельзя
+        # ждать ответа браузера, поэтому состояние обновляется в фоне.
+        self._typing: dict[str, float] = {}
         # Кто написал: по этому id видно, может ли она решить промолчать.
         self._incoming_author: dict[str, str] = {}
         # Канал -> сервер: в серверном канале адрес канала другой, и отвечать
@@ -354,9 +357,34 @@ class DiscordCompanion:
         # Ждём входа в фоне: сервис должен работать и без Discord.
         self._browser_task = asyncio.create_task(
             self._watch_browser(), name="discord-browser"
-        )
-        # Очередь недоставленного: окно вернётся — и реплики уйдут.
+        )        # Очередь недоставленного: окно вернётся — и реплики уйдут.
         self._retry_task = asyncio.create_task(self._retry_pending(), name="discord-retry")
+        # Индикатор «печатает…»: он говорит, что человек ещё дописывает.
+        self._typing_task = asyncio.create_task(self._watch_typing(), name="discord-typing")
+
+    async def _watch_typing(self) -> None:
+        """Следить за индикатором «печатает…» в окне.
+
+        Человек дробит ответы на части, и между частями он печатает. Это
+        дешёвый и честный признак «контекст неполон» — размышление видит его
+        и решает помолчать.
+        """
+        while True:
+            try:
+                await asyncio.sleep(2)
+                if self.browser is None:
+                    continue
+                channel_id = self.browser.current_channel_id()
+                if not channel_id:
+                    continue
+                if await self.browser.someone_typing():
+                    self._typing[channel_id] = time.time()
+                else:
+                    self._typing.pop(channel_id, None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - фоновая задача не должна умирать
+                log.debug("Discord: не уследила за «печатает…»: %s", exc)
 
     async def _watch_browser(self) -> None:
         """Следит за окном: вошла ли она и не протух ли токен."""
@@ -1025,6 +1053,16 @@ class DiscordCompanion:
         """Дождаться тишины и ответить на всё, что пришло подряд."""
         try:
             await asyncio.sleep(self.bundle_wait_seconds)
+            # Человек дробит ответ на части: между ними он печатает. Увидев
+            # индикатор, ждём дальше — отвечать на половину фразы значит
+            # ответить не на то.
+            waited = 0.0
+            limit = float(getattr(self.config.channels["discord"], "typing_wait_seconds", 0) or 0)
+            while limit > waited and await self.someone_typing(channel_id):
+                await asyncio.sleep(1.0)
+                waited += 1.0
+            if waited:
+                log.info("Discord: жду, пока он допишет (%.0f с)", waited)
         except asyncio.CancelledError:
             raise
         texts = self._incoming.pop(channel_id, [])
@@ -1468,6 +1506,25 @@ class DiscordCompanion:
             return ""
         return self.chat_id(self._last_chat[0])
 
+    def typing_now(self, channel_id: str) -> bool:
+        """Печатает ли сейчас тот, с кем она говорит (по последней проверке).
+
+        Проверка идёт в фоне: из размышления нельзя ждать ответа браузера,
+        поэтому здесь лежит то, что видели секунду назад.
+        """
+        seen = float(self._typing.get(str(channel_id), 0.0))
+        return bool(seen and (time.time() - seen) < 6.0)
+
+    async def someone_typing(self, channel_id: str) -> bool:
+        """Печатает ли сейчас тот, с кем она говорит: свежая проверка окна."""
+        if self.browser is None:
+            return False
+        try:
+            return bool(await self.browser.someone_typing())
+        except Exception as exc:  # noqa: BLE001 - вкладку могли переключить
+            log.debug("Discord: не поняла, печатает ли собеседник: %s", exc)
+            return False
+
     def channel_note(self, channel: str, chat_id: str) -> str:
         """Что она знает о своём канале прямо сейчас.
 
@@ -1482,7 +1539,21 @@ class DiscordCompanion:
                 "Твой Discord пока не даёт тебе писать: аккаунт ограничен, "
                 f"жди ещё около {hours} ч и не стучись туда."
             )
+        typing = self._typing_note()
+        if typing:
+            return typing
         return self._window_note()
+
+    def _typing_note(self) -> str:
+        """Он сейчас печатает: сообщение, скорее всего, не дописано."""
+        for seen in self._typing.values():
+            if seen and (time.time() - seen) < 6.0:
+                return (
+                    "Он сейчас печатает в этой беседе: сообщение, скорее всего, "
+                    "не дописано, и ждать его надо. Отвечать на половину фразы — "
+                    "значит отвечать не на то."
+                )
+        return ""
 
     def _window_note(self) -> str:
         """Окно закрыли — писать в Discord нечем, и она обязана об этом знать.

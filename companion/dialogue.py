@@ -284,6 +284,77 @@ class Dialogue:
             "а не продолжение старого разговора."
         )
 
+    def _digest_lines(self, channel: str, chat_id: str, limit: int = 6) -> str:
+        """Сводка для размышления: о чём вообще разговор.
+
+        Мысль должна быть глобальной: она видит не только то сообщение, на
+        которое отвечает, но и другие беседы с ним, свои собственные мысли
+        (чтобы не повторяться и продолжать свою мысль), и то, что она о нём
+        знает. Без этого она думает вслепую, а потом отвечает не по тому.
+        """
+        from .memory.store import recent_messages_anywhere
+
+        lines: list[str] = []
+
+        # 1. Что говорили в разных беседах (свежее — за последний час).
+        try:
+            rows = recent_messages_anywhere(self.conn, limit=40)
+        except Exception as exc:  # noqa: BLE001 - история не должна ломать диалог
+            log.debug("диалог: не получилось посмотреть другие беседы: %s", exc)
+            rows = []
+        for row in rows:
+            who = "он" if row["role"] == "user" else "она"
+            where = row["channel"]
+            if str(row["channel"]) == str(channel) and str(row["chat_id"]) == str(chat_id):
+                where = "здесь"
+            lines.append(f"[{where}] {who}: {str(row['text'])[:180]}")
+            if len(lines) >= limit:
+                break
+
+        # 2. Её собственные последние мысли: мысль продолжается, а не
+        # начинается заново, и она не повторяет то, что уже сказала себе.
+        try:
+            thoughts = [
+                str(row["text"])[:200]
+                for row in self.conn.execute(
+                    "SELECT text FROM solo_thoughts ORDER BY id DESC LIMIT 3"
+                ).fetchall()
+            ]
+        except Exception as exc:  # noqa: BLE001 - мысли не должны ломать диалог
+            log.debug("диалог: не получилось прочитать свои мысли: %s", exc)
+            thoughts = []
+        if thoughts:
+            lines.append("Твои недавние мысли:")
+            lines.extend(f"- {item}" for item in reversed(thoughts))
+
+        # 3. Что она знает о нём.
+        try:
+            facts = [
+                str(row["text"])[:140]
+                for row in self.conn.execute(
+                    "SELECT text FROM facts WHERE subject IN ('user','relationship') "
+                    "AND retracted = 0 AND superseded_by IS NULL "
+                    "ORDER BY importance DESC, id DESC LIMIT 4"
+                ).fetchall()
+            ]
+        except Exception as exc:  # noqa: BLE001 - факты не должны ломать диалог
+            log.debug("диалог: не получилось прочитать факты: %s", exc)
+            facts = []
+        if facts:
+            lines.append("Что ты знаешь о нём: " + "; ".join(facts))
+
+        # 4. Пишет ли он прямо сейчас: индикатор Discord.
+        if self.channel_note is not None:
+            try:
+                note = str(self.channel_note(channel, chat_id) or "").strip()
+            except Exception as exc:  # noqa: BLE001 - канал не должен ломать диалог
+                log.debug("диалог: не получилось узнать состояние канала: %s", exc)
+                note = ""
+            if note:
+                lines.append(f"Состояние канала: {note}")
+
+        return "\n".join(lines)
+
     def _elsewhere_lines(self, channel: str, chat_id: str, limit: int = 4) -> str:
         """Что было сказано в других беседах незадолго до этого.
 
@@ -325,7 +396,7 @@ class Dialogue:
             return asyncio.create_task(
                 self.solo.think(
                     topic=f"Он написал: {user_text}",
-                    context=self._machine_line(),
+                    context=self._digest_lines(channel, chat_id),
                     source="message",
                     channel=channel,
                     chat_id=chat_id,

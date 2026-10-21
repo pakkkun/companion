@@ -29,6 +29,16 @@ def _message(conn, role: str, channel: str, chat_id: str, text: str, ts: str) ->
     conn.commit()
 
 
+def _message_now(conn, role: str, channel: str, chat_id: str, text: str) -> None:
+    """Сообщение только что — чтобы тест не зависел от часов."""
+    conn.execute(
+        "INSERT INTO messages(ts, role, channel, chat_id, text) "
+        "VALUES (datetime('now', '-2 minutes'), ?, ?, ?, ?)",
+        (role, channel, chat_id, text),
+    )
+    conn.commit()
+
+
 def test_the_later_channels_are_visible(tmp_path: Path):
     """Что было сказано в других беседах — тоже видно: разговор один."""
     from companion.dialogue import Dialogue
@@ -69,7 +79,7 @@ def test_a_fresh_channel_has_no_gap(tmp_path: Path):
 
     conn = connect(tmp_path / "n.db")
     init_db(conn)
-    _message(conn, "user", "discord", "42", "только что", "2026-10-21 05:00:00")
+    _message_now(conn, "user", "discord", "42", "только что")
     dialogue = Dialogue.__new__(Dialogue)
     dialogue.conn = conn
     assert dialogue._channel_gap("discord", "42", hours=1.0) == ""
