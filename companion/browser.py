@@ -356,6 +356,14 @@ class TabManager:
         if page is None:
             return {"ok": False, "reason": "вкладка не найдена"}
         cards = await page_cards(page, selector, limit)
+        if not cards and not selector:
+            # Селектор не задали: пробуем общие — заголовки, куски статьи.
+            # Раньше этого шага не было, и чтение почти всегда заканчивалось
+            # пустотой: на странице без «article» нечего было найти.
+            for sel in HEADLINE_SELECTORS:
+                cards = await page_cards(page, sel, limit)
+                if cards:
+                    break
         text = "" if cards else await page_body(page)
         number = self._number(page)
         self._current = number

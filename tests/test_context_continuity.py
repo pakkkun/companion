@@ -95,7 +95,7 @@ async def test_an_empty_read_says_so():
         available = True
 
         async def read(self, tab=0, selector="", limit=10, **kwargs):
-            return {"ok": True, "title": "Discord", "items": [], "text": "Личные сообщения"}
+            return {"ok": True, "title": "Discord", "cards": [], "text": ""}
 
     registry = Registry()
     register_all(registry)
@@ -105,6 +105,30 @@ async def test_an_empty_read_says_so():
     assert result["ok"] is False
     assert "не вышло" in result["reason"]
     # И подсказка, какой селектор сработал бы.
+    assert "data-list-item-id" in result["hint"]
+
+
+async def test_a_page_without_cards_still_reads():
+    """Карточек нет, но текст есть — это прочитанная страница, а не пустота.
+
+    Раньше ключи не совпадали (cards против items), и чтение не работало
+    вовсе: страницу она «прочитать не смогла» и сдавалась.
+    """
+    from companion.tools.builtin import register_all
+    from companion.tools.registry import Registry
+
+    class Tabs:
+        available = True
+
+        async def read(self, tab=0, selector="", limit=10, **kwargs):
+            return {"ok": True, "title": "Статья", "cards": [], "text": "текст статьи"}
+
+    registry = Registry()
+    register_all(registry)
+    result = await registry.get("browser.read").handler(tab=1, ctx={"tabs": Tabs()})
+    assert result["ok"] is True
+    assert "текст статьи" in result["text"]
+    # Подсказка по селектору остаётся: карточек не нашлось.
     assert "data-list-item-id" in result["hint"]
 
 

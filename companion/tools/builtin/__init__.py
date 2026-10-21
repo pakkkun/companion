@@ -1105,9 +1105,24 @@ def _register_browser(registry: Registry) -> None:
         data = await tabs.read(tab=int(tab or 0), selector=selector, limit=limit)
         if not data.get("ok"):
             return data
-        items = list(data.get("items") or [])
+        # TabManager отдаёт карточки под ключом cards, а не items: смотрели
+        # не туда — и чтение страниц всегда «не выходило», хотя текст рядом был.
+        items = list(data.get("cards") or data.get("items") or [])
         if items:
-            return data
+            return {**data, "items": items}
+        # Карточек нет, но текст страницы есть: это чтение, а не пустота.
+        # В тексте может быть мусор от интерфейса — поэтому вместе с ним
+        # отдаём подсказку, какой селектор дал бы чистые карточки.
+        page_text = str(data.get("text") or "").strip()
+        if page_text:
+            return {
+                **data,
+                "ok": True,
+                "items": [],
+                "text": page_text,
+                "note": "карточек не нашлось, вот текст страницы целиком",
+                "hint": _selector_hint(str(selector or "")),
+            }
         # Пусто — это не «прочитала»: страница может быть пустой, а может
         # не подошёл селектор. Молчаливый пустой список она принимала за
         # прочитанное и отвечала не по тому разговору.
