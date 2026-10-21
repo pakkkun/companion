@@ -252,3 +252,34 @@ async def test_noticing_can_be_switched_off(db, cfg):
     result = await loop._notice()
     assert result["acted"] is False
     assert db.execute("SELECT COUNT(*) AS c FROM facts").fetchone()["c"] == 0
+
+
+# --- взгляд на экран -------------------------------------------------------------
+
+
+def seed_screen_look(db, text="увидела в окне «Clip Studio»: холст пустой"):  # noqa: ANN001
+    """Наблюдение от её собственного взгляда на экран."""
+    db.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) "
+        "VALUES (datetime('now'), 'screen', ?)",
+        (text,),
+    )
+
+
+def test_a_screen_look_is_an_observation_too(db, cfg):
+    """Взгляд на экран — такое же наблюдение, просто другого рода."""
+    noticer = make_noticer(db, cfg)
+    noticer.record("увидела в окне «Discord»: переписка", kind="screen")
+    pending = noticer.pending()
+    assert pending[0]["text"] == "увидела в окне «Discord»: переписка"
+    assert pending[0]["kind"] == "screen"
+
+
+async def test_what_she_saw_on_screen_is_not_a_fact(db, cfg):
+    """Прочитанное с экрана в память не идёт: модель чтения экрана путает слова."""
+    router = ReactionRouter({"reaction": "запомнить", "fact": "он рисует в Clip Studio"})
+    loop = make_loop(db, cfg, router)
+    seed_screen_look(db)
+    result = await loop._notice()
+    assert result["acted"] is False
+    assert db.execute("SELECT COUNT(*) AS c FROM facts").fetchone()["c"] == 0

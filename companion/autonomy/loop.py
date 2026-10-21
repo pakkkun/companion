@@ -18,6 +18,7 @@ from typing import Any
 
 from ..db.db import get_kv, set_kv
 from ..machine import sensors
+from ..machine.watch import WATCH_KIND, ScreenWatcher
 from ..solo import SoloChat, last_thought
 from . import projects
 from .activities import (
@@ -107,6 +108,10 @@ class AutonomyLoop:
         self.discord: Any = None
         # Внимание к нему: смотрит на компьютер и решает, что с увиденным делать.
         self.noticer = Noticer(config, conn, router)
+        # Взгляд на экран: снимок активного окна и короткий разбор кадра,
+        # когда картинка изменилась. Модель зовётся редко — на каждый кадр
+        # её бюджет не рассчитан.
+        self.watcher = ScreenWatcher(config, router)
         # Одиночный чат: там она думает вслух, сама с собой.
         self.solo = SoloChat(config, conn, router)
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
@@ -309,13 +314,13 @@ class AutonomyLoop:
         result: dict[str, Any] = {"acted": False, "reason": ""}
 
         await self._maybe_dream()
-        await self._sample_notice()
         # Он сейчас за компьютером или отошёл: пока он рядом, «ночь» не причина.
         self.presence = presence(
             self.config,
             away_seconds=float(self.config.autonomy.presence_away_seconds),
         )
         around = bool(self.presence.get("around"))
+        await self._sample_notice(around=around)
         wrote = await self._maybe_write_first(force=force, around=around)
         # Мысль про себя — отдельным шагом: она не мешает ни разговору,
         # ни инициативе, ни бюджету дел.
@@ -569,15 +574,31 @@ class AutonomyLoop:
 
     # --- внимание к нему -----------------------------------------------------
 
-    async def _sample_notice(self) -> list[str]:
+    async def _sample_notice(self, around: bool = True) -> list[str]:
         """Взгляд на его компьютер: что изменилось с прошлого раза."""
         if not self.config.autonomy.notice_enabled:
             return []
         try:
-            return self.noticer.sample()
+            notes = self.noticer.sample()
         except Exception as exc:  # noqa: BLE001 - сенсоры не должны ронять тик
             log.warning("Не удалось посмотреть на компьютер: %s", exc)
-            return []
+            notes = []
+        # Взгляд на экран: только если картинка изменилась. Модель зовётся
+        # редко, поэтому лишний кадр ей не показываем. А если он отошёл —
+        # смотреть не на что: экран и так стоит.
+        if not around:
+            return notes
+        try:
+            look = await self.watcher.look()
+        except Exception as exc:  # noqa: BLE001 - взгляд не должен ронять тик
+            log.info("Взгляд на экран не получился: %s", exc)
+            look = {"ok": False}
+        if look.get("ok"):
+            note = f"увидела в окне «{look.get('window') or ''}»: {look.get('text')}"
+            self.noticer.record(note, kind=WATCH_KIND)
+            notes = [*notes, note]
+            log.info("Она посмотрела на экран: %s", note[:140])
+        return notes
 
     async def _notice(self, around: bool = True) -> dict[str, Any]:
         """Она увидела что-то новое и решает: запомнить, сказать, сделать или молчать."""
@@ -594,6 +615,16 @@ class AutonomyLoop:
         seen = "; ".join(note["text"] for note in notes)
 
         if reaction == "запомнить":
+            if any(note.get("kind") == WATCH_KIND for note in notes):
+                # Увиденное на снимке экрана — не факт о нём. Модель чтения
+                # экрана путает слова, и такой «факт» она потом пересказывает
+                # как правду. Комментировать можно, запоминать — нет.
+                log.info("Она хотела запомнить увиденное с экрана — не записываю")
+                return {
+                    "acted": False,
+                    "kind": "промолчать",
+                    "reason": "прочитанное с экрана в память не идёт",
+                }
             saved = self.noticer.remember(str(decision.get("fact") or ""))
             if not saved.get("ok"):
                 return {

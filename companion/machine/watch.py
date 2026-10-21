@@ -1,0 +1,196 @@
+"""Взгляд на экран без запроса: она смотрит, когда что-то изменилось.
+
+Постоянно смотреть дорого: один кадр — это 4-6 секунд модельного времени, а
+бюджет зрения в час ограничен. Поэтому снимок активного окна делается всегда
+(это дёшево и без модели), а модель зовётся только когда картинка реально
+изменилась и с прошлого взгляда прошло достаточно времени.
+
+Два уровня:
+- обычный взгляд — уменьшенный кадр: хватает, чтобы понять, чем человек
+  занят (передавать полный кадр смысла нет — модель всё равно уменьшает его
+  у себя, и на скорость это почти не влияет);
+- если в описании сказано «неразборчиво» — она просит нормальный кадр
+  в натуральную величину и перечитывает его. Это дороже, но точный.
+
+Весь рабочий стол она не смотрит: широкий снимок модель уменьшает, мелкий
+текст рассыпается, и она читает его по-разному от раза к разу — вплоть до
+выдуманных названий серверов. Только активное окно, в натуральную величину.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+from .screen import READ_SCREEN_RULES, active_window_region, capture_screen
+
+log = logging.getLogger(__name__)
+
+# Как выглядит её собственный взгляд на экран в журнале наблюдений.
+WATCH_KIND = "screen"
+
+# Слова, которыми модель признаётся, что не разобрала кадр.
+UNCLEAR_MARKERS = (
+    "неразборчив",
+    "не разобрач",
+    "не могу прочитать",
+    "не уверена",
+    "непонятно",
+    "слишком мелк",
+    "мелкий текст",
+    "не видно текст",
+    "размыт",
+)
+
+
+class ScreenWatcher:
+    """Она смотрит на его экран — но только когда картинка изменилась."""
+
+    def __init__(self, config: Any, router: Any) -> None:  # noqa: ANN401 - AppConfig и Router
+        self.config = config
+        self.router = router
+        self._last_digest = ""
+        self._last_look = 0.0
+
+    # --- правила ------------------------------------------------------------
+
+    def _vision_config(self) -> Any:  # noqa: ANN401
+        return getattr(self.config, "vision", None)
+
+    def _setting(self, name: str, default: Any) -> Any:  # noqa: ANN401
+        vision = self._vision_config()
+        if vision is None:
+            return default
+        return getattr(vision, name, default)
+
+    def enabled(self) -> bool:
+        """Включён ли взгляд и разрешён ли снимок политикой."""
+        if not bool(self._setting("watch_enabled", True)):
+            return False
+        policy = self.config.tool_policy.get("machine_observation") or {}
+        allowed = [str(item) for item in (policy.get("allowed") or [])]
+        return "screenshot" in allowed
+
+    def _too_soon(self) -> bool:
+        """Слишком рано смотреть снова: модельное время дорогое."""
+        gap = float(self._setting("min_seconds_between_looks", 300) or 0)
+        if gap <= 0:
+            return False
+        return (time.monotonic() - self._last_look) < gap
+
+    def _ask(self, *, precise: bool) -> str:
+        """Вопрос к модели: коротко и без домыслов."""
+        words = int(self._setting("max_words", 40) or 40)
+        if precise:
+            return (
+                "Отвечай по-русски. Это снимок окна в натуральную величину. "
+                "Прочитай, что в нём написано, дословно, и скажи, что человек "
+                "в нём делает. Не додумывай то, чего не видно. "
+                + READ_SCREEN_RULES
+            )
+        return (
+            f"Отвечай по-русски, одним-двумя предложениями. Опиши это окно в {words} "
+            "словах или меньше: что человек в нём делает. Без пересказа мелкого "
+            "текста и без догадок. " + READ_SCREEN_RULES
+        )
+
+    # --- взгляд -------------------------------------------------------------
+
+    async def look(self) -> dict[str, Any]:
+        """Взглянуть на экран. Пустой результат — смотреть не нужно.
+
+        Возвращает {"ok": True, "text": ..., "window": ...} либо
+        {"ok": False, "reason": ...} — почему не посмотрела.
+        """
+        if not self.enabled():
+            return {"ok": False, "reason": "снимки запрещены политикой"}
+        if self._too_soon():
+            return {"ok": False, "reason": "недавно смотрела"}
+        active = active_window_region()
+        if active is None:
+            # Активного окна нет: смотреть не на что, а весь рабочий стол
+            # читается плохо. Лучше промолчать, чем выдумать.
+            return {"ok": False, "reason": "нет активного окна"}
+        region, title = active
+        shots_dir = Path(self.config.paths.screenshots_dir)
+        digest, shot = self._capture(shots_dir, region)
+        if shot is None:
+            return {"ok": False, "reason": "снимок не получился"}
+        if digest == self._last_digest:
+            # Экран не изменился: модель звать незачем, а бюджет не безграничен.
+            self._forget_old(shots_dir, keep=shot)
+            return {"ok": False, "reason": "экран не изменился"}
+
+        text = await self._describe(shot, precise=False)
+        if not text:
+            self._forget_old(shots_dir, keep=shot)
+            return {"ok": False, "reason": "модель не описала кадр"}
+        if self._unclear(text) and bool(self._setting("escalate", True)):
+            # Что-то не разобралось: она перечитывает кадр в натуральную
+            # величину. Дороже, но зато не остаётся с догадкой.
+            precise_shot = self._capture_precise(shots_dir, region)
+            if precise_shot is not None:
+                precise_text = await self._describe(precise_shot, precise=True)
+                if precise_text:
+                    text = precise_text
+                    shot = precise_shot
+        self._last_digest = digest
+        self._last_look = time.monotonic()
+        self._forget_old(shots_dir, keep=shot)
+        return {"ok": True, "text": text, "window": title, "image": str(shot)}
+
+    # --- детали -------------------------------------------------------------
+
+    def _capture(self, shots_dir: Path, region: tuple[int, int, int, int]) -> tuple[str, Path | None]:
+        """Уменьшенный кадр активного окна и его отпечаток."""
+        width = int(self._setting("watch_max_width", 1280) or 0)
+        path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}.png"
+        shot = capture_screen(path, max_width=width, region=region)
+        if shot is None:
+            return "", None
+        return hashlib.sha256(shot.read_bytes()).hexdigest(), shot
+
+    def _capture_precise(
+        self, shots_dir: Path, region: tuple[int, int, int, int]
+    ) -> Path | None:
+        """Тот же кадр в натуральную величину: когда мелкий текст не читается."""
+        path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}-full.png"
+        return capture_screen(path, region=region)
+
+    async def _describe(self, shot: Path, *, precise: bool) -> str:
+        """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
+        timeout = float(self._setting("look_timeout_seconds", 25) or 25)
+        try:
+            data = await asyncio.to_thread(shot.read_bytes)
+            description = await asyncio.wait_for(
+                self.router.describe_image("vision", data, self._ask(precise=precise)),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            log.info("Взгляд на экран: модель не ответила за %s с", timeout)
+            return ""
+        except Exception as exc:  # noqa: BLE001 - взгляд не обязан получаться
+            log.info("Взгляд на экран не удался: %s", exc)
+            return ""
+        return str(description or "").strip()
+
+    def _unclear(self, text: str) -> bool:
+        """Призналась ли модель, что не разобрала кадр."""
+        lowered = text.lower()
+        return any(marker in lowered for marker in UNCLEAR_MARKERS)
+
+    def _forget_old(self, shots_dir: Path, keep: Path) -> None:
+        """Оставить только последний кадр наблюдения: диск не должен расти."""
+        try:
+            for old in shots_dir.glob("watch-*.png"):
+                if old != keep:
+                    old.unlink(missing_ok=True)
+        except OSError as exc:  # noqa: BLE001 - чистка не критична
+            log.debug("Старые кадры наблюдения не убраны: %s", exc)
+
+
+__all__ = ["ScreenWatcher", "WATCH_KIND"]

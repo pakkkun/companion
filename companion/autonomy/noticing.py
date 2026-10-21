@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import Any
 
 from ..machine import sensors
+from ..machine.watch import WATCH_KIND
 from .presence import AWAY_SECONDS
 
 log = logging.getLogger(__name__)
@@ -134,12 +135,16 @@ class Noticer:
             self._record(text)
         return notes
 
-    def _record(self, text: str) -> None:
+    def _record(self, text: str, kind: str = OBSERVATION_KIND) -> None:
         self.conn.execute(
             "INSERT INTO machine_observations(ts, kind, payload) "
             "VALUES (datetime('now'), ?, ?)",
-            (OBSERVATION_KIND, text[:200]),
+            (kind, text[:200]),
         )
+
+    def record(self, text: str, kind: str = OBSERVATION_KIND) -> None:
+        """Записать наблюдение снаружи (например, её собственный взгляд на экран)."""
+        self._record(text, kind)
 
     def _state(self) -> dict[str, Any]:
         from ..db.db import get_kv
@@ -174,14 +179,20 @@ class Noticer:
         """Наблюдения, которые она ещё не разобрала. Только свежие."""
         cursor = self._seen()
         rows = self.conn.execute(
-            "SELECT id, ts, payload FROM machine_observations "
-            "WHERE kind = ? AND id > ? ORDER BY id LIMIT ?",
-            (OBSERVATION_KIND, cursor, limit),
+            "SELECT id, ts, kind, payload FROM machine_observations "
+            "WHERE kind IN (?, ?) AND id > ? ORDER BY id LIMIT ?",
+            (OBSERVATION_KIND, WATCH_KIND, cursor, limit),
         ).fetchall()
         fresh: list[dict[str, Any]] = []
         for row in rows:
             if self._is_fresh(str(row["ts"] or "")):
-                fresh.append({"id": int(row["id"]), "text": str(row["payload"] or "")})
+                fresh.append(
+                    {
+                        "id": int(row["id"]),
+                        "text": str(row["payload"] or ""),
+                        "kind": str(row["kind"] or OBSERVATION_KIND),
+                    }
+                )
         return fresh
 
     def _is_fresh(self, ts: str) -> bool:

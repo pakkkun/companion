@@ -353,6 +353,30 @@ class AutonomyConfig:
 
 
 @dataclass(frozen=True)
+class VisionConfig:
+    """Взгляд на экран без запроса.
+
+    Смотреть можно не всегда: кадр стоит несколько секунд модельного времени,
+    а бюджет зрения в час ограничен. Поэтому взгляд — только когда картинка
+    изменилась, и не чаще, чем раз в min_seconds_between_looks.
+    """
+
+    # Смотрит ли она на экран сама, без прямого запроса.
+    watch_enabled: bool = True
+    # Минимум секунд между двумя взглядами.
+    min_seconds_between_looks: int = 300
+    # Насколько коротко описывать увиденное.
+    max_words: int = 40
+    # Ширина кадра для обычного взгляда: модель всё равно уменьшает его у себя,
+    # так что смысл не в скорости, а в размере передачи.
+    watch_max_width: int = 1280
+    # Не отвечает модель — не ждём бесконечно: зависший взгляд держит тик.
+    look_timeout_seconds: float = 25.0
+    # Перечитывать ли кадр в натуральную величину, если текст не разобрался.
+    escalate: bool = True
+
+
+@dataclass(frozen=True)
 class SleepConfig:
     idle_hours_before_sleep: float = 8.0
     wake_on_message: bool = True
@@ -378,6 +402,7 @@ class AppConfig:
     tools: ToolsConfig
     autonomy: AutonomyConfig
     solo: SoloConfig
+    vision: VisionConfig
     sleep: SleepConfig
     models: dict[str, Any]
     tool_policy: dict[str, Any]
@@ -601,6 +626,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             self_think_minutes=float(_sub(raw, "solo").get("self_think_minutes", 45.0)),
             panel_limit=int(_sub(raw, "solo").get("panel_limit", 40)),
         ),
+        vision=VisionConfig(**{**_sub(raw, "vision")}),
         sleep=SleepConfig(**{**_sub(raw, "sleep")}),
         models=models,
         tool_policy=tool_policy,
