@@ -312,7 +312,7 @@ class EmotionsConfig:
     # Ниже этой силы состояние считается спокойствием: метка не показывается.
     # Без этого порога у неё почти всегда «заметно»: человек же большую часть
     # времени в нейтральном фоне, а всплески — редкость.
-    neutral_intensity: float = 0.18
+    neutral_intensity: float = 0.12
     # Оценка эмоций отдельным вызовом модели. "auto" отключает её, когда модель
     # и так вязнет: лучше честная эвристика через минуту, чем точный ответ через две.
     appraisal_model: str = "auto"  # auto | always | never
@@ -671,7 +671,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             min_step_per_event=float(emo_raw.get("min_step_per_event", 0.03)),
             label_hysteresis=float(emo_raw.get("label_hysteresis", 0.7)),
             calm_intensity_cap=float(emo_raw.get("calm_intensity_cap", 0.4)),
-            neutral_intensity=float(emo_raw.get("neutral_intensity", 0.18)),
+            neutral_intensity=float(emo_raw.get("neutral_intensity", 0.12)),
             appraisal_model=str(emo_raw.get("appraisal_model", "auto")),
             appraisal_slow_ms=int(emo_raw.get("appraisal_slow_ms", 12000)),
             appraisal_skip_turns=int(emo_raw.get("appraisal_skip_turns", 5)),

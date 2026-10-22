@@ -44,6 +44,7 @@ from .emotions.expression import (
     limit_length,
     style_for,
 )
+from .emotions.life import apply_life_event, short_reply_streak
 from .llm.client import LLMError
 from .llm.images import data_uri as image_data_uri
 from .llm.router import Router
@@ -866,6 +867,19 @@ class Dialogue:
         )
         state = self.emotions.mirror(state, appraisal.user_arousal, appraisal.user_valence, now)
         state = self.emotions.maybe_ruminate(state, now)
+        # Её собственная жизнь: три «ага» подряд её задевают — по характеру
+        # («Бесит: когда отвечают "ага", "угу", "ладно"»). Один раз — нет.
+        streak = short_reply_streak(self.conn, channel, chat_id)
+        if streak >= 2:
+            state = apply_life_event(
+                self.emotions,
+                self.conn,
+                state,
+                "короткий_ответ",
+                detail=f"{streak} раза подряд",
+                scale=min(1.6, 0.5 + 0.3 * streak),
+                now=now,
+            )
         self.emotions.save(self.conn, state)
         self.emotions.log(
             self.conn, state, context=clamp(user_text, self.config.limits.emotion_context)

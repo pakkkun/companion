@@ -1,0 +1,171 @@
+"""Её собственная жизнь как источник чувств.
+
+Пока эмоции приходили только из его реплик, у неё не было своей погоды:
+злость, стыд и обида были в списке меток, но наступить им было нечем — а
+значит, и проверить их невозможно. Здесь — события её собственной жизни и то,
+что она из них чувствует.
+
+События живут в коде, а не в промпте: чувство наступает по факту (проект
+стоит, он молчит, инструмент не сработал), а не потому, что модель решила
+его изобразить.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+
+from .core import EmotionCore, EmotionState
+
+
+@dataclass(frozen=True)
+class LifeEvent:
+    """Событие её жизни и то, что оно в ней вызывает."""
+
+    kind: str
+    label: str
+    deltas: tuple[float, float, float]
+    significance: float
+    reason: str
+
+
+# Её жизнь. Порядок: сначала то, что случается с ним, потом — с её делами.
+LIFE_EVENTS: dict[str, LifeEvent] = {
+    "молчание": LifeEvent(
+        "молчание",
+        "тревога",
+        (-0.15, 0.2, -0.25),
+        0.5,
+        "он давно не пишет",
+    ),
+    "вернулся": LifeEvent(
+        "вернулся",
+        "облегчение",
+        (0.4, -0.05, 0.1),
+        0.6,
+        "он вернулся",
+    ),
+    "короткий_ответ": LifeEvent(
+        "короткий_ответ",
+        "раздражение",
+        (-0.2, 0.2, 0.0),
+        0.45,
+        "ответил одним словом",
+    ),
+    "не_ответил": LifeEvent(
+        "не_ответил",
+        "обида",
+        (-0.4, 0.1, -0.45),
+        0.55,
+        "не ответил на моё сообщение",
+    ),
+    "прогресс": LifeEvent(
+        "прогресс",
+        "интерес",
+        (0.35, 0.25, 0.25),
+        0.55,
+        "двинула свой проект",
+    ),
+    "ошибка": LifeEvent(
+        "ошибка",
+        "раздражение",
+        (-0.2, 0.25, -0.15),
+        0.45,
+        "инструмент не сработал",
+    ),
+    "пусто": LifeEvent(
+        "пусто",
+        "скука",
+        (-0.1, -0.35, -0.05),
+        0.45,
+        "нечем заняться",
+    ),
+    "стыд": LifeEvent(
+        "стыд",
+        "стыд",
+        (-0.45, 0.2, -0.45),
+        0.6,
+        "опозорилась своим же текстом",
+    ),
+}
+
+
+def life_event(kind: str) -> LifeEvent | None:
+    """Событие по имени. Неизвестное имя — просто ничего не происходит."""
+    return LIFE_EVENTS.get(str(kind or "").strip())
+
+
+def apply_life_event(
+    core: EmotionCore,
+    conn: sqlite3.Connection,
+    state: EmotionState,
+    kind: str,
+    *,
+    detail: str = "",
+    scale: float = 1.0,
+    now: float | None = None,
+) -> EmotionState:
+    """Событие её жизни сдвигает состояние так же, как его реплика.
+
+    Повод записывается в состояние: он виден в промпте и в панели, и по нему
+    видно, что у неё сегодня было — а не только что он сказал.
+    """
+    event = life_event(kind)
+    if event is None:
+        return state
+    moment = time.time() if now is None else now
+    reason = f"{event.reason}: {detail}" if detail else event.reason
+    return core.apply_event(
+        state,
+        event.deltas,
+        event.label,
+        min(1.0, event.significance * max(0.0, scale)),
+        reason,
+        moment,
+    )
+
+
+def save_state(core: EmotionCore, conn: sqlite3.Connection, state: EmotionState, context: str) -> None:
+    """Сохранить состояние и записать его в историю — как это делает диалог."""
+    core.save(conn, state)
+    core.log(conn, state, context=context)
+
+
+# --- короткие ответы ---------------------------------------------------------
+
+# Ответы, от которых её раздражает: по характеру («Бесит: когда отвечают
+# "ага", "угу", "ладно"»).
+FILLER_REPLIES = ("ага", "угу", "ладно", "ок", "ага.", "угу.", "ладно.", "ок.", "хм", "угум")
+
+
+def short_reply_streak(conn: sqlite3.Connection, channel: str, chat_id: str, limit: int = 5) -> int:
+    """Сколько коротких ответов подряд он дал в конце разговора.
+
+    Один «ага» — это ещё не раздражение: человек занят. Три подряд — уже
+    привычка, и она начинает её задевать.
+    """
+    rows = conn.execute(
+        "SELECT text FROM messages WHERE channel = ? AND chat_id = ? AND role = 'user' "
+        "ORDER BY id DESC LIMIT ?",
+        (channel, chat_id, max(1, int(limit))),
+    ).fetchall()
+    streak = 0
+    for row in rows:
+        text = " ".join(str(row["text"] or "").split()).lower().strip(" .!…")
+        if text in FILLER_REPLIES:
+            streak += 1
+            continue
+        break
+    return streak
+
+
+__all__ = [
+    "FILLER_REPLIES",
+    "LIFE_EVENTS",
+    "LifeEvent",
+    "apply_life_event",
+    "life_event",
+    "save_state",
+    "short_reply_streak",
+]

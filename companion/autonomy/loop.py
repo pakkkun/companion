@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..db.db import get_kv, set_kv
+from ..emotions.core import EmotionCore
+from ..emotions.life import apply_life_event, save_state
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND, ScreenWatcher
 from ..solo import SoloChat, last_thought
@@ -43,6 +45,16 @@ PLAN_DETAIL_LIMIT = 400
 
 # Когда она последний раз думала сама с собой.
 SELF_THINK_KEY = "solo:last_self_think"
+
+# После скольких часов его тишины ей становится тревожно и как часто это
+# повторяется. Сон — не тревога: спит она тихо.
+LIFE_SILENCE_HOURS = 3.0
+LIFE_SILENCE_COOLDOWN = 180.0
+# Как часто повторяются прочие поводы: двинула проект, сломался инструмент,
+# нечем заняться.
+LIFE_PROGRESS_COOLDOWN = 60.0
+LIFE_ERROR_COOLDOWN = 45.0
+LIFE_EMPTY_COOLDOWN = 90.0
 
 DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -117,6 +129,9 @@ class AutonomyLoop:
         self.watcher.names_provider = self._discord_names
         # Одиночный чат: там она думает вслух, сама с собой.
         self.solo = SoloChat(config, conn, router)
+        # Эмоции: состояние общее с диалогом, и у неё есть свои поводы —
+        # проект стоит, он молчит, инструмент не сработал.
+        self.emotions = EmotionCore(config.emotions)
         # Куда ей написать первой: по умолчанию — веб. Каналы, где он только что
         # был, могут подменить цель (например, Discord).
         self.initiative_target: Callable[[], tuple[str, str] | None] | None = None
@@ -437,6 +452,66 @@ class AutonomyLoop:
             return None
         return max(options, key=lambda item: item["overdue"])
 
+    # --- её собственная жизнь ------------------------------------------------
+
+    def _feel(
+        self,
+        kind: str,
+        *,
+        detail: str = "",
+        cooldown_minutes: float = 0.0,
+        scale: float = 1.0,
+    ) -> None:
+        """Событие её жизни сдвигает настроение — но не чаще, чем можно.
+
+        Частота здесь важна: тревога из-за тишины не должна накапливаться
+        каждый тик, а раздражение из-за одной неудачи — тем более.
+        """
+        key = f"emotions:last_{kind}"
+        if cooldown_minutes > 0:
+            last = get_kv(self.conn, key, "")
+            if last:
+                try:
+                    if time.time() - float(last) < cooldown_minutes * 60:
+                        return
+                except ValueError:
+                    pass
+        state = self.emotions.load(self.conn)
+        before = (state.label, round(state.intensity, 3))
+        state = apply_life_event(
+            self.emotions,
+            self.conn,
+            state,
+            kind,
+            detail=detail,
+            scale=scale,
+        )
+        if (state.label, round(state.intensity, 3)) == before:
+            return
+        set_kv(self.conn, key, str(time.time()))
+        save_state(self.emotions, self.conn, state, context=detail or kind)
+        log.info("Автономия: %s -> %s (%.2f)", kind, state.label, state.intensity)
+
+    def _silence_hours(self) -> float:
+        """Сколько часов он не писал ей."""
+        last = float(self.lifecycle.state.last_user_ts or 0.0)
+        if not last:
+            return 0.0
+        return max(0.0, (time.time() - last) / 3600.0)
+
+    def _feel_silence(self) -> None:
+        """Долгое молчание тревожит — но не в сон и не каждый час."""
+        if self.lifecycle.state.phase == Phase.ASLEEP.value:
+            return
+        hours = self._silence_hours()
+        if hours < LIFE_SILENCE_HOURS:
+            return
+        self._feel(
+            "молчание",
+            detail=f"молчит {int(hours)} ч",
+            cooldown_minutes=LIFE_SILENCE_COOLDOWN,
+        )
+
     def _projects_line(self) -> str:
         """Её проекты — чтобы решение принималось с учётом того, что она бросила."""
         lines: list[str] = []
@@ -457,6 +532,9 @@ class AutonomyLoop:
             away_seconds=float(self.config.autonomy.presence_away_seconds),
         )
         around = bool(self.presence.get("around"))
+        # Его тишина — тоже событие: долгое молчание тревожит. Но не каждую
+        # минуту, и не когда она сама спит.
+        self._feel_silence()
         await self._sample_notice(around=around)
         wrote = await self._maybe_write_first(force=force, around=around)
         # Мысль про себя — отдельным шагом: она не мешает ни разговору,
@@ -529,6 +607,8 @@ class AutonomyLoop:
             result.update(
                 {**lifecycle, "acted": False, "reason": "решила ничего не делать", "plan": plan}
             )
+            # Ничем не заняться — это тоже состояние: скука.
+            self._feel("пусто", cooldown_minutes=LIFE_EMPTY_COOLDOWN)
             # План — это план. В «чем занялась сама» он не попадает.
             self.last_plan = {
                 "ts": datetime.now().isoformat(timespec="seconds"),
@@ -561,6 +641,17 @@ class AutonomyLoop:
             }
         )
         self._remember_action(tool_result)
+        # Её дела — тоже повод для чувства: двинула проект — хорошо,
+        # инструмент не сработал — раздражает.
+        if tool_result.get("ok"):
+            if tool == "projects.progress":
+                self._feel("прогресс", detail=detail[:80], cooldown_minutes=LIFE_PROGRESS_COOLDOWN)
+        else:
+            self._feel(
+                "ошибка",
+                detail=str(tool_result.get("reason") or "")[:80],
+                cooldown_minutes=LIFE_ERROR_COOLDOWN,
+            )
         self.last_plan = {}
         log.info("Автономия: %s (%s) -> %s", action, tool, str(tool_result)[:80])
         return result

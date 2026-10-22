@@ -118,7 +118,7 @@ class EmotionCore:
         self.label_hysteresis = float(getattr(config, "label_hysteresis", 0.7))
         self.calm_intensity_cap = float(getattr(config, "calm_intensity_cap", 0.4))
         # Ниже этой силы — нейтраль: метка не показывается, состояние «спокойно».
-        self.neutral_intensity = float(getattr(config, "neutral_intensity", 0.18))
+        self.neutral_intensity = float(getattr(config, "neutral_intensity", 0.12))
 
     # --- базовая линия ------------------------------------------------------
 
