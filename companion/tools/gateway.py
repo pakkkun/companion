@@ -298,13 +298,28 @@ class ToolGateway:
 
         self._last_call[tool.name] = time.time()
         if tool.name == "discord.send_file":
-            key = (
-                str(args.get("path") or ""),
-                str(args.get("friend") or args.get("server") or ""),
-            )
-            self._sent_files[key] = time.time()
+            self._sent_files[self._send_key(args)] = time.time()
         self._audit(name, args, "ok", summary=clamp(str(value), load_limits().audit_summary))
         return ToolResult(ok=True, value=value)
+
+    def _send_key(self, args: dict[str, Any]) -> tuple[str, str]:
+        """Ключ отправки: тот же файл в ту же беседу.
+
+        Путь приходит то «data/attachments/x.jpg», то «data\\attachments\\x.jpg»,
+        то вовсе абсолютный — а отправка та же. Поэтому путь приводится к
+        одному виду, иначе защита от дубля не срабатывает.
+        """
+        raw = str(args.get("path") or "").strip()
+        target = str(args.get("friend") or args.get("server") or "").strip()
+        if not raw:
+            return raw, target
+        try:
+            path = Path(raw)
+            if not path.is_absolute():
+                path = Path(self.root) / path
+            return str(path.resolve()).lower(), target
+        except OSError:
+            return raw.replace("\\", "/").lower(), target
 
     def _send_repeated(self, args: dict[str, Any]) -> str:
         """Тот же файл в ту же беседу — только что отправляли.
@@ -312,10 +327,7 @@ class ToolGateway:
         Модель иногда отправляет файл дважды, будто не поверила первому разу.
         Человеку прилетает дубль, и это выглядит как сбой.
         """
-        key = (
-            str(args.get("path") or ""),
-            str(args.get("friend") or args.get("server") or ""),
-        )
+        key = self._send_key(args)
         when = self._sent_files.get(key)
         if when is None:
             return ""

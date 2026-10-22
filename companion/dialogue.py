@@ -72,6 +72,25 @@ from .solo import VERDICT_SKIP, SoloChat, thought_texts
 from .text import clamp
 from .tools.gateway import ToolGateway
 
+
+def _call_signature(args: dict[str, Any]) -> str:
+    """Один и тот же вызов — значит, один и тот же вызов.
+
+    Модель повторяет вызов (часто с тем же файлом, но то «data/a/b.jpg», то
+    «data\\a\\b.jpg»), и повтор надо узнавать, а не пропускать: иначе в личку
+    уходят два одинаковых файла.
+    """
+    normalized = {
+        key: (
+            str(value).replace("\\", "/").lower()
+            if key == "path" and isinstance(value, str)
+            else value
+        )
+        for key, value in args.items()
+    }
+    return json.dumps(normalized, sort_keys=True, ensure_ascii=False)[:200]
+
+
 log = logging.getLogger(__name__)
 
 
@@ -1108,7 +1127,7 @@ class Dialogue:
             if not call or self.gateway is None:
                 break
             name, args = call
-            signature = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)[:200]}"
+            signature = f"{name}:{_call_signature(args)}"
             if signature == last_call:
                 # Тот же самый вызов второй раз подряд: он ничего не изменил.
                 # Не выполняем его снова, а говорим модели, что повтор ничего
