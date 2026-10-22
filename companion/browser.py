@@ -123,11 +123,15 @@ POSTS_WITH_IMAGES_JS = r"""(sel) => {
     }
     if (!body) body = text(card);
     // Картинки поста: в pbs.twimg.com/media лежат сами картинки, а в
-    // /profile_images — аватарки и иконки, они нам не нужны.
+    // /profile_images — аватарки и иконки, они нам не нужны. У видео-постов
+    // превью лежит в /amplify_video_thumb (и /ext_tw_video_thumb у старых
+    // постов) — без него картинок не было бы вовсе.
     const images = [];
     for (const img of card.querySelectorAll('img')) {
       const src = img.src || '';
-      if (!src.includes('pbs.twimg.com/media')) continue;
+      if (!src.includes('pbs.twimg.com/media')
+          && !src.includes('pbs.twimg.com/amplify_video_thumb')
+          && !src.includes('pbs.twimg.com/ext_tw_video_thumb')) continue;
       if (images.includes(src)) continue;
       images.push(src);
     }
@@ -228,7 +232,7 @@ async def settle_page(page: Any, wait_selector: str) -> None:
     await page.wait_for_timeout(SETTLE_MS)
 
 
-async def scroll_page(page: Any, steps: int = 3, pause_ms: int = 900) -> None:
+async def scroll_page(page: Any, steps: int = 5, pause_ms: int = 900) -> None:
     """Прокрутить страницу вниз: картинки в ленте подгружаются лениво.
 
     Без прокрутки в разборе X картинок постов нет вовсе: в разметке стоят

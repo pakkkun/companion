@@ -26,6 +26,9 @@ from .registry import ATTACH, DESTRUCTIVE, READ, WRITE, Registry, Tool, validate
 
 log = logging.getLogger(__name__)
 
+# Сколько секунд файл, отправленный в беседу, считается «только что отправленным».
+SEND_REPEAT_SECONDS = 180.0
+
 
 @dataclass
 class ToolResult:
@@ -56,6 +59,9 @@ class ToolGateway:
         self.audit_enabled = audit_enabled
         self.root: Path = Path(root) if root is not None else Path.cwd()
         self._last_call: dict[str, float] = {}
+        # Что она уже отправляла и куда: повторять тот же файл в ту же беседу
+        # незачем, а человеку прилетает дубль.
+        self._last_send: tuple[str, str, float] | None = None
 
         approval = policy.get("approval") or {}
         # Инструменты, которые выполняются только по его словам: инструмент ->
@@ -270,6 +276,12 @@ class ToolGateway:
             self._audit(name, args, "denied", summary="удаление выключено политикой")
             return ToolResult(ok=False, reason="удаление выключено политикой")
 
+        if tool.name == "discord.send_file":
+            repeat = self._send_repeated(args)
+            if repeat:
+                self._audit(name, args, "denied", summary=repeat)
+                return ToolResult(ok=False, reason=repeat)
+
         try:
             value = await tool.handler(**args, conn=self.conn, ctx=ctx or {})
         except TypeError:
@@ -283,8 +295,31 @@ class ToolGateway:
             return ToolResult(ok=False, reason=str(exc))
 
         self._last_call[tool.name] = time.time()
+        if tool.name == "discord.send_file":
+            self._last_send = (
+                str(args.get("path") or ""),
+                str(args.get("friend") or args.get("server") or ""),
+                time.time(),
+            )
         self._audit(name, args, "ok", summary=clamp(str(value), load_limits().audit_summary))
         return ToolResult(ok=True, value=value)
+
+    def _send_repeated(self, args: dict[str, Any]) -> str:
+        """Тот же файл в ту же беседу — только что отправляли.
+
+        Модель иногда отправляет файл дважды, будто не поверила первому разу.
+        Человеку прилетает дубль, и это выглядит как сбой.
+        """
+        if self._last_send is None:
+            return ""
+        path, target, when = self._last_send
+        if time.time() - when > SEND_REPEAT_SECONDS:
+            return ""
+        if path != str(args.get("path") or ""):
+            return ""
+        if target != str(args.get("friend") or args.get("server") or ""):
+            return ""
+        return "этот файл я только что отправила"
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         return [
