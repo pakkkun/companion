@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import subprocess
 import sys
@@ -41,6 +42,41 @@ _capture_origin: tuple[int, int] | None = None
 def capture_scale() -> float:
     """Множитель «пиксель снимка -> пиксель экрана»."""
     return _capture_scale
+
+
+def enable_dpi_awareness() -> bool:
+    """Сделать процесс DPI-осознанным: окна и координаты — в физических пикселях.
+
+    Без этого на двух мониторах с разным масштабом снимок и клик считаются в
+    разных системах координат: снимок окна получается обрезанным, а клик уходит
+    правее, чем показала картинка. На мониторе 125% разница съедала целый
+    столбец клеток.
+
+    Вызывать надо самым первым делом, до создания окон.
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+    except AttributeError:
+        return False
+    # PER_MONITOR_AWARE_V2 = -4, начиная с Windows 10 1703.
+    for call, argument in (
+        (getattr(user32, "SetProcessDpiAwarenessContext", None), ctypes.c_void_p(-4)),
+        (getattr(user32, "SetProcessDpiAwareness", None), 2),
+        (getattr(user32, "SetProcessDPIAware", None), None),
+    ):
+        if call is None:
+            continue
+        try:
+            ok = call(argument) if argument is not None else call()
+        except Exception:  # noqa: BLE001 - старые Windows и без прав
+            continue
+        if ok:
+            log.info("Процесс DPI-осознанный: координаты в физических пикселях")
+            return True
+    log.info("Не удалось включить DPI-осознанность: клик может промахнуться")
+    return False
 
 
 def capture_origin() -> tuple[int, int] | None:

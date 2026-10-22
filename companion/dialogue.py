@@ -74,16 +74,37 @@ from .tools.gateway import ToolGateway
 
 log = logging.getLogger(__name__)
 
+
+def _history_text(row: Any) -> str:
+    """Ре��лика для истории: отказ системы помечен, чтобы она не верила ему.
+
+    «У меня сломался ключ, я не могу говорить» — это был сбой, а не её слова.
+    Без пометки она читала отказ как своё утверждение и потом молчала там, где
+    говорить могла. Сама реплика в базе остаётся: разговор не должен терять
+    нить, просто это был сбой, а не её решение.
+    """
+    text = str(row["text"] or "")
+    try:
+        meta = json.loads(row["meta"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if isinstance(meta, dict) and meta.get("fallback"):
+        return f"[отказ системы, не её слова] {text}"
+    return text
+
 # Сколько раз подряд она может просить действие, прежде чем мы всё-таки
 # потребовать от неё слова. Без предела она способна зациклиться.
-MAX_TOOL_ROUNDS = 3
+# Пять, а не три: цепочка «переключить окно -> снять кадр -> найти кнопку ->
+# нажать» занимает четыре хода, и на трёх клик просто не помещался: она
+# находила клетку и оставалась без нажатия.
+MAX_TOOL_ROUNDS = 5
 TOOL_SCHEMA_HINT = (
     "Если тебе нужно действие, верни ТОЛЬКО JSON: "
     '{"tool": "имя", "args": {...}}. Иначе просто ответь текстом.'
 )
 # Чужой формат вызова инструмента: модель иногда отвечает им вместо нашего
 # JSON. Пользователю такое видеть нельзя, а выполнять такой вызов мы не умеем.
-NATIVE_TOOL_MARKERS = re.compile(r"\]<\][\u200b\u200c\u200d]?minimax[\u200b\u200c\u200d]?\[<", re.I)
+NATIVE_TOOL_MARKERS = re.compile(r"\]<\][‌‍]?minimax[‌‍]?\[(?:<|>)", re.I)
 
 
 def _json_objects(text: str) -> list[dict[str, Any]]:
@@ -284,7 +305,11 @@ class Dialogue:
             tiers=self.config.memory.tiers(),
         )
         history = [
-            {"role": row["role"], "text": row["text"], "ts": row["ts"]}
+            {
+                "role": row["role"],
+                "text": _history_text(row),
+                "ts": row["ts"],
+            }
             for row in recent_messages(
                 self.conn, channel, chat_id, limit=self.config.persona.history_window
             )
@@ -593,12 +618,16 @@ class Dialogue:
         """Она слишком долго просила инструменты и так и не сказала ничего."""
         return "Я так и не смогла это сказать словами. Спроси ещё раз — постараюсь ответить."
 
-    def _remember_reply(self, channel: str, chat_id: str, text: str, state) -> None:
+    def _remember_reply(self, channel: str, chat_id: str, text: str, state, fallback: bool = False) -> None:
         """Сохранить её реплику вместе с состоянием в момент произнесения.
 
         Отдельный метод, потому что реплика появляется в двух местах: обычный
         ответ и честный отказ, когда модель молчит. Обе должны остаться в
         истории, иначе диалог теряет собственную непрерывность.
+
+        Отказ помечается: это сообщение системы, а не её слова. Без пометки она
+        читала его как своё утверждение и верила ему дальше — «у меня сломался
+        ключ, я не могу говорить» — а потом молчала там, где говорить могла.
         """
         with transaction(self.conn):
             save_message(
@@ -610,6 +639,7 @@ class Dialogue:
                 pad=state.pad(),
                 emotion=state.label,
                 intensity=state.intensity,
+                meta={"fallback": True} if fallback else None,
             )
 
     def _use_appraisal_model(self) -> bool:
@@ -870,7 +900,9 @@ class Dialogue:
             reply = "у меня внутри что-то сломалось, попробуй ещё раз"
             try:
                 await stream.fail(reply)
-                self._remember_reply(channel, chat_id, reply, self.emotions.load(self.conn))
+                self._remember_reply(
+                    channel, chat_id, reply, self.emotions.load(self.conn), fallback=True
+                )
             except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
                 log.exception("Диалог: не удалось отправить отказ")
             return stream
@@ -1068,7 +1100,8 @@ class Dialogue:
                 await stream.fail(reply)
                 # И это тоже её реплика: значит, дальше она помнит, что уже
                 # сказала «молчу», и не начинает каждый раз заново объяснять.
-                self._remember_reply(channel, chat_id, reply, state)
+                # Помечено как отказ: это слова системы, а не её утверждение.
+                self._remember_reply(channel, chat_id, reply, state, fallback=True)
                 return stream
             call = self.parse_tool_call(text)
             if not call or self.gateway is None:

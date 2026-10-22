@@ -48,11 +48,27 @@ _SIGNAL_WORDS = (
 # но не попадают ни в чат, ни в её память. Пометить можно и потом снять пометку.
 PROBE_META_KEY = "probe"
 
+# Отказы системы («модель недоступна», «внутри что-то сломалось») — тоже не её
+# слова. Без пометки она читала их как собственные утверждения и верила им
+# дальше: «у меня сломался ключ, я не могу говорить» — и потом молчала там,
+# где говорить могла.
+FALLBACK_META_KEY = "fallback"
+
+
 # Условие SQL, отсекающее помеченные реплики от чтения.
 def not_probe_sql(prefix: str = "") -> str:
     """Фильтр «не помечено как тестовое». С префиксом — если другая таблица."""
     col = f"{prefix}.meta" if prefix else "meta"
     return f"({col} IS NULL OR json_valid({col}) = 0 OR json_extract({col}, '$.probe') IS NOT 1)"
+
+
+def not_fallback_sql(prefix: str = "") -> str:
+    """Фильтр «не отказ системы». С префиксом — если другая таблица."""
+    col = f"{prefix}.meta" if prefix else "meta"
+    return (
+        f"({col} IS NULL OR json_valid({col}) = 0 "
+        f"OR json_extract({col}, '$.fallback') IS NOT 1)"
+    )
 
 
 def estimate_importance(text: str, role: str) -> float:
@@ -311,7 +327,7 @@ def recent_messages_anywhere(
         f"""
         SELECT id, ts, role, text, channel, chat_id, emotion, mood_intensity, meta
         FROM messages
-        WHERE {not_probe_sql()}
+        WHERE {not_probe_sql()} AND {not_fallback_sql()}
         ORDER BY id DESC LIMIT ?
         """,
         (limit,),

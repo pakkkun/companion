@@ -19,6 +19,14 @@ def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     load_env()
+    # DPI-осознанность — до всяких окон: иначе снимок и клик считаются в разных
+    # системах координат, и на втором мониторе клик уходит правее картинки.
+    try:
+        from .machine.screen import enable_dpi_awareness
+
+        enable_dpi_awareness()
+    except Exception as exc:  # noqa: BLE001 - не критично для старта
+        print(f"DPI-осознанность не включилась: {exc}")
     cfg = load_config()
     setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
 
