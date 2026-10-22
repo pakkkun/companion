@@ -598,8 +598,12 @@ class TabManager:
         return pages[-1] if pages else None
 
     async def _trim(self) -> None:
-        """Много своих вкладок — закрываем самую старую."""
-        own = list(self._mine.values())
+        """Много своих вкладок — закрываем самую старую.
+
+        Рабочая вкладка не трогается: она заготовка под поиск и чтение, и
+        закрыть её — значит сломать и то, и другое.
+        """
+        own = [page for page in self._mine.values() if page is not self._scratch]
         while len(own) >= self._max_tabs:
             oldest = own.pop(0)
             try:

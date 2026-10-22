@@ -58,7 +58,6 @@ _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
 
 def _panel_version() -> str:
     """Отпечаток файлов панели: меняется вместе с ними.
-
     Ссылка на скрипт с этим отпечатком заставляет браузер взять новую версию
     даже тогда, когда старая лежит в кэше.
     """
@@ -69,6 +68,49 @@ def _panel_version() -> str:
         except OSError:
             continue
     return str(stamp)
+
+
+def _her_escape(text: str) -> str:
+    """Текст в HTML: всё, что пришло из базы, — данные, а не разметка."""
+    import html
+
+    return html.escape(str(text or ""))
+
+
+def _her_list(items: list[str], empty: str) -> str:
+    if not items:
+        return f'<p class="empty">{_her_escape(empty)}</p>'
+    return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
+
+
+def _her_activity(conn: sqlite3.Connection) -> str:
+    """Чем она занималась последней — по журналу её собственных действий."""
+    rows = conn.execute(
+        "SELECT result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 4"
+    ).fetchall()
+    items = [
+        _her_escape(str(row["result"] or "")[:220])
+        for row in rows
+        if str(row["result"] or "").strip()
+    ]
+    return _her_list(items, "Пока ничего: она ещё не начинала.")
+
+
+def _her_projects(conn: sqlite3.Connection) -> str:
+    """Её проекты: что она ведёт сама."""
+    items = [
+        f"{_her_escape(str(project.get('title') or ''))} — "
+        f"{_her_escape(str(project.get('goal') or ''))}"
+        for project in list_projects(conn, only_active=True)
+    ]
+    return _her_list(items, "Проектов пока нет.")
+
+
+def _her_knowledge(conn: sqlite3.Connection) -> str:
+    """Свежие записи её базы знаний."""
+    rows = conn.execute("SELECT title, ts FROM knowledge ORDER BY id DESC LIMIT 6").fetchall()
+    items = [_her_escape(str(row["title"] or "")) for row in rows if str(row["title"] or "")]
+    return _her_list(items, "Записей пока нет.")
 
 
 class ChatRequest(BaseModel):
@@ -283,6 +325,24 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             # старте: новая вкладка в Chromium становится активной, и окно
             # выводится на экран. Созданная заранее вкладка остаётся тихой.
             scratch_page = await tabs.scratch_page()
+            # В рабочей вкладке — её страница, а не пустой about:blank: пустая
+            # вкладка выглядит сломанной, хотя это просто заготовка под поиск.
+            # Страница отдаётся сервером, а он в этот момент ещё не принимает
+            # соединений, поэтому вкладку открываем отдельной задачей, позже.
+            if scratch_page is not None:
+
+                async def _open_her_page() -> None:
+                    await asyncio.sleep(5)
+                    try:
+                        await tabs.open_in_scratch(
+                            f"http://{cfg.service.host}:{cfg.service.port}/her"
+                        )
+                    except Exception as exc:  # noqa: BLE001 - вкладка не критична
+                        log.info("Не открылась страница Зеры: %s", exc)
+
+                task = asyncio.create_task(_open_her_page())
+                state["background"].add(task)
+                task.add_done_callback(state["background"].discard)
             reader = PageReader(
                 discord_bot.browser.context if discord_bot.browser else None,
                 scratch_page=scratch_page,
@@ -906,6 +966,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         html = html.replace("__CANVAS_WIDTH__", str(width)).replace(
             "__CANVAS_HEIGHT__", str(height)
         )
+        return HTMLResponse(html, headers=_NO_CACHE)
+
+    @app.get("/her")
+    async def her_page() -> HTMLResponse:
+        """Её страница: рабочая вкладка браузера.
+
+        Раньше вкладка висела пустой (about:blank) и выглядела сломанной.
+        Теперь здесь видно, чем она занималась, что у неё в проектах и что
+        она записала, — и ссылка на холст.
+        """
+        conn: sqlite3.Connection = state["conn"]
+        html = (STATIC_DIR / "her.template.html").read_text(encoding="utf-8")
+        html = html.replace("__ACTIVITY__", _her_activity(conn))
+        html = html.replace("__PROJECTS__", _her_projects(conn))
+        html = html.replace("__KNOWLEDGE__", _her_knowledge(conn))
         return HTMLResponse(html, headers=_NO_CACHE)
 
     return app

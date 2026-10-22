@@ -44,6 +44,27 @@ def test_response_curve_is_monotonic():
     assert values[-1] > values[0]
 
 
+def test_a_faint_state_is_neutral():
+    """Человек большую часть времени в нейтральном фоне: метки быть не должно."""
+    core = make_core()
+    now = time.time()
+    state = EmotionState(label="интерес", intensity=0.2, updated_at=now)
+    state.updated_at = now - 3600
+    settled = core.decay(state, now)
+    assert settled.intensity < core.neutral_intensity
+    assert settled.label == "спокойно"
+
+
+def test_a_routine_ask_is_not_an_event():
+    """Просьба «найди что-нибудь» не должна поднимать состояние."""
+    from companion.emotions.appraisal import _cap_routine
+
+    assert _cap_routine("просьба", 0.6) <= 0.3
+    assert _cap_routine("обычное", 0.55) <= 0.3
+    # а настоящее событие — может
+    assert _cap_routine("комплимент", 0.6) == 0.6
+
+
 def test_big_event_is_strong():
     core = make_core()
     assert core.intensity_for(0.95) > 0.8

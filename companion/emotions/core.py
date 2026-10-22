@@ -117,6 +117,8 @@ class EmotionCore:
         self.min_step_per_event = float(getattr(config, "min_step_per_event", 0.03))
         self.label_hysteresis = float(getattr(config, "label_hysteresis", 0.7))
         self.calm_intensity_cap = float(getattr(config, "calm_intensity_cap", 0.4))
+        # Ниже этой силы — нейтраль: метка не показывается, состояние «спокойно».
+        self.neutral_intensity = float(getattr(config, "neutral_intensity", 0.18))
 
     # --- базовая линия ------------------------------------------------------
 
@@ -186,7 +188,10 @@ class EmotionCore:
         state.dominance = _clamp(bd + (state.dominance - bd) * factor)
         state.intensity = _clamp(intensity, 0.0, 1.0)
         state.updated_at = now
-        if state.intensity < 0.05:
+        if state.intensity < self.neutral_intensity:
+            # Нейтральный фон: силы нет — значит, и метки нет. Раньше порог был
+            # 0.05, и она почти всегда оставалась «заметно»: человек же большую
+            # часть времени в спокойствии, а эмоция — всплеск.
             state.label = "спокойно"
             state.reason = ""
         return state
