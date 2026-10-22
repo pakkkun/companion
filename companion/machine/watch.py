@@ -291,9 +291,11 @@ class ScreenWatcher:
         ask = self._ask_with_truth(precise=False, window=title, known=known)
         if ocr_text:
             ask += (
-                "\n\nТекст на картинке, прочитанный движком OCR (это буквально то, "
-                f"что на экране):\n{ocr_text[:900]}\n"
-                "Слова отсюда — настоящие. Чего в списке нет, ты не видишь."
+                "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
+                f"экрана буквально):\n{ocr_text[:900]}\n"
+                "Слова отсюда написаны точно как на экране — на них опирайся. "
+                "Движок мог пропустить мелкое: видишь слово, которого в списке "
+                "нет, — напиши, но скажи, что не уверена."
             )
         text = await self._describe(shot, role=ROLE_LOOK, precise=False, ask=ask)
         if not text:
@@ -384,9 +386,11 @@ class ScreenWatcher:
         ask = self._ask_with_truth(precise=False, window=title, known=known)
         if ocr_text:
             ask += (
-                "\n\nТекст на картинке, прочитанный движком OCR (это буквально то, "
-                f"что на экране):\n{ocr_text[:900]}\n"
-                "Слова отсюда — настоящие. Чего в списке нет, ты не видишь."
+                "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
+                f"экрана буквально):\n{ocr_text[:900]}\n"
+                "Слова отсюда написаны точно как на экране — на них опирайся. "
+                "Движок мог пропустить мелкое: видишь слово, которого в списке "
+                "нет, — напиши, но скажи, что не уверена."
             )
         text = await self._describe(shot, role=ROLE_WATCH, precise=False, ask=ask)
         if not text:
