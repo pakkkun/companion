@@ -487,8 +487,11 @@ class ScreenWatcher:
             self.last_error = "модель не ответила вовремя"
             return ""
         except Exception as exc:  # noqa: BLE001 - взгляд не обязан получаться
-            log.info("Взгляд на экран не удался: %s", exc)
-            self.last_error = str(exc)
+            # У некоторых ошибок сообщение пустое, и в логе оставалось «не
+            # удался: » — по такой строке не понять, что стряслось.
+            detail = str(exc) or type(exc).__name__
+            log.info("Взгляд на экран не удался: %s", detail)
+            self.last_error = detail
             self._note_failure(exc)
             return ""
         self.last_error = ""

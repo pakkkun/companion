@@ -168,6 +168,23 @@ async def test_a_hanging_model_does_not_hang_the_tick(shots: Path, tmp_path: Pat
     assert result["reason"]
 
 
+async def test_a_failure_without_a_message_still_names_itself(shots: Path, tmp_path: Path):
+    """Пустое сообщение ошибки не должно оставлять «не удался: » без причины.
+
+    В логе такие строки были: «Взгляд на экран не удался: » — и по ним нельзя
+    понять, что случилось и чинить ли это.
+    """
+
+    class SilentRouter(FakeRouter):
+        async def describe_image(self, role: str, image: bytes, prompt: str) -> str:
+            raise RuntimeError()
+
+    watcher = ScreenWatcher(FakeConfig(tmp_path), SilentRouter())
+    result = await watcher.look()
+    assert result["ok"] is False
+    assert watcher.last_error == "RuntimeError"
+
+
 async def test_screenshots_forbidden_by_policy(shots: Path, tmp_path: Path):
     """Политика запрещает снимки — она и не смотрит."""
     config = FakeConfig(tmp_path, policy={"machine_observation": {"allowed": ["cpu"]}})
