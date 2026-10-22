@@ -180,6 +180,27 @@ def _history_text(row: Any) -> str:
         return f"[отказ системы, не её слова] {text}"
     return text
 
+
+def _message_is_owners(meta: Any) -> bool:
+    """Чьи это слова — по пометке сообщения.
+
+    Пометки нет у старых сообщений и у веб-панели: там он один, и всё, что
+    пришло, — его слова. В Discord метка всегда есть: чужое сообщение не
+    должно разрешать ей печатать и нажимать.
+    """
+    if meta is None or meta == "":
+        return True
+    try:
+        data = json.loads(meta) if isinstance(meta, str) else meta
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    if "owner" not in data:
+        return True
+    return bool(data.get("owner"))
+
+
 # Сколько раз подряд она может просить действие, прежде чем мы всё-таки
 # потребовать от неё слова. Без предела она способна зациклиться.
 # Пять, а не три: цепочка «переключить окно -> снять кадр -> найти кнопку ->
@@ -340,16 +361,22 @@ class Dialogue:
 
         Собираются из сообщений, а не из его текущей реплики: «нажми кнопку» —
         «какую?» — «ту, что сбоку» должно остаться одним разрешением.
+
+        И только из его сообщений: чужое слово «нажми» разрешением не является,
+        даже если оно от человека с его ником. Поэтому у каждого сообщения
+        помечено, чьи это слова, и чужие в разрешение не попадают.
         """
         from .core.clock import seconds_since
 
         rows = self.conn.execute(
-            "SELECT text, ts FROM messages WHERE channel = ? AND chat_id = ? AND role = 'user' "
-            "ORDER BY id DESC LIMIT 6",
+            "SELECT text, ts, meta FROM messages WHERE channel = ? AND chat_id = ? "
+            "AND role = 'user' ORDER BY id DESC LIMIT 12",
             (channel, chat_id),
         ).fetchall()
         parts: list[str] = []
         for row in rows:
+            if not _message_is_owners(row["meta"]):
+                continue
             age = seconds_since(str(row["ts"] or ""))
             if age is not None and age > minutes * 60:
                 continue
@@ -962,6 +989,7 @@ class Dialogue:
         author_id: str = "",
         picture: dict[str, Any] | None = None,
         may_silence: bool = False,
+        owner: bool = True,
     ) -> DialogueStream:
         """Один ход диалога.
 
@@ -993,6 +1021,7 @@ class Dialogue:
                 think_task=think_task,
                 picture=picture,
                 may_silence=may_silence,
+                owner=owner,
             )
         except Exception as exc:  # noqa: BLE001 - ход не должен зависать
             # Любая неожиданная ошибка внутри хода не должна оставлять человека
@@ -1044,6 +1073,7 @@ class Dialogue:
         think_task: Any = None,
         picture: dict[str, Any] | None = None,
         may_silence: bool = False,
+        owner: bool = True,
     ) -> DialogueStream:
         """Тело хода: от оценки эмоции до реплики."""
         self._appraisal_turn += 1
@@ -1060,7 +1090,16 @@ class Dialogue:
         history_text = f"{user_text}\n{note}".strip() if note else user_text
 
         with transaction(self.conn):
-            save_message(self.conn, channel=channel, chat_id=chat_id, role="user", text=history_text)
+            save_message(
+                self.conn,
+                channel=channel,
+                chat_id=chat_id,
+                role="user",
+                text=history_text,
+                # Чьи это слова: только его слова разрешают ей печатать и
+                # нажимать, а чужие — никогда.
+                meta={"owner": bool(owner)},
+            )
 
         # 1. оценка события и сдвиг состояния
         state = self.emotions.load(self.conn)

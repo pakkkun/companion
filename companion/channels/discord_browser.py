@@ -177,6 +177,23 @@ WATCH_SCRIPT = r"""
         return '';
     };
 
+    // Аватарка отправителя. В отличие от картинок вложений, у неё адрес
+    // /avatars/<id>/<hash>. По ней одного человека можно узнать: ник можно
+    // сменить, аватарку — нет. У сообщений в группе аватарки нет (она у
+    // первого сообщения группы) — тогда никого и не опознаём.
+    const avatarOf = (el) => {
+        const img = el.querySelector('img[src*="/avatars/"]');
+        if (img) return img.getAttribute('src') || '';
+        const item = el.closest('li') || el;
+        let above = item.previousElementSibling;
+        while (above) {
+            const found = above.querySelector('img[src*="/avatars/"]');
+            if (found) return found.getAttribute('src') || '';
+            above = above.previousElementSibling;
+        }
+        return '';
+    };
+
     const mentionCfg = () => {
         const cfg = window.__companionMentions || {};
         return {
@@ -259,6 +276,7 @@ WATCH_SCRIPT = r"""
             id: ids.message,
             channel_id: ids.channel,
             author: author,
+            avatar: avatarOf(el),
             content: text,
             images: images,
             ts: time ? (time.getAttribute('datetime') || '') : '',

@@ -370,9 +370,12 @@ def list_facts(
 
 
 def retract_fact(conn: sqlite3.Connection, fact_id: int) -> bool:
-    """Перекрыть факт: он остаётся в базе, но в памяти его больше нет."""
+    """Перекрыть факт: он остаётся в базе, но в памяти его больше нет.
+
+    Перекрытие человека: его решение, и ночная уборка его не отменит.
+    """
     cur = conn.execute(
-        "UPDATE facts SET pinned = 0, retracted = 1 WHERE id = ? AND retracted = 0",
+        "UPDATE facts SET pinned = 0, retracted = 1, retracted_by = '' WHERE id = ? AND retracted = 0",
         (int(fact_id),),
     )
     return bool(cur.rowcount)

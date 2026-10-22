@@ -114,6 +114,7 @@ class FakeDialogue:
         author_id: str = "",
         picture: dict | None = None,
         may_silence: bool = False,
+        owner: bool = True,
     ) -> DialogueStream:
         self.calls.append((channel, chat_id, text))
         self.mentions.append(mention)
@@ -247,6 +248,89 @@ def incoming(
         "content": content,
         "author": {"id": author_id, "bot": bot, "username": "он"},
     }
+
+
+# --- его слова: только его --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_only_his_nick_and_avatar_are_his_words():
+    """Опознание человека — по нику и по аватарке.
+
+    Ник можно сменить, аватарку — нет. Чужое сообщение, даже с его ником,
+    разрешением не является.
+    """
+    bot = make_bot()
+    bot.owner_names = {"notzer0puck"}
+    bot.owner_avatar = "a_1234567890"
+    assert await bot.is_owner(
+        "notzer0puck", "https://cdn.discordapp.com/avatars/1/a_1234567890.png"
+    )
+    # Тот же ник, но другая аватарка — это другой человек.
+    assert not await bot.is_owner(
+        "notzer0puck", "https://cdn.discordapp.com/avatars/2/b_9876543210.png"
+    )
+    # Чужой ник — не он.
+    assert not await bot.is_owner(
+        "кто-то ещё", "https://cdn.discordapp.com/avatars/1/a_1234567890.png"
+    )
+
+
+@pytest.mark.asyncio
+async def test_without_an_avatar_the_nick_is_enough():
+    """У сообщений в группе аватарки нет — сверяем по нику."""
+    bot = make_bot()
+    bot.owner_names = {"notzer0puck"}
+    bot.owner_avatar = ""
+    assert await bot.is_owner("notzer0puck", "")
+    assert not await bot.is_owner("кто-то ещё", "")
+
+
+@pytest.mark.asyncio
+async def test_without_known_nicks_nobody_is_identified():
+    """Нет ников — опознавать нечем, и ошибаться опаснее, чем промолчать."""
+    bot = make_bot()
+    bot.owner_names = set()
+    assert not await bot.is_owner("notzer0puck", "")
+
+
+@pytest.mark.asyncio
+async def test_the_friends_are_the_second_chance():
+    """Не вышло сразу — спрашиваем друзей: там оба его аккаунта.
+
+    Список друзей — запасной путь, а не первый: сначала ник и аватарка.
+    """
+
+    class B:
+        async def list_friends(self):
+            return [{"id": "1495427472257454110", "name": "notzer0puck"}]
+
+    bot = make_bot()
+    bot.owner_names = {"notzer0puck"}
+    bot.owner_avatar = "a_1234567890"
+    bot.browser = B()
+    # Ник и аватарка не совпали, а он — в друзьях: узнали по друзьям.
+    assert await bot.is_owner("Nozeru", "", "1495427472257454110")
+    # А постороннего в друзьях нет.
+    assert not await bot.is_owner("посторонний", "", "999")
+
+
+@pytest.mark.asyncio
+async def test_the_friends_list_is_not_read_on_every_message():
+    """Список друзей кэшируется: на каждую чужую реплику в окно не ходим."""
+    calls = []
+
+    class B:
+        async def list_friends(self):
+            calls.append(1)
+            return [{"id": "1", "name": "не он"}]
+
+    bot = make_bot()
+    bot.owner_names = {"notzer0puck"}
+    bot.browser = B()
+    for _ in range(5):
+        await bot.is_owner("посторонний", "")
+    assert len(calls) == 1
 
 
 # --- разбиение длинных сообщений ----------------------------------------------

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from companion.db.db import connect, init_db
 from companion.memory.audit import nightly_pass
-from companion.memory.store import add_fact, list_facts
+from companion.memory.store import add_fact, list_facts, retract_fact
 
 
 def _user_message(conn, text: str) -> None:
@@ -60,6 +60,25 @@ def test_duplicates_are_merged_at_night(tmp_path: Path):
     assert report["duplicates"] >= 1
     left = conn.execute("SELECT COUNT(*) AS c FROM facts WHERE retracted = 0").fetchone()["c"]
     assert left == 1
+    conn.close()
+
+
+def test_a_fact_retracted_by_a_person_stays_retracted(tmp_path: Path):
+    """Перекрыто человеком — не возвращается ночной уборкой.
+
+    Человек решил, что факт неправда: даже если слова нашлись, спорить с ним
+    за его память нельзя. Раньше возврат был общий, и его решение отменялось
+    само собой.
+    """
+    conn = connect(tmp_path / "n.db")
+    init_db(conn)
+    fact_id = add_fact(conn, "Играет в Heroes of Might and Magic V", subject="user")
+    retract_fact(conn, fact_id)
+    _user_message(conn, "Я играю в Heroes of Might and Magic V")
+    report = nightly_pass(conn, list_facts(conn, limit=50))
+    assert report["restored"] == 0
+    row = conn.execute("SELECT retracted FROM facts WHERE id = ?", (fact_id,)).fetchone()
+    assert row["retracted"] == 1
     conn.close()
 
 

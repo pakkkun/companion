@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -146,11 +147,46 @@ def _say(db, text: str, minutes_ago: float = 0.0) -> None:
     )
 
 
+def _say_as_stranger(db, text: str, minutes_ago: float = 0.0) -> None:
+    """Реплика постороннего: чужое слово «нажми» разрешением не является."""
+    from datetime import UTC, datetime, timedelta
+
+    from companion.core.clock import db_ts
+
+    ts = db_ts(datetime.now(UTC) - timedelta(minutes=minutes_ago))
+    db.execute(
+        "INSERT INTO messages(ts, channel, chat_id, role, text, meta) "
+        "VALUES (?, 'discord', 'discord:42', 'user', ?, ?)",
+        (ts, text, json.dumps({"owner": False})),
+    )
+
+
 def test_the_dialogue_collects_his_words(db):
     _say(db, "нажми кнопку «Войти»")
     dialogue = Dialogue(load_config(REPO_ROOT), db, None)  # type: ignore[arg-type]
     request = dialogue._user_request("web", "local")
     assert "нажми" in request
+
+
+def test_a_stranger_words_are_not_permission(db):
+    """Чужое «нажми» не даёт ей права печатать и нажимать.
+
+    Раньше «его слова» — это любое сообщение с ролью user, и незнакомец в
+    серверном канале мог одной репликой разрешить ей ввод с клавиатуры.
+    """
+    _say_as_stranger(db, "нажми кнопку «Войти»")
+    dialogue = Dialogue(load_config(REPO_ROOT), db, None)  # type: ignore[arg-type]
+    request = dialogue._user_request("discord", "discord:42")
+    assert "нажми" not in request
+
+
+def test_his_words_still_count_next_to_a_stranger(db):
+    """Его слова считаются, даже если рядом было чужое сообщение."""
+    _say_as_stranger(db, "нажми кнопку", minutes_ago=1)
+    _say(db, "напиши ему письмо", minutes_ago=0)
+    dialogue = Dialogue(load_config(REPO_ROOT), db, None)  # type: ignore[arg-type]
+    request = dialogue._user_request("web", "local")
+    assert "напиши" in request
 
 
 def test_old_words_are_not_permission(db):

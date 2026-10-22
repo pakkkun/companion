@@ -93,6 +93,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # Откуда факт: разговор, экран или её собственное решение.
         conn.execute("ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT ''")
         log.info("База обновлена: в facts добавлена колонка source")
+    if "retracted_by" not in columns:
+        # Кто перекрыл факт: '' (человек) или 'nightly' (ночная уборка).
+        # Перекрытие человеком — его решение, и ночная уборка его не отменяет.
+        conn.execute("ALTER TABLE facts ADD COLUMN retracted_by TEXT NOT NULL DEFAULT ''")
+        log.info("База обновлена: в facts добавлена колонка retracted_by")
     tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "knowledge" not in tables:
         # База знаний появилась позже: у старой базы её просто нет.

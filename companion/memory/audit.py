@@ -758,7 +758,8 @@ def nightly_pass(
             report["kept"] += 1
             continue
         conn.execute(
-            "UPDATE facts SET pinned = 0, retracted = 1 WHERE id = ? AND retracted = 0",
+            "UPDATE facts SET pinned = 0, retracted = 1, retracted_by = 'nightly' "
+            "WHERE id = ? AND retracted = 0",
             (int(fact["id"]),),
         )
         report["ungrounded"] += 1
@@ -783,13 +784,17 @@ def _is_protected(fact: dict[str, Any]) -> bool:
 
 
 def _restore_grounded(conn: sqlite3.Connection, *, tiers: Any = None) -> int:  # noqa: ANN401
-    """Вернуть в память перекрытые факты, у которых появились свидетельства."""
+    """Вернуть в память факты, перекрытые ночной уборкой и уже подтверждённые.
+
+    Перекрытие человеком не трогаем: это его решение, и «возвращать» такой
+    факт без его слов — значит спорить с ним за его память.
+    """
     from .evidence import collect
 
     try:
         rows = conn.execute(
             "SELECT id, subject, text, source, confidence, importance, pinned "
-            "FROM facts WHERE retracted = 1"
+            "FROM facts WHERE retracted = 1 AND retracted_by = 'nightly'"
         ).fetchall()
     except sqlite3.Error:  # noqa: BLE001 - таблицы может не быть вовсе
         return 0

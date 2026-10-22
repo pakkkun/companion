@@ -33,6 +33,7 @@ class FakeDialogue:
         author_id: str = "",
         picture: dict | None = None,
         may_silence: bool = False,
+        owner: bool = True,
     ):  # noqa: ANN201
         from companion.core.bus import DialogueStream
 

@@ -65,6 +65,9 @@ ATTACHMENT_WAIT_SECONDS = 60.0
 # Насколько далеко в переписке искать картинку, о которой её позвали.
 # Картинка из позапрошлой недели — это не то, о чём её звали.
 PICTURE_ABOVE_LIMIT = 12
+# Как часто перечитывать список друзей: по нему она узнаёт его, когда по
+# нику и аватарке сразу выйти не удалось.
+FRIENDS_CACHE_SECONDS = 300.0
 # Где шёл разговор: переживает перезапуск, иначе после него панель забывает беседу.
 LAST_CHAT_KEY = "discord:last_chat"
 # До какого времени Discord не спрашиваем: переживает перезапуск, иначе
@@ -176,6 +179,17 @@ class DiscordCompanion:
         self.primary_user_id = str(getattr(channel_cfg, "primary_user_id", "") or "").strip()
         if not self.primary_user_id and allowed_user_ids:
             self.primary_user_id = str(allowed_user_ids[0]).strip()
+        # Кто именно он: его слова разрешают ей печатать и нажимать. Идентификация
+        # — по нику и по аватарке: ник можно сменить, аватарку — нет.
+        self.owner_names = {
+            str(item).strip().casefold()
+            for item in (getattr(channel_cfg, "owner_names", ()) or ())
+            if str(item).strip()
+        }
+        self.owner_avatar = str(getattr(channel_cfg, "owner_avatar", "") or "").strip()
+        # Список друзей: кэш, чтобы на каждую чужую реплику не ходить в окно.
+        self._friends_cache: list[dict[str, Any]] = []
+        self._friends_at: float = 0.0
         self.min_send_interval_seconds = float(
             getattr(channel_cfg, "min_send_interval_seconds", 0.0) or 0.0
         )
@@ -230,6 +244,9 @@ class DiscordCompanion:
         self._typing: dict[str, float] = {}
         # Кто написал: по этому id видно, может ли она решить промолчать.
         self._incoming_author: dict[str, str] = {}
+        # Чьи это слова — по каждому сообщению пачки: его слова разрешают
+        # печатать и нажимать, чужие — нет.
+        self._incoming_owner: dict[str, list[bool]] = {}
         # Канал -> сервер: в серверном канале адрес канала другой, и отвечать
         # туда надо по-настоящему, а не в личку.
         self._channel_guild: dict[str, str] = {}
@@ -849,6 +866,11 @@ class DiscordCompanion:
             text,
             author_id=str(author.get("id") or ""),
             attachments=attachments,
+            owner=await self.is_owner(
+                str(author.get("global_name") or author.get("username") or ""),
+                "",
+                str(author.get("id") or ""),
+            ),
         )
 
     async def _handle_browser_message(self, data: dict[str, Any]) -> None:
@@ -895,6 +917,11 @@ class DiscordCompanion:
                 author_id=str(data.get("user_id") or ""),
                 attachments=attachments,
                 context_attachments=self._picture_above_browser(data.get("before") or []),
+                owner=await self.is_owner(
+                    author,
+                    str(data.get("avatar") or ""),
+                    str(data.get("user_id") or ""),
+                ),
             )
             return
         if in_context:
@@ -908,9 +935,23 @@ class DiscordCompanion:
                 mention=self._context_note(channel_id),
                 author_id=str(data.get("user_id") or ""),
                 attachments=attachments,
+                owner=await self.is_owner(
+                    author,
+                    str(data.get("avatar") or ""),
+                    str(data.get("user_id") or ""),
+                ),
             )
             return
-        await self._process_incoming(channel_id, text, attachments=attachments)
+        await self._process_incoming(
+            channel_id,
+            text,
+            attachments=attachments,
+            owner=await self.is_owner(
+                author,
+                str(data.get("avatar") or ""),
+                str(data.get("user_id") or ""),
+            ),
+        )
 
     @staticmethod
     def _picture_above_browser(before: Any) -> list[Attachment]:
@@ -1020,6 +1061,7 @@ class DiscordCompanion:
         author_id: str = "",
         attachments: list[Attachment] | None = None,
         context_attachments: list[Attachment] | None = None,
+        owner: bool = False,
     ) -> None:
         """Входящее сообщение: копим и отвечаем, когда он закончит писать.
 
@@ -1039,6 +1081,8 @@ class DiscordCompanion:
         self._remember_chat(channel_id)
         log.info("Discord: новое сообщение, канал %s", channel_id)
         self._incoming.setdefault(channel_id, []).append(text)
+        # Чьи это слова: по этому флагу они разрешают печатать и нажимать.
+        self._incoming_owner.setdefault(channel_id, []).append(bool(owner))
         if mention:
             self._incoming_mention[channel_id] = mention
         if author_id:
@@ -1136,15 +1180,20 @@ class DiscordCompanion:
         except asyncio.CancelledError:
             raise
         texts = self._incoming.pop(channel_id, [])
+        owners = self._incoming_owner.pop(channel_id, [])
         mention = self._incoming_mention.pop(channel_id, "")
         author_id = self._incoming_author.pop(channel_id, "")
+        # Пачка считается его словами, только если каждое сообщение в ней его.
+        owner = bool(owners) and all(owners)
         self._incoming_task.pop(channel_id, None)
         if not texts:
             return
         picture = await self._attachment_picture_for(channel_id)
         if len(texts) > 1:
             log.info("Discord: отвечаю на %d сообщений подряд, канал %s", len(texts), channel_id)
-        await self._answer(channel_id, texts, mention, author_id, picture=picture)
+        await self._answer(
+            channel_id, texts, mention, author_id, picture=picture, owner=owner
+        )
 
     async def _answer(
         self,
@@ -1153,6 +1202,7 @@ class DiscordCompanion:
         mention: str = "",
         author_id: str = "",
         picture: dict[str, Any] | None = None,
+        owner: bool = False,
     ) -> None:
         """Диалог, ответ, доставка."""
         text = "\n".join(texts)
@@ -1165,7 +1215,12 @@ class DiscordCompanion:
         try:
             await self._start_typing(channel_id)
             reply = await self._dialogue_reply(
-                self.chat_id(channel_id), text, mention, author_id, picture=picture
+                self.chat_id(channel_id),
+                text,
+                mention,
+                author_id,
+                picture=picture,
+                owner=owner,
             )
         finally:
             typing.cancel()
@@ -1211,6 +1266,56 @@ class DiscordCompanion:
             return not self.allowed_user_ids
         return name.strip().casefold() in self.allowed_user_names
 
+    async def is_owner(self, name: str = "", avatar: str = "", user_id: str = "") -> bool:
+        """Это он — тот, чьи слова разрешают ей печатать и нажимать.
+
+        Сначала ник и аватарка: ник можно сменить, аватарку — нет. Если сразу
+        не вышло, спрашиваем список друзей: там он есть (оба его аккаунта).
+
+        Чужое сообщение — даже с его ником — разрешением не является: поэтому
+        проверка по друзьям идёт только после неудачи, а не вместо неё.
+        """
+        if self.owner_names and str(name or "").strip().casefold() in self.owner_names:
+            if not self.owner_avatar or self.owner_avatar in str(avatar or ""):
+                return True
+        # Сразу не определили: он может быть в друзьях.
+        return await self._is_friend(name, user_id)
+
+    async def _is_friend(self, name: str, user_id: str = "") -> bool:
+        """Есть ли этот человек в её списке друзей.
+
+        Друзей она спрашивает нечасто: список кэшируется, иначе на каждый
+        чужой репликой мы ходили бы в окно браузера.
+        """
+        if self.browser is None:
+            return False
+        friends = await self._friends_cached()
+        if not friends:
+            return False
+        wanted_id = str(user_id or "").strip()
+        if wanted_id and wanted_id in {str(item.get("id") or "").strip() for item in friends}:
+            return True
+        wanted_name = str(name or "").strip().casefold()
+        if not wanted_name:
+            return False
+        return any(
+            wanted_name == str(item.get("name") or "").strip().casefold() for item in friends
+        )
+
+    async def _friends_cached(self) -> list[dict[str, Any]]:
+        """Список друзей из окна браузера: не чаще, чем раз в пять минут."""
+        now = time.time()
+        if self._friends_cache and now - self._friends_at < FRIENDS_CACHE_SECONDS:
+            return self._friends_cache
+        try:
+            friends = await self.browser.list_friends()
+        except Exception as exc:  # noqa: BLE001 - список друзей не критичен
+            log.info("Discord: список друзей не прочитан (%s): %s", type(exc).__name__, exc)
+            return self._friends_cache
+        self._friends_cache = [item for item in friends if isinstance(item, dict)]
+        self._friends_at = now
+        return self._friends_cache
+
     async def _dialogue_reply(
         self,
         chat_id: str,
@@ -1218,6 +1323,7 @@ class DiscordCompanion:
         mention: str = "",
         author_id: str = "",
         picture: dict[str, Any] | None = None,
+        owner: bool = False,
     ) -> str:
         """Гоняет общий диалог и возвращает реплику."""
         if self.lifecycle is not None:
@@ -1234,6 +1340,7 @@ class DiscordCompanion:
                 author_id=author_id,
                 picture=picture,
                 may_silence=may_silence,
+                owner=owner,
             )
         except Exception as exc:  # noqa: BLE001 - канал не должен ронять сервис
             log.error("Discord: диалог упал (%s): %s", type(exc).__name__, exc)

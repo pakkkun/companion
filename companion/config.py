@@ -143,6 +143,10 @@ class ChannelConfig:
     # Главный собеседник: его личка всегда слушается и не вытесняется другими
     # беседами. Пусто — берётся первый из allowed_user_ids.
     primary_user_id: str = ""
+    # Кто именно он: только его слова разрешают ей печатать и нажимать.
+    # Ник и аватарка: ник можно сменить, аватарку — нет.
+    owner_names: tuple[str, ...] = ()
+    owner_avatar: str = ""
     # Как часто спрашивать Discord, где вообще есть новое сообщение.
     # Окно слышит одну беседу, а личных бесед больше: этот опрос снимает
     # зависимость от того, на что сейчас смотрит вкладка.
@@ -615,6 +619,10 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             self_name=str(_sub(channels_raw, name).get("self_name", "")),
             primary_user_id=str(_sub(channels_raw, name).get("primary_user_id", "")),
+            owner_names=tuple(
+                str(item) for item in (_sub(channels_raw, name).get("owner_names") or [])
+            ),
+            owner_avatar=str(_sub(channels_raw, name).get("owner_avatar", "")),
             poll_interval_seconds=float(
                 _sub(channels_raw, name).get("poll_interval_seconds", 15.0)
             ),
