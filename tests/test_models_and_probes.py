@@ -74,6 +74,16 @@ def test_dialog_starts_with_glm_and_has_cli_backup(cfg):
     assert "deepseek-v4.1-flash" in dialog["fallbacks"]
 
 
+def test_dialog_does_not_wait_a_minute_for_the_first_word(cfg):
+    """Пауза до первого слова — это пауза, которую человек видит своими глазами.
+
+    23.10 glm молчал все 90 секунд, и ответ пришёл только от третьей модели.
+    """
+    dialog = cfg.role_models()["dialog"]
+    assert dialog["first_chunk_timeout_ms"] <= 25000
+    assert dialog["first_chunk_timeout_ms"] < dialog["timeout_ms"]
+
+
 def test_free_roles_do_not_use_paid_models(cfg):
     """Бюджет «$0» держится конфигом: платная модель только там, где разрешена."""
     router = Router(cfg)
