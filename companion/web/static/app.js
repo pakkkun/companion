@@ -76,6 +76,13 @@ function deliveryNote(meta) {
   return `не доставлено: ${meta.delivery_reason || "причина неизвестна"}`;
 }
 
+// Чья модель сказала эти слова. Это не «модель вообще», а та, что ответила
+// именно на эту реплику: по ней видно, переключился ли каскад на запасную.
+function modelNote(meta) {
+  if (!meta || !meta.model) return "";
+  return `через ${meta.model}`;
+}
+
 async function loadHistory() {
   // Пока грузили, беседа могла смениться: тогда показывать нечего — иначе
   // в зеркале Discord окажутся реплики из веба.
@@ -87,7 +94,10 @@ async function loadHistory() {
   if (historyLoaded) return;
   const data = await api.get("/api/chat/history?limit=60");
   if (chatTarget.channel !== target.channel) return;
-  (data.messages || []).forEach((m) => addMessage(m.role, m.text, localTime(m.ts, true)));
+  (data.messages || []).forEach((m) => {
+    const note = [localTime(m.ts, true), modelNote(parseMeta(m.meta))].filter(Boolean).join(" · ");
+    addMessage(m.role, m.text, note);
+  });
   historyLoaded = true;
 }
 
@@ -101,7 +111,9 @@ async function renderDiscordHistory(target = chatTarget) {
   rows
     .filter((m) => m.id > lastRenderedId)
     .forEach((m) => {
-      const note = [localTime(m.ts, true), deliveryNote(parseMeta(m.meta))].filter(Boolean).join(" · ");
+      const note = [localTime(m.ts, true), modelNote(parseMeta(m.meta)), deliveryNote(parseMeta(m.meta))]
+        .filter(Boolean)
+        .join(" · ");
       addMessage(m.role, m.text, note);
     });
   if (rows.length) lastRenderedId = rows[rows.length - 1].id;
@@ -226,9 +238,16 @@ $("#chat-form").addEventListener("submit", async (event) => {
           acc = evt.text || acc;
           bubble.querySelector("div").innerHTML = esc(acc);
           if (evt.emotion) bubble.dataset.emotion = JSON.stringify(evt.emotion);
+          const note = [
+            evt.emotion?.label || "",
+            `${Math.round((evt.emotion?.intensity || 0) * 100)}%`,
+            evt.model ? `через ${evt.model}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
           bubble.querySelector("div").insertAdjacentHTML(
             "afterend",
-            `<div class="meta-line">${esc(evt.emotion?.label || "")} · ${Math.round((evt.emotion?.intensity || 0) * 100)}%</div>`,
+            `<div class="meta-line">${esc(note)}</div>`,
           );
         } else if (evt.type === "error") {
           acc = evt.reason || "ошибка";
@@ -684,6 +703,30 @@ async function refreshSettings() {
   $("#settings-service").innerHTML = kvTable({ ...data.service, ...data.latency });
   $("#settings-memory").innerHTML = kvTable({ ...data.memory, ...data.autonomy, ...data.sleep });
   $("#settings-privacy").innerHTML = kvTable({ privacy: data.privacy, budgets: data.budgets });
+  // Кто в какой роли и кто ответил последним: цепочка видна целиком, вместе
+  // с запасными — по ней понятно, куда она переключится, если первая умрёт.
+  const models = data.models || {};
+  const roleRows = Object.entries(models.roles || {}).map(([role, r]) => ({
+    role,
+    chain: [r.primary, ...(r.fallbacks || [])].filter(Boolean).join(" → ") || "—",
+    last: r.last || "—",
+  }));
+  $("#settings-models").innerHTML = roleRows.length
+    ? table(roleRows, [
+        { label: "роль", key: "role" },
+        { label: "цепочка", key: "chain" },
+        { label: "ответила", key: "last" },
+      ])
+    : '<span class="pill">ролей нет</span>';
+  const recent = models.recent || [];
+  $("#models-recent").innerHTML = recent.length
+    ? table(recent, [
+        { label: "роль", key: "role" },
+        { label: "модель", get: (r) => r.alias || "—" },
+        { label: "заняло", get: (r) => `${(Math.round(r.ms / 100) / 10).toFixed(1)} с` },
+        { label: "итог", get: (r) => (r.ok ? "ответила" : "не вышло") },
+      ])
+    : '<span class="pill">вызовов ещё не было</span>';
   // Живые счётчики: кто съедает квоту — видно сразу.
   const spent = data.budget_spent || {};
   const rows = Object.entries(spent).map(([role, s]) => [

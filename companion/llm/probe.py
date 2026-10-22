@@ -165,6 +165,16 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
         return details
 
     details["stream"] = await _check_stream(client)
+    if not details["stream"]["ok"]:
+        # Модель, которая не умеет говорить, уже непригодна: вердикт тот же,
+        # но без трёх JSON- и трёх инструментных запросов по таймауту каждый.
+        # Без этого одна мёртвая модель задерживала всю ночную проверку на
+        # минуты, а остальные ждали очереди.
+        details["json_schema"] = {"ok": False, "note": "пропущено: поток не пошёл"}
+        details["tool_plan"] = {"ok": False, "note": "пропущено: поток не пошёл"}
+        details["ok"] = False
+        return details
+
     details["json_schema"] = await _check_json_schema(
         client, min_ratio=float(probe_cfg.get("min_json_valid_ratio", 0.8))
     )

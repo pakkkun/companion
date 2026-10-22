@@ -13,7 +13,7 @@ import logging
 import sqlite3
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -101,13 +101,34 @@ class Router:
         # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
         # не только лог, но и вызывающий код.
         self.last_first_chunk_ms: dict[str, float] = {}
-        # Журнал последних вызовов: роль, сколько занял, удался ли. По нему
-        # видно, что апстрим пошёл в тугую полосу, ещё до следующего запроса.
-        self._calls: deque[tuple[str, float, bool]] = deque(maxlen=30)
+        # Какая модель ответила последней по каждой роли: панель показывает это
+        # рядом с репликой, чтобы было видно, кто именно говорил её голосом.
+        self.last_alias: dict[str, str] = {}
+        # Журнал последних вызовов: роль, какая модель, сколько занял, удался
+        # ли. По нему видно и медленную полосу апстрима, и кто именно ответил
+        # на последнюю реплику — это должно быть видно в панели, а не только
+        # в логе.
+        self._calls: deque[tuple[str, str, float, bool]] = deque(maxlen=30)
 
-    def record_call(self, role: str, elapsed_ms: float, ok: bool) -> None:
+    def record_call(self, role: str, elapsed_ms: float, ok: bool, alias: str = "") -> None:
+        # «Кто ответил» — только про удачный вызов: провалившаяся модель
+        # ничего не сказала, и приписывать ей реплику нельзя.
+        if alias and ok:
+            self.last_alias[role] = alias
         self.last_first_chunk_ms[role] = elapsed_ms
-        self._calls.append((role, elapsed_ms, ok))
+        self._calls.append((role, alias, elapsed_ms, ok))
+
+    def recent_calls(self, limit: int = 12) -> list[dict[str, Any]]:
+        """Последние вызовы моделей, свежие сверху: роль, модель, время, удача."""
+        items = list(self._calls)[-max(1, limit):]
+        return [
+            {"role": role, "alias": alias, "ms": round(elapsed_ms), "ok": ok}
+            for role, alias, elapsed_ms, ok in reversed(items)
+        ]
+
+    def alias_for(self, role: str) -> str:
+        """Какая модель отвечала этой роли последней."""
+        return self.last_alias.get(role, "")
 
     def in_slow_lane(self, threshold_ms: int) -> bool:
         """Стоит ли экономить на дополнительных вызовах прямо сейчас.
@@ -118,14 +139,14 @@ class Router:
         """
         if not self._calls:
             return False
-        _role, elapsed_ms, ok = self._calls[-1]
+        _role, _alias, elapsed_ms, ok = self._calls[-1]
         if not ok:
             return True
         return elapsed_ms > threshold_ms
 
     def last_call(self, role: str) -> tuple[float, bool] | None:
         """Сколько занял последний вызов этой роли и удался ли он."""
-        for name, elapsed_ms, ok in reversed(self._calls):
+        for name, _alias, elapsed_ms, ok in reversed(self._calls):
             if name == role:
                 return elapsed_ms, ok
         return None
@@ -279,11 +300,15 @@ class Router:
         *,
         personal: bool = True,
         require_vision: bool = False,
+        on_model: Callable[[str], None] | None = None,
     ) -> AsyncIterator[str]:
         """Поток текста с каскадом: если первая модель не пошла — берём следующую.
 
         require_vision — ход с картинкой: модель без зрения молча проигнорировала
         бы изображение и ответила наугад, поэтому такие модели из цепочки уходят.
+
+        on_model зовётся с псевдонимом модели, которая взялась отвечать: по
+        нему вызывающий код помнит, чьим голосом сказана реплика.
         """
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
@@ -321,7 +346,7 @@ class Router:
             except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
-                self.record_call(role, (time.monotonic() - started) * 1000, False)
+                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.warning(
                     "Роль %s: модель %s не подошла (%s)%s",
                     role,
@@ -332,8 +357,10 @@ class Router:
                 continue
 
             self.usage.bump(role)
-            self.record_call(role, (time.monotonic() - started) * 1000, True)
+            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             log.info("Роль %s: ответ через %s", role, spec.id)
+            if on_model is not None:
+                on_model(spec.alias)
             yield first
             try:
                 async for chunk in agen:
@@ -381,11 +408,11 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
-                self.record_call(role, (time.monotonic() - started) * 1000, False)
+                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
-            self.record_call(role, (time.monotonic() - started) * 1000, True)
+            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return text
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
@@ -428,11 +455,11 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
-                self.record_call(role, (time.monotonic() - started) * 1000, False)
+                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
-            self.record_call(role, (time.monotonic() - started) * 1000, True)
+            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return data
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не вернула валидный JSON: "
@@ -487,11 +514,11 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
-                self.record_call(role, (time.monotonic() - started) * 1000, False)
+                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не разглядела картинку (%s)", role, spec.id, exc)
                 continue
             self.usage.bump(role)
-            self.record_call(role, (time.monotonic() - started) * 1000, True)
+            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return text
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не разглядела картинку: "

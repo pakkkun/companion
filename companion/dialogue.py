@@ -244,6 +244,10 @@ class Dialogue:
         self.config = config
         self.conn = conn
         self.router = router
+        # Чья модель сказала последнюю реплику. Пишется в метку сообщения:
+        # панель должна показывать, кто именно говорил её голосом, а не
+        # заставлять лезть за этим в лог.
+        self._turn_model = ""
         self.persona: Persona = load_persona(config)
         self.system_prompt = build_system_prompt(self.persona)
         self._persona_stamps = persona_stamps(config)
@@ -289,6 +293,26 @@ class Dialogue:
         self.persona = load_persona(self.config)
         self.system_prompt = build_system_prompt(self.persona)
         log.info("Личность перечитана: файлы промптов изменились")
+
+    def _system_prompt_now(self) -> str:
+        """Промпт с оговоркой, если инструментов сейчас нет.
+
+        Правила обещают руки, а шлюза может не быть: инструменты не собрались,
+        упали или это вовсе песочница. Тогда модель рассказывает, что
+        «открыла блокнот», хотя открывать было нечем. Слово о сделанном
+        должно быть правдой, поэтому оговорка идёт вместе с промптом, а не
+        живёт в надежде, что модель догадается.
+        """
+        if self.gateway is not None:
+            return self.system_prompt
+        return (
+            self.system_prompt
+            + "\n\n### Сейчас без рук\n"
+            "Инструментов сейчас нет: ты не можешь запускать программы, печатать,"
+            " нажимать, снимать экран, читать страницы и отправлять файлы."
+            " Просит действие — скажи, что сейчас не можешь. Не говори, что"
+            " сделала, если не делала."
+        )
 
     def _machine_line(self) -> str:
         obs_policy = self.config.tool_policy.get("machine_observation") or {}
@@ -756,6 +780,13 @@ class Dialogue:
         ключ, я не могу говорить» — а потом молчала там, где говорить могла.
         """
         with transaction(self.conn):
+            meta: dict[str, Any] = {}
+            if fallback:
+                # Это не её слова, а сообщение системы: без пометки она
+                # принимала отказ за собственное утверждение.
+                meta["fallback"] = True
+            elif self._turn_model:
+                meta["model"] = self._turn_model
             save_message(
                 self.conn,
                 channel=channel,
@@ -765,7 +796,7 @@ class Dialogue:
                 pad=state.pad(),
                 emotion=state.label,
                 intensity=state.intensity,
-                meta={"fallback": True} if fallback else None,
+                meta=meta or None,
             )
 
     def _use_appraisal_model(self) -> bool:
@@ -1211,18 +1242,19 @@ class Dialogue:
                 return stream
 
         use_opencode = self._prefers_opencode()
+        system_prompt = self._system_prompt_now()
         if use_opencode:
             # Транспорт OpenCode отдаёт одно сообщение: картинку в него не
             # положить, поэтому модель читает описание.
-            prompt = build_prompt_text(self.system_prompt, context, history_text)
+            prompt = build_prompt_text(system_prompt, context, history_text)
             messages: list[dict[str, Any]] = [
-                {"role": "system", "content": self.system_prompt},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ]
             image = ""
         else:
             messages = build_messages(
-                self.system_prompt,
+                system_prompt,
                 context,
                 model_text,
                 self.config.persona.history_window,
@@ -1250,9 +1282,16 @@ class Dialogue:
                 self._remember_reply(channel, chat_id, reply, state, fallback=True)
                 return stream
             call = self.parse_tool_call(text)
-            if not call or self.gateway is None:
+            if not call:
                 break
             name, args = call
+            if self.gateway is None:
+                # Инструментов нет вовсе — вызов не выполнится. Модель должна
+                # узнать, что действие не сделано: иначе она скажет «готово»,
+                # и это будет ложь о том, чего не было.
+                log.info("Модель позвала инструмент '%s', а инструментов нет", name)
+                tool_notes.append(f"{name}: инструментов сейчас нет — действие не выполнено")
+                break
             signature = f"{name}:{_call_signature(args)}"
             if signature == last_call:
                 # Тот же самый вызов второй раз подряд: он ничего не изменил.
@@ -1390,7 +1429,7 @@ class Dialogue:
 
         # 5. сохраняем её реплику вместе с состоянием в момент произнесения
         self._remember_reply(channel, chat_id, text, state)
-        await stream.finish(text=text, emotion=state.as_dict())
+        await stream.finish(text=text, emotion=state.as_dict(), model=self._turn_model)
 
         # факты достаём после ответа: диалог не должен ждать модельную обработку
         facts = await self.maybe_extract_facts(channel, chat_id)
@@ -1406,6 +1445,10 @@ class Dialogue:
             return False
         return bool(chain) and chain[0].transport == "opencode_cli"
 
+    def _note_model(self, alias: str) -> None:
+        """Запомнить, чья модель отвечает в этом ходу (для метки сообщения)."""
+        self._turn_model = alias
+
     async def _stream_text(
         self,
         messages: list[dict[str, Any]],
@@ -1416,8 +1459,15 @@ class Dialogue:
         """Собирает ответ из потока. Куски уходят в поток событий — панель видит текст живым."""
         params = {"conversation": conversation}
         chunks: list[str] = []
+        # Каждый поток начинается с чистого листа: если он не дойдёт до модели,
+        # реплика не должна получить чужое имя.
+        self._turn_model = ""
         async for piece in self.router.stream(
-            "dialog", messages, params, require_vision=require_vision
+            "dialog",
+            messages,
+            params,
+            require_vision=require_vision,
+            on_model=self._note_model,
         ):
             chunks.append(piece)
             if stream is not None and piece:

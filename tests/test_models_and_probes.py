@@ -1,0 +1,247 @@
+"""Живые модели, пробы дважды в сутки и «чья модель это сказала».
+
+Здесь проверяется то, что нельзя увидеть глазами: что в ролях нет мёртвых
+моделей, что отстранённая модель возвращается после следующей проверки и что
+реплика помнит, чьим голосом она сказана.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from companion.config import load_config
+from companion.db.db import connect, init_db
+from companion.dialogue import Dialogue
+from companion.llm.client import LLMError
+from companion.llm.router import ProbeResult, Router
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Модели, которые ушли из апстрима или недоступны: в цепочках их быть не должно.
+DEAD_ALIASES = {"zen-minimax", "minimax-m3.1-flash", "zen-beam", "gemini-flash", "groq-fast"}
+
+
+@pytest.fixture()
+def cfg():
+    return load_config(REPO_ROOT)
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "models.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def dialogue(cfg, db):
+    return Dialogue(cfg, db, Router(cfg))
+
+
+# --- роли -------------------------------------------------------------------
+
+
+def test_roles_reference_only_described_models(cfg):
+    """Каждое имя в роли описано: иначе модель молча выпадает из каскада."""
+    router = Router(cfg)
+    for role, spec in cfg.role_models().items():
+        for alias in [spec.get("primary"), *(spec.get("fallbacks") or [])]:
+            if not alias:
+                continue
+            assert router.spec_for(alias), f"Роль '{role}': модель '{alias}' не описана"
+
+
+def test_roles_do_not_name_dead_models(cfg):
+    """Мёртвая модель в цепочке — это лишняя попытка и задержка на каждом ходу."""
+    for role, spec in cfg.role_models().items():
+        chain = [spec.get("primary"), *(spec.get("fallbacks") or [])]
+        dead = DEAD_ALIASES.intersection(a for a in chain if a)
+        assert not dead, f"Роль '{role}' зовёт мёртвые модели: {sorted(dead)}"
+
+
+def test_dialog_starts_with_glm_and_has_cli_backup(cfg):
+    """Голос — glm, запас — deepseek, и оба есть через локальный CLI."""
+    dialog = cfg.role_models()["dialog"]
+    assert dialog["primary"] == "zen-glm"
+    assert dialog["fallbacks"][0] == "zen-deepseek"
+    # Если прокси ляжет, она продолжит говорить через CLI, а не замолчит.
+    assert "glm-5.3-flash" in dialog["fallbacks"]
+    assert "deepseek-v4.1-flash" in dialog["fallbacks"]
+
+
+def test_free_roles_do_not_use_paid_models(cfg):
+    """Бюджет «$0» держится конфигом: платная модель только там, где разрешена."""
+    router = Router(cfg)
+    for role, spec in cfg.role_models().items():
+        if spec.get("allow_cost"):
+            continue
+        for alias in [spec.get("primary"), *(spec.get("fallbacks") or [])]:
+            if alias:
+                assert not router.spec_for(alias).cost_hint, (
+                    f"Роль '{role}' без allow_cost зовёт платную '{alias}'"
+                )
+
+
+# --- пробы ------------------------------------------------------------------
+
+
+def test_failed_probe_benches_model_until_next_check(cfg):
+    """Провал отстраняет модель, но не навсегда: через 12 часов она снова в строю."""
+    router = Router(cfg)
+    now = datetime.now(UTC)
+
+    # Час назад модель не ответила — вердикт ещё свежий, из цепочки её убираем.
+    router.probes["zen-glm"] = ProbeResult(
+        ok=False, probed_at=(now - timedelta(hours=1)).isoformat(timespec="seconds")
+    )
+    aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
+    assert "zen-glm" not in aliases
+
+    # Тринадцать часов назад — вердикт устарел, модель снова пробуют первой.
+    router.probes["zen-glm"] = ProbeResult(
+        ok=False, probed_at=(now - timedelta(hours=13)).isoformat(timespec="seconds")
+    )
+    aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
+    assert aliases[0] == "zen-glm"
+
+
+def test_good_probe_does_not_drop_model(cfg):
+    """Прошедшая пробу модель остаётся на своём месте, сколько бы времени ни прошло."""
+    router = Router(cfg)
+    router.probes["zen-glm"] = ProbeResult(ok=True, probed_at="2020-01-01T00:00:00+00:00")
+    assert router.chain("dialog", personal=True)[0].alias == "zen-glm"
+
+
+def test_probe_stops_early_when_stream_is_dead(cfg, monkeypatch):
+    """Если модель не говорит, JSON- и инструментные проверки уже не нужны.
+
+    Без этого одна мёртвая модель держала ночную проверку минутами, и живые
+    ждали своей очереди.
+    """
+    import companion.llm.probe as probe
+
+    async def reachable(client):  # noqa: ARG001
+        return True, 120.0
+
+    async def stream_dead(client):  # noqa: ARG001
+        return {"ok": False, "note": "поток без текста"}
+
+    called: list[str] = []
+
+    async def json_check(*args, **kwargs):  # noqa: ARG001
+        called.append("json")
+        return {"ok": True}
+
+    monkeypatch.setattr(probe, "_check_reachable", reachable)
+    monkeypatch.setattr(probe, "_check_stream", stream_dead)
+    monkeypatch.setattr(probe, "_check_json_schema", json_check)
+    monkeypatch.setattr(probe, "build_client", lambda *a, **k: object())
+    monkeypatch.setattr(probe, "_key", lambda spec=None: "test-key")
+
+    details = asyncio.run(probe.probe_model(cfg, "zen-glm"))
+    assert details["ok"] is False
+    assert not called, "JSON-проверки не должны запускаться после мёртвого потока"
+    assert details["json_schema"]["ok"] is False
+
+
+# --- кто ответил ------------------------------------------------------------
+
+
+def test_recent_calls_remember_the_model(cfg):
+    """Журнал вызовов знает, кто ответил и кто провалился."""
+    router = Router(cfg)
+    router.record_call("dialog", 1200.0, True, "zen-glm")
+    router.record_call("dialog", 900.0, False, "zen-deepseek")
+
+    assert router.alias_for("dialog") == "zen-glm"
+    recent = router.recent_calls(2)
+    # Свежие сверху: последним был провал deepseek.
+    assert recent[0]["alias"] == "zen-deepseek"
+    assert recent[0]["ok"] is False
+    assert recent[1]["alias"] == "zen-glm"
+
+
+def test_failed_call_does_not_claim_the_reply(cfg):
+    """Провалившаяся модель ничего не сказала — приписывать ей реплику нельзя."""
+    router = Router(cfg)
+    router.record_call("dialog", 500.0, True, "zen-glm")
+    router.record_call("dialog", 900.0, False, "zen-mimo")
+    assert router.alias_for("dialog") == "zen-glm"
+
+
+def test_reply_remembers_which_model_said_it(dialogue, db):
+    """Метка сообщения: панель показывает модель рядом с репликой."""
+    dialogue._turn_model = "zen-glm"
+    dialogue._remember_reply("web", "local", "я тут", dialogue.emotions.load(db))
+
+    row = db.execute("SELECT meta FROM messages ORDER BY id DESC LIMIT 1").fetchone()
+    assert json.loads(row["meta"] or "{}")["model"] == "zen-glm"
+
+
+def test_system_fallback_does_not_pretend_a_model_spoke(dialogue, db):
+    """Честный отказ — это сообщение системы, а не её слова."""
+    dialogue._turn_model = "zen-glm"  # модель пыталась, но ответ не дошёл
+    dialogue._remember_reply(
+        "web", "local", "у меня внутри что-то сломалось", dialogue.emotions.load(db), fallback=True
+    )
+
+    row = db.execute("SELECT meta FROM messages ORDER BY id DESC LIMIT 1").fetchone()
+    meta = json.loads(row["meta"] or "{}")
+    assert meta.get("fallback") is True
+    assert "model" not in meta
+
+
+class _NamedRouter:
+    """Роутер, который сразу говорит, чья модель отвечает."""
+
+    def __init__(self, alias: str) -> None:
+        self.alias = alias
+        self.seen: list[str] = []
+
+    async def stream(self, role, messages, params=None, *, personal=True, require_vision=False,
+                     on_model=None):  # noqa: ARG002
+        if on_model is not None:
+            on_model(self.alias)
+        yield "привет"
+
+
+def test_stream_tells_the_dialogue_who_answered(cfg, db):
+    """Имя модели доходит до диалога через колбэк, а не угадывается потом."""
+    router = _NamedRouter("zen-deepseek")
+    dialogue = Dialogue(cfg, db, router)
+    text = asyncio.run(dialogue._stream_text([], "web"))
+    assert text == "привет"
+    assert dialogue._turn_model == "zen-deepseek"
+
+
+# --- промпт без инструментов -------------------------------------------------
+
+
+def test_prompt_warns_when_she_has_no_hands(dialogue):
+    """Без шлюза правила обещают руки, которых нет: модель должна знать правду."""
+    dialogue.gateway = None
+    prompt = dialogue._system_prompt_now()
+    assert "Сейчас без рук" in prompt
+    assert "Не говори, что" in prompt
+
+
+def test_prompt_keeps_silent_when_tools_are_available(dialogue):
+    """Когда руки есть, оговорка не нужна: она только сбивает с толку."""
+    dialogue.gateway = object()
+    assert "Сейчас без рук" not in dialogue._system_prompt_now()
+
+
+def test_router_raises_when_every_model_is_probed_dead(cfg):
+    """Если все модели отстранены, ошибка должна быть понятной, а не пустой."""
+    router = Router(cfg)
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    for alias in ["zen-glm", "zen-deepseek", "zen-mimo", "glm-5.3-flash", "deepseek-v4.1-flash"]:
+        router.probes[alias] = ProbeResult(ok=False, probed_at=now)
+    with pytest.raises(LLMError):
+        router.chain("dialog", personal=True)

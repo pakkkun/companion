@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,7 @@ from ..core.persona import persona_summary
 from ..core.session import SessionRegistry
 from ..db.db import connect, init_db, set_kv
 from ..dialogue import Dialogue
+from ..llm.probe import aliases_to_probe, run_probes
 from ..llm.router import Router
 from ..machine import sensors
 from ..memory import store
@@ -266,6 +267,65 @@ async def _discord_info_full(bot: Any) -> dict[str, Any]:
     return info
 
 
+def _models_view(cfg: AppConfig, router: Router) -> dict[str, Any]:
+    """Кто в какой роли отвечает и кто отвечал последним.
+
+    Панель показывает это рядом с репликой и в настройках: видно не «модель
+    вообще», а конкретную модель, которая сказала конкретные слова.
+    """
+    roles: dict[str, Any] = {}
+    for role, spec in cfg.role_models().items():
+        roles[role] = {
+            "primary": spec.get("primary"),
+            "fallbacks": list(spec.get("fallbacks") or []),
+            "last": router.alias_for(role),
+        }
+    return {"roles": roles, "recent": router.recent_calls(12)}
+
+
+async def _probe_loop(conn: sqlite3.Connection, router: Router) -> None:
+    """Прогонять пробы моделей дважды в сутки — интервал из models.yaml.
+
+    Модель, провалившая пробу, отстраняется только до следующей проверки:
+    вердикт живёт probe.ttl_days, после чего роутер снова пробует её на
+    прежнем месте в цепочке. Так переименование модели или временный сбой
+    не отнимают у неё место навсегда.
+    """
+    cfg = router.config
+    probe_cfg = cfg.models.get("probe") or {}
+    interval = max(3600.0, float(probe_cfg.get("interval_hours", 12) or 12) * 3600.0)
+    aliases = aliases_to_probe(cfg)
+    if not aliases:
+        return
+    # Первая проверка — не в ту же секунду, что старт: сервис только поднялся,
+    # и человек скорее всего сразу к ней обращается.
+    await asyncio.sleep(float(probe_cfg.get("first_delay_seconds", 180) or 180))
+    while True:
+        try:
+            due = True
+            row = conn.execute("SELECT MAX(probed_at) AS ts FROM model_probe").fetchone()
+            last = str(row["ts"]) if row and row["ts"] else ""
+            if last:
+                try:
+                    probed = datetime.fromisoformat(last.replace("Z", "+00:00"))
+                    if probed.tzinfo is None:
+                        probed = probed.replace(tzinfo=UTC)
+                    due = (datetime.now(UTC) - probed).total_seconds() >= interval
+                except ValueError:
+                    due = True
+            if due:
+                log.info("Пробы моделей: проверяю %d моделей", len(aliases))
+                await run_probes(cfg, conn, aliases)
+                # Свежие вердикты — сразу в работу: иначе роутер держит старые
+                # до перезапуска сервиса.
+                router.load_probes(conn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - пробы не должны ронять сервис
+            log.warning("Пробы моделей не удались: %s", exc)
+        await asyncio.sleep(600)
+
+
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
     state: dict[str, Any] = {
@@ -322,6 +382,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             background=set(),
         )
         autonomy.start()
+        # Пробы моделей дважды в сутки: если модель перестала отвечать, она
+        # выпадает из ротации до следующей проверки, а вернулась — встаёт на
+        # своё же место. Без этого мёртвая модель стоит первой неделями.
+        probe_task = asyncio.create_task(_probe_loop(conn, router), name="model-probes")
         log.info(
             "Веб готов: личность=%s, инструментов=%d, автономия=%s",
             dialogue.persona.name,
@@ -380,6 +444,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         try:
             yield
         finally:
+            probe_task.cancel()
             if discord_bot is not None:
                 await discord_bot.stop()
             await autonomy.stop()
@@ -544,6 +609,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "sessions": [s.to_dict() for s in registry.all()],
             "models": {
                 "chain": chain,
+                **_models_view(cfg, router),
                 "probes": {k: {"ok": v.ok, "at": v.probed_at} for k, v in router.probes.items()},
             },
             "tools": {
@@ -902,6 +968,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "privacy": cfg.models.get("privacy"),
             "budgets": cfg.models.get("budgets"),
             "budget_spent": _budget_spent(state["router"], cfg),
+            "models": _models_view(cfg, state["router"]),
         }
 
     @app.get("/api/facts/{fact_id}/evidence")

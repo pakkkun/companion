@@ -55,16 +55,19 @@ providers:
 
 models:
   # --- Бесплатные через локальный zen-proxy (zero-retention) -----------------
-  # Порядок неслучаен: minimax и beam отвечают быстрее всех (1–4 с),
-  # deepseek и mimo точнее в JSON, но думают дольше (4–7 с).
-  # Имена бесплатных моделей у OpenCode меняются: space-bunny-free стал
-  # minimax-m3.1-flash-free. Проба сама отсеет нерабочие.
+  # 22.10: minimax исчез из апстрима («provider.no-route» и через прокси, и
+  # через CLI). Алиас оставлен на память: появится снова — его возвращает
+  # одна строка в роли. В ролях его больше нет, иначе каждый ход тратит
+  # попытку на мёртвую модель.
+  # Порядок неслучаен: glm отвечает быстрее всех (3 с) и держит JSON и зрение,
+  # deepseek и mimo точнее в JSON, но думают дольше.
   zen-minimax:
     id: minimax-m3.1-flash-free
     provider: zen_proxy
     privacy: zero_retention
     params: { reasoning_effort: minimal }   # меньше размышлений — меньше пауза перед ответом
     caps: { context: 200000, output: 32000, vision: true, tools: true }
+  # 22.10: beam недоступен в стране и отваливается таймаутом. Из ролей убран.
   zen-beam:
     id: beam-free
     provider: zen_proxy
@@ -146,8 +149,14 @@ models:
 
 roles:
   dialog:
-    primary: zen-minimax
-    fallbacks: [zen-beam, zen-deepseek, minimax-m3.1-flash, gemini-flash, groq-fast, glm-5.3-flash]
+    # 22.10: минимакс ушёл из апстрима (provider.no-route и через прокси, и
+    # через CLI), beam недоступен в стране, gemini и groq без ключей.
+    # Замер по пять ответов на модель: glm 3.2 с и самый живой голос,
+    # deepseek 3.9 с, mimo 17 с. Поэтому glm первым, deepseek запасным.
+    primary: zen-glm
+    # Две последние — тот же glm и deepseek, но через локальный CLI: если
+    # прокси ляжет, она продолжит говорить, а не замолчит.
+    fallbacks: [zen-deepseek, zen-mimo, glm-5.3-flash, deepseek-v4.1-flash]
     requires: [stream, tool_call]
     # Лимит ответа — 1000, а не 400: модель на длинном промпте часть лимита
     # съедает размышлениями, и до текста не доходит (в логах было видно
@@ -163,24 +172,25 @@ roles:
     # Оценка эмоции идёт перед ответом, поэтому у неё короткий поводок:
     # лучше эвристика за полсекунды, чем минута ожидания ради нюанса.
     # Цепочки нет: если модель не ответила — эвристика, и ход не встаёт.
-    primary: zen-minimax
-    fallbacks: []
+    primary: zen-glm
+    # deepseek держит JSON, но медленно (10.5 с) — потому лимит не 7 с, а 12.
+    fallbacks: [zen-deepseek]
     requires: [structured]
     params: { temperature: 0.2 }
-    timeout_ms: 7000
+    timeout_ms: 12000
     retries: 0
 
   autonomy:
-    primary: zen-minimax
-    fallbacks: [zen-deepseek, zen-mimo, groq-fast, gemini-flash, minimax-m3.1-flash]
+    primary: zen-glm
+    fallbacks: [zen-deepseek, zen-mimo]
     requires: [structured]
     params: { temperature: 0.6 }
     timeout_ms: 90000
     retries: 1
 
   summary:
-    primary: zen-beam
-    fallbacks: [zen-deepseek, minimax-m3.1-flash, gemini-flash]
+    primary: zen-glm
+    fallbacks: [zen-deepseek, zen-mimo]
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
     timeout_ms: 90000
@@ -189,15 +199,10 @@ roles:
 
   vision:
     # Экран — это личное: сначала zero-retention модель, у которой есть зрение.
-    # Замер на кадре 1936×1056: glm 2.4 с, minimax 2.8 с, nemotron 37 с.
-    # Быстрая модель идёт первой, точная — запасной.
-    # Gemini (free_tier) может улучшать свои модели на диалогах, поэтому он
-    # только в самом конце.
-    # 21.10: zen-glm стал принимать запрос и не отвечать — ждать его 60 секунд
-    # нельзя, до резервных моделей не дойти. Основным стоит minimax, таймаут
-    # короткий: зависшая модель не должна съедать весь вызов.
-    primary: zen-minimax
-    fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
+    # 22.10 замер на картинке с текстом: glm 1.1 с, deepseek 2.0 с,
+    # nemotron 2.5 с, mimo 4.7 с — и все четыре прочитали надпись. Первым glm.
+    primary: zen-glm
+    fallbacks: [zen-deepseek, zen-mimo]
     requires: [vision]
     # Температура 0: один и тот же кадр должен читаться одинаково. При 0.3 модель
     # зрения на мелком тексте то читала «Godfrey Icon», то «Clifford Icon».
@@ -207,9 +212,8 @@ roles:
 
   vision_precise:
     # Перечитывание кадра в натуральную величину, когда текст не разобрался.
-    # Точная модель отвечает дольше, но читает дословно.
-    primary: zen-minimax
-    fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
+    primary: zen-glm
+    fallbacks: [zen-deepseek, zen-mimo]
     requires: [vision]
     params: { temperature: 0 }
     timeout_ms: 90000
@@ -218,8 +222,8 @@ roles:
   vision_watch:
     # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
     # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
-    primary: zen-minimax
-    fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
+    primary: zen-glm
+    fallbacks: [zen-deepseek]
     requires: [vision]
     params: { temperature: 0 }
     # Слежение берёт кадр каждые несколько секунд: зависшая модель здесь
@@ -230,16 +234,19 @@ roles:
   thinking:
     # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
     # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
-    primary: zen-minimax
-    fallbacks: [zen-beam, zen-deepseek, minimax-m3.1-flash]
+    primary: zen-glm
+    fallbacks: [zen-deepseek, zen-mimo]
     requires: [structured]
     params: { temperature: 0.7 }
     timeout_ms: 60000
     retries: 1
 
   quality:
+    # Запасная роль «подороже и поумнее»: в коде пока не вызывается, но
+    # пусть будет живой. 22.10: fallback на minimax был мёртвым (модель ушла
+    # из апстрима) — лучше бесплатная glm, чем пустая строка в цепочке.
     primary: haiku
-    fallbacks: [minimax-m3.1-flash]
+    fallbacks: [zen-glm]
     allow_cost: true
 
 budgets:
@@ -276,4 +283,10 @@ probe:
   min_json_valid_ratio: 0.8
   min_tool_plan_valid: 0.66
   max_dialog_p50_ms: 3000
-  ttl_days: 7
+  # Сколько живёт вердикт пробы. 0.5 суток при проверке дважды в день:
+  # модель, которая ушла на таймаут, отстранена до следующей проверки, а
+  # если она снова отвечает — возвращается на своё же место в цепочке
+  # (место задаётся порядком в роли, а не результатом пробы).
+  ttl_days: 0.5
+  # Как часто прогонять пробы: два раза в сутки, в фоне.
+  interval_hours: 12
