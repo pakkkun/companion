@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
@@ -299,3 +300,27 @@ async def test_the_tool_refuses_when_screenshots_are_forbidden(tmp_path: Path):
     assert result["ok"] is False
     assert watch_mod.watch_mode(conn)["on"] is False
     conn.close()
+
+
+def test_a_fresh_frame_of_another_look_is_not_deleted(tmp_path: Path):
+    """Два взгляда одновременно: чужой свежий кадр не исчезает под чтением.
+
+    Раньше чистка удаляла всё, кроме своего кадра, — и второй взгляд падал
+    с «No such file or directory» на своём же снимке.
+    """
+    folder = tmp_path / "shots"
+    folder.mkdir(parents=True, exist_ok=True)
+    watcher = ScreenWatcher(FakeConfig(tmp_path), FakeRouter())
+    mine = folder / "watch-20261023-000000-000.png"
+    other = folder / "watch-20261023-000000-001.png"
+    old = folder / "watch-20261001-000000-000.png"
+    for path in (mine, other, old):
+        path.write_bytes(PNG)
+    past = time.time() - 3600
+    os.utime(old, (past, past))
+
+    watcher._forget_old(folder, keep=mine)
+
+    assert mine.exists()
+    assert other.exists()
+    assert not old.exists()

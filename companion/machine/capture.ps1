@@ -38,6 +38,10 @@ if ($bounds.Width -le 0 -or $bounds.Height -le 0) {
 
 $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+# Пишем во временный файл и переименовываем: недописанный снимок не должен
+# попасть туда, откуда его уже читают. Своё имя на процесс — чтобы два
+# одновременных снимка не мешали друг другу.
+$temp = "$Path.$PID.tmp"
 try {
     $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
 
@@ -54,15 +58,19 @@ try {
         try {
             $graphics2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
             $graphics2.DrawImage($bitmap, 0, 0, $width, $height)
-            $small.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $small.Save($temp, [System.Drawing.Imaging.ImageFormat]::Png)
         } finally {
             $graphics2.Dispose()
             $small.Dispose()
         }
     } else {
-        $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bitmap.Save($temp, [System.Drawing.Imaging.ImageFormat]::Png)
     }
+    Move-Item -LiteralPath $temp -Destination $Path -Force
 } finally {
+    if (Test-Path -LiteralPath $temp) {
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
     $graphics.Dispose()
     $bitmap.Dispose()
 }

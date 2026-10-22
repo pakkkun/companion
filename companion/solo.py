@@ -353,7 +353,12 @@ class SoloChat:
         всего рабочего стола модель уменьшает, мелкий текст рассыпается, и
         она читает его по-разному — или додумывает.
         """
-        from .machine.screen import READ_SCREEN_RULES, active_window_region, capture_screen
+        from .machine.screen import (
+            READ_SCREEN_RULES,
+            active_window_region,
+            capture_screen,
+            shot_path,
+        )
 
         if not screenshot_allowed(self.config):
             return {"ok": False, "reason": "снимки экрана запрещены политикой"}
@@ -362,9 +367,7 @@ class SoloChat:
         active = active_window_region()
         if active is not None:
             region, window_title = active
-        path = capture_screen(
-            SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
-        )
+        path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         image = path.read_bytes()

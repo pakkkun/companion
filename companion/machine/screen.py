@@ -14,6 +14,7 @@ import ctypes
 import logging
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +155,36 @@ def _remember_scale(dest: Path) -> None:
         _capture_scale = 1.0
 
 
+def shot_path(folder: Path, prefix: str = "shot", suffix: str = "") -> Path:
+    """Имя нового снимка: секунды и миллисекунды.
+
+    До миллисекунд имена совпадали у двух снимков, снятых в одну секунду:
+    второй Save падал с «generic error in GDI+», а первый файл мог быть уже
+    занят чтением. Кадры наблюдения и разовые снимки живут в одной папке,
+    поэтому время в имени — до тысячных.
+    """
+    now = datetime.now()
+    stamp = f"{now:%Y%m%d-%H%M%S}-{now.microsecond // 1000:03d}"
+    return Path(folder) / f"{prefix}-{stamp}{suffix}.png"
+
+
+def _free_name(dest: Path) -> Path:
+    """Свободное имя рядом с желаемым: снимок не должен затирать чужой.
+
+    Миллисекунды в имени почти всегда разводят два снимка, но «почти» здесь
+    мало: два взгляда в одну миллисекунду затирали бы друг друга, и один из
+    них читал бы не свой кадр.
+    """
+    if not dest.exists():
+        return dest
+    stem, suffix = dest.stem, dest.suffix
+    for index in range(2, 100):
+        candidate = dest.with_name(f"{stem}-{index}{suffix}")
+        if not candidate.exists():
+            return candidate
+    return dest
+
+
 def capture_screen(
     dest: Path,
     *,
@@ -178,6 +209,7 @@ def capture_screen(
         return None
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = _free_name(dest)
     args = [
         "powershell",
         "-NoProfile",

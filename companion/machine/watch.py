@@ -27,13 +27,22 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .screen import READ_SCREEN_RULES, active_window_region, capture_screen, read_text_in_image
+from .screen import (
+    READ_SCREEN_RULES,
+    active_window_region,
+    capture_screen,
+    read_text_in_image,
+    shot_path,
+)
 from .verify import known_windows, suspect_names
 
 log = logging.getLogger(__name__)
 
 # Как выглядит её собственный взгляд на экран в журнале наблюдений.
 WATCH_KIND = "screen"
+
+# Сколько секунд кадр считается свежим: его может читать второй взгляд.
+FRESH_SECONDS = 120.0
 
 # Ключ в kv: включён ли режим слежения.
 MODE_KEY = "vision:watch:mode"
@@ -427,7 +436,7 @@ class ScreenWatcher:
     def _capture(self, shots_dir: Path, region: tuple[int, int, int, int]) -> tuple[str, Path | None]:
         """Уменьшенный кадр активного окна и его отпечаток."""
         width = int(self._setting("watch_max_width", 1280) or 0)
-        path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}.png"
+        path = shot_path(shots_dir, "watch")
         shot = capture_screen(path, max_width=width, region=region)
         if shot is None:
             return "", None
@@ -437,7 +446,7 @@ class ScreenWatcher:
         self, shots_dir: Path, region: tuple[int, int, int, int]
     ) -> Path | None:
         """Тот же кадр в натуральную величину: когда мелкий текст не читается."""
-        path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}-full.png"
+        path = shot_path(shots_dir, "watch", "-full")
         return capture_screen(path, region=region)
 
     def _ocr_text(self, shots_dir: Path, region: tuple[int, int, int, int]) -> str:
@@ -492,11 +501,24 @@ class ScreenWatcher:
         return any(marker in lowered for marker in UNCLEAR_MARKERS)
 
     def _forget_old(self, shots_dir: Path, keep: Path) -> None:
-        """Оставить только последний кадр наблюдения: диск не должен расти."""
+        """Оставить только последний кадр наблюдения: диск не должен расти.
+
+        Свежие кадры не трогаем: рядом может идти второй взгляд (автономия и
+        инструмент смотрят одновременно), и он ещё читает свой снимок. Раньше
+        здесь удалялось всё, кроме своего, — и чужой кадр исчезал прямо под
+        чтением: «No such file or directory».
+        """
+        cutoff = time.time() - FRESH_SECONDS
         try:
             for old in shots_dir.glob("watch-*.png"):
-                if old != keep:
+                if old == keep:
+                    continue
+                try:
+                    if old.stat().st_mtime >= cutoff:
+                        continue
                     old.unlink(missing_ok=True)
+                except OSError:
+                    continue
         except OSError as exc:  # noqa: BLE001 - чистка не критична
             log.debug("Старые кадры наблюдения не убраны: %s", exc)
 

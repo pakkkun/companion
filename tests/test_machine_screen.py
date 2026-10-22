@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import companion.machine.input as input_module
 import companion.machine.screen as screen_module
 
@@ -124,3 +127,49 @@ def test_capture_screen_keeps_the_native_size(monkeypatch, tmp_path):
     assert args[args.index("-MaxWidth") + 1] == "0"
     assert args[args.index("-Width") + 1] == "800"
     assert screen_module.capture_scale() == 1.0
+
+
+def test_shot_names_carry_milliseconds(tmp_path):
+    """Имя снимка различает кадры внутри одной секунды."""
+    name = screen_module.shot_path(tmp_path, "watch").name
+    assert re.fullmatch(r"watch-\d{8}-\d{6}-\d{3}\.png", name), name
+
+
+def test_a_busy_name_does_not_overwrite_a_shot(tmp_path):
+    """Два снимка в одну миллисекунду — два файла, а не один поверх другого."""
+    taken = tmp_path / "shot-1.png"
+    taken.write_bytes(b"old")
+    free = screen_module._free_name(taken)
+    assert free != taken
+    assert not free.exists()
+    assert free.name.startswith("shot-1")
+
+
+def test_capture_returns_the_real_path_and_keeps_the_old_file(monkeypatch, tmp_path):
+    """Снимок с занятым именем уходит рядом, а прежний файл остаётся целым.
+
+    «Generic error in GDI+» в логе — это как раз запись поверх файла,
+    который в этот момент читали.
+    """
+    dest = tmp_path / "shot.png"
+    dest.write_bytes(b"old")
+
+    class _Proc:
+        returncode = 0
+        stderr = b""
+
+    def _run(args, **kwargs):  # noqa: ANN001, ANN202 - подмена запуска скрипта
+        target = args[args.index("-Path") + 1]
+        Path(target).write_bytes(b"\x89PNG\r\n\x1a\n")
+        return _Proc()
+
+    monkeypatch.setattr(screen_module.subprocess, "run", _run)
+    monkeypatch.setattr(screen_module, "_remember_scale", lambda path: None)
+    monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
+
+    path = screen_module.capture_screen(dest, region=(0, 0, 100, 100))
+
+    assert path is not None
+    assert path != dest
+    assert dest.read_bytes() == b"old"
+    assert path.exists()
