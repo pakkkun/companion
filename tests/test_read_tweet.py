@@ -53,3 +53,13 @@ async def test_a_broken_link_is_not_a_crash():
     # Сети может не быть — это не повод упасть.
     assert isinstance(result, dict)
     assert "ok" in result
+
+
+def test_the_describe_argument_takes_a_question_or_a_flag():
+    """Модель понимает «описать картинку» и как вопрос, и как да/нет."""
+    registry = register_all(Registry())
+    tool = registry.get("web.read_tweet")
+    assert tool is not None
+    spec = tool.schema["properties"]["describe"]
+    assert "string" in spec["type"]
+    assert "boolean" in spec["type"]

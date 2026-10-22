@@ -927,7 +927,7 @@ def _register_web(registry: Registry) -> None:
             "properties": {
                 "url": {"type": "string", "description": "ссылка на пост X"},
                 "describe": {
-                    "type": "string",
+                    "type": ["string", "boolean"],
                     "description": "описать картинку поста: вопрос своими словами; пусто — не разглядывать",
                 },
             },

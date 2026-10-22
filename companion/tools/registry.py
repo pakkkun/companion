@@ -110,6 +110,19 @@ def validate_args(tool: Tool, args: dict[str, Any]) -> str:
         if not spec:
             continue
         expected = spec.get("type")
+        if isinstance(expected, list):
+            # "type": ["string", "boolean"] — годятся оба: модель по-разному
+            # понимает «описать картинку» и не должна платить ошибкой за это.
+            types = {
+                "string": str,
+                "boolean": bool,
+                "integer": int,
+                "number": (int, float),
+            }
+            allowed = [types.get(item, object) for item in expected]
+            if not any(isinstance(value, item) for item in allowed):
+                return f"аргумент {key} должен быть одним из: {', '.join(expected)}"
+            continue
         if expected == "string" and not isinstance(value, str):
             return f"аргумент {key} должен быть строкой"
         if expected in ("number", "integer") and not isinstance(value, (int, float)):
