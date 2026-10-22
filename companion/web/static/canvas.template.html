@@ -52,6 +52,12 @@ window.__draw = function (plan) {
   }
   return { ok: true, drawn: drawn, size: [canvas.width, canvas.height] };
 };
+// Последняя картинка не теряется при перезагрузке страницы: штрихи лежат
+// в её папке, и страница рисует их сама.
+window.__SAVED = __SAVED_STROKES__;
+if (window.__SAVED) {
+  window.__draw(window.__SAVED);
+}
 </script>
 </body>
 </html>

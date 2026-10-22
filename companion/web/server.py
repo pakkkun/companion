@@ -70,6 +70,18 @@ def _panel_version() -> str:
     return str(stamp)
 
 
+def _canvas_saved(cfg: AppConfig) -> str:
+    """Штрихи последнего рисунка — в страницу, чтобы холст переживал перезагрузку."""
+    path = cfg.root / "data" / "her" / "canvas.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "null"
+    if not isinstance(data, dict):
+        return "null"
+    return json.dumps(data, ensure_ascii=False)
+
+
 def _her_escape(text: str) -> str:
     """Текст в HTML: всё, что пришло из базы, — данные, а не разметка."""
     import html
@@ -966,6 +978,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         html = html.replace("__CANVAS_WIDTH__", str(width)).replace(
             "__CANVAS_HEIGHT__", str(height)
         )
+        # Последний рисунок подставляется в страницу: после перезагрузки
+        # холст не пустой, а тот, который она нарисовала.
+        html = html.replace("__SAVED_STROKES__", _canvas_saved(cfg))
         return HTMLResponse(html, headers=_NO_CACHE)
 
     @app.get("/her")
