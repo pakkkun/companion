@@ -81,6 +81,11 @@ class ToolGateway:
         self.verbal_window_minutes = float(approval.get("window_minutes", 15) or 15)
 
         fs = policy.get("filesystem") or {}
+        # Корни, куда можно только читать: например, папка загрузок — там то,
+        # что она сама скачала, чтобы потом отправить. Записать туда нельзя.
+        self.read_only_roots: list[str] = [
+            str((Path(self.root) / str(p)).resolve()) for p in (fs.get("read_only_roots") or [])
+        ]
         # Корни песочницы — относительно корня репозитория: в политике они
         # короткие («data/her»), а проверка идёт по абсолютному пути.
         self.sandbox_roots: list[str] = [
@@ -106,8 +111,12 @@ class ToolGateway:
 
     # --- проверки ------------------------------------------------------------
 
-    def check_path(self, path: str) -> tuple[bool, str]:
-        """Песочница: путь разрешён только внутри sandbox_roots и не в запрещённых зонах."""
+    def check_path(self, path: str, *, writable: bool = True) -> tuple[bool, str]:
+        """Песочница: путь разрешён только внутри sandbox_roots и не в запрещённых зонах.
+
+        writable=False — пускаем ещё и корни «только для чтения»: папку
+        загрузок, где лежит то, что она сама скачала. Записать туда нельзя.
+        """
         lowered = path.lower().replace("\\", "/")
         for forbidden in self.forbidden:
             if lowered.startswith(forbidden.lower()):
@@ -115,17 +124,25 @@ class ToolGateway:
         for pattern in self.forbidden_patterns:
             if pattern.strip("*") and pattern.strip("*") in lowered:
                 return False, "путь попадает под запрещённый шаблон"
-        if not self.sandbox_roots:
-            return False, "доступ к файлам выключен: песочница пуста"
         from pathlib import Path
 
-        resolved = Path(path).resolve()
-        for root in self.sandbox_roots:
+        try:
+            resolved = Path(path).resolve()
+        except OSError:
+            return False, "не поняла путь"
+        roots = list(self.sandbox_roots)
+        if not writable:
+            roots += self.read_only_roots
+        if not roots:
+            return False, "доступ к файлам выключен: песочница пуста"
+        for root in roots:
             try:
                 resolved.relative_to(Path(root).resolve())
                 return True, ""
             except ValueError:
                 continue
+        if not writable and self.read_only_roots:
+            return False, "путь вне песочницы"
         return False, "путь вне песочницы"
 
     def check_attach_path(self, path: str) -> tuple[bool, str]:
@@ -270,7 +287,9 @@ class ToolGateway:
                 if tool.file_scope == ATTACH:
                     allowed, reason = self.check_attach_path(path)
                 else:
-                    allowed, reason = self.check_path(path)
+                    # Писать можно только в песочницу; читать — ещё и из корней
+                    # «только для чтения» (папка загрузок).
+                    allowed, reason = self.check_path(path, writable=tool.policy != READ)
                 if not allowed:
                     self._audit(name, args, "denied", summary=reason)
                     return ToolResult(ok=False, reason=reason)
