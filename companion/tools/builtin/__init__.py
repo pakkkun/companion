@@ -177,8 +177,9 @@ def _register_memory(registry: Registry) -> None:
         "knowledge.remember",
         "Записать то, что ты подметила сама: своя база знаний, не факты о нём. "
         "Вкладка (category) — путь, вложенность через «/»: «Игры / Elden Ring». "
-        "Если такая запись уже есть — она обновится, а не задвоится. Если знание "
-        "больше не верно — передай record_id и updated=0.",
+        "Если такая запись уже есть — она обновится, а не задвоится. "
+        "Снять запись (она больше не нужна или оказалась мусором) — передай "
+        "record_id и updated=0, title и text тогда не нужны.",
         {
             "type": "object",
             "properties": {
@@ -201,7 +202,6 @@ def _register_memory(registry: Registry) -> None:
                     "description": "1 — обновить запись, 0 — снять её",
                 },
             },
-            "required": ["title", "text"],
         },
         policy=WRITE,
         tags=["autonomy"],
@@ -221,12 +221,13 @@ def _register_memory(registry: Registry) -> None:
 
         title = str(title or "").strip()[:120]
         text = str(text or "").strip()[:600]
-        if not title and not text:
-            return {"ok": False, "reason": "пустое знание"}
+        # Снять запись — можно и без текста: снос мусора не требует пересказа.
         if record_id and not updated:
             if knowledge.delete_record(conn, int(record_id)):
                 return {"ok": True, "deleted": int(record_id)}
             return {"ok": False, "reason": "нет такой записи"}
+        if not title and not text:
+            return {"ok": False, "reason": "пустое знание"}
         category_row = knowledge.ensure_category(conn, category) if category else None
         # Такая запись уже есть? Ищем по смыслу: записи короткие, и слово в слово
         # они не совпадают никогда.
