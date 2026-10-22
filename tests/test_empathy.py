@@ -108,7 +108,7 @@ async def test_model_failure_falls_back_to_words():
 @pytest.mark.asyncio()
 async def test_unknown_emotion_from_model_is_dropped():
     """Метки, которых у нас нет, — это не повод выдумывать своё."""
-    router = FakeRouter({"people": [{"who": "он", "emotion": "гордость", "intensity": 0.9}]})
+    router = FakeRouter({"people": [{"who": "он", "emotion": "восторг", "intensity": 0.9}]})
     people, via = await read_people("Он хлопнул дверью.", router=router)
     assert via == "heuristic"
     assert people == []
