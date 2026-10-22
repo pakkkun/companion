@@ -31,6 +31,9 @@ log = logging.getLogger(__name__)
 
 # Кто бывает у факта. Всё, что не в этом списке, — опечатка модели.
 SUBJECTS = ("user", "her", "relationship", "project")
+# Служебная метка: заметка о перекрытии факта. В промпт не попадает, стирается
+# через месяц. Это не «кто», поэтому её нельзя приводить к обычным значениям.
+MARKER_SUBJECT = "correction"
 
 # Порог, с которого два факта считаются одним и тем же.
 DUPLICATE_SIMILARITY = 0.6
@@ -710,11 +713,26 @@ def nightly_pass(
 
     Факт, подтверждённый его словами или наблюдением, остаётся: даже если
     он сейчас не звучит, он настоящий.
+
+    Перекрытие обратимо: факт, который сегодня не подтвердился, проверяется
+    снова в следующую ночь и возвращается в память, если подтверждение
+    появилось. Раньше он проверялся один раз и навсегда оставался в тени.
     """
     from .evidence import collect
 
-    report = {"duplicates": 0, "ungrounded": 0, "kept": 0, "ungrounded_ids": []}
+    report = {
+        "duplicates": 0,
+        "ungrounded": 0,
+        "kept": 0,
+        "restored": 0,
+        "ungrounded_ids": [],
+    }
     if not facts:
+        # Живых фактов нет — но перекрытые ещё могут вернуться: подтверждение
+        # могло появиться, пока их не было в памяти.
+        restored = _restore_grounded(conn, tiers=tiers)
+        if restored:
+            report["restored"] = restored
         return report
 
     # 1. Дубли.
@@ -735,13 +753,72 @@ def nightly_pass(
         if item is not None and item.grounded:
             report["kept"] += 1
             continue
+        if _is_protected(fact):
+            # Закреплённое человеком и сказанное им самим — не трогаем.
+            report["kept"] += 1
+            continue
         conn.execute(
             "UPDATE facts SET pinned = 0, retracted = 1 WHERE id = ? AND retracted = 0",
             (int(fact["id"]),),
         )
         report["ungrounded"] += 1
         report["ungrounded_ids"].append(int(fact["id"]))
+
+    # 3. Возврат: перекрытый факт проверяется снова — вдруг подтвердился.
+    restored = _restore_grounded(conn, tiers=tiers)
+    if restored:
+        report["restored"] = restored
     return report
+
+
+# Факты, которые нельзя перекрывать ночной уборкой.
+PROTECTED_SOURCES = ("manual", "lesson")
+
+
+def _is_protected(fact: dict[str, Any]) -> bool:
+    """Закреплено человеком или сказано им самим — такое не перекрывают."""
+    if int(fact.get("pinned") or 0):
+        return True
+    return str(fact.get("source") or "").strip().lower() in PROTECTED_SOURCES
+
+
+def _restore_grounded(conn: sqlite3.Connection, *, tiers: Any = None) -> int:  # noqa: ANN401
+    """Вернуть в память перекрытые факты, у которых появились свидетельства."""
+    from .evidence import collect
+
+    try:
+        rows = conn.execute(
+            "SELECT id, subject, text, source, confidence, importance, pinned "
+            "FROM facts WHERE retracted = 1"
+        ).fetchall()
+    except sqlite3.Error:  # noqa: BLE001 - таблицы может не быть вовсе
+        return 0
+    if not rows:
+        return 0
+    facts = [
+        {
+            "id": int(row["id"]),
+            "subject": str(row["subject"] or ""),
+            "text": str(row["text"] or ""),
+            "source": str(row["source"] or ""),
+            "confidence": float(row["confidence"] or 0.0),
+            "importance": float(row["importance"] or 0.0),
+            "pinned": int(row["pinned"] or 0),
+        }
+        for row in rows
+    ]
+    evidence = collect(conn, facts)
+    restored = 0
+    for fact in facts:
+        item = evidence.get(int(fact["id"]))
+        if item is None or not item.grounded:
+            continue
+        conn.execute(
+            "UPDATE facts SET retracted = 0 WHERE id = ? AND retracted = 1",
+            (int(fact["id"]),),
+        )
+        restored += 1
+    return restored
 
 
 __all__ = [

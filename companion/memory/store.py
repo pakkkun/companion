@@ -258,13 +258,31 @@ def add_fact(
     pinned: bool = False,
     source: str = "",
 ) -> int:
-    """Записать факт. source — откуда он: '' (разговор), 'screen', 'self'."""
+    """Записать факт. source — откуда он: '' (разговор), 'screen', 'self'.
+
+    «Кто» у факта приводится к известным значениям: иначе в памяти остаются
+    подписи вроде «другой ИИ-агент», и модель читает их как правду о ней.
+    Служебная метка «correction» — заметка о перекрытии — сохраняется как
+    есть: это не факт, и в промпт ей нельзя.
+    """
+    from .audit import MARKER_SUBJECT, subject_of
+
+    raw_subject = str(subject or "").strip().lower()
+    subject = raw_subject if raw_subject == MARKER_SUBJECT else subject_of(subject)
     cur = conn.execute(
         """
         INSERT INTO facts(ts, subject, text, source_message_id, confidence, importance, pinned, source)
         VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?)
         """,
-        (subject, text, source_message_id, confidence, importance, int(pinned), str(source or "")),
+        (
+            subject,
+            text,
+            source_message_id,
+            confidence,
+            importance,
+            int(pinned),
+            str(source or ""),
+        ),
     )
     return int(cur.lastrowid or 0)
 
@@ -343,6 +361,9 @@ def list_facts(
     if subject:
         where.append("subject = ?")
         params.append(subject)
+    else:
+        # Служебные пометки о перекрытии — не факты: в аудит им нельзя.
+        where.append("subject != 'correction'")
     params.append(limit)
     sql = f"SELECT * FROM facts WHERE {' AND '.join(where)} ORDER BY pinned DESC, importance DESC, id DESC LIMIT ?"
     return [dict(row) for row in conn.execute(sql, params).fetchall()]

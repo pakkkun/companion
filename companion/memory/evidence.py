@@ -188,6 +188,18 @@ def _has_phrase(fact_text: str, text: str) -> bool:
     return needle in text.lower()
 
 
+def _threshold(fact_words: set[str]) -> float:
+    """Порог свидетельства: чем длиннее факт, тем меньше нужно совпадений.
+
+    Раньше порог был один на всех, и факт из двух обычных слов не набирал
+    его никогда: «любит романтику» — оба слова частые, и такой факт уходил
+    из памяти как неподтверждённый, хотя он был правдой.
+    """
+    if not fact_words:
+        return MIN_EVIDENCE_SCORE
+    return min(MIN_EVIDENCE_SCORE, 1.0 / max(1, len(fact_words)))
+
+
 def _clip(text: str, limit: int = 300) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -240,9 +252,10 @@ def collect(
         evidence = Evidence()
 
         scored_quotes: list[tuple[float, dict[str, Any]]] = []
+        threshold = _threshold(fact_words)
         for row, words in zip(users, user_words, strict=True):
             score = _score(fact_words, words, counts)
-            if score < MIN_EVIDENCE_SCORE and not _has_phrase(fact_text, row["text"]):
+            if score < threshold and not _has_phrase(fact_text, row["text"]):
                 continue
             scored_quotes.append(
                 (
@@ -261,7 +274,7 @@ def collect(
         for row in observations:
             payload = str(row["payload"] or "")
             score = _score(fact_words, content_words(payload), counts)
-            if score < MIN_EVIDENCE_SCORE:
+            if score < threshold:
                 continue
             scored_obs.append(
                 (score, {"ts": str(row["ts"]), "text": _clip(payload)})
@@ -272,7 +285,7 @@ def collect(
         scored_her: list[tuple[float, dict[str, Any]]] = []
         for row in her:
             score = _score(fact_words, content_words(row["text"]), counts)
-            if score < MIN_EVIDENCE_SCORE:
+            if score < threshold:
                 continue
             scored_her.append(
                 (

@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .clock import parse_db_ts
+
 
 @dataclass
 class Timeline:
@@ -42,28 +44,39 @@ class Timeline:
 
 
 def _as_dt(value: Any) -> datetime | None:
-    """Разобрать метку времени из базы."""
-    text = str(value or "").strip()
-    if len(text) >= 16:
-        text = text[:16]
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-    return None
+    """Разобрать метку времени из базы — в UTC.
+
+    В базе время в UTC (так пишет сам SQLite). Разбирать его как местное
+    означало бы врать о часах: проект, заведённый в 06:52 местного времени,
+    выглядел бы заведённым в 03:52.
+    """
+    return parse_db_ts(value)
+
+
+def _local(value: datetime | None) -> datetime | None:
+    """Метка времени в местном виде: так человек её и видит."""
+    if value is None:
+        return None
+    return value.astimezone()
 
 
 def _days(start: datetime | None, end: datetime) -> int:
-    """Сколько дней прошло, считая день начала."""
+    """Сколько дней прошло, считая день начала.
+
+    Обе метки приводятся к местному времени: «сегодня» у человека — его день,
+    а не UTC-день.
+    """
     if not start:
         return 0
-    return max(0, (end.date() - start.date()).days + 1)
+    begin = _local(start) or start
+    finish = _local(end) or end
+    return max(0, (finish.date() - begin.date()).days + 1)
 
 
 def build_timeline(conn: sqlite3.Connection, now: datetime | None = None) -> Timeline:
     """Собрать хронологию из базы: знакомство, проекты, её работа."""
-    today = now or datetime.now()
+    # Сегодня — по местным часам человека, а не по UTC.
+    today = now or datetime.now().astimezone()
     known_since = None
     try:
         row = conn.execute("SELECT MIN(ts) AS t FROM messages").fetchone()
@@ -123,10 +136,12 @@ def timeline_text(timeline: Timeline) -> str:
     for title, created in timeline.projects:
         # Проекты — её собственные. Без «ты» модель приписывала их ему:
         # «проект он завёл в 03:52» — и это было неправдой.
-        if created.date() == timeline.today.date():
-            parts.append(f"Ты завела проект «{title}» сегодня в {created:%H:%M}.")
+        # Часы — местные: в базе время в UTC, а человек смотрит на свои часы.
+        moment = _local(created) or created
+        if moment.date() == timeline.today.date():
+            parts.append(f"Ты завела проект «{title}» сегодня в {moment:%H:%M}.")
         else:
-            parts.append(f"Ты завела проект «{title}» {created:%d.%m}.")
+            parts.append(f"Ты завела проект «{title}» {moment:%d.%m}.")
     if timeline.work_since:
         parts.append(f"Свои записи в базе знаний у тебя с {timeline.work_since:%d.%m}.")
     parts.append(f"Сегодня {timeline.today:%d.%m}.")

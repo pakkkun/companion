@@ -157,3 +157,25 @@ def test_the_timeline_says_the_project_is_hers(db):
     text = timeline_text(build_timeline(db))
     assert "Ты завела проект «Выбор в играх»" in text
     assert "Проект «" not in text
+
+
+def test_the_timeline_shows_local_hours(db):
+    """Часы — по местным часам человека, а не по UTC из базы.
+
+    В базе время в UTC: проект, заведённый в 06:52 местного времени, лежит
+    там с меткой 03:52. Показывать её как есть — значит врать о часах.
+    """
+    from datetime import UTC, datetime
+
+    from companion.autonomy.projects import create_project
+
+    create_project(db, "Выбор в играх", "разбирать решения")
+    # Метка в базе — UTC, как её пишет сам SQLite.
+    db.execute(
+        "UPDATE projects SET created_at = ? WHERE title = ?",
+        (datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"), "Выбор в играх"),
+    )
+    db.commit()
+    text = timeline_text(build_timeline(db))
+    local_hour = datetime.now().strftime("%H:%M")
+    assert f"сегодня в {local_hour}" in text, text

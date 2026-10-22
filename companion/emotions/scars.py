@@ -113,7 +113,10 @@ def apply_scars(appraisal: Appraisal, scars: list[dict[str, Any]]) -> Appraisal:
     if not scars:
         return appraisal
     strength = max(float(item.get("strength") or 0.0) for item in scars)
-    negative = appraisal.label in {"обида", "раздражение", "злость", "стыд", "тревога", "грусть"}
+    # Задели — значит бьёт сильнее. Список один с HURT_LABELS: раньше вина,
+    # смущение и ревность в него не попадали, и по старой ране реакция
+    # не усиливалась, а ослабевала — как от приятного события.
+    negative = appraisal.label in HURT_LABELS
     if negative:
         appraisal.significance = min(1.0, appraisal.significance * (1.0 + SCAR_GAIN * strength))
         appraisal.deltas = tuple(value * (1.0 + SCAR_GAIN * strength) for value in appraisal.deltas)
