@@ -17,7 +17,6 @@ import pytest
 from companion.config import load_config
 from companion.db.db import connect, init_db
 from companion.dialogue import Dialogue
-from companion.llm.client import LLMError
 from companion.llm.router import ProbeResult, Router
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -111,6 +110,47 @@ def test_failed_probe_benches_model_until_next_check(cfg):
     assert aliases[0] == "zen-glm"
 
 
+def test_a_json_only_failure_does_not_silence_the_voice(cfg):
+    """Модель, провалившая JSON, остаётся в диалоге: говорить она умеет.
+
+    mimo провалила только JSON — и отстранение от диалога из-за этого
+    оставило бы её без запасного голоса.
+    """
+    router = Router(cfg)
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    router.probes["zen-mimo"] = ProbeResult(
+        ok=False,
+        probed_at=now,
+        details={
+            "model_id": router.spec_for("zen-mimo").id,
+            "stream": {"ok": True},
+            "tool_plan": {"ok": True},
+            "json_schema": {"ok": False},
+        },
+    )
+    assert "zen-mimo" in [s.alias for s in router.chain("dialog", personal=True)]
+    # А на оценку эмоций, где нужен JSON, она не годится.
+    assert "zen-mimo" not in [s.alias for s in router.chain("appraisal", personal=True)]
+
+
+def test_a_dead_stream_benches_the_model_everywhere(cfg):
+    """Если модель не говорит, никакая роль её не спасёт."""
+    router = Router(cfg)
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    router.probes["zen-glm"] = ProbeResult(
+        ok=False,
+        probed_at=now,
+        details={
+            "model_id": router.spec_for("zen-glm").id,
+            "stream": {"ok": False},
+            "tool_plan": {"ok": False},
+            "json_schema": {"ok": False},
+        },
+    )
+    for role in ("dialog", "appraisal", "thinking", "vision"):
+        assert "zen-glm" not in [s.alias for s in router.chain(role, personal=True)], role
+
+
 def test_good_probe_does_not_drop_model(cfg):
     """Прошедшая пробу модель остаётся на своём месте, сколько бы времени ни прошло."""
     router = Router(cfg)
@@ -148,6 +188,38 @@ def test_probe_stops_early_when_stream_is_dead(cfg, monkeypatch):
     assert details["ok"] is False
     assert not called, "JSON-проверки не должны запускаться после мёртвого потока"
     assert details["json_schema"]["ok"] is False
+
+
+def test_probe_key_uses_provider_default(monkeypatch):
+    """Проба берёт ключ тем же правилом, что роутер: у локального прокси есть default.
+
+    Без этого первая же ночная проверка объявила мёртвыми все модели прокси —
+    они отвечали, а проба искала ключ, которого прокси не требует.
+    """
+    from companion.llm import probe
+
+    monkeypatch.delenv("ZEN_PROXY_KEY", raising=False)
+    spec = Router(load_config(REPO_ROOT)).spec_for("zen-glm")
+    assert probe._key(spec) == "public"
+
+
+def test_probe_key_reports_a_missing_key(monkeypatch):
+    """А если ключа правда нет и значения по умолчанию нет — это честная ошибка."""
+    from companion.llm import probe
+    from companion.llm.client import LLMAuthError, ModelSpec
+
+    monkeypatch.delenv("SOME_UNSET_KEY", raising=False)
+    spec = ModelSpec(
+        alias="x",
+        id="x",
+        protocol="openai_chat",
+        privacy="standard",
+        base_url="https://example.invalid",
+        params={},
+        api_key_env="SOME_UNSET_KEY",
+    )
+    with pytest.raises(LLMAuthError):
+        probe._key(spec)
 
 
 # --- кто ответил ------------------------------------------------------------
@@ -237,11 +309,17 @@ def test_prompt_keeps_silent_when_tools_are_available(dialogue):
     assert "Сейчас без рук" not in dialogue._system_prompt_now()
 
 
-def test_router_raises_when_every_model_is_probed_dead(cfg):
-    """Если все модели отстранены, ошибка должна быть понятной, а не пустой."""
+def test_all_models_benched_still_tried(cfg):
+    """Если пробы отстранили всех, она всё равно пробует: прокси мог лежать.
+
+    Иначе часовое падение прокси превращается в полдня молчания даже после
+    того, как всё вернулось.
+    """
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
     for alias in ["zen-glm", "zen-deepseek", "zen-mimo", "glm-5.3-flash", "deepseek-v4.1-flash"]:
         router.probes[alias] = ProbeResult(ok=False, probed_at=now)
-    with pytest.raises(LLMError):
-        router.chain("dialog", personal=True)
+
+    aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
+    assert aliases[0] == "zen-glm"
+    assert len(aliases) >= 3

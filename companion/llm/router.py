@@ -217,6 +217,35 @@ class Router:
                     return False
         return True
 
+    def _probe_fits_role(self, probe: ProbeResult, role_spec: dict[str, Any]) -> bool:
+        """Годится ли модель этой роли — по тем проверкам, которые роли нужны.
+
+        Проба смотрит три вещи: говорит ли модель, держит ли JSON и составляет
+        ли план инструментов. Модель, провалившая JSON, при этом может отлично
+        говорить; отстранять её от диалога из-за оценки эмоций — значит терять
+        живой голос и запас на случай, когда первая модель ляжет.
+
+        Если в вердикте нет проверок под требования роли (например, проба
+        сделана старым способом), верим общему «не прошла»: осторожность
+        важнее, чем лишний шанс.
+        """
+        if probe.ok:
+            return True
+        details = probe.details or {}
+        checks = {
+            "stream": (details.get("stream") or {}).get("ok"),
+            "tool_call": (details.get("tool_plan") or {}).get("ok"),
+            "structured": (details.get("json_schema") or {}).get("ok"),
+            "vision": (details.get("vision") or {}).get("ok"),
+        }
+        required = set(role_spec.get("requires") or [])
+        needed = [ok for name, ok in checks.items() if name in required]
+        # Нет проверок под требования роли или часть из них не проводилась —
+        # верим общему вердикту: осторожность важнее лишнего шанса.
+        if not needed or any(ok is None for ok in needed):
+            return False
+        return all(needed)
+
     def chain(
         self, role: str, *, personal: bool = True, skip_unprobed: bool = True
     ) -> list[ModelSpec]:
@@ -231,6 +260,7 @@ class Router:
         # платная модель и бюджет «$0» перестал быть нулём.
         allow_cost = bool(spec.get("allow_cost"))
         out: list[ModelSpec] = []
+        allowed: list[ModelSpec] = []
         for alias in aliases:
             try:
                 model_spec = self.spec_for(alias)
@@ -246,14 +276,27 @@ class Router:
                     # секунд, и на INFO это превращается в поток одинаковых строк.
                     log.debug("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
                     continue
+            allowed.append(model_spec)
             probe = self.probes.get(alias)
-            if probe is not None and not probe.ok and self._probe_is_current(probe, model_spec):
+            if (
+                probe is not None
+                and not probe.ok
+                and self._probe_is_current(probe, model_spec)
+                and not self._probe_fits_role(probe, spec)
+            ):
                 log.debug("Роль %s: пропускаю '%s' — не прошла пробу", role, alias)
                 continue
             out.append(model_spec)
-        if not out:
-            raise LLMError(f"Для роли '{role}' не осталось доступных моделей")
-        return out
+        if out:
+            return out
+        if allowed:
+            # Все модели отстранены пробами. Это не повод молчать: проба могла
+            # совпасть с падением прокси, и тогда «мёртвыми» выглядят все сразу.
+            # Пробуем хоть кого-то — пусть каскад упрётся в настоящую ошибку,
+            # вместо того чтобы она замолчала на полдня.
+            log.warning("Роль %s: все модели отстранены пробами — пробую их всё равно", role)
+            return allowed
+        raise LLMError(f"Для роли '{role}' не осталось доступных моделей")
 
     def role_timeout_seconds(self, role: str, default_ms: int = 25000) -> float:
         """Сколько роль может ждать ответ модели — в секундах.

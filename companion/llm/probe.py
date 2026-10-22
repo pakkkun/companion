@@ -195,10 +195,20 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
 
 
 def _key(spec: ModelSpec | None = None) -> str:
+    """Ключ модели — тем же правилом, что у роутера.
+
+    У локального прокси ключ не нужен: в models.yaml у провайдера есть значение
+    по умолчанию (`public`). Проба раньше об этом не знала и в первую же ночь
+    объявила мёртвыми все модели прокси — хотя они отвечали и продолжали
+    отвечать. Поэтому правило должно жить в одном месте, а не в двух похожих.
+    """
     import os
 
+    if spec is not None and spec.transport == "opencode_cli":
+        return ""
     env_name = (spec.api_key_env if spec else None) or "OPENCODE_API_KEY"
-    key = os.environ.get(env_name, "")
+    default = (spec.api_key_default if spec else None) or ""
+    key = os.environ.get(env_name, "") or default
     if not key:
         raise LLMAuthError(f"{env_name} не задан: скопируй .env.example в .env")
     return key
