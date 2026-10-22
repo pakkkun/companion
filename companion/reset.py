@@ -29,7 +29,6 @@ CLEARED_TABLES = (
     "profile",
     "tool_audit",
     "memory_vectors",
-    "approvals",
 )
 
 # Ключи в kv, которые описывают её состояние, а не канал.

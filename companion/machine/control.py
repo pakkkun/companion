@@ -48,20 +48,6 @@ def check_action(policy: dict[str, Any] | None, tool_name: str) -> tuple[bool, s
     return True, ""
 
 
-def needs_confirmation(policy: dict[str, Any] | None, tool_name: str) -> bool:
-    """Требует ли действие подтверждения человека.
-
-    Ввод текста и нажатие кнопок идут вслепую: человек в этот момент может
-    печатать сам, и его правка окажется в другом окне. Поэтому такие
-    действия всегда спрашивают.
-    """
-    action = action_for(tool_name)
-    if not action:
-        return False
-    listed = control_policy(policy).get("always_require_confirmation") or []
-    return action in {str(item) for item in listed}
-
-
 def launch_allowlist(policy: dict[str, Any] | None) -> list[str]:
     """Приложения, которые можно запустить."""
     return [str(item) for item in (control_policy(policy).get("launch_allowlist") or [])]
@@ -81,5 +67,4 @@ __all__ = [
     "control_policy",
     "launch_allowlist",
     "launch_commands",
-    "needs_confirmation",
 ]

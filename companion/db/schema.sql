@@ -173,17 +173,6 @@ CREATE TABLE IF NOT EXISTS tool_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_tool_audit_ts ON tool_audit(ts);
 
-CREATE TABLE IF NOT EXISTS approvals (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts          TEXT NOT NULL,
-    tool        TEXT NOT NULL,
-    args        TEXT,
-    status      TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | denied | expired
-    resolved_at TEXT,
-    resolved_by TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, ts);
-
 -- ---------------------------------------------------------------------------
 -- Одиночный чат: её собственные мысли
 -- ---------------------------------------------------------------------------

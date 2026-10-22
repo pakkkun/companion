@@ -220,6 +220,29 @@ class Dialogue:
             parts.append(activity)
         return " | ".join(parts)
 
+    def _user_request(self, channel: str, chat_id: str, minutes: float = 15.0) -> str:
+        """Его слова в этом разговоре: ими он разрешает действия.
+
+        Собираются из сообщений, а не из его текущей реплики: «нажми кнопку» —
+        «какую?» — «ту, что сбоку» должно остаться одним разрешением.
+        """
+        from .core.clock import seconds_since
+
+        rows = self.conn.execute(
+            "SELECT text, ts FROM messages WHERE channel = ? AND chat_id = ? AND role = 'user' "
+            "ORDER BY id DESC LIMIT 6",
+            (channel, chat_id),
+        ).fetchall()
+        parts: list[str] = []
+        for row in rows:
+            age = seconds_since(str(row["ts"] or ""))
+            if age is not None and age > minutes * 60:
+                continue
+            text = str(row["text"] or "").strip()
+            if text:
+                parts.append(text)
+        return " ".join(parts)
+
     def _activity_line(self) -> str:
         rows = list_activities(self.conn, limit=3)
         if not rows:
@@ -1034,6 +1057,8 @@ class Dialogue:
                 name,
                 args,
                 channel=channel,
+                # Его слова — разрешение на действие.
+                user_request=self._user_request(channel, chat_id),
                 ctx={
                     "chat_id": chat_id,
                     "channel": channel,
@@ -1088,9 +1113,6 @@ class Dialogue:
                 f"{name}: "
                 f"{clamp(json.dumps(result.to_dict(), ensure_ascii=False), self.config.limits.tool_note)}"
             )
-            if result.needs_approval:
-                text = ""
-                break
             last_round = attempt == MAX_TOOL_ROUNDS - 2
             messages = [
                 *messages,

@@ -77,20 +77,6 @@ LAST_ID_KEY = "discord:last_id"
 # собирается правильно — обращение к ней идёт первым.
 MENTION_MARK = "Тебя позвали в беседе."
 
-# Как назвать действие по-человечески, когда она просит подтверждение.
-TOOL_WORDS = {
-    "fs.write": "записать файл",
-    "fs.delete": "удалить файл",
-    "fs.read": "прочитать файл",
-    "shell.run": "выполнить команду",
-    "browser.open": "открыть сайт",
-    "notes.write": "записать мысль в дневник",
-    "projects.progress": "двинуть свой проект",
-    "memory.remember": "запомнить факт",
-    "memory.retract": "перекрыть старый факт",
-    "self.reflect": "записать в дневник размышление",
-}
-
 
 def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     """Режет длинный текст по границам строк, чтобы он влез в лимит Discord."""
@@ -114,11 +100,6 @@ def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     if current.strip():
         chunks.append(current)
     return [chunk for chunk in chunks if chunk.strip()]
-
-
-def tool_phrase(tool: str) -> str:
-    """Человеческое название действия для подтверждения."""
-    return TOOL_WORDS.get(tool, tool)
 
 
 def _message_number(message: dict[str, Any]) -> int:
@@ -232,7 +213,6 @@ class DiscordCompanion:
         self._username = ""
         # Беседа, где её позвали: «читать выше» нужно именно там.
         self._mention_channel = ""
-        self._approvals: dict[str, int] = {}  # id сообщения -> id запроса подтверждения
         self._last_chat: tuple[str, float] | None = None
         self._restricted_until: float = 0.0  # до этого времени Discord не спрашиваем
         self._browser_task: asyncio.Task[None] | None = None
@@ -814,8 +794,6 @@ class DiscordCompanion:
     async def _handle_event(self, event: str, data: dict[str, Any]) -> None:
         if event == "MESSAGE_CREATE":
             await self._handle_message(data)
-        elif event == "MESSAGE_REACTION_ADD":
-            await self._handle_reaction(data)
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
         """Сообщение от шлюза (по токену)."""
@@ -1162,36 +1140,15 @@ class DiscordCompanion:
         typing = asyncio.create_task(self._typing_loop(channel_id))
         try:
             await self._start_typing(channel_id)
-            reply, approval = await self._dialogue_reply(
+            reply = await self._dialogue_reply(
                 self.chat_id(channel_id), text, mention, author_id, picture=picture
             )
         finally:
             typing.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await typing
-        if approval is not None:
-            await self._ask_approval(channel_id, approval)
         if reply:
             await self._send(channel_id, reply, chat_id=self.chat_id(channel_id))
-
-    async def _handle_reaction(self, data: dict[str, Any]) -> None:
-        emoji = (data.get("emoji") or {}).get("name")
-        if emoji not in {"✅", "❌"}:
-            return
-        if not self._is_allowed(data.get("user_id")):
-            return
-        approval_id = self._approvals.pop(str(data.get("message_id")), None)
-        if approval_id is None:
-            return
-        approved = emoji == "✅"
-        if self.tools is not None:
-            self.tools.resolve_approval(approval_id, approved)
-        reaction_channel = str(data.get("channel_id") or "")
-        await self._send(
-            reaction_channel,
-            "Принято." if approved else "Отменено, не делаю.",
-            chat_id=self.chat_id(reaction_channel) if reaction_channel else None,
-        )
 
     # --- диалог ---------------------------------------------------------------
 
@@ -1237,8 +1194,8 @@ class DiscordCompanion:
         mention: str = "",
         author_id: str = "",
         picture: dict[str, Any] | None = None,
-    ) -> tuple[str, dict[str, Any] | None]:
-        """Гоняет общий диалог и возвращает реплику и возможный запрос подтверждения."""
+    ) -> str:
+        """Гоняет общий диалог и возвращает реплику."""
         if self.lifecycle is not None:
             self.lifecycle.on_message(text=text)
         # В серверном канале ей можно промолчать: отвечать на каждое сообщение
@@ -1258,28 +1215,16 @@ class DiscordCompanion:
             log.error("Discord: диалог упал (%s): %s", type(exc).__name__, exc)
             if self.lifecycle is not None:
                 self.lifecycle.mark_idle()
-            return "Что-то сломалось, я не смогла ответить.", None
+            return "Что-то сломалось, я не смогла ответить."
 
         reply = ""
-        approval: dict[str, Any] | None = None
         while True:
             event = await stream.queue.get()
-            if event.type == "tool_result":
-                result = event.data.get("result") or {}
-                if result.get("needs_approval"):
-                    approval = {
-                        "tool": event.data.get("tool", ""),
-                        "args": event.data.get("args") or {},
-                        "approval_id": result.get("approval_id"),
-                    }
             if event.type in {"done", "error"}:
                 reply = str(event.data.get("text") or event.data.get("reason") or "")
                 break
 
-        if approval is not None:
-            # Диалог в этом случае не может ничего сказать: она ждёт решения.
-            reply = "Мне нужно твоё подтверждение, чтобы это сделать."
-        elif not reply.strip() and may_silence:
+        if not reply.strip() and may_silence:
             # Она промолчала: тема в этом канале её больше не держит — окно
             # контекста закрывается, и снова звать её придётся.
             if self._context_open(chat_id):
@@ -1287,7 +1232,7 @@ class DiscordCompanion:
                 self._close_context(chat_id)
         if self.lifecycle is not None:
             self.lifecycle.mark_idle()
-        return reply, approval
+        return reply
 
     # --- отправка -------------------------------------------------------------
 
@@ -1988,41 +1933,4 @@ class DiscordCompanion:
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не запомнила беседу: %s", exc)
 
-    async def _ask_approval(self, channel_id: str, approval: dict[str, Any]) -> None:
-        tool = str(approval.get("tool") or "")
-        phrase = tool_phrase(tool)
-        args = approval.get("args") or {}
-        details = ""
-        if isinstance(args, dict) and args:
-            path = args.get("path") or args.get("url") or args.get("command")
-            if path:
-                details = f"\n{str(path)[:200]}"
-        text = f"Нужно твоё подтверждение: {phrase}{details}\n✅ — разрешаю, ❌ — не надо."
-        message_id = ""
-        await self._wait_send_slot()
-        self._last_sent_at = time.time()
-        if self.browser is not None and self.browser.logged_in:
-            message_id = await self._send_via_browser(
-                channel_id, [text], self.chat_id(channel_id)
-            )
-        if not message_id:
-            try:
-                message = await self.api.send_message(channel_id, text)
-            except DiscordCaptchaRequired:
-                log.error("Discord: запрос подтверждения не отправлен — требуется капча")
-                return
-            except DiscordPrivateMessagesRestricted as exc:
-                log.error("Discord: %s", exc)
-                self._restrict_until(time.time() + RESTRICTED_COOLDOWN_SECONDS)
-                return
-            except DiscordApiError as exc:
-                log.error("Discord: не отправила запрос подтверждения: %s", exc)
-                return
-            message_id = str(message.get("id") or "")
-        approval_id = approval.get("approval_id")
-        if approval_id is None or not message_id:
-            return
-        self._approvals[message_id] = int(approval_id)
-
-
-__all__ = ["DiscordCompanion", "split_message", "tool_phrase", "MESSAGE_LIMIT"]
+__all__ = ["DiscordCompanion", "split_message", "MESSAGE_LIMIT"]

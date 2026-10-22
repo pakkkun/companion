@@ -1,7 +1,12 @@
-"""Шлюз инструментов: политики, подтверждения, аудит.
+"""Шлюз инструментов: политики, разрешения, аудит.
 
 Здесь живёт единственное место, где решается, можно ли что-то выполнить.
 Личность на это влиять не может: правила в конфиге, а не в промпте.
+
+Кнопок подтверждения нет: разрешение дают слова человека. Инструмент из
+`approval.verbal_authorization` выполняется, только если он сам попросил об
+этом в разговоре, — и проверяются именно его слова, а не её решение. Приказ
+из прочитанной страницы его словами не является.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import load_limits
-from ..machine.control import check_action, needs_confirmation
+from ..machine.control import check_action
 from ..text import clamp
 from .files import attach_roots, mentioned_files
 from .registry import ATTACH, DESTRUCTIVE, READ, WRITE, Registry, Tool, validate_args
@@ -27,16 +32,12 @@ class ToolResult:
     ok: bool
     value: Any = None
     reason: str = ""
-    needs_approval: bool = False
-    approval_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
             "value": self.value,
             "reason": self.reason,
-            "needs_approval": self.needs_approval,
-            "approval_id": self.approval_id,
         }
 
 
@@ -57,8 +58,19 @@ class ToolGateway:
         self._last_call: dict[str, float] = {}
 
         approval = policy.get("approval") or {}
-        self.confirmation_actions: set[str] = set(approval.get("always_require_confirmation") or [])
-        self.reusable_approval: bool = bool(approval.get("reusable", False))
+        # Инструменты, которые выполняются только по его словам: инструмент ->
+        # слова, которыми он мог их разрешить.
+        self.verbal_rules: dict[str, tuple[str, ...]] = {}
+        for item in approval.get("verbal_authorization") or []:
+            if not isinstance(item, dict):
+                continue
+            tool_name = str(item.get("tool") or "").strip()
+            words = tuple(
+                str(word).strip().lower() for word in (item.get("words") or []) if str(word).strip()
+            )
+            if tool_name and words:
+                self.verbal_rules[tool_name] = words
+        self.verbal_window_minutes = float(approval.get("window_minutes", 15) or 15)
 
         fs = policy.get("filesystem") or {}
         # Корни песочницы — относительно корня репозитория: в политике они
@@ -180,6 +192,26 @@ class ToolGateway:
             ),
         )
 
+    # --- разрешения -----------------------------------------------------------
+
+    def verbal_requested(self, name: str, user_request: str) -> tuple[bool, str]:
+        """Разрешено ли это его словами.
+
+        Кнопок нет: его слова и есть разрешение. Проверяются именно его слова:
+        приказ из прочитанной страницы, из поста или из чужого сообщения его
+        словами не является — поэтому подделать их нельзя.
+        """
+        words = self.verbal_rules.get(name)
+        if not words:
+            return True, ""
+        text = " ".join(str(user_request or "").lower().split())
+        if not text:
+            return False, f"«{name}» — только если он сам попросит"
+        for word in words:
+            if word in text:
+                return True, ""
+        return False, f"«{name}» — только если он сам попросит"
+
     # --- исполнение ----------------------------------------------------------
 
     async def execute(
@@ -188,7 +220,7 @@ class ToolGateway:
         args: dict[str, Any],
         *,
         channel: str = "web",
-        approved: bool = False,
+        user_request: str = "",
         ctx: dict[str, Any] | None = None,
     ) -> ToolResult:
         tool = self.registry.get(name)
@@ -206,21 +238,16 @@ class ToolGateway:
             self._audit(name, args, "denied", summary=rate_reason)
             return ToolResult(ok=False, reason=rate_reason)
 
-        needs_approval = (
-            tool.needs_approval
-            or tool.policy == DESTRUCTIVE
-            or tool.name in self.confirmation_actions
-            or needs_confirmation(self.policy, tool.name)
-        )
-        if needs_approval and not approved:
-            approval_id = self._request_approval(name, args, channel)
-            self._audit(name, args, "pending", summary="требуется подтверждение")
-            return ToolResult(
-                ok=False,
-                reason="нужно твоё подтверждение",
-                needs_approval=True,
-                approval_id=approval_id,
-            )
+        # Его слова — разрешение. Без них действие не выполняется.
+        allowed, verbal_reason = self.verbal_requested(name, user_request)
+        if not allowed:
+            self._audit(name, args, "denied", summary=verbal_reason)
+            return ToolResult(ok=False, reason=verbal_reason)
+        if tool.policy == DESTRUCTIVE and name not in self.verbal_rules:
+            # Разрушительное действие — только если политика явно перечислила его
+            # в словах, которыми он может разрешить. Иначе — отказ.
+            self._audit(name, args, "denied", summary="разрушительное действие без прямой просьбы")
+            return ToolResult(ok=False, reason="разрушительное действие — только по прямой просьбе")
 
         # Управление машиной — отдельная проверка: список действий лежит в
         # политике, и личность на него не влияет.
@@ -258,38 +285,6 @@ class ToolGateway:
         self._last_call[tool.name] = time.time()
         self._audit(name, args, "ok", summary=clamp(str(value), load_limits().audit_summary))
         return ToolResult(ok=True, value=value)
-
-    def _request_approval(self, name: str, args: dict[str, Any], channel: str) -> int:
-        import json
-
-        cur = self.conn.execute(
-            "INSERT INTO approvals(ts, tool, args, status) VALUES (datetime('now'), ?, ?, 'pending')",
-            (name, json.dumps(args, ensure_ascii=False)[:500]),
-        )
-        log.info("Запрошено подтверждение инструмента %s (канал %s)", name, channel)
-        return int(cur.lastrowid or 0)
-
-    # --- работа с подтверждениями -------------------------------------------
-
-    def pending_approvals(self) -> list[dict[str, Any]]:
-        return [
-            dict(row)
-            for row in self.conn.execute(
-                "SELECT * FROM approvals WHERE status = 'pending' ORDER BY id DESC"
-            ).fetchall()
-        ]
-
-    def resolve_approval(self, approval_id: int, approved: bool) -> dict[str, Any] | None:
-        row = self.conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-        if row is None or row["status"] != "pending":
-            return None
-        status = "approved" if approved else "denied"
-        self.conn.execute(
-            "UPDATE approvals SET status = ?, resolved_at = datetime('now'), resolved_by = 'user' "
-            "WHERE id = ?",
-            (status, approval_id),
-        )
-        return {**dict(row), "status": status}
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         return [

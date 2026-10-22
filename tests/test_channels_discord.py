@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from companion.channels.discord import DiscordCompanion, split_message, tool_phrase
+from companion.channels.discord import DiscordCompanion, split_message
 from companion.channels.discord_api import (
     DiscordApi,
     DiscordApiError,
@@ -264,11 +264,6 @@ def test_split_message_cuts_long_word():
     chunks = split_message(text, limit=100)
     assert all(len(chunk) <= 100 for chunk in chunks)
     assert "".join(chunks) == text
-
-
-def test_tool_phrase_is_human():
-    assert tool_phrase("fs.write") == "записать файл"
-    assert tool_phrase("что-то неизвестное") == "что-то неизвестное"
 
 
 # --- ошибки Discord ------------------------------------------------------------
@@ -1454,45 +1449,24 @@ async def test_initiative_target_forgets_old_chat():
 
 
 @pytest.mark.asyncio()
-async def test_approval_is_asked():
+async def test_there_are_no_approval_buttons():
+    """Кнопок подтверждения нет: разрешение дают его слова."""
     events = [
         (
             "tool_result",
             {
                 "tool": "fs.write",
                 "args": {"path": "C:/tmp/a.txt"},
-                "result": {"ok": False, "needs_approval": True, "approval_id": 12},
+                "result": {"ok": False, "reason": "«fs.write» — только если он сам попросит"},
             },
         ),
         ("done", {"text": "…"}),
     ]
     bot = make_bot(FakeDialogue(events))
     await bot._handle_event("MESSAGE_CREATE", incoming("запиши файл"))
-    assert "подтверждение" in bot.api.sent[0][1]
-    assert "записать файл" in bot.api.sent[0][1]
-    assert "нужно твоё подтверждение" in bot.api.sent[1][1].lower()
-    assert bot._approvals == {"1000": 12}
-
-
-@pytest.mark.asyncio()
-async def test_reaction_resolves_approval():
-    class FakeTools:
-        def __init__(self) -> None:
-            self.resolved: list[tuple[int, bool]] = []
-
-        def resolve_approval(self, approval_id: int, approved: bool) -> None:
-            self.resolved.append((approval_id, approved))
-
-    tools = FakeTools()
-    bot = make_bot(tools=tools)
-    bot._approvals["1000"] = 12
-    await bot._handle_event(
-        "MESSAGE_REACTION_ADD",
-        {"message_id": "1000", "channel_id": "42", "user_id": "7", "emoji": {"name": "✅"}},
-    )
-    assert tools.resolved == [(12, True)]
-    assert bot._approvals == {}
-    assert bot.api.sent == [("42", "Принято.")]
+    assert bot.api.sent == [("42", "…")]
+    assert not hasattr(bot, "_ask_approval")
+    assert not hasattr(bot, "_approvals")
 
 
 # --- запуск -------------------------------------------------------------------

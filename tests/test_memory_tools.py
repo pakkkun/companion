@@ -115,7 +115,8 @@ async def test_remember_and_recall(db: sqlite3.Connection):
     assert any("тишину" in item["text"] for item in result.value)
 
 
-async def test_destructive_tool_requires_approval(db: sqlite3.Connection):
+async def test_destructive_tool_is_refused(db: sqlite3.Connection):
+    """Разрушительное действие без прямой просьбы не выполняется."""
     gateway = make_gateway(db)
     registry = gateway.registry
     registry.register(
@@ -135,7 +136,7 @@ async def test_destructive_tool_requires_approval(db: sqlite3.Connection):
         "fs.delete", {"path": "C:/Windows/System32/x.dll"}, channel="web"
     )
     assert result.ok is False
-    assert result.needs_approval is True or "запрещён" in result.reason
+    assert "только по прямой просьбе" in result.reason or "запрещён" in result.reason
 
 
 async def test_empty_sandbox_blocks_file_access(db: sqlite3.Connection):

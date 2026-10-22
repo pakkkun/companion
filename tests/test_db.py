@@ -24,7 +24,6 @@ EXPECTED_TABLES = {
     "projects",
     "machine_observations",
     "tool_audit",
-    "approvals",
     "kv",
     "model_probe",
     "memory_vectors",

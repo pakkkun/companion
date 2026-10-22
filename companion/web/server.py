@@ -167,10 +167,6 @@ def _budget_spent(router: Router, cfg: AppConfig) -> dict[str, Any]:
     return out
 
 
-class ApprovalRequest(BaseModel):
-    approved: bool = True
-
-
 class ProfileRequest(BaseModel):
     key: str
     value: str
@@ -538,7 +534,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             },
             "tools": {
                 "count": len(gateway.registry.all()),
-                "pending": len(gateway.pending_approvals()),
             },
             "channels": {name: ch.enabled for name, ch in cfg.channels.items()},
             "discord": await _discord_info_full(state.get("discord")),
@@ -860,18 +855,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "catalog": gateway.registry.specs(),
             "sandbox_roots": gateway.sandbox_roots,
             "forbidden": gateway.forbidden,
-            "approval_actions": sorted(gateway.confirmation_actions),
-            "approvals": gateway.pending_approvals(),
+            # Кнопок подтверждения нет: разрешение дают его слова.
+            "verbal_rules": [
+                {"tool": name, "words": list(words)}
+                for name, words in sorted(gateway.verbal_rules.items())
+            ],
             "audit": gateway.audit_log(limit=40),
         }
-
-    @app.post("/api/approvals/{approval_id}")
-    async def api_approval(approval_id: int, request: ApprovalRequest) -> dict[str, Any]:
-        gateway: ToolGateway = state["gateway"]
-        result = gateway.resolve_approval(approval_id, request.approved)
-        if result is None:
-            raise HTTPException(status_code=404, detail="запрос не найден или уже решён")
-        return {"ok": True, "approval": result}
 
     # --- настройки и логи ----------------------------------------------------
 

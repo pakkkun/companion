@@ -14,7 +14,6 @@ from companion.db.db import connect, init_db
 from companion.machine.control import (
     allowed_actions,
     check_action,
-    needs_confirmation,
 )
 from companion.tools.builtin import register_all
 from companion.tools.gateway import ToolGateway
@@ -78,16 +77,6 @@ def test_ordinary_tools_are_not_control(policy):
     assert check_action(policy, "screen.look")[0] is True
 
 
-def test_input_asks_for_confirmation(policy):
-    """Ввод и нажатия идут вслепую — их подтверждают."""
-    assert needs_confirmation(policy, "input.type") is True
-    assert needs_confirmation(policy, "input.click") is True
-    assert needs_confirmation(policy, "input.key") is True
-    # Переключение окна и запуск — видно сразу, их не спрашивают.
-    assert needs_confirmation(policy, "apps.focus") is False
-    assert needs_confirmation(policy, "apps.launch") is False
-
-
 # --- шлюз ---------------------------------------------------------------------
 
 
@@ -103,18 +92,36 @@ async def test_gateway_denies_control_when_policy_is_empty(db, policy):
 
 
 @pytest.mark.asyncio
-async def test_gateway_requires_confirmation_for_typing(db, policy):
-    """Ввод без подтверждения не выполняется."""
+async def test_typing_without_his_words_does_not_happen(db, policy):
+    """Ввод и нажатия — только по его словам: не просил, значит не делаем."""
     registry = register_all(Registry())
     gateway = ToolGateway(registry, policy, db)
     result = await gateway.execute("input.type", {"text": "привет"})
     assert result.ok is False
-    assert result.needs_approval is True
+    assert "сам попросит" in result.reason
 
 
 @pytest.mark.asyncio
-async def test_gateway_allows_focus_without_confirmation(db, policy, monkeypatch):
-    """Переключение окна подтверждения не спрашивает."""
+async def test_typing_with_his_words_happens(db, policy, monkeypatch):
+    """Сказал «напиши» — пишем."""
+    import companion.machine.input as input_module
+
+    monkeypatch.setattr(
+        input_module,
+        "type_text",
+        lambda text, window="": {"ok": True, "typed": text},
+    )
+    registry = register_all(Registry())
+    gateway = ToolGateway(registry, policy, db)
+    result = await gateway.execute(
+        "input.type", {"text": "привет"}, user_request="напиши в чат привет"
+    )
+    assert result.ok is True
+
+
+@pytest.mark.asyncio
+async def test_gateway_allows_focus_without_his_words(db, policy, monkeypatch):
+    """Переключение окна словами не требует: это видно сразу."""
     import companion.machine.input as input_module
 
     monkeypatch.setattr(
@@ -127,7 +134,6 @@ async def test_gateway_allows_focus_without_confirmation(db, policy, monkeypatch
     gateway = ToolGateway(registry, policy, db)
     result = await gateway.execute("apps.focus", {"title": "Блокнот"})
     assert result.ok is True
-    assert result.needs_approval is False
 
 
 # --- инструменты ---------------------------------------------------------------

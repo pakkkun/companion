@@ -31,7 +31,6 @@ class Tool:
     schema: dict[str, Any]
     handler: Handler
     policy: str = READ
-    needs_approval: bool = False
     cooldown_s: float = 0.0
     tags: list[str] = field(default_factory=list)
     # Как шлюз смотрит на файл в аргументах: песочница (fs.*) или правило
@@ -62,7 +61,6 @@ class Registry:
         schema: dict[str, Any],
         *,
         policy: str = READ,
-        needs_approval: bool = False,
         cooldown_s: float = 0.0,
         tags: list[str] | None = None,
         file_scope: str = SANDBOX,
@@ -77,7 +75,6 @@ class Registry:
                     schema=schema,
                     handler=func,
                     policy=policy,
-                    needs_approval=needs_approval,
                     cooldown_s=cooldown_s,
                     tags=tags or [],
                     file_scope=file_scope,

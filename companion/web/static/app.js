@@ -655,23 +655,10 @@ async function refreshTools() {
   $("#tools-policy").innerHTML = kvTable({
     песочница: (data.sandbox_roots || []).join(", ") || "пусто (файлы недоступны)",
     запрещено: (data.forbidden || []).length + " путей",
-    "требует подтверждения": (data.approval_actions || []).join(", ") || "—",
+    "только по его словам": (data.verbal_rules || [])
+      .map((r) => `${r.tool}: ${r.words.join(", ")}`)
+      .join("; ") || "—",
   });
-  $("#approvals").innerHTML = data.approvals.length
-    ? data.approvals
-        .map(
-          (a) =>
-            `<div class="kv"><span>${esc(a.tool)}</span><span>${esc(a.args || "").slice(0, 200)}</span></div>` +
-            `<div class="actions"><button class="yes" data-ap="${a.id}">разрешить</button><button class="no" data-ap="${a.id}">запретить</button></div>`,
-        )
-        .join("")
-    : '<span class="pill">ничего не ждёт</span>';
-  $$("[data-ap]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      await api.post(`/api/approvals/${btn.dataset.ap}`, { approved: btn.classList.contains("yes") });
-      refreshTab("tools");
-    }),
-  );
   $("#audit").innerHTML = table(data.audit, [
     { label: "когда", get: (r) => localTime(r.ts, true) },
     { label: "инструмент", key: "tool" },
