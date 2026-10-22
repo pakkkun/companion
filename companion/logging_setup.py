@@ -31,8 +31,44 @@ class ShortMessage(logging.Filter):
         return True
 
 
+class RepeatCollapse(logging.Filter):
+    """Одинаковые сообщения подряд — одной строкой на каждое N-е.
+
+    Потерянный сокет однажды дал 4885 одинаковых предупреждений за вечер:
+    они вытеснили из лога всё остальное, а сказать нового было нечего.
+    Первое сообщение пишется всегда, дальше — каждое N-е с числом повторов:
+    так видно и что сломалось, и что это продолжается.
+    """
+
+    def __init__(self, every: int = 100) -> None:
+        super().__init__()
+        self.every = max(2, int(every))
+        self._last: tuple[str, int, str] | None = None
+        self._seen = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - кривое сообщение не должно ломать лог
+            return True
+        key = (record.name, record.levelno, message)
+        if key != self._last:
+            self._last = key
+            self._seen = 1
+            return True
+        self._seen += 1
+        if self._seen % self.every:
+            return False
+        record.msg = f"{message} (повтор {self._seen} раз)"
+        record.args = ()
+        return True
+
+
 def setup_logging(
-    level: str = "INFO", logs_dir: Path | None = None, max_chars: int = MAX_LOG_CHARS
+    level: str = "INFO",
+    logs_dir: Path | None = None,
+    max_chars: int = MAX_LOG_CHARS,
+    repeat_after: int = 100,
 ) -> None:
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
@@ -50,6 +86,7 @@ def setup_logging(
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(formatter)
     console.addFilter(shortener)
+    console.addFilter(RepeatCollapse(repeat_after))
     # На Windows-консоли кириллица ломается при cp866, поэтому насильно UTF-8
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -67,4 +104,5 @@ def setup_logging(
         )
         file_handler.setFormatter(formatter)
         file_handler.addFilter(shortener)
+        file_handler.addFilter(RepeatCollapse(repeat_after))
         root.addHandler(file_handler)

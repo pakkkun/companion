@@ -20,7 +20,12 @@ def _serve(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
     # DPI-осознанность — до всяких окон: иначе снимок и клик считаются в разных
     # системах координат, и на втором мониторе клик уходит правее картинки.
     try:
@@ -50,7 +55,12 @@ def _serve(args: argparse.Namespace) -> int:
 def _info(args: argparse.Namespace) -> int:
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
     print("Конфигурация загружена:")
     print(f"  корень   : {cfg.root}")
     print(f"  база     : {cfg.paths.db_file}")
@@ -152,7 +162,12 @@ def _reset(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
 
     if not args.yes:
         print("Это удалит переписку, факты, дневник и её собственные записи.")
@@ -190,7 +205,12 @@ def _memory_check(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
 
     conn = connect(cfg.paths.db_file)
     init_db(conn)
@@ -255,7 +275,12 @@ def _memory_audit(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
 
     conn = connect(cfg.paths.db_file)
     init_db(conn)
@@ -467,7 +492,12 @@ def _probe(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
 
     if args.alias:
         aliases = [args.alias]
