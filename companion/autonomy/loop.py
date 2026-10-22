@@ -25,6 +25,7 @@ from ..solo import SoloChat, last_thought
 from . import projects
 from .activities import (
     ACTIVITY_WORDS,
+    MOOD_HINTS,
     READ_TOPICS,
     SELF_ACTIVITY,
     describe_activity,
@@ -353,12 +354,16 @@ class AutonomyLoop:
                 "SELECT target FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 8"
             ).fetchall()
         ]
+        mood, intensity = self._mood()
         prompt = (
             "Ты девушка, ИИ-компаньон на компьютере. Пользователь молчит, и ты сама решаешь, "
             "чем заняться, чтобы не сидеть без дела. Выбери одно действие и напиши одной "
             "фразой, чем именно. Если совсем не хочется — действие 'ничего'.\n"
             f"Ты недавно делала: {', '.join(recent) if recent else 'ничего'}"
         )
+        hint = MOOD_HINTS.get(mood, "")
+        if hint and intensity >= 0.2:
+            prompt += f"\nСейчас тебе {mood}: {hint}."
         seen = self.noticer.recent()
         if seen:
             prompt += f"\nТы недавно видела: {'; '.join(seen)}"
@@ -381,8 +386,8 @@ class AutonomyLoop:
             return data
         except Exception as exc:  # noqa: BLE001 - решение не обязано быть умным
             log.info("Решение автономии через модель не удалось (%s): %s", type(exc).__name__, exc)
-            tool = weighted_choice(list(self.allowed))
-            return {"action": _tool_to_action(tool), "detail": "", "mood": "скука"}
+            tool = weighted_choice(list(self.allowed), mood=mood, intensity=intensity)
+            return {"action": _tool_to_action(tool), "detail": "", "mood": mood or "скука"}
 
     # --- долги ---------------------------------------------------------------
 
@@ -453,6 +458,11 @@ class AutonomyLoop:
         return max(options, key=lambda item: item["overdue"])
 
     # --- её собственная жизнь ------------------------------------------------
+
+    def _mood(self) -> tuple[str, float]:
+        """Её состояние: метка и сила. Оно выбирает, чем ей хочется заняться."""
+        state = self.emotions.load(self.conn)
+        return state.label, state.intensity
 
     def _feel(
         self,

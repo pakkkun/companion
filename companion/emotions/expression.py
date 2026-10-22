@@ -129,7 +129,7 @@ def _choose_variant(label: str, intensity: float, reason: str, options: tuple[st
     """Вариант по метке, силе и поводу: устойчиво, но не одни и те же слова."""
     if not options:
         return ""
-    key = f"{label}:{int(max(0.0, intensity) * 4)}:{reason}".encode("utf-8")
+    key = f"{label}:{int(max(0.0, intensity) * 4)}:{reason}".encode()
     # crc32, а не hash(): хеш строки в Python меняется от запуска к запуску,
     # а тон не должен меняться от рестарта сервиса.
     index = zlib.crc32(key) % len(options)

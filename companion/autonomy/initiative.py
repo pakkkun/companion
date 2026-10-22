@@ -34,6 +34,14 @@ log = logging.getLogger(__name__)
 
 META_KEY = "initiated"
 
+# После этих чувств она первая не пишет: молчание — её ответ.
+SILENT_AFTER_HURT = ("обида", "раздражение")
+# А после этих ей хочется ему написать.
+WARM_TO_WRITE = ("тепло", "радость", "облегчение")
+# Как часто тёплое состояние даёт повод написать первой.
+WARM_WRITE_KEY = "initiative:warm_write"
+WARM_WRITE_COOLDOWN = 120.0
+
 
 class Initiator:
     """Решает, стоит ли сейчас написать первой, и пишет."""
@@ -92,6 +100,11 @@ class Initiator:
         if not force and not around:
             return False, "он отошёл"
 
+        label, intensity = self._mood()
+        if not force and label in SILENT_AFTER_HURT and intensity >= 0.5:
+            # После обиды она не пишет первой: молчание — её ответ.
+            return False, f"после {label} она не пишет первой"
+
         if reason is None:
             reason = self._reason_to_write(now)
             if not reason:
@@ -101,8 +114,21 @@ class Initiator:
                 reason = "он попросил написать"
         return True, reason
 
+    def _mood(self) -> tuple[str, float]:
+        """Её состояние: метка и сила."""
+        from ..emotions.core import EmotionCore
+
+        state = EmotionCore(self.config.emotions).load(self.conn)
+        return state.label, state.intensity
+
     def _reason_to_write(self, now: float) -> str:
         """Повод должен быть настоящим. Пустая строка — молчим."""
+        # Тёплое состояние — повод сам по себе, но не каждый час: иначе после
+        # одного хорошего разговора она писала бы первая без устали.
+        label, intensity = self._mood()
+        if label in WARM_TO_WRITE and intensity >= 0.4 and self._warm_write_allowed(now):
+            return f"после разговора {label}"
+
         last_user_ts = float(self._last_user_ts())
         if not last_user_ts:
             # Молчание никогда не измеряли: выдумывать «он молчал 99 часов» нельзя.
@@ -122,6 +148,20 @@ class Initiator:
             if self._recent_user_return():
                 return "он вернулся за компьютер"
         return ""
+
+    def _warm_write_allowed(self, now: float) -> bool:
+        """Тёплый повод — раз в два часа. Чаще это уже навязчивость."""
+        from ..db.db import get_kv, set_kv
+
+        last = get_kv(self.conn, WARM_WRITE_KEY, "")
+        if last:
+            try:
+                if now - float(last) < WARM_WRITE_COOLDOWN * 60:
+                    return False
+            except ValueError:
+                pass
+        set_kv(self.conn, WARM_WRITE_KEY, str(now))
+        return True
 
     def _last_user_ts(self) -> float:
         from ..db.db import get_kv

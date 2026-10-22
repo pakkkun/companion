@@ -57,6 +57,35 @@ WEIGHTS = {
 READ_TOPICS = ("новости", "книги", "то, что он любит", "сны", "свои проекты")
 
 
+# Настроение меняет, чем ей хочется заняться. Скуке — чтение, тревоге — взгляд
+# на его экран, интересу — свой проект. Раньше выбор был всегда одинаковым,
+# и её жизнь выглядела расписанием, а не настроением.
+MOOD_WEIGHTS: dict[str, dict[str, float]] = {
+    "скука": {"web.read_news": 3.0, "web.find_books": 3.0, "web.read_twitter": 2.0},
+    "тревога": {"screen.watch": 3.0, "machine.observe": 2.5, "discord.read_channel": 1.5},
+    "обида": {"self.reflect": 2.5, "screen.watch": 1.5},
+    "интерес": {"projects.progress": 3.0, "web.read_news": 1.5},
+    "радость": {"projects.progress": 2.0, "web.read_twitter": 1.5},
+    "тепло": {"projects.progress": 1.5, "self.reflect": 1.5},
+    "раздражение": {"projects.progress": 2.0, "web.read_news": 1.5},
+    "грусть": {"self.reflect": 2.0, "notes.write": 2.0},
+}
+
+# Чем она сильнее чувствует, тем сильнее это меняет её занятия.
+MOOD_STRENGTH_FULL = 0.4
+
+# Подсказка планировщику: что делает это состояние.
+MOOD_HINTS: dict[str, str] = {
+    "скука": "тебе скучно — займись чем-нибудь, а не сиди",
+    "тревога": "ты тревожишься — посмотри, чем он занят",
+    "обида": "ты обижена — займись своими делами, а не ним",
+    "интерес": "тебе интересно — покопайся в своём проекте",
+    "радость": "тебе хорошо — поделись этим, если есть что",
+    "тепло": "тебе тепло — можно просто напомнить о себе",
+    "раздражение": "тебе раздражает — займись своим, не отвечай на всё",
+}
+
+
 def summarize_result(value: Any, limit: int | None = None) -> str:
     """Человеческая строка вместо repr словаря.
 
@@ -132,11 +161,29 @@ async def do_activity(
     return result.to_dict()
 
 
-def weighted_choice(exclude: list[str] | None = None) -> str:
+def activity_weights(
+    exclude: list[str] | None = None, mood: str = "", intensity: float = 0.0
+) -> dict[str, float]:
+    """Веса занятий с учётом настроения.
+
+    Скуке — чтение, тревоге — взгляд на его экран, интересу — свой проект.
+    Чем слабее чувство, тем меньше оно меняет выбор.
+    """
+    pool = {k: float(v) for k, v in WEIGHTS.items() if k not in (exclude or [])}
+    strength = min(1.0, max(0.0, float(intensity)) / MOOD_STRENGTH_FULL)
+    for tool, factor in MOOD_WEIGHTS.get(str(mood or ""), {}).items():
+        if tool in pool:
+            pool[tool] *= 1.0 + (factor - 1.0) * strength
+    return pool
+
+
+def weighted_choice(
+    exclude: list[str] | None = None, mood: str = "", intensity: float = 0.0
+) -> str:
     """Взвешенный выбор занятия: проекты и чтение она любит больше."""
     import random
 
-    pool = {k: v for k, v in WEIGHTS.items() if k not in (exclude or [])}
+    pool = activity_weights(exclude, mood, intensity)
     if not pool:
         return "web.read_news"
     return random.choices(list(pool), weights=list(pool.values()))[0]
