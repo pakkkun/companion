@@ -481,6 +481,19 @@ class SleepConfig:
 
 
 @dataclass(frozen=True)
+class SteamConfig:
+    """Steam на этой машине: библиотека, профиль и открытые страницы."""
+
+    # Папка Steam. Пусто — искать в стандартных местах.
+    root: str = ""
+    # Ссылка на профиль или SteamID64. Личное лучше держать в .env (STEAM_PROFILE).
+    profile: str = ""
+    # Сколько достижений и новостей показывать в одном ответе.
+    achievements_limit: int = 8
+    news_limit: int = 3
+
+
+@dataclass(frozen=True)
 class AppConfig:
     root: Path
     service: ServiceConfig
@@ -501,6 +514,7 @@ class AppConfig:
     knowledge: KnowledgeConfig
     canvas: CanvasConfig
     sleep: SleepConfig
+    steam: SteamConfig
     models: dict[str, Any]
     tool_policy: dict[str, Any]
 
@@ -751,6 +765,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
         knowledge=KnowledgeConfig(**_known(KnowledgeConfig, _sub(raw, "knowledge"))),
         canvas=CanvasConfig(**_known(CanvasConfig, _sub(raw, "canvas"))),
         sleep=SleepConfig(**_known(SleepConfig, _sub(raw, "sleep"))),
+        steam=SteamConfig(**_known(SteamConfig, _sub(raw, "steam"))),
         models=models,
         tool_policy=tool_policy,
     )
