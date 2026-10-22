@@ -293,7 +293,7 @@ def _register_memory(registry: Registry) -> None:
     @registry.tool(
         "knowledge.organize",
         "Разобрать свою базу знаний: что устарело, что лежит не в той вкладке, "
-        "какие вкладки пора переименовать.",
+        "какие вкладки пора переименовать, а что вовсе мусор и пора снести.",
         {
             "type": "object",
             "properties": {
