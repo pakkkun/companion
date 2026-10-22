@@ -137,6 +137,23 @@ machine_control:
       - "C:/Program Files/Google/Chrome/Application/chrome.exe"
     explorer: explorer
     calculator: calc
+  # Как она называет приложения по-русски. Ключ — то, что она говорит,
+  # значение — имя из launch_allowlist. Новых приложений это не разрешает:
+  # синоним ведёт только к тому, что уже разрешено выше.
+  launch_aliases:
+    блокнот: notepad
+    калькулятор: calculator
+    проводник: explorer
+    хром: chrome
+    браузер: chrome
+    гугл хром: chrome
+    дискорд: discord
+    телеграм: telegram
+    гимп: gimp
+    код: code
+    вс код: code
+    vs code: code
+    vscode: code
 
 autonomy:
   # Что она может делать сама без присмотра. Список совпадает с

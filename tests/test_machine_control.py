@@ -14,6 +14,7 @@ from companion.db.db import connect, init_db
 from companion.machine.control import (
     allowed_actions,
     check_action,
+    resolve_launch,
 )
 from companion.tools.builtin import register_all
 from companion.tools.gateway import ToolGateway
@@ -300,6 +301,55 @@ async def test_launch_uses_the_command_from_the_policy(db, cfg, monkeypatch):
     assert result["ok"] is True
     assert started
     assert started[0][0].endswith("chrome.exe")
+
+
+@pytest.mark.asyncio
+async def test_launch_understands_the_russian_name(db, cfg, monkeypatch):
+    """«Запусти Блокнот» — это notepad из политики, а не отказ.
+
+    Она говорит по-русски, а список разрешённых записан латиницей. Раньше
+    такая просьба получала «не в списке разрешённых», хотя приложение
+    разрешено.
+    """
+    import companion.machine.input as input_module
+
+    started: list[str] = []
+    monkeypatch.setattr(
+        input_module,
+        "launch_app",
+        lambda app, commands=None: started.append(app) or {"ok": True, "app": app},
+    )
+    registry = register_all(Registry())
+    tool = registry.get("apps.launch")
+    assert tool is not None
+    result = await tool.handler(
+        app="Блокнот",
+        conn=db,
+        ctx={"policy": cfg.tool_policy},
+    )
+    assert result["ok"] is True, result
+    assert started == ["notepad"]
+
+
+def test_alias_does_not_widen_the_allowlist(cfg):
+    """Синоним ведёт только к разрешённому: «фотошоп» остаётся запрещённым."""
+    policy = {
+        **cfg.tool_policy,
+        "machine_control": {
+            **cfg.tool_policy["machine_control"],
+            "launch_allowlist": ["notepad"],
+            "launch_aliases": {"блокнот": "notepad", "фотошоп": "photoshop"},
+        },
+    }
+    assert resolve_launch(policy, "блокнот") == "notepad"
+    assert resolve_launch(policy, "Блокнот") == "notepad"
+    assert resolve_launch(policy, "фотошоп") == ""
+    assert resolve_launch(policy, "notepad") == "notepad"
+    assert resolve_launch(policy, "чё-то") == ""
+
+
+def test_calculator_is_reachable_in_russian(cfg):
+    assert resolve_launch(cfg.tool_policy, "калькулятор") == "calculator"
 
 
 @pytest.mark.asyncio

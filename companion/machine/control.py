@@ -59,12 +59,49 @@ def launch_commands(policy: dict[str, Any] | None) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def launch_aliases(policy: dict[str, Any] | None) -> dict[str, str]:
+    """Как она называет приложения: «блокнот» -> notepad.
+
+    Синонимы лежат в политике, а не в коде: список разрешённого остаётся
+    один, и алиас ведёт только к тому, что в нём уже есть.
+    """
+    raw = control_policy(policy).get("launch_aliases") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(key): str(value) for key, value in raw.items()}
+
+
+def _plain(name: str) -> str:
+    """Имя без лишних пробелов и с «е» вместо «ё»: для сравнения."""
+    return " ".join(str(name or "").split()).casefold().replace("ё", "е")
+
+
+def resolve_launch(policy: dict[str, Any] | None, app: str) -> str:
+    """Имя из launch_allowlist, если приложение разрешено. Иначе пусто.
+
+    Она говорит «запусти Блокнот», а в политике он записан как notepad.
+    Проверка идёт по списку разрешённых, поэтому синоним не расширяет
+    права: «фотошоп» остаётся запрещённым, даже если его добавить в алиасы.
+    """
+    allowed = {_plain(name): str(name) for name in launch_allowlist(policy)}
+    wanted = _plain(app)
+    if not wanted:
+        return ""
+    if wanted in allowed:
+        return allowed[wanted]
+    aliases = {_plain(key): value for key, value in launch_aliases(policy).items()}
+    canonical = _plain(aliases.get(wanted, ""))
+    return allowed.get(canonical, "")
+
+
 __all__ = [
     "TOOL_ACTIONS",
     "action_for",
     "allowed_actions",
     "check_action",
     "control_policy",
+    "launch_aliases",
     "launch_allowlist",
     "launch_commands",
+    "resolve_launch",
 ]

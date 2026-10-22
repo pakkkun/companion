@@ -2368,7 +2368,12 @@ def _register_screen(registry: Registry) -> None:
         ctx: Any = None,
         **_: Any,
     ) -> dict[str, Any]:
-        from ...machine.screen import capture_screen, find_window, virtual_screen, window_rect
+        from ...machine.screen import (
+            capture_screen,
+            find_window,
+            virtual_screen,
+            window_rect,
+        )
         from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
         if not screenshot_allowed_in((ctx or {}).get("policy")):
@@ -2551,7 +2556,7 @@ def _register_control(registry: Registry) -> None:
     async def apps_launch(
         app: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...machine.control import launch_allowlist, launch_commands
+        from ...machine.control import launch_allowlist, launch_commands, resolve_launch
         from ...machine.input import launch_app
 
         denied = _control_denied("apps.launch", ctx)
@@ -2568,14 +2573,16 @@ def _register_control(registry: Registry) -> None:
                 "reason": "запуск приложений выключен политикой",
                 "allowed": [],
             }
-        names = {str(item).casefold() for item in allowed}
-        if str(app).casefold() not in names:
+        # «Блокнот» — это notepad из списка: она говорит по-русски, а имена
+        # в политике английские. Синонимы не расширяют список разрешённых.
+        name = resolve_launch(policy, app)
+        if not name:
             return {
                 "ok": False,
                 "reason": f"«{app}» не в списке разрешённых",
                 "allowed": allowed,
             }
-        return launch_app(app, launch_commands(policy))
+        return launch_app(name, launch_commands(policy))
 
     @registry.tool(
         "input.type",
