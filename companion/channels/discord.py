@@ -390,19 +390,43 @@ class DiscordCompanion:
             if token:
                 self._use_token(token)
                 log.info("Discord: взяла токен из окна браузера")
-                await self._start_polling()
+                if self.use_api_reads:
+                    await self._start_polling()
+                else:
+                    # По умолчанию её аккаунт в API не ходит вовсе: всё идёт
+                    # через окно, где сидит живой человек. Раньше опрос
+                    # включался в любом случае, и обещание конфига было
+                    # пустым словом.
+                    log.info("Discord: чтение через API выключено, читаю окном")
             # Дальше — просто держим состояние окна в актуальном виде.
+            # Ошибка здесь не должна убивать канал: человек закрыл окно или
+            # Discord перезагрузил страницу — через минуту всё починится.
+            failures = 0
             while True:
                 await asyncio.sleep(30)
-                await self.browser.check_login()
-                # Закрепление могло не удаться при запуске: боковая панель
-                # ещё не была загружена. Пробуем снова — иначе отправка в
-                # его личку идёт мимо.
-                if not self.browser.main_chat:
-                    await self.browser.open_main_chat(self.primary_user_id)
-                # Вкладки могли появиться не только её руками (например,
-                # через browser.open): входящие из них тоже должны долетать.
-                await self.browser.adopt_pages()
+                try:
+                    await self.browser.check_login()
+                    # Закрепление могло не удаться при запуске: боковая панель
+                    # ещё не была загружена. Пробуем снова — иначе отправка в
+                    # его личку идёт мимо.
+                    if not self.browser.main_chat:
+                        await self.browser.open_main_chat(self.primary_user_id)
+                    # Вкладки могли появиться не только её руками (например,
+                    # через browser.open): входящие из них тоже должны долетать.
+                    await self.browser.adopt_pages()
+                    failures = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - окно могли закрыть
+                    failures += 1
+                    log.info(
+                        "Discord: окно недоступно (%s): %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    # Чем дольше не работает, тем реже пробуем: иначе она
+                    # долбится в мёртвое окно каждые полминуты.
+                    await asyncio.sleep(min(300, 5 * failures))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - ожидание входа не должно ронять сервис
@@ -1429,6 +1453,19 @@ class DiscordCompanion:
         log.info("Discord: жду %.0f с перед следующим сообщением", wait)
         await asyncio.sleep(wait)
 
+    async def _limits_stop(self) -> str:
+        """Ограничение аккаунта и пауза между сообщениями — для всех отправок.
+
+        Серверный канал, личка и файл шли мимо этих правил: серия сообщений
+        подряд — метка спама, а во время кулдауна «Discord ограничил аккаунт»
+        стучаться ещё хуже. Пустая строка — отправлять можно.
+        """
+        if self._restricted_until > time.time():
+            wait = int((self._restricted_until - time.time()) // 60) + 1
+            return f"Discord ограничил аккаунт, ждём ещё {wait} мин"
+        await self._wait_send_slot()
+        return ""
+
     async def _send_via_browser(
         self, channel_id: str, chunks: list[str], chat_id: str | None, dedupe: bool = False
     ) -> str:
@@ -1683,6 +1720,9 @@ class DiscordCompanion:
             return {"ok": False, "reason": "Discord не подключён"}
         if not text.strip():
             return {"ok": False, "reason": "нечего писать"}
+        blocked = await self._limits_stop()
+        if blocked:
+            return {"ok": False, "reason": blocked}
         target = await self._resolve_channel(server, channel)
         if target is None:
             return {"ok": False, "reason": "не нашла такой канал"}
@@ -1713,6 +1753,9 @@ class DiscordCompanion:
         if self.browser is None:
             return {"ok": False, "reason": "Discord не подключён"}
         text = str(caption or "").strip()
+        blocked = await self._limits_stop()
+        if blocked:
+            return {"ok": False, "reason": blocked}
         if server or channel:
             target = await self._resolve_channel(server, channel)
             if target is None:
@@ -1834,6 +1877,9 @@ class DiscordCompanion:
             return {"ok": False, "reason": "не указано, кому писать"}
         if not str(text or "").strip():
             return {"ok": False, "reason": "нечего писать"}
+        blocked = await self._limits_stop()
+        if blocked:
+            return {"ok": False, "reason": blocked}
         try:
             message = await self.browser.send_to_friend(name, split_message(text))
         except DiscordBrowserError as exc:

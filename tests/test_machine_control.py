@@ -155,7 +155,12 @@ async def test_launching_an_app_needs_an_allowlist(db, policy, monkeypatch):
     }
     registry = register_all(Registry())
     gateway = ToolGateway(registry, empty, db)
-    result = await gateway.execute("apps.launch", {"app": "calc"}, ctx={"policy": empty})
+    result = await gateway.execute(
+        "apps.launch",
+        {"app": "calc"},
+        user_request="запусти калькулятор",
+        ctx={"policy": empty},
+    )
     assert result.value.get("ok") is False
     assert "выключен" in str(result.value.get("reason", ""))
 
@@ -173,10 +178,63 @@ async def test_launching_an_app_not_in_the_allowlist_is_refused(db, policy, monk
     registry = register_all(Registry())
     gateway = ToolGateway(registry, policy, db)
     result = await gateway.execute(
-        "apps.launch", {"app": "C:/Windows/System32/calc.exe"}, ctx={"policy": policy}
+        "apps.launch",
+        {"app": "C:/Windows/System32/calc.exe"},
+        user_request="запусти калькулятор",
+        ctx={"policy": policy},
     )
     assert result.value.get("ok") is False
     assert "не в списке" in str(result.value.get("reason", ""))
+
+
+@pytest.mark.asyncio
+async def test_launching_an_app_needs_his_words(db, policy, monkeypatch):
+    """Приложение запускается только по его просьбе.
+
+    Он сказал «запусти» — запускаем. Не сказал — никакой страницы из
+    интернета не может уговорить её открыть что-нибудь.
+    """
+    import companion.machine.input as input_module
+
+    started: list[str] = []
+    monkeypatch.setattr(
+        input_module,
+        "launch_app",
+        lambda app, commands=None: started.append(app) or {"ok": True, "app": app},
+    )
+    registry = register_all(Registry())
+    gateway = ToolGateway(registry, policy, db)
+
+    denied = await gateway.execute(
+        "apps.launch", {"app": "notepad"}, ctx={"policy": policy}
+    )
+    assert denied.ok is False
+    assert "попросит" in denied.reason
+    assert started == []
+
+    allowed = await gateway.execute(
+        "apps.launch",
+        {"app": "notepad"},
+        user_request="запусти блокнот",
+        ctx={"policy": policy},
+    )
+    assert allowed.ok is True
+    assert started == ["notepad"]
+
+
+@pytest.mark.asyncio
+async def test_a_negated_word_is_not_a_permission(db, policy):
+    """«Не запускай» не разрешает запуск: отрицание считается отрицанием."""
+    registry = register_all(Registry())
+    gateway = ToolGateway(registry, policy, db)
+    result = await gateway.execute(
+        "apps.launch",
+        {"app": "notepad"},
+        user_request="не запускай блокнот",
+        ctx={"policy": policy},
+    )
+    assert result.ok is False
+    assert "попросит" in result.reason
 
 
 @pytest.mark.asyncio

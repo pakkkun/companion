@@ -28,6 +28,14 @@ log = logging.getLogger(__name__)
 
 # Сколько секунд файл, отправленный в беседу, считается «только что отправленным».
 SEND_REPEAT_SECONDS = 180.0
+# Перед словом-разрешением отрицание? «не запускай» ничего не разрешает.
+_NEGATIONS = ("не ", "нет ", "ни ", "без ", "запрещ", "нельзя", "не надо", "не нужно")
+
+
+def _has_negation(text: str, index: int) -> bool:
+    """Отрицание перед словом: «не нажми» — это запрет, а не разрешение."""
+    before = text[max(0, index - 14) : index]
+    return any(marker in before for marker in _NEGATIONS)
 
 
 @dataclass
@@ -220,7 +228,9 @@ class ToolGateway:
         if limit_hour is not None and len(marks) >= limit_hour:
             return False, f"лимит частоты: {tool.name} (максимум {limit_hour}/час)"
         if tool.cooldown_s:
-            last = marks[-2] if len(marks) > 1 else None
+            # Пауза — между выполнениями, а не между попытками: отказ по
+            # политике не должен запрещать следующую настоящую просьбу.
+            last = self._last_call.get(tool.name)
             if last and now - last < tool.cooldown_s:
                 return False, f"слишком часто: {tool.name}"
         return True, ""
@@ -262,6 +272,9 @@ class ToolGateway:
         Кнопок нет: его слова и есть разрешение. Проверяются именно его слова:
         приказ из прочитанной страницы, из поста или из чужого сообщения его
         словами не является — поэтому подделать их нельзя.
+
+        Отрицание считается отрицанием: «не запускай» и «не нажимай» не
+        разрешают ничего, хотя и содержат нужное слово.
         """
         words = self.verbal_rules.get(name)
         if not words:
@@ -270,8 +283,11 @@ class ToolGateway:
         if not text:
             return False, f"«{name}» — только если он сам попросит"
         for word in words:
-            if word in text:
-                return True, ""
+            start = text.find(word)
+            while start != -1:
+                if not _has_negation(text, start):
+                    return True, ""
+                start = text.find(word, start + 1)
         return False, f"«{name}» — только если он сам попросит"
 
     # --- исполнение ----------------------------------------------------------
