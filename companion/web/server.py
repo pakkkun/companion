@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sqlite3
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -445,6 +446,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             yield
         finally:
             probe_task.cancel()
+            # Дождаться отмены: иначе задача остаётся висеть на закрытом
+            # соединении и в лог уходит «Task was destroyed».
+            with suppress(asyncio.CancelledError):
+                await probe_task
             if discord_bot is not None:
                 await discord_bot.stop()
             await autonomy.stop()
