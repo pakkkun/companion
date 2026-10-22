@@ -94,6 +94,35 @@ def _call_signature(args: dict[str, Any]) -> str:
 log = logging.getLogger(__name__)
 
 
+def _duplicate_reply(
+    conn: sqlite3.Connection, channel: str, chat_id: str, text: str, *, window: float = 600.0
+) -> bool:
+    """Ответ, почти такой же, как только что отправленный.
+
+    Когда человек пишет несколько сообщений подряд, она отвечает на каждое —
+    и второй ответ повторяет первый. Лишний разговор ничего не добавляет,
+    а человеку это просто шум.
+    """
+    clean = " ".join(str(text or "").lower().split())
+    if len(clean) < 30:
+        return False
+    row = conn.execute(
+        "SELECT text, ts FROM messages WHERE channel = ? AND chat_id = ? AND role = 'her' "
+        "ORDER BY id DESC LIMIT 1",
+        (channel, chat_id),
+    ).fetchone()
+    if row is None:
+        return False
+    age = seconds_since(str(row["ts"] or ""))
+    if age is None or age > window:
+        return False
+    previous = set(re.findall(r"\w+", str(row["text"] or "").lower()))
+    current = set(re.findall(r"\w+", clean))
+    if not previous or not current:
+        return False
+    return len(previous & current) / len(previous | current) >= 0.7
+
+
 def _history_text(row: Any) -> str:
     """Ре��лика для истории: отказ системы помечен, чтобы она не верила ему.
 
@@ -1252,6 +1281,14 @@ class Dialogue:
             if row["role"] == "her"
         ]
         text = anti_repeat(limit_length(clean_chat_text(text), state), recent)
+
+        # 4а. Ответ, почти такой же, как только что: не отправляем второй раз.
+        # Бывает: человек написал несколько сообщений подряд, она отвечает на
+        # каждое — и второй ответ повторяет первый. Человеку это лишнее.
+        if _duplicate_reply(self.conn, channel, chat_id, text):
+            log.info("Ответ повторяет предыдущий — второй раз не отправляю")
+            await stream.finish(text="", emotion=state.as_dict())
+            return stream
 
         # 5. сохраняем её реплику вместе с состоянием в момент произнесения
         self._remember_reply(channel, chat_id, text, state)
