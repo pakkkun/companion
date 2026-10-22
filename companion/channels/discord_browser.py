@@ -1964,10 +1964,18 @@ class DiscordBrowser:
         него — получается перепутанная реплика. Поэтому перед набором поле
         чистим, а после — сверяем. Отправить перепутанное хуже, чем не
         отправить вовсе.
+
+        Быстрый набор теряет буквы: в логе видно, как из живой реплики
+        пропадают символы, и она не уходит вовсе. Поэтому вторая попытка
+        медленнее, а последняя — вставка целиком: сообщение важнее способа.
         """
         for attempt in range(attempts + 1):
             await self._clear_composer(page)
-            await self._type_text(page, chunk)
+            if attempt < attempts:
+                await self._type_text(page, chunk, slow=2.0**attempt)
+            else:
+                # Последний шанс: вставить одним куском. Так буквы не теряются.
+                await self._paste_text(page, chunk)
             full = _clean_field(await self._composer_text(page))
             visible = _clean_field(await self._composer_visible_text(page))
             if _same_text(full, chunk) or _same_text(visible, chunk):
@@ -1985,6 +1993,15 @@ class DiscordBrowser:
                 _describe_difference(full, chunk),
             )
         raise DiscordBrowserError("текст в поле не совпал с задуманным — не отправляю")
+
+    async def _paste_text(self, page: Any, text: str) -> None:
+        """Вставить текст целиком, без посимвольного набора.
+
+        Discord принимает вставку одним куском: буквы не теряются, а переносы
+        остаются переносами. Это запасной путь на случай, когда набор теряет
+        символы, а не обычный: обычно она печатает как человек.
+        """
+        await page.keyboard.insert_text(text)
 
     async def _clear_composer(self, page: Any) -> None:
         """Опустошает поле ввода: там может лежать чужой черновик."""
@@ -2066,32 +2083,33 @@ class DiscordBrowser:
             log.debug("Discord: не прочитала отправленное сообщение: %s", exc)
             return ""
 
-    async def _type_text(self, page: Any, text: str) -> None:
+    async def _type_text(self, page: Any, text: str, slow: float = 1.0) -> None:
         """Печатает как человек: посимвольно, с разной паузой и паузами между словами.
 
         Discord смотрит на ритм клавиш: ровный быстрый набор выглядит как
         автоматизация, и аккаунт за это метит. Поэтому пауза между символами
         всякая разная, а средняя скорость набора — как у живого человека.
+        slow — во сколько раз медленнее печатать (вторая попытка после сбоя).
         """
         for line_index, line in enumerate(text.split("\n")):
             if line_index:
                 # Обычный Enter отправляет сообщение, поэтому перенос строки —
                 # это Shift+Enter.
                 await page.keyboard.press("Shift+Enter")
-                await self._pause(self.word_pause_ms)
+                await self._pause(self.word_pause_ms * slow)
             words = line.split(" ")
             for word_index, word in enumerate(words):
                 if word:
-                    await self._type_word(page, word)
+                    await self._type_word(page, word, slow=slow)
                 if word_index < len(words) - 1:
                     await page.keyboard.press("Space")
-                    await self._pause(self.word_pause_ms)
+                    await self._pause(self.word_pause_ms * slow)
 
-    async def _type_word(self, page: Any, word: str) -> None:
+    async def _type_word(self, page: Any, word: str, slow: float = 1.0) -> None:
         """Одно слово посимвольно: у человека пауза между буквами всякая разная."""
         for char in word:
             await page.keyboard.type(char)
-            await asyncio.sleep(self._char_delay_ms() / 1000)
+            await asyncio.sleep(self._char_delay_ms() * slow / 1000)
 
     def _char_delay_ms(self) -> float:
         """Пауза перед очередной буквой, мс: разброс вокруг средней.
@@ -2103,7 +2121,7 @@ class DiscordBrowser:
         spread = mean * self.typing_jitter
         return max(1.0, mean + random.uniform(-spread, spread))
 
-    async def _pause(self, base_ms: int) -> None:
+    async def _pause(self, base_ms: float) -> None:
         """Пауза с разбросом: одинаковые интервалы выдают автоматизацию."""
         if base_ms <= 0:
             return
