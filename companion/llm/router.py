@@ -65,12 +65,21 @@ class Usage:
         self.day[role] = self.day.get(role, 0) + 1
 
     def reset_if_needed(self) -> None:
-        today = datetime.now(UTC).date().isoformat()
-        stamp = self.hour.get("_day")
-        if stamp != today:
-            self.hour.clear()
+        """Сбросить счётчики, когда сменились час или сутки.
+
+        Час и сутки — разные счётчики: раньше оба сбрасывались только при
+        смене даты, и «лимит на час» оказывался лимитом на сутки — к
+        вечеру она переставала отвечать, хотя лимит был не выбран.
+        """
+        now = datetime.now(UTC)
+        today = now.date().isoformat()
+        this_hour = now.strftime("%Y-%m-%dT%H")
+        if self.day.get("_day") != today:
             self.day.clear()
-            self.hour["_day"] = today
+            self.day["_day"] = today
+        if self.hour.get("_hour") != this_hour:
+            self.hour.clear()
+            self.hour["_hour"] = this_hour
 
     def hourly(self, role: str) -> int:
         return self.hour.get(role, 0)
@@ -254,7 +263,20 @@ class Router:
         for index, spec in enumerate(chain):
             role_spec = self.config.role_models()[role]
             timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
-            client = build_client(spec, _api_key(spec), timeout_ms)
+            try:
+                client = build_client(spec, _api_key(spec), timeout_ms)
+            except LLMError as exc:
+                # У модели нет ключа — она просто не годится: идём дальше.
+                last_error = exc
+                failed.append(spec)
+                log.warning(
+                    "Роль %s: модель %s пропущена (%s)%s",
+                    role,
+                    spec.id,
+                    exc,
+                    ", пробуем следующую" if index < len(chain) - 1 else "",
+                )
+                continue
             first_timeout = _first_chunk_timeout(spec, role_spec)
             try:
                 agen = client.stream_chat(messages, _params(spec, role_spec, params))
@@ -311,7 +333,14 @@ class Router:
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
-            client = build_client(spec, _api_key(spec), timeout_ms)
+            try:
+                client = build_client(spec, _api_key(spec), timeout_ms)
+            except LLMError as exc:
+                # У модели нет ключа — она просто не годится: идём дальше.
+                last_error = exc
+                failed.append(spec)
+                log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
+                continue
             try:
                 text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:
@@ -349,7 +378,14 @@ class Router:
             if spec.protocol == "systemone":
                 # Jev не генерирует JSON по инструкции — его вызывают напрямую (см. probe/appraisal)
                 continue
-            client = build_client(spec, _api_key(spec), timeout_ms)
+            try:
+                client = build_client(spec, _api_key(spec), timeout_ms)
+            except LLMError as exc:
+                # У модели нет ключа — она просто не годится: идём дальше.
+                last_error = exc
+                failed.append(spec)
+                log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
+                continue
             try:
                 data = await client.structured(
                     messages, schema, _params(spec, role_spec, params), retries=retries
@@ -403,7 +439,14 @@ class Router:
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
-            client = build_client(spec, _api_key(spec), timeout_ms)
+            try:
+                client = build_client(spec, _api_key(spec), timeout_ms)
+            except LLMError as exc:
+                # У модели нет ключа — она просто не годится: идём дальше.
+                last_error = exc
+                failed.append(spec)
+                log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
+                continue
             try:
                 text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:

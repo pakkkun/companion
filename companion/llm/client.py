@@ -282,7 +282,14 @@ class OpenAICompatClient(BaseClient):
             except httpx.HTTPError as exc:
                 raise _transport_failure(exc, self.spec.id) from exc
             await self._raise_for_status(resp)
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                # Ответ без JSON — это отказ модели, а не падение программы:
+                # иначе каскад обрывался на первой модели.
+                raise LLMBadOutput(f"Модель вернула не JSON: {exc}") from exc
+            if not isinstance(data, dict):
+                raise LLMBadOutput("Модель вернула не объект")
             choices = data.get("choices") or []
             if not choices:
                 raise LLMBadOutput("Пустой ответ модели")
@@ -420,9 +427,15 @@ class OpenCodeCliClient(BaseClient):
         cmd = [str(self._cli), "api", method, path]
         if body is not None:
             cmd += ["--data", json.dumps(body, ensure_ascii=False)]
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
-        )
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
+            )
+        except subprocess.TimeoutExpired as exc:
+            # Зависший CLI — это отказ модели: иначе он обрывал всю цепочку.
+            raise LLMUnavailable(f"{self.spec.id}: OpenCode CLI не ответил вовремя") from exc
+        except OSError as exc:
+            raise LLMUnavailable(f"{self.spec.id}: не запустился OpenCode CLI: {exc}") from exc
         out = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode != 0:
             raise LLMError(f"OpenCode CLI вернул ошибку: {out[:200]}")
@@ -434,12 +447,17 @@ class OpenCodeCliClient(BaseClient):
             payload = json.loads(out)
         except json.JSONDecodeError as exc:
             raise LLMError(f"Не разобрал ответ OpenCode: {out[:200]}") from exc
+        if not isinstance(payload, dict):
+            raise LLMError("OpenCode CLI вернул не объект")
         return payload.get("data", payload)
 
     def _session_for(self, conversation: str) -> str:
         if conversation not in self._sessions:
             data = self._api("post", "/api/session", {"title": f"companion:{conversation}"})
-            self._sessions[conversation] = data["id"]
+            session_id = (data or {}).get("id")
+            if not session_id:
+                raise LLMError("OpenCode CLI вернул сессию без id")
+            self._sessions[conversation] = str(session_id)
         sid = self._sessions[conversation]
         if self._model_set.get(sid) != self.spec.id:
             self._api(

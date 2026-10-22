@@ -245,6 +245,12 @@ class Dialogue:
         # Счётчик ходов и «не трогать модель» для оценки эмоции.
         self._appraisal_turn = 0
         self._appraisal_skip_until = 0
+        # Сколько кругов инструментов ей разрешено за ход: из конфига.
+        # Пять, а не три: цепочка «переключить окно -> снять кадр -> найти
+        # кнопку -> нажать» занимает четыре хода, и на трёх клик не помещался.
+        self._tool_rounds = max(
+            1, int(getattr(config.llm, "max_tool_iterations", 0) or MAX_TOOL_ROUNDS)
+        )
 
     # --- контекст ------------------------------------------------------------
 
@@ -1183,7 +1189,7 @@ class Dialogue:
         tool_notes: list[str] = []
         text = ""
         last_call: str = ""
-        for attempt in range(MAX_TOOL_ROUNDS):
+        for attempt in range(self._tool_rounds):
             try:
                 text = await self._stream_text(
                     messages, conversation, stream, require_vision=bool(image)
@@ -1218,7 +1224,7 @@ class Dialogue:
                 ]
                 continue
             last_call = signature
-            if attempt == MAX_TOOL_ROUNDS - 1:
+            if attempt == self._tool_rounds - 1:
                 # Хватит действий. Последний круг — только слова, иначе она
                 # так и не ответит, а пользователю улетит служебный JSON.
                 log.info("Модель на третьем круге всё ещё просит инструмент '%s' — отвечаю текстом", name)
@@ -1284,7 +1290,7 @@ class Dialogue:
                 f"{name}: "
                 f"{clamp(json.dumps(result.to_dict(), ensure_ascii=False), self.config.limits.tool_note)}"
             )
-            last_round = attempt == MAX_TOOL_ROUNDS - 2
+            last_round = attempt == self._tool_rounds - 2
             messages = [
                 *messages,
                 {"role": "user", "content": self._tool_hint(tool_notes, strict=last_round)},

@@ -561,8 +561,11 @@ def load_env(root: Path = REPO_ROOT) -> None:
 
 def load_config(root: Path = REPO_ROOT) -> AppConfig:
     raw = _load_yaml(root / "config.yaml")
-    models = _load_yaml(root / "models.yaml")
-    tool_policy = _load_yaml(root / "tools_policy.yaml")
+    # Имена файлов — из конфига: иначе правка в config.yaml ничего не значила.
+    llm_raw = raw.get("llm") or {}
+    tools_raw = raw.get("tools") or {}
+    models = _load_yaml(root / str(llm_raw.get("models_file") or "models.yaml"))
+    tool_policy = _load_yaml(root / str(tools_raw.get("policy_file") or "tools_policy.yaml"))
 
     paths_raw = _sub(raw, "paths")
     paths = PathsConfig(

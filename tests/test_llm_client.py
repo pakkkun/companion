@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from companion.config import load_config
-from companion.llm.client import LLMBadOutput, ModelSpec, validate_json
+from companion.llm.client import LLMBadOutput, ModelSpec, OpenAICompatClient, validate_json
 from companion.llm.router import Router
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -292,3 +292,89 @@ async def test_timeout_does_not_break_the_cascade(monkeypatch):
 
     text = await router.complete("dialog", [{"role": "user", "content": "привет"}])
     assert text == "описание кадра"
+
+
+@pytest.mark.asyncio
+async def test_a_model_without_a_key_does_not_break_the_cascade(monkeypatch):
+    """Модель без ключа — просто не годится: следующая должна ответить.
+
+    Ключ берётся до try, и отсутствующая переменная обрывала всю цепочку:
+    запасные модели не пробовались никогда.
+    """
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+
+    class Working:
+        async def complete(self, messages, params=None):
+            return "ответ запасной модели"
+
+    specs = [
+        ModelSpec(
+            "a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {},
+            api_key_env="ТОЧНО_НЕТ_ТАКОЙ_ПЕРЕМЕННОЙ",
+        ),
+        ModelSpec(
+            "b", "id-b", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {},
+            api_key_default="test-key",
+        ),
+    ]
+    monkeypatch.setattr(router, "chain", lambda role, personal=True: specs)
+    monkeypatch.setattr(
+        "companion.llm.router.build_client",
+        lambda spec, key, timeout: Working() if spec.alias == "b" else None,
+    )
+
+    text = await router.complete("dialog", [{"role": "user", "content": "привет"}])
+    assert text == "ответ запасной модели"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_is_not_json_is_a_model_failure(monkeypatch):
+    """Ответ без JSON — отказ модели, а не падение программы.
+
+    Раньше JSONDecodeError вылетал из клиента и обрывал каскад целиком.
+    """
+    import httpx
+
+    from companion.llm.client import LLMError
+
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content="не json вовсе".encode())
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    with pytest.raises(LLMError):
+        await client.complete([{"role": "user", "content": "привет"}])
+
+
+def test_the_hourly_budget_resets_every_hour():
+    """Часовой лимит — это лимит на час, а не на сутки.
+
+    Раньше счётчик сбрасывался только при смене даты: к вечеру «лимит на
+    час» исчерпывался и она переставала отвечать до полуночи.
+    """
+    from companion.llm.router import Usage
+
+    usage = Usage()
+    usage.reset_if_needed()
+    usage.bump("dialog")
+    usage.bump("dialog")
+    usage.reset_if_needed()
+    assert usage.hourly("dialog") == 2
+    # Смена часа — счётчик чист, сутки помнят.
+    usage.hour["_hour"] = "2000-01-01T00"
+    usage.reset_if_needed()
+    assert usage.hourly("dialog") == 0
+    assert usage.daily("dialog") == 2
+    # Смена суток — чист и тот, и другой.
+    usage.day["_day"] = "2000-01-01"
+    usage.reset_if_needed()
+    assert usage.hourly("dialog") == 0
+    assert usage.daily("dialog") == 0

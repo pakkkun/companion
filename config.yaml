@@ -323,7 +323,10 @@ llm:
   models_file: models.yaml
   privacy_require_zero_retention: true
   request_timeout_ms: 25000
-  max_tool_iterations: 3
+  # Сколько кругов инструментов ей разрешено за один ход. Пять, а не три:
+  # цепочка «переключить окно -> снять кадр -> найти кнопку -> нажать»
+  # занимает четыре хода, и на трёх клик просто не помещался.
+  max_tool_iterations: 5
 
 tools:
   policy_file: tools_policy.yaml
