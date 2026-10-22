@@ -74,7 +74,7 @@ from .memory.store import (
     save_message,
 )
 from .solo import VERDICT_SKIP, SoloChat, thought_texts
-from .text import clamp
+from .text import clamp, wants_screenshot
 from .tools.gateway import ToolGateway
 
 # Чужой формат вызова инструмента: модель иногда отвечает им вместо нашего
@@ -169,7 +169,7 @@ def _duplicate_reply(
 
 
 def _history_text(row: Any) -> str:
-    """Ре��лика для истории: отказ системы помечен, чтобы она не верила ему.
+    """Реплика для истории: отказ системы помечен, чтобы она не верила ему.
 
     «У меня сломался ключ, я не могу говорить» — это был сбой, а не её слова.
     Без пометки она читала отказ как своё утверждение и потом молчала там, где
@@ -1020,6 +1020,77 @@ class Dialogue:
         """Что сказать вместо реплики с выдуманным названием."""
         return "Я не стану называть то, чего нет. Лучше промолчу, чем совру."
 
+    def _tool_context(self, channel: str, chat_id: str) -> dict[str, Any]:
+        """Что видит инструмент: беседу, браузер и правила, по которым живёт."""
+        return {
+            "chat_id": chat_id,
+            "channel": channel,
+            "router": self.router,
+            "reader": self.reader,
+            "tabs": self.tabs,
+            "discord": self.discord,
+            # Шлюз: инструменту нужен, чтобы проверить песочницу
+            # (у неё есть своя папка, и писать можно только в неё).
+            "gateway": self.gateway,
+            # Политика — там же, где её проверяют: инструмент должен
+            # знать, разрешён ли ему снимок экрана.
+            "policy": self.config.tool_policy,
+        }
+
+    async def _screenshot_on_request(
+        self,
+        channel: str,
+        chat_id: str,
+        user_text: str,
+        stream: DialogueStream,
+        state: Any,
+    ) -> bool:
+        """Снимок экрана по его прямой просьбе, когда модель недоступна.
+
+        Снять экран и отправить файл — механическая работа, слова для неё не
+        нужны. Ответ «не смогла» на «кинь скриншот» — это отказ в том, что
+        делается без модели. Работает только в Discord: там файл уходит в его
+        же беседу. Разрешение по-прежнему проверяет шлюз, как для любого
+        действия.
+        """
+        if self.gateway is None or channel != "discord":
+            return False
+        if not wants_screenshot(user_text):
+            return False
+        ctx = self._tool_context(channel, chat_id)
+        request = self._user_request(channel, chat_id)
+        shot = await self.gateway.execute(
+            "screen.capture", {}, channel=channel, user_request=request, ctx=ctx
+        )
+        await stream.emit("tool_call", tool="screen.capture", args={})
+        await stream.emit("tool_result", tool="screen.capture", result=shot.to_dict())
+        shot_value = shot.value if isinstance(shot.value, dict) else {}
+        image = str(shot_value.get("image") or "") if shot.ok else ""
+        if not image:
+            log.info("Снимок по его просьбе не вышел: %s", shot.reason or shot_value.get("reason"))
+            return False
+        sent = await self.gateway.execute(
+            "discord.send_file",
+            {"path": image, "caption": "вот, как сейчас выглядит экран"},
+            channel=channel,
+            user_request=request,
+            ctx=ctx,
+        )
+        await stream.emit("tool_call", tool="discord.send_file", args={"path": image})
+        await stream.emit("tool_result", tool="discord.send_file", result=sent.to_dict())
+        sent_value = sent.value if isinstance(sent.value, dict) else {}
+        if not sent.ok or not sent_value.get("ok"):
+            log.info(
+                "Снимок снят, но не отправлен: %s", sent.reason or sent_value.get("reason")
+            )
+            return False
+        text = "вот, как сейчас выглядит экран"
+        self._remember_reply(channel, chat_id, text, state, fallback=True)
+        # Подпись ушла вместе с файлом: отдельной репликой её повторять незачем.
+        await stream.finish(text="", emotion=state.as_dict())
+        log.info("Модель молчала, но снимок экрана отправлен по его просьбе")
+        return True
+
     # --- основной ход --------------------------------------------------------
 
     @staticmethod
@@ -1323,6 +1394,13 @@ class Dialogue:
                 # Модель недоступна — это не повод ронять запрос: она честно говорит,
                 # что не смогла ответить, вместо выдуманной реплики.
                 log.warning("Диалог без ответа модели: %s", exc)
+                # Но если он прямо просил снимок экрана, слова не нужны:
+                # снять и отправить можно механически. Отказ выглядел бы
+                # как беспомощность там, где дело делается без модели.
+                if owner and await self._screenshot_on_request(
+                    channel, chat_id, user_text, stream, state
+                ):
+                    return stream
                 reply = self._unavailable_text(exc)
                 await stream.fail(reply)
                 # И это тоже её реплика: значит, дальше она помнит, что уже
@@ -1368,20 +1446,7 @@ class Dialogue:
                 channel=channel,
                 # Его слова — разрешение на действие.
                 user_request=self._user_request(channel, chat_id),
-                ctx={
-                    "chat_id": chat_id,
-                    "channel": channel,
-                    "router": self.router,
-                    "reader": self.reader,
-                    "tabs": self.tabs,
-                    "discord": self.discord,
-                    # Шлюз: инструменту нужен, чтобы проверить песочницу
-                    # (у неё есть своя папка, и писать можно только в неё).
-                    "gateway": self.gateway,
-                    # Политика — там же, где её проверяют: инструмент должен
-                    # знать, разрешён ли ему снимок экрана.
-                    "policy": self.config.tool_policy,
-                },
+                ctx=self._tool_context(channel, chat_id),
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
             if name == "emotions.read" and isinstance(result.value, dict) and result.value.get("ok"):

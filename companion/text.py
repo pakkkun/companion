@@ -51,4 +51,48 @@ def clip(text: str, limit: int, tail: str = "…") -> str:
     return value[:limit].rstrip() + tail
 
 
-__all__ = ["clamp", "clip"]
+# Просьба про снимок экрана: слова о снимке плюс просьба, а не рассказ о нём.
+_SHOT_WORDS = ("скриншот", "скрин", "снимок экрана", "скриншотик")
+_SHOT_ASKS = (
+    "кинь",
+    "скинь",
+    "пришли",
+    "присылай",
+    "отправь",
+    "покажи",
+    "сделай",
+    "сними",
+    "сфоткай",
+    "дай",
+    "хочу",
+    "можно",
+    "нужен",
+)
+_SHOT_NO = (
+    "не надо",
+    "не нужно",
+    "не шли",
+    "не присылай",
+    "не снимай",
+    "не хочу",
+    "нельзя",
+)
+
+
+def wants_screenshot(text: str) -> bool:
+    """Он прямо просит снимок экрана — по его словам, без догадок.
+
+    Нужен запасной путь: снять и отправить снимок можно и без модели, а
+    ответ «не смогла» на такую просьбу — это отказ в том, что делается
+    механически. Отрицание считается отрицанием: «не надо скриншот» — не
+    просьба.
+    """
+    lowered = " ".join(str(text or "").lower().split())
+    if not lowered or not any(word in lowered for word in _SHOT_WORDS):
+        return False
+    if any(phrase in lowered for phrase in _SHOT_NO):
+        return False
+    return any(word in lowered for word in _SHOT_ASKS)
+
+
+__all__ = ["clamp", "clip", "wants_screenshot"]

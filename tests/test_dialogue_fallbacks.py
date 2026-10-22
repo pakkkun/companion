@@ -1,0 +1,189 @@
+"""Запасные пути диалога: что она делает, когда модель молчит.
+
+23 октября он попросил «кинь скриншот экрана», а все модели роли `dialog`
+были заняты: 429 и таймауты. Ход кончился честной фразой «модель недоступна,
+я не смогла ответить» — хотя снять экран и отправить файл можно без модели.
+Теперь такая просьба выполняется и в этом случае.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import replace
+
+import pytest
+
+from companion.config import load_config
+from companion.core.bus import DialogueStream
+from companion.db.db import connect, init_db
+from companion.dialogue import Dialogue
+from companion.llm.client import LLMUnavailable
+from companion.memory.store import recent_messages
+from companion.text import wants_screenshot
+from companion.tools.gateway import ToolResult
+
+REPO_ROOT = load_config().root
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "d.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def cfg():
+    base = load_config(REPO_ROOT)
+    # Мысль — тоже вызов модели: в тесте про недоступность она только мешает.
+    return replace(base, solo=replace(base.solo, think_before_reply=False))
+
+
+class _DeadRouter:
+    """Все модели молчат: именно это и случилось в тот раз."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def last_call(self, role: str):
+        return None
+
+    def chain(self, *args, **kwargs):
+        return []
+
+    def in_slow_lane(self, threshold_ms: int) -> bool:
+        return False
+
+    def role_timeout_seconds(self, role: str) -> float:
+        return 5.0
+
+    def supports_vision(self, role: str, *, personal: bool = True) -> bool:
+        return True
+
+    async def structured(self, role: str, *args, **kwargs):
+        self.calls.append(role)
+        raise LLMUnavailable("Модель недоступна (429)")
+
+    async def stream(self, role: str, messages, params=None, **kwargs):
+        self.calls.append(role)
+        raise LLMUnavailable("Ни одна модель роли 'dialog' не ответила")
+        yield  # pragma: no cover - нужен, чтобы функция осталась генератором
+
+
+class _FakeGateway:
+    """Шлюз-заглушка: запоминает, что у него попросили, и ничего не делает."""
+
+    def __init__(self, image: str = "data/screenshots/shot-20261023-010400.png") -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.image = image
+
+    async def execute(
+        self,
+        name: str,
+        args: dict,
+        *,
+        channel: str = "web",
+        user_request: str = "",
+        ctx: dict | None = None,
+    ) -> ToolResult:
+        self.calls.append((name, dict(args)))
+        if name == "screen.capture":
+            return ToolResult(ok=True, value={"ok": True, "image": self.image})
+        if name == "discord.send_file":
+            return ToolResult(ok=True, value={"ok": True, "id": "1"})
+        return ToolResult(ok=False, reason=f"нет такого инструмента: {name}")
+
+
+# --- распознавание просьбы ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Кинь скриншот экрана, пожалуйста",
+        "скинь скрин",
+        "пришли снимок экрана",
+        "покажи скриншот",
+        "сделай скриншот",
+    ],
+)
+def test_direct_screenshot_request_is_recognised(text):
+    assert wants_screenshot(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "не надо скриншот",
+        "не присылай снимок экрана",
+        "скриншот получился красивым",
+        "привет",
+        "",
+    ],
+)
+def test_other_talk_is_not_a_request(text):
+    assert wants_screenshot(text) is False
+
+
+# --- запасной путь в диалоге --------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_screenshot_goes_out_when_models_are_down(db: sqlite3.Connection, cfg):
+    router = _DeadRouter()
+    dialogue = Dialogue(cfg, db, router)
+    gateway = _FakeGateway()
+    dialogue.gateway = gateway
+    stream = DialogueStream()
+
+    await dialogue.handle(
+        "discord",
+        "1561782365972603040",
+        "Кинь скриншот экрана, пожалуйста",
+        stream,
+        owner=True,
+    )
+
+    assert [name for name, _ in gateway.calls] == ["screen.capture", "discord.send_file"]
+    _, args = gateway.calls[1]
+    assert args["path"] == gateway.image
+    assert args["caption"]
+    # Текста-извинения нет: вместо него — файл с подписью.
+    assert stream.final_text == ""
+    # И в истории хода она помнит, что отправила снимок.
+    her = [row for row in recent_messages(db, "discord", "1561782365972603040") if row["role"] == "her"]
+    assert her and "экран" in her[-1]["text"]
+
+
+@pytest.mark.asyncio()
+async def test_plain_message_gets_the_honest_refusal(db: sqlite3.Connection, cfg):
+    """Обычная реплика без модели — по-прежнему честный отказ, без снимков."""
+    dialogue = Dialogue(cfg, db, _DeadRouter())
+    gateway = _FakeGateway()
+    dialogue.gateway = gateway
+    stream = DialogueStream()
+
+    await dialogue.handle("discord", "1561782365972603040", "как ты?", stream, owner=True)
+
+    assert gateway.calls == []
+    events = []
+    while not stream.queue.empty():
+        events.append(stream.queue.get_nowait())
+    errors = [event for event in events if event.type == "error"]
+    assert errors and "не смогла" in errors[-1].data["reason"]
+
+
+@pytest.mark.asyncio()
+async def test_screenshot_is_not_sent_to_a_stranger_channel(db: sqlite3.Connection, cfg):
+    """Чужие слова не повод отправлять снимок его экрана: работает только он."""
+    dialogue = Dialogue(cfg, db, _DeadRouter())
+    gateway = _FakeGateway()
+    dialogue.gateway = gateway
+    stream = DialogueStream()
+
+    await dialogue.handle(
+        "discord", "555000111", "кинь скриншот", stream, owner=False
+    )
+
+    assert gateway.calls == []
