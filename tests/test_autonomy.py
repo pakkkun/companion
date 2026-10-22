@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 
 from companion.autonomy import projects
@@ -44,6 +45,33 @@ def fresh_diary(monkeypatch):
     и тесты на другие вещи начинают падать в зависимости от состояния папки.
     """
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
+
+
+@pytest.fixture(autouse=True)
+def offline_news(monkeypatch):
+    """Новости в тестах — из заглушки: сеть не должна решать, пройдёт тест или нет.
+
+    web.read_news ходит в настоящие RSS-ленты. Один таймаут — и занятия не
+    было, записи в журнале нет, а проверка «чем занялась» падает на пустом
+    last_action. Правила автономии проверяются не интернетом.
+    """
+    rss = (
+        '<?xml version="1.0" encoding="utf-8"?><rss><channel>'
+        "<item><title>Первая новость</title><link>https://example.org/1</link></item>"
+        "<item><title>Вторая новость</title><link>https://example.org/2</link></item>"
+        "</channel></rss>"
+    )
+
+    class _Response:
+        text = rss
+
+        def raise_for_status(self) -> None:
+            return None
+
+    async def _get(self, url, **kwargs):  # noqa: ANN001, ANN202 - подмена сети
+        return _Response()
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _get)
 
 
 class FakeRouter:
