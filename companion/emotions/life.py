@@ -118,6 +118,19 @@ def life_event(kind: str) -> LifeEvent | None:
     return LIFE_EVENTS.get(str(kind or "").strip())
 
 
+def is_silence_reason(reason: str) -> bool:
+    """Повод «он давно не пишет».
+
+    Такой повод отменяет любая его реплика: она сама доказывает, что он не
+    молчит, даже если пауза была короткой и новое событие слишком слабое,
+    чтобы сдвинуть состояние.
+    """
+    text = " ".join(str(reason or "").lower().split())
+    if not text:
+        return False
+    return LIFE_EVENTS["молчание"].reason in text
+
+
 def apply_life_event(
     core: EmotionCore,
     conn: sqlite3.Connection,
@@ -204,6 +217,7 @@ __all__ = [
     "LOSS_WORDS",
     "LifeEvent",
     "apply_life_event",
+    "is_silence_reason",
     "life_event",
     "mentions_loss",
     "save_state",

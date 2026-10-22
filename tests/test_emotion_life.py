@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,11 +19,14 @@ from companion.autonomy.loop import (
 )
 from companion.autonomy.sleep import Phase, SleepController
 from companion.config import load_config
+from companion.core.clock import db_ts
 from companion.db.db import connect, init_db
+from companion.dialogue import Dialogue
 from companion.emotions.core import EmotionCore, EmotionState
 from companion.emotions.life import (
     LIFE_EVENTS,
     apply_life_event,
+    is_silence_reason,
     life_event,
     save_state,
     short_reply_streak,
@@ -116,6 +120,84 @@ def test_the_event_is_saved_and_logged(core, db):
 def test_life_event_lookup():
     assert life_event("скука") is None
     assert life_event("пусто") is not None
+
+
+def test_silence_reason_is_recognised():
+    """Повод про молчание узнаётся по тексту, а не по метке эмоции."""
+    assert is_silence_reason("он давно не пишет: молчит 3 ч")
+    assert is_silence_reason("ОН ДАВНО НЕ ПИШЕТ")
+    assert not is_silence_reason("наконец написал после трёх часов молчания")
+    assert not is_silence_reason("")
+
+
+def test_return_replaces_the_silence_reason(core, db):
+    """Он написал — повод «молчит 3 ч» больше не правда, и это видно в панели."""
+    state = apply_life_event(core, db, EmotionState(), "молчание", detail="молчит 3 ч")
+    assert is_silence_reason(state.reason)
+
+    state = apply_life_event(core, db, state, "вернулся", detail="молчал 3 ч")
+
+    assert state.label == "облегчение"
+    assert not is_silence_reason(state.reason)
+    assert "молчал 3 ч" in state.reason
+
+
+class _CalmRouter:
+    """Модель, которая на его реплику отвечает рядовой оценкой."""
+
+    def last_call(self, role: str):  # noqa: ANN201 - как у настоящего роутера
+        return None
+
+    def chain(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+        return []
+
+    def in_slow_lane(self, threshold_ms: int) -> bool:  # noqa: ARG002
+        return False
+
+    async def stream(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+        yield "Тут я."
+
+    async def structured(self, role: str, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+        if role == "thinking":
+            return {"thought": "он вернулся", "verdict": "answer", "place": ""}
+        return {
+            "event": "обычная реплика",
+            "emotion": "спокойно",
+            "valence": 0.1,
+            "arousal": 0.05,
+            "dominance": 0.0,
+            "significance": 0.2,
+            "reason": "он написал",
+        }
+
+
+async def test_his_reply_after_a_long_silence_changes_the_reason(db, cfg):
+    """Повод «молчит 3 ч» не должен пережить его возвращение.
+
+    Живой случай: в панели висело «он давно не пишет: молчит 3 ч», хотя он
+    только что писал. Его реплика была слишком слабой, чтобы сдвинуть
+    состояние, а повод оставался от тревоги — и выглядел как ложь.
+    """
+    core = EmotionCore(cfg.emotions)
+    before = apply_life_event(core, db, EmotionState(), "молчание", detail="молчит 3 ч")
+    save_state(core, db, before, context="он молчал")
+    assert is_silence_reason(core.load(db).reason)
+
+    three_hours_ago = db_ts(datetime.now(UTC) - timedelta(hours=3))
+    db.execute(
+        "INSERT INTO messages(ts, channel, chat_id, role, text) "
+        "VALUES (?, 'web', 'local', 'user', 'привет')",
+        (three_hours_ago,),
+    )
+    db.commit()
+
+    dialogue = Dialogue(cfg, db, _CalmRouter())  # type: ignore[arg-type]
+    await dialogue.handle("web", "local", "Как ты?")
+
+    after = core.load(db)
+    assert after.label == "облегчение"
+    assert not is_silence_reason(after.reason)
+    assert "молчал 3 ч" in after.reason
 
 
 # --- короткие ответы ---------------------------------------------------------

@@ -15,6 +15,7 @@ from companion.config import load_config
 from companion.core.clock import db_ts
 from companion.db.db import connect, init_db
 from companion.dialogue import Dialogue
+from companion.emotions.core import EmotionState
 from companion.memory.store import save_message
 
 REPO_ROOT = load_config().root
@@ -66,6 +67,49 @@ def test_absence_is_empty_right_after_he_wrote(dialogue):
     save_message(dialogue.conn, channel="web", chat_id="local", role="user", text="я тут")
     bundle = _context(dialogue)
     assert bundle.absence == ""
+
+
+def test_the_pause_before_the_turn_is_measured_before_saving(dialogue):
+    """Пауза считается до записи его новой реплики.
+
+    Иначе последняя метка — его же слово, и после трёх часов тишины выходит
+    «он только что писал»: и в промпте, и в поводе эмоции.
+    """
+    save_message(dialogue.conn, channel="web", chat_id="local", role="user", text="привет")
+    dialogue.conn.execute(
+        "UPDATE messages SET ts = ?", (db_ts(datetime.now(UTC) - timedelta(hours=3)),)
+    )
+    dialogue.conn.commit()
+
+    assert dialogue._silence_before_turn() >= 3 * 3600 - 60
+
+    # Новая реплика записана — пауза кончилась.
+    save_message(dialogue.conn, channel="web", chat_id="local", role="user", text="я снова тут")
+    assert dialogue._silence_before_turn() < 60
+
+
+def test_a_long_pause_counts_as_a_return(dialogue):
+    """Долгая пауза — событие её жизни, а не рядовая реплика."""
+    assert dialogue._came_back(3 * 3600, EmotionState())
+    assert not dialogue._came_back(60, EmotionState())
+
+
+def test_a_stale_silence_reason_is_cancelled_by_his_words(dialogue):
+    """Даже короткая реплика отменяет прошлый повод про молчание."""
+    stale = EmotionState(
+        label="тревога", intensity=0.4, reason="он давно не пишет: молчит 3 ч"
+    )
+    assert dialogue._came_back(60, stale)
+
+
+def test_the_context_sees_the_pause_before_his_reply(dialogue):
+    """В промпт идёт настоящая пауза, а не ноль после сохранения реплики."""
+    state = dialogue.emotions.load(dialogue.conn)
+    bundle = dialogue.build_context(
+        "web", "local", state, "", absence_seconds=3 * 3600
+    )
+    assert bundle.absence == "3 часа"
+    assert "Он не появлялся: 3 часа" in bundle.as_text()
 
 
 def test_mention_comes_into_the_context(dialogue):

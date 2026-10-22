@@ -73,17 +73,21 @@ def test_params_precedence_model_then_role_then_call(cfg):
 
 
 def test_role_timeouts_allow_the_slow_free_lane(cfg):
-    """Бесплатный апстрим иногда отдаёт по 35–45 с на ответ.
+    """Медленный бесплатный апстрим не должен ронять диалог.
 
-    Если таймаут короче, каскад сбрасывает рабочую модель и валит диалог целиком —
-    это хуже, чем долгая пауза. Оценка эмоции — исключение: у неё есть честная
-    эвристика, поэтому она не должна задерживать ответ.
+    Полный ответ иногда идёт 35–45 с, и ждать его можно. А первое слово — нет:
+    23.10 glm молчал все 90 с, а ответ за 3 с дал deepseek. Поэтому общий
+    таймаут длинный, а на первый кусок — короткий: ход успевает перейти к живой
+    модели, пока человек ещё смотрит на «печатает…».
     """
     for role in ("dialog", "autonomy", "summary"):
         spec = cfg.role_models()[role]
         assert int(spec["timeout_ms"]) >= 30000, f"{role}: таймаут меньше медленной полосы"
-    for role in ("dialog", "summary"):
-        assert int(cfg.role_models()[role]["first_chunk_timeout_ms"]) >= 30000
+    for role in ("dialog",):
+        spec = cfg.role_models()[role]
+        first = int(spec["first_chunk_timeout_ms"])
+        assert first <= 25000, f"{role}: первое слово ждём слишком долго"
+        assert first < int(spec["timeout_ms"]), f"{role}: первый кусок не короче всего ответа"
     appraisal = cfg.role_models()["appraisal"]
     assert int(appraisal["timeout_ms"]) < 30000, "оценка эмоции обязана быть короткой"
 

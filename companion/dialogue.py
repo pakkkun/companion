@@ -44,7 +44,12 @@ from .emotions.expression import (
     limit_length,
     style_for,
 )
-from .emotions.life import apply_life_event, mentions_loss, short_reply_streak
+from .emotions.life import (
+    apply_life_event,
+    is_silence_reason,
+    mentions_loss,
+    short_reply_streak,
+)
 from .emotions.scars import (
     HURT_LABELS,
     SCAR_THRESHOLD,
@@ -429,6 +434,27 @@ class Dialogue:
         elapsed = seconds_since(last)
         return elapsed or 0.0
 
+    def _silence_before_turn(self) -> float:
+        """Сколько он молчал к началу этого хода.
+
+        Считать после записи его реплики бессмысленно: последняя метка — его
+        же слово, и получается «он только что писал» даже после трёх часов
+        тишины. Поэтому меряем до сохранения.
+        """
+        last = last_user_ts(self.conn)
+        if not last:
+            return 0.0
+        return seconds_since(last) or 0.0
+
+    def _came_back(self, silence_seconds: float, state) -> bool:
+        """Считать ли его реплику возвращением, а не рядовым словом."""
+        threshold = max(0.0, float(self.config.emotions.return_after_hours)) * 3600.0
+        if threshold and silence_seconds >= threshold:
+            return True
+        # В состоянии мог остаться прошлый повод про молчание: его слова уже
+        # доказали, что он рядом, даже если пауза была короткой.
+        return is_silence_reason(state.reason)
+
     def build_context(
         self,
         channel: str,
@@ -439,6 +465,7 @@ class Dialogue:
         prefs: str = "",
         mention: str = "",
         thought: str = "",
+        absence_seconds: float | None = None,
     ) -> ContextBundle:
         self._refresh_persona()
         memories = retrieve(
@@ -459,7 +486,11 @@ class Dialogue:
                 self.conn, channel, chat_id, limit=self.config.persona.history_window
             )
         ]
-        absence_seconds = self._absence_seconds(channel, chat_id)
+        absence_seconds = (
+            self._absence_seconds(channel, chat_id)
+            if absence_seconds is None
+            else absence_seconds
+        )
         note = ""
         if self.channel_note is not None:
             try:
@@ -1125,6 +1156,10 @@ class Dialogue:
         # То, что остаётся в истории: с полным описанием картинки.
         history_text = f"{user_text}\n{note}".strip() if note else user_text
 
+        # Сколько он молчал до этой реплики. Меряем до сохранения: иначе
+        # последняя метка — его же слово, и пауза всегда выходит нулевой.
+        silence_seconds = self._silence_before_turn()
+
         with transaction(self.conn):
             save_message(
                 self.conn,
@@ -1159,6 +1194,19 @@ class Dialogue:
         )
         state = self.emotions.mirror(state, appraisal.user_arousal, appraisal.user_valence, now)
         state = self.emotions.maybe_ruminate(state, now)
+        # Он вернулся: тревога «он давно не пишет» была правдой, пока он не
+        # написал. Рядовая реплика слишком слаба, чтобы снять сильное чувство,
+        # поэтому возвращение — отдельное событие её жизни.
+        if self._came_back(silence_seconds, state):
+            hours = silence_seconds / 3600.0
+            state = apply_life_event(
+                self.emotions,
+                self.conn,
+                state,
+                "вернулся",
+                detail=f"молчал {int(hours)} ч" if hours >= 1 else "",
+                now=now,
+            )
         # Её собственная жизнь: три «ага» подряд её задевают — по характеру
         # («Бесит: когда отвечают "ага", "угу", "ладно"»). Один раз — нет.
         streak = short_reply_streak(self.conn, channel, chat_id)
@@ -1217,6 +1265,7 @@ class Dialogue:
             his=his_line,
             prefs=prefs_line,
             mention=mention,
+            absence_seconds=silence_seconds,
         )
         await stream.emit("context", context=context.to_dict())
 
