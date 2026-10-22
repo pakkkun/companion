@@ -38,6 +38,20 @@ class LLMBadOutput(LLMError):
     """Ответ не прошёл валидацию (например, не разобрался JSON)."""
 
 
+def _transport_failure(exc: Exception, spec_id: str) -> LLMUnavailable:
+    """Сетевой сбой — это отказ модели, а не падение программы.
+
+    httpx на таймауте отдаёт исключение с пустым текстом, и оно не является
+    OSError: без этой обёртки каскад обрывался на первой модели, запасные
+    не пробовались, а в лог попадала пустая строка вместо причины.
+    """
+    if isinstance(exc, httpx.TimeoutException):
+        return LLMUnavailable(f"{spec_id}: не ответила вовремя ({type(exc).__name__})")
+    return LLMUnavailable(
+        f"{spec_id}: ошибка связи ({type(exc).__name__}: {exc or 'без подробностей'})"
+    )
+
+
 @dataclass
 class _StreamState:
     """Что пришло в потоке: нужно, чтобы понять, молчала модель или нет."""
@@ -188,42 +202,45 @@ class OpenAICompatClient(BaseClient):
         """Один проход потока. Что пришло — пишем в state."""
         url = f"{self.spec.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            async with client.stream(
-                "POST", url, headers=self._headers(), json=self._payload(messages, params, True)
-            ) as resp:
-                await self._raise_for_status(resp)
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    state.chunks += 1
-                    if chunk.get("usage"):
-                        state.usage = str(chunk.get("usage"))
-                    for key in chunk:
-                        state.shapes.add(f"chunk:{key}")
-                    for choice in chunk.get("choices") or []:
-                        reason = str(choice.get("finish_reason") or "")
-                        if reason:
-                            state.finish = reason
-                        delta = choice.get("delta") or {}
-                        for key in delta:
-                            state.shapes.add(f"delta:{key}")
-                        piece = delta.get("content")
-                        if piece:
-                            state.pieces += 1
-                            yield piece
-                        elif delta.get("tool_calls"):
-                            # Модель позвала инструмент в родном формате: текста
-                            # в ответе нет, и каскад решит, что модель молчит.
-                            state.tools_seen = True
-                        if delta.get("reasoning_content"):
-                            state.thinking += 1
+            try:
+                async with client.stream(
+                    "POST", url, headers=self._headers(), json=self._payload(messages, params, True)
+                ) as resp:
+                    await self._raise_for_status(resp)
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        state.chunks += 1
+                        if chunk.get("usage"):
+                            state.usage = str(chunk.get("usage"))
+                        for key in chunk:
+                            state.shapes.add(f"chunk:{key}")
+                        for choice in chunk.get("choices") or []:
+                            reason = str(choice.get("finish_reason") or "")
+                            if reason:
+                                state.finish = reason
+                            delta = choice.get("delta") or {}
+                            for key in delta:
+                                state.shapes.add(f"delta:{key}")
+                            piece = delta.get("content")
+                            if piece:
+                                state.pieces += 1
+                                yield piece
+                            elif delta.get("tool_calls"):
+                                # Модель позвала инструмент в родном формате: текста
+                                # в ответе нет, и каскад решит, что модель молчит.
+                                state.tools_seen = True
+                            if delta.get("reasoning_content"):
+                                state.thinking += 1
+            except httpx.HTTPError as exc:
+                raise _transport_failure(exc, self.spec.id) from exc
         if not state.pieces:
             # Текста нет, а поток был: модель отвечала размышлениями, звала
             # инструмент или молча оборвалась. Без этой записи каскад выглядит
@@ -258,9 +275,12 @@ class OpenAICompatClient(BaseClient):
         """Один запрос без потока: (текст ответа, длина размышлений)."""
         url = f"{self.spec.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                url, headers=self._headers(), json=self._payload(messages, params, False)
-            )
+            try:
+                resp = await client.post(
+                    url, headers=self._headers(), json=self._payload(messages, params, False)
+                )
+            except httpx.HTTPError as exc:
+                raise _transport_failure(exc, self.spec.id) from exc
             await self._raise_for_status(resp)
             data = resp.json()
             choices = data.get("choices") or []
@@ -321,7 +341,10 @@ class SystemOneClient(BaseClient):
     async def evaluate(self, state: str, questions: dict[str, Any]) -> dict[str, Any]:
         payload = {"model": self.spec.id, "state": state, "questions": questions}
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(self.url, headers=self._headers(), json=payload)
+            try:
+                resp = await client.post(self.url, headers=self._headers(), json=payload)
+            except httpx.HTTPError as exc:
+                raise _transport_failure(exc, self.spec.id) from exc
             await self._raise_for_status(resp)
             return resp.json()
 

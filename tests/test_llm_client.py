@@ -219,3 +219,76 @@ async def test_stream_error_says_what_went_wrong(monkeypatch):
             pass
     assert "400" in str(excinfo.value)
     assert "context too long" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_a_readable_model_failure(monkeypatch):
+    """Таймаут сети — это отказ модели, а не падение программы.
+
+    httpx на таймауте отдаёт исключение с пустым текстом, и оно не является
+    OSError: без обёртки каскад обрывался на первой модели, запасные модели
+    не пробовались, а в лог попадала пустая строка вместо причины.
+    """
+    import httpx
+
+    from companion.llm.client import LLMUnavailable, OpenAICompatClient
+
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("нет ответа", request=request)
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    with pytest.raises(LLMUnavailable) as excinfo:
+        await client.complete([{"role": "user", "content": "привет"}])
+    assert "не ответила вовремя" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_timeout_does_not_break_the_cascade(monkeypatch):
+    """Зависшая модель не должна обрывать каскад: следующая модель отвечает.
+
+    Раньше таймаут первой модели ронял весь вызов, и зрение переставало
+    работать вовсе, хотя запасные модели были на месте.
+    """
+    import httpx
+
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload.get("model") == "id-a":
+            # Первая модель приняла запрос и замолчала.
+            raise httpx.ReadTimeout("нет ответа", request=request)
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "описание кадра"}}]}
+        )
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    specs = [
+        ModelSpec(
+            "a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {},
+            api_key_default="test-key",
+        ),
+        ModelSpec(
+            "b", "id-b", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {},
+            api_key_default="test-key",
+        ),
+    ]
+    monkeypatch.setattr(router, "chain", lambda role, personal=True: specs)
+
+    text = await router.complete("dialog", [{"role": "user", "content": "привет"}])
+    assert text == "описание кадра"
