@@ -927,8 +927,8 @@ def _register_web(registry: Registry) -> None:
             "properties": {
                 "url": {"type": "string", "description": "ссылка на пост X"},
                 "describe": {
-                    "type": "integer",
-                    "description": "разглядеть картинку поста глазами: 1 — да",
+                    "type": "string",
+                    "description": "описать картинку поста: вопрос своими словами; пусто — не разглядывать",
                 },
             },
             "required": ["url"],
@@ -936,7 +936,7 @@ def _register_web(registry: Registry) -> None:
         policy=READ,
     )
     async def web_read_tweet(
-        url: str = "", describe: int = 0, ctx: Any = None, **_: Any
+        url: str = "", describe: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
         from ...channels.attachments import describe_image, fetch_image, prepare_image, save_image
 
@@ -975,13 +975,14 @@ def _register_web(registry: Registry) -> None:
             data_bytes, filename = prepare_image(data_bytes, kind, f"x-{tweet_id}-{address.rsplit('/', 1)[-1].split('?')[0]}")
             saved = save_image(data_bytes, filename)
             pictures.append({"url": address, "path": saved})
-        if pictures and int(describe or 0):
+        if pictures and str(describe or "").strip():
             router = (ctx or {}).get("router")
+            ask = str(describe).strip()
             for picture in pictures:
                 fetched = await fetch_image(str(picture.get("url") or ""))
                 if fetched is None:
                     continue
-                picture["description"] = await describe_image(router, fetched[0])
+                picture["description"] = await describe_image(router, fetched[0], ask=ask)
         return {
             "ok": True,
             "source": f"x.com/{handle}",
