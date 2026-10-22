@@ -2192,6 +2192,7 @@ def _register_screen(registry: Registry) -> None:
             find_window,
             list_windows,
             read_text_in_image,
+            shot_path,
             virtual_screen,
             window_rect,
         )
@@ -2231,9 +2232,7 @@ def _register_screen(registry: Registry) -> None:
                     region, window_title = active
                 else:
                     wide = True
-        path = capture_screen(
-            SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
-        )
+        path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         ask = question or (
@@ -2371,6 +2370,7 @@ def _register_screen(registry: Registry) -> None:
         from ...machine.screen import (
             capture_screen,
             find_window,
+            shot_path,
             virtual_screen,
             window_rect,
         )
@@ -2403,9 +2403,7 @@ def _register_screen(registry: Registry) -> None:
             if x1 - x0 < 8 or y1 - y0 < 8:
                 return {"ok": False, "reason": "обрезать нечего: кусок слишком мал"}
             region = (x0, y0, x1 - x0, y1 - y0)
-        path = capture_screen(
-            SCREENSHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png", region=region
-        )
+        path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         result: dict[str, Any] = {"ok": True, "image": str(path)}
