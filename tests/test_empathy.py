@@ -192,7 +192,10 @@ async def test_empty_model_reason_falls_back_to_his_words():
     appraisal = await Appraiser(_SilentReasonJudge()).evaluate("спасибо, ты классная")
     assert appraisal.source == "model"
     assert appraisal.reason, "повод не должен оставаться пустым"
-    assert "приятн" in appraisal.reason or "похвалил" in appraisal.reason
+    # Эвристика выбирает одну из формулировок наугад — проверяем весь набор.
+    assert any(
+        word in appraisal.reason for word in ("приятн", "похвалил", "порадовал")
+    ), appraisal.reason
 
 
 def test_his_state_is_read_from_words():
