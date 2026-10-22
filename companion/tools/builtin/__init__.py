@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,20 @@ from ..registry import ATTACH, READ, WRITE, Registry
 log = logging.getLogger(__name__)
 
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+# Ссылка на пост X: из неё достаются ник и номер поста.
+_TWEET_URL = re.compile(
+    r"(?:https?://)?(?:www\.|mobile\.)?(?:twitter|x)\.com/([A-Za-z0-9_]{1,20})/status(?:es)?/(\d+)",
+    re.IGNORECASE,
+)
+
+
+def _tweet_from_url(url: str) -> tuple[str, str] | None:
+    """Ник и номер поста из ссылки. None — ссылка не на пост."""
+    match = _TWEET_URL.search(str(url or "").strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
 
 
 def activity_result_limit() -> int:
@@ -805,7 +820,9 @@ def _register_web(registry: Registry) -> None:
         reader = (ctx or {}).get("reader")
         if reader is None or not getattr(reader, "available", False):
             return {"ok": False, "reason": "браузер не открыт"}
-        return await reader.read(url, selector=selector, limit=limit)
+        # С прокруткой: картинки на странице подгружаются лениво, и без прокрутки
+        # в разборе их нет.
+        return await reader.read(url, selector=selector, limit=limit, scroll=True)
 
     @registry.tool(
         "web.read_twitter",
@@ -898,6 +915,83 @@ def _register_web(registry: Registry) -> None:
             }
         posts = await _posts_with_images(ctx, items, max_images=max(0, int(images)))
         return {"ok": True, "source": f"x.com/{name}", "items": posts}
+
+    @registry.tool(
+        "web.read_tweet",
+        "Прочитать один пост X (Twitter) по ссылке: текст поста, автор, дата и "
+        "картинка. Ссылка вида x.com/ник/status/номер — из неё делается "
+        "запрос к эмбеддеру, а не к самому X: гостю X отдаёт страницу "
+        "аккаунта вместо поста, и картинка не подгружается.",
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "ссылка на пост X"},
+                "describe": {
+                    "type": "integer",
+                    "description": "разглядеть картинку поста глазами: 1 — да",
+                },
+            },
+            "required": ["url"],
+        },
+        policy=READ,
+    )
+    async def web_read_tweet(
+        url: str = "", describe: int = 0, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...channels.attachments import describe_image, fetch_image, prepare_image, save_image
+
+        parsed = _tweet_from_url(str(url or ""))
+        if not parsed:
+            return {
+                "ok": False,
+                "reason": "это не ссылка на пост X: нужен вид x.com/ник/status/номер",
+            }
+        handle, tweet_id = parsed
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                resp = await client.get(
+                    f"https://api.fxtwitter.com/{handle}/status/{tweet_id}",
+                    headers={"User-Agent": USER_AGENT},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:  # noqa: BLE001 - сеть может отказать
+            log.info("Пост X не прочитан: %s", type(exc).__name__)
+            return {"ok": False, "reason": "эмбеддер не отдал пост"}
+        tweet = data.get("tweet") or {}
+        if not tweet:
+            return {"ok": False, "reason": "пост не найден"}
+        author = tweet.get("author") or {}
+        media = tweet.get("media") or {}
+        pictures: list[dict[str, Any]] = []
+        urls = [str(item.get("url") or "") for item in (media.get("all") or [])][:3]
+        for address in urls:
+            if not address:
+                continue
+            fetched = await fetch_image(address)
+            if fetched is None:
+                continue
+            data_bytes, kind = fetched
+            data_bytes, filename = prepare_image(data_bytes, kind, f"x-{tweet_id}-{address.rsplit('/', 1)[-1].split('?')[0]}")
+            saved = save_image(data_bytes, filename)
+            pictures.append({"url": address, "path": saved})
+        if pictures and int(describe or 0):
+            router = (ctx or {}).get("router")
+            for picture in pictures:
+                fetched = await fetch_image(str(picture.get("url") or ""))
+                if fetched is None:
+                    continue
+                picture["description"] = await describe_image(router, fetched[0])
+        return {
+            "ok": True,
+            "source": f"x.com/{handle}",
+            "url": str(tweet.get("url") or url),
+            "text": str(tweet.get("text") or "").strip(),
+            "author": str(author.get("name") or handle),
+            "handle": str(author.get("screen_name") or handle),
+            "date": str(tweet.get("created_at") or ""),
+            "images": pictures,
+        }
 
     @registry.tool(
         "web.download",
