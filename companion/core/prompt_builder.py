@@ -159,14 +159,20 @@ class ContextBundle:
 
 
 def build_system_prompt(persona: Persona) -> str:
-    """Статичная часть: характер и правила. Один раз читается из файлов."""
+    """Статичная часть: характер и правила. Один раз читается из файлов.
+
+    Порядок — важная часть работы: характер идёт первым, примеры — последними.
+    Раньше впереди стояли инструкции (они длиннее в три раза), и модель
+    работала в режиме проверки правил: коротко, осторожно, по пункту. Личность
+    должна быть прочитана первой, а голос — последним, перед самым ответом.
+    """
     blocks = []
-    if persona.instructions:
-        blocks.append(persona.instructions)
     if persona.character:
         blocks.append(f"### Кто ты\n{persona.character}")
     if persona.scene:
         blocks.append(f"### Ситуация\n{persona.scene}")
+    if persona.instructions:
+        blocks.append(persona.instructions)
     examples = persona.examples_block()
     if examples:
         blocks.append(examples)

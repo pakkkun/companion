@@ -5,6 +5,9 @@ service:
   port: 8770
   log_level: INFO
   timezone: local          # local | IANA-имя, например Europe/Moscow
+  # Сколько знаков помещается в строку лога: длинное переносится в консоли
+  # на пол-экрана и ничего не говорит.
+  log_max_chars: 200
 
 paths:
   data_dir: data

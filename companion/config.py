@@ -41,6 +41,9 @@ class ServiceConfig:
     port: int = 8770
     log_level: str = "INFO"
     timezone: str = "local"
+    # Сколько знаков помещается в строку лога. Длинное сообщение переносится
+    # в консоли на пол-экрана и ничего не говорит: обрезаем.
+    log_max_chars: int = 200
 
 
 @dataclass(frozen=True)

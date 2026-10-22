@@ -20,7 +20,7 @@ def _serve(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
 
     host = args.host or cfg.service.host
     port = args.port or cfg.service.port
@@ -42,7 +42,7 @@ def _serve(args: argparse.Namespace) -> int:
 def _info(args: argparse.Namespace) -> int:
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
     print("Конфигурация загружена:")
     print(f"  корень   : {cfg.root}")
     print(f"  база     : {cfg.paths.db_file}")
@@ -144,7 +144,7 @@ def _reset(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
 
     if not args.yes:
         print("Это удалит переписку, факты, дневник и её собственные записи.")
@@ -182,7 +182,7 @@ def _memory_check(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
 
     conn = connect(cfg.paths.db_file)
     init_db(conn)
@@ -247,7 +247,7 @@ def _memory_audit(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
 
     conn = connect(cfg.paths.db_file)
     init_db(conn)
@@ -459,7 +459,7 @@ def _probe(args: argparse.Namespace) -> int:
 
     load_env()
     cfg = load_config()
-    setup_logging(cfg.service.log_level, cfg.paths.logs_dir)
+    setup_logging(cfg.service.log_level, cfg.paths.logs_dir, cfg.service.log_max_chars)
 
     if args.alias:
         aliases = [args.alias]
