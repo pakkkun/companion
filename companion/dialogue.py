@@ -679,10 +679,15 @@ class Dialogue:
         """Дождаться мысли. Не дождалась — отвечаем без неё."""
         if task is None:
             return {}
+        # Наружный предел — не меньше, чем таймаут роли «мысль»: иначе самая
+        # долгая мысль никогда не успевает, и квота модели тратится впустую.
+        timeout = float(self.config.solo.think_timeout_seconds)
         try:
-            result = await asyncio.wait_for(
-                task, timeout=float(self.config.solo.think_timeout_seconds)
-            )
+            timeout = max(timeout, float(self.router.role_timeout_seconds("thinking")) + 5.0)
+        except Exception:  # noqa: BLE001 - таймаут роли — украшение, а не причина
+            pass
+        try:
+            result = await asyncio.wait_for(task, timeout=timeout)
         except TimeoutError:
             log.info("Мысль не успела — отвечаю без неё")
             return {}

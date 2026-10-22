@@ -15,6 +15,9 @@ paths:
   db_file: data/companion.db
   logs_dir: data/logs
   screenshots_dir: data/screenshots
+  # Сколько гигабайт она может занимать на диске. Лишнее она чистит сама,
+  # но если перевалила за порог — в панели появляется предупреждение.
+  disk_limit_gb: 10
 
 persona:
   name: "Зера"

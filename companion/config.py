@@ -75,6 +75,9 @@ class PathsConfig:
     # Сколько снимков экрана хранить. Старые — в мусор: они не нужны ей,
     # а папка растёт без удержания.
     screenshots_keep: int = 40
+    # Сколько гигабайт она может занимать на диске. После этого — предупреждение
+    # в панели и в логе: лишнее она чистит сама, но человек должен знать.
+    disk_limit_gb: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -580,6 +583,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
         logs_dir=_resolve(root, str(paths_raw.get("logs_dir", "data/logs"))),
         screenshots_dir=_resolve(root, str(paths_raw.get("screenshots_dir", "data/screenshots"))),
         screenshots_keep=int(paths_raw.get("screenshots_keep", 40)),
+        disk_limit_gb=float(paths_raw.get("disk_limit_gb", 10.0)),
     )
 
     channels_raw = _sub(raw, "channels")

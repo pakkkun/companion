@@ -234,6 +234,17 @@ class Router:
             raise LLMError(f"Для роли '{role}' не осталось доступных моделей")
         return out
 
+    def role_timeout_seconds(self, role: str, default_ms: int = 25000) -> float:
+        """Сколько роль может ждать ответ модели — в секундах.
+
+        Наружный предел ожидания должен быть не меньше: иначе внешний таймер
+        срабатывает раньше, чем модель успевает ответить, и роль с большим
+        таймаутом недостижима вовсе.
+        """
+        spec = self.config.role_models().get(role) or {}
+        timeout_ms = int(spec.get("timeout_ms", default_ms) or default_ms)
+        return max(1.0, timeout_ms / 1000.0)
+
     def supports_vision(self, role: str, *, personal: bool = True) -> bool:
         """Умеет ли роль смотреть картинки.
 

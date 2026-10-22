@@ -41,6 +41,7 @@ from ..dialogue import Dialogue
 from ..llm.router import Router
 from ..machine import sensors
 from ..memory import store
+from ..memory.disk import disk_usage
 from ..memory.dream import Dreamer
 from ..solo import recent_thoughts
 from ..tools.builtin import register_all
@@ -537,6 +538,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "labels": list(dialogue.emotions.config.decay_tau_minutes.keys())[:12],
             },
             "counters": store.counts(conn),
+            "disk": disk_usage(
+                cfg.paths.data_dir, limit_gb=cfg.paths.disk_limit_gb
+            ),
             "sessions": [s.to_dict() for s in registry.all()],
             "models": {
                 "chain": chain,

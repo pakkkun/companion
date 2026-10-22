@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..core.clock import db_ts
+from .disk import warn_if_heavy
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +57,15 @@ class Dreamer:
         shots = self._prune_screenshots()
         audit = self._audit_memory()
         knowledge = await self._organize_knowledge()
+        # Сколько места она занимает: лишнее убрано, но если всё равно много —
+        # пусть человек знает.
+        usage = warn_if_heavy(
+            self.config.paths.data_dir, limit_gb=self.config.paths.disk_limit_gb
+        )
+        disk_note = (
+            f", места {usage['total_gb']:.1f} ГБ"
+            + (" — много" if usage["over_limit"] else "")
+        )
 
         from ..memory.store import record_activity
 
@@ -63,7 +73,7 @@ class Dreamer:
         log.info(
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, пометок убрано: %d, "
             "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
-            "без свидетельств %d, знаний: %d",
+            "без свидетельств %d, знаний: %d%s",
             today,
             stats["messages"],
             forgotten,
@@ -74,6 +84,7 @@ class Dreamer:
             int(audit.get("duplicates", 0)),
             int(audit.get("ungrounded", 0)),
             int(knowledge.get("updated", 0)) + int(knowledge.get("moved", 0)),
+            disk_note,
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
 

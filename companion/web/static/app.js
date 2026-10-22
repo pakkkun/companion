@@ -347,6 +347,18 @@ async function refreshState() {
   $("#phase").textContent = phase;
   $("#phase").className = `badge ${phase === "спит" ? "warn" : "good"}`;
   $("#counters").innerHTML = kvTable(s.counters);
+  // Сколько места она занимает: пока чистит сама, а перевалила — предупреждаем.
+  const disk = s.disk || {};
+  if (disk.total_gb !== undefined) {
+    const heavy = !!disk.over_limit;
+    $("#disk").textContent = heavy
+      ? `диск: ${disk.total_gb} ГБ из ${disk.limit_gb} — пора чистить`
+      : `диск: ${disk.total_gb} ГБ`;
+    $("#disk").className = `badge ${heavy ? "warn" : "good"}`;
+    $("#disk").title = (disk.parts || [])
+      .map((p) => `${p.name}: ${p.mb} МБ`)
+      .join(" · ");
+  }
   $("#now-state").innerHTML = emotionCard(s.emotion);
   await refreshContext();
 }

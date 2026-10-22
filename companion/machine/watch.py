@@ -457,7 +457,14 @@ class ScreenWatcher:
         self, shot: Path, *, role: str, precise: bool, ask: str | None = None
     ) -> str:
         """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
+        # Наружный предел ожидания — не меньше, чем таймаут самой роли: иначе
+        # роль с длинным ответом (точное чтение кадра — 90 с) недостижима.
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
+        try:
+            role_timeout = float(self.router.role_timeout_seconds(role))
+        except Exception:  # noqa: BLE001 - таймаут роли — украшение, а не причина
+            role_timeout = 0.0
+        timeout = max(timeout, role_timeout + 5.0)
         try:
             data = await asyncio.to_thread(shot.read_bytes)
             description = await asyncio.wait_for(
