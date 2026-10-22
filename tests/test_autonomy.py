@@ -271,6 +271,48 @@ def test_policy_can_narrow_but_not_widen(db, cfg):
     assert loop.allowed == {"web.read_news"}  # shell.exec не в коде — в разрешение не попадает
 
 
+def test_the_forbidden_list_in_the_policy_is_obeyed(db, cfg):
+    """Запрет в политике — запрет, а не украшение.
+
+    Раньше forbidden_self_activity не читался никем: список в политике
+    выглядел как запрет, а на деле ничего не запрещал.
+    """
+    from dataclasses import replace
+
+    narrow = replace(
+        cfg,
+        tool_policy={
+            **cfg.tool_policy,
+            "autonomy": {
+                "allowed_self_activity": list(SELF_ACTIVITY),
+                "forbidden_self_activity": ["web.read_news"],
+            },
+        },
+    )
+    loop = make_loop(db, narrow)
+    assert "web.read_news" not in loop.allowed
+    assert "web.read_twitter" in loop.allowed
+
+
+def test_an_empty_allowance_means_nothing_is_allowed(db, cfg):
+    """Политика, запрещающая всё, запрещает всё.
+
+    Раньше пустое пересечение возвращало список кода — и запрет отменялся
+    сам собой.
+    """
+    from dataclasses import replace
+
+    narrow = replace(
+        cfg,
+        tool_policy={
+            **cfg.tool_policy,
+            "autonomy": {"allowed_self_activity": []},
+        },
+    )
+    loop = make_loop(db, narrow)
+    assert loop.allowed == set()
+
+
 # --- тик автономии --------------------------------------------------------------
 
 

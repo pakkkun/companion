@@ -79,6 +79,13 @@ class ModelSpec:
     api_key_env: str | None = None
     api_key_default: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
+    # Платная ли модель: цена за тысячу токенов. Пусто — бесплатная.
+    cost_hint: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_paid(self) -> bool:
+        """Платная модель: в бесплатные роли ей нельзя."""
+        return bool(self.cost_hint)
 
     @property
     def supports_stream(self) -> bool:

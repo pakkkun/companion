@@ -378,3 +378,61 @@ def test_the_hourly_budget_resets_every_hour():
     usage.reset_if_needed()
     assert usage.hourly("dialog") == 0
     assert usage.daily("dialog") == 0
+
+
+def test_a_paid_model_never_enters_a_free_role():
+    """Платная модель — только в роли, которая её разрешила.
+
+    Раньше её держал только флаг приватности: стоило включить
+    allow_non_zero_retention, и в личный диалог попадала платная модель —
+    а бюджет «$0» переставал быть нулём.
+    """
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    for role in cfg.role_models():
+        if bool(cfg.role_models()[role].get("allow_cost")):
+            continue
+        aliases = [s.alias for s in router.chain(role, personal=False)]
+        assert "haiku" not in aliases, role
+
+
+def test_the_role_that_allows_a_paid_model_gets_it():
+    """Роль с allow_cost — платную модель получает."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    aliases = [s.alias for s in router.chain("quality", personal=False)]
+    assert "haiku" in aliases
+
+
+def test_an_old_probe_verdict_is_not_trusted_forever():
+    """Вердикт пры старый — модели больше не доверяют.
+
+    Раньше срок жизни пробы не применялся вовсе: сломанная модель могла
+    выпасть из ротации навсегда.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from companion.llm.router import ProbeResult
+
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    spec = router.spec_for("zen-minimax")
+    fresh = ProbeResult(
+        ok=False,
+        probed_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        details={"model_id": spec.id},
+    )
+    stale = ProbeResult(
+        ok=False,
+        probed_at=(datetime.now(UTC) - timedelta(days=30)).isoformat(timespec="seconds"),
+        details={"model_id": spec.id},
+    )
+    assert router._probe_is_current(fresh, spec) is True
+    # Старый вердикт забыт: модель снова в ротации, пока её не перепроверили.
+    assert router._probe_is_current(stale, spec) is False
+    # Свежий вердикт «не прошла» — модель из ротации выпадает.
+    router.probes = {"zen-minimax": fresh}
+    assert "zen-minimax" not in [s.alias for s in router.chain("dialog", personal=False)]
+    # Забытый вердикт её возвращает.
+    router.probes = {"zen-minimax": stale}
+    assert "zen-minimax" in [s.alias for s in router.chain("dialog", personal=False)]

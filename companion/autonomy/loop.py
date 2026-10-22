@@ -186,16 +186,25 @@ class AutonomyLoop:
 
         Политика может только сузить список (fail-closed): если ключ удалён из
         tools_policy.yaml — автономия работает по списку кода, а не наоборот.
+        Явный запрет из forbidden_self_activity отменяет занятие в любом случае:
+        список в политике — источник истины, а не украшение.
         """
-        policy = (self.config.tool_policy.get("autonomy") or {}).get("allowed_self_activity")
-        code_set = set(SELF_ACTIVITY)
-        if not policy:
+        autonomy_cfg = self.config.tool_policy.get("autonomy") or {}
+        policy = autonomy_cfg.get("allowed_self_activity")
+        forbidden = {
+            str(item) for item in (autonomy_cfg.get("forbidden_self_activity") or []) if item
+        }
+        code_set = set(SELF_ACTIVITY) - forbidden
+        if policy is None:
+            # Ключа нет вовсе: работаем по списку кода.
             return code_set
-        narrowed = code_set & set(policy)
+        narrowed = code_set & {str(item) for item in policy}
         missing = code_set - narrowed
         if missing:
             log.warning("Политика запрещает часть занятий: %s", ", ".join(sorted(missing)))
-        return narrowed or code_set
+        # Пусто после сужения — значит, нельзя ничего: возвращать список кода
+        # значило бы отменить запрет.
+        return narrowed
 
     # --- запуск --------------------------------------------------------------
 

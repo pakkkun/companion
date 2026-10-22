@@ -63,7 +63,9 @@ async def _check_stream(client) -> dict[str, Any]:
         return {"ok": False, "error": type(exc).__name__}
 
 
-async def _check_json_schema(client, attempts: int = 3) -> dict[str, Any]:
+async def _check_json_schema(
+    client, attempts: int = 3, min_ratio: float = 0.8
+) -> dict[str, Any]:
     valid = 0
     for _ in range(attempts):
         try:
@@ -75,10 +77,13 @@ async def _check_json_schema(client, attempts: int = 3) -> dict[str, Any]:
             pass
         except LLMError:
             pass
-    return {"ok": valid >= max(1, attempts - 1), "valid": valid, "attempts": attempts}
+    # Порог — из models.yaml: сколько ответов должно быть разобрано, чтобы
+    # модель считалась годной для JSON.
+    ratio = valid / max(1, attempts)
+    return {"ok": ratio >= float(min_ratio), "valid": valid, "attempts": attempts, "ratio": ratio}
 
 
-async def _check_tool_plan(client) -> dict[str, Any]:
+async def _check_tool_plan(client, attempts: int = 3, min_ratio: float = 0.66) -> dict[str, Any]:
     """Модель должна уметь вернуть план действий строго по схеме."""
     schema = {
         "type": "object",
@@ -88,21 +93,29 @@ async def _check_tool_plan(client) -> dict[str, Any]:
         },
         "required": ["action", "args"],
     }
-    try:
-        await client.structured(
-            [
-                {
-                    "role": "user",
-                    "content": "Пользователь попросил открыть папку с загрузками. Составь план.",
-                }
-            ],
-            schema,
-            retries=1,
-        )
-        return {"ok": True}
-    except Exception as exc:  # noqa: BLE001
-        log.debug("tool_plan: %s", exc)
-        return {"ok": False, "error": type(exc).__name__}
+    valid = 0
+    for _ in range(attempts):
+        try:
+            await client.structured(
+                [
+                    {
+                        "role": "user",
+                        "content": "Пользователь попросил открыть папку с загрузками. Составь план.",
+                    }
+                ],
+                schema,
+                retries=1,
+            )
+            valid += 1
+        except Exception as exc:  # noqa: BLE001
+            log.debug("tool_plan: %s", exc)
+    ratio = valid / max(1, attempts)
+    return {
+        "ok": ratio >= float(min_ratio),
+        "valid": valid,
+        "attempts": attempts,
+        "ratio": ratio,
+    }
 
 
 async def _check_systemone(client) -> dict[str, Any]:
@@ -152,8 +165,12 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
         return details
 
     details["stream"] = await _check_stream(client)
-    details["json_schema"] = await _check_json_schema(client)
-    details["tool_plan"] = await _check_tool_plan(client)
+    details["json_schema"] = await _check_json_schema(
+        client, min_ratio=float(probe_cfg.get("min_json_valid_ratio", 0.8))
+    )
+    details["tool_plan"] = await _check_tool_plan(
+        client, min_ratio=float(probe_cfg.get("min_tool_plan_valid", 0.66))
+    )
 
     if not skip_vision and spec.supports_vision:
         details["vision"] = {"ok": False, "note": "проверка зрения добавится вместе с Ф5"}
@@ -189,8 +206,10 @@ async def run_probes(
         log.info("Проба модели %s ...", alias)
         try:
             details = await probe_model(config, alias)
-        except LLMAuthError:
-            raise
+        except LLMAuthError as exc:
+            # Нет ключа — это не повод бросить остальные: модель просто
+            # непригодна, и об этом пишется в её вердикт.
+            details = {"ok": False, "error": f"LLMAuthError: {exc}"}
         except Exception as exc:  # noqa: BLE001
             details = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         router.save_probe(

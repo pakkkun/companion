@@ -204,6 +204,22 @@ def _tokens(text: str) -> set[str]:
     return {word for word in re.findall(r"[а-яёa-z0-9]+", text.lower()) if len(word) > 2}
 
 
+# Отрицания: «он пьёт пиво» и «он не пьёт пиво» — это разные факты, и
+# стирать один из них нельзя.
+_NEGATION_WORDS = ("не", "нет", "ни", "никогда", "ничего", "без")
+
+
+def _negation_signature(text: str) -> frozenset[str]:
+    """Какие отрицания есть в тексте: по ним факты различаются.
+
+    Раньше «не» (две буквы) выпадало из слов, и «он не пьёт пиво» считалось
+    тем же, что «он пьёт пиво»: ночной проход мог удалить одно из двух
+    утверждений и оставить противоположное.
+    """
+    words = re.findall(r"[а-яёa-z0-9]+", str(text or "").lower())
+    return frozenset(word for word in words if word in _NEGATION_WORDS)
+
+
 def similarity(left: str, right: str) -> float:
     """Насколько два факта говорят одинаково."""
     a, b = _tokens(left), _tokens(right)
@@ -217,7 +233,12 @@ def is_duplicate(left: str, right: str, threshold: float = DUPLICATE_SIMILARITY)
 
     Кроме похожих слов учитывается вхождение: «он любит пиво» и «он любит
     пиво и рыбу» — про одно и то же, хотя половина слов совпала лишь наполовину.
+
+    Но утверждения с разным отрицанием — это разные факты: «пьёт пиво» и
+    «не пьёт пиво» не сливаются.
     """
+    if _negation_signature(left) != _negation_signature(right):
+        return False
     a, b = _tokens(left), _tokens(right)
     if not a or not b:
         return False
@@ -247,13 +268,37 @@ def find_duplicates(
 
 
 def pick_keeper(facts: list[dict[str, Any]], group: list[int]) -> int:
-    """Кого из дубликатов оставить: самого важного, при равенстве — первого."""
+    """Кого из дубликатов оставить.
+
+    Если один факт входит в другой («играет в Elden Ring» и «играет в Elden
+    Ring в три ночи с другом»), остаётся более подробный: короткая запись
+    теряла деталь, ради которой всё и затевалось. Если подробных нету —
+    самый важный, при равенстве первый.
+    """
     by_id = {int(fact["id"]): fact for fact in facts}
     members = [by_id[fid] for fid in group if fid in by_id]
     if not members:
         return group[0]
+    texts = {int(fact["id"]): _tokens(str(fact.get("text") or "")) for fact in members}
+    candidates: list[dict[str, Any]] = []
+    for fact in members:
+        fid = int(fact["id"])
+        mine = texts[fid]
+        if not mine:
+            candidates.append(fact)
+            continue
+        # Этот факт короче и целиком содержится в другом — значит, подробнее
+        # другой, и остаться должен он.
+        inside_other = any(
+            int(other["id"]) != fid and mine < texts[int(other["id"])]
+            for other in members
+        )
+        if not inside_other:
+            candidates.append(fact)
+    if not candidates:
+        candidates = members
     keeper = max(
-        members, key=lambda fact: (float(fact.get("importance") or 0.0), -int(fact["id"]))
+        candidates, key=lambda item: (float(item.get("importance") or 0.0), -int(item["id"]))
     )
     return int(keeper["id"])
 

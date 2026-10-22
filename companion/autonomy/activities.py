@@ -150,6 +150,17 @@ async def do_activity(
     """Выполнить активность через обычный шлюз — значит, те же правила и аудит."""
     if kind not in SELF_ACTIVITY:
         return {"ok": False, "reason": f"нечем заняться: {kind}"}
+    # Политика может запретить занятие даже из списка кода: запрет в
+    # tools_policy.yaml — источник истины, а не украшение.
+    forbidden = {
+        str(item)
+        for item in (((ctx or {}).get("policy") or {}).get("autonomy") or {}).get(
+            "forbidden_self_activity"
+        )
+        or []
+    }
+    if kind in forbidden:
+        return {"ok": False, "reason": f"политика запрещает: {kind}"}
     result = await gateway.execute(kind, args or {}, channel=channel, ctx=ctx or {})
     record_activity(
         conn,

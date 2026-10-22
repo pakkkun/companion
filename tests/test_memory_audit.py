@@ -77,6 +77,29 @@ def test_plan_marks_the_other_duplicate_for_removal():
     assert dupe_plan["keepers"] == [2]
 
 
+def test_a_negation_makes_a_different_fact():
+    """«Не пьёт пиво» и «пьёт пиво» — это разные факты.
+
+    Раньше «не» выпадало из слов, и ночной проход мог удалить одно из двух
+    утверждений, оставив противоположное.
+    """
+    assert not is_duplicate("он не пьёт пиво", "он пьёт пиво")
+    assert not is_duplicate("он никогда не играет в Elden Ring", "он играет в Elden Ring")
+    assert is_duplicate("он не пьёт пиво", "пиво он не пьёт")
+
+
+def test_the_more_detailed_duplicate_stays():
+    """Из «играет в Elden Ring» и «играет в Elden Ring в три ночи» остаётся второе.
+
+    Короткая запись теряла деталь, ради которой всё и затевалось.
+    """
+    facts = [
+        {"id": 1, "text": "Играет в Elden Ring", "importance": 0.9},
+        {"id": 2, "text": "Играет в Elden Ring в три ночи с другом", "importance": 0.5},
+    ]
+    assert pick_keeper(facts, [1, 2]) == 2
+
+
 def test_subject_is_always_one_of_the_known_ones():
     """Мусор в «кто» не остаётся: модель ставит известное значение."""
     assert subject_of("user") == "user"

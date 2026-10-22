@@ -164,6 +164,7 @@ class Router:
             api_key_env=model.get("api_key_env") or provider.get("api_key_env"),
             api_key_default=model.get("api_key_default") or provider.get("api_key_default"),
             params=dict(model.get("params") or {}),
+            cost_hint=dict(model.get("cost_hint") or {}),
         )
 
     def _probe_is_current(self, probe: ProbeResult, spec: ModelSpec) -> bool:
@@ -171,12 +172,28 @@ class Router:
 
         Пустые details не считаем устаревшими: неопознанный вердикт трактуем
         осторожно (fail-closed) — иначе провалившаяся модель осталась бы в ротации.
+
+        И ещё: вердикт стареет. Через ttl_days его надо перепроверить — модель
+        могли переименовать или отозвать, и тогда она выпадает из ротации
+        навсегда, пока кто-нибудь не запустит пробы вручную.
         """
         details = probe.details or {}
         if details.get("model_id") and details["model_id"] != spec.id:
             return False
         if details.get("transport") and details["transport"] != spec.transport:
             return False
+        ttl_days = float((self.config.models.get("probe") or {}).get("ttl_days", 0) or 0)
+        if ttl_days > 0 and probe.probed_at:
+            try:
+                probed = datetime.fromisoformat(str(probe.probed_at))
+            except ValueError:
+                probed = None
+            if probed is not None:
+                if probed.tzinfo is None:
+                    probed = probed.replace(tzinfo=UTC)
+                age_days = (datetime.now(UTC) - probed).total_seconds() / 86400
+                if age_days > ttl_days:
+                    return False
         return True
 
     def chain(
@@ -188,12 +205,19 @@ class Router:
             raise KeyError(f"Роль '{role}' не описана в models.yaml")
 
         aliases = [a for a in [spec.get("primary"), *(spec.get("fallbacks") or [])] if a]
+        # Платная модель — только в роли, которая её разрешила. Иначе достаточно
+        # одного переключателя приватности, чтобы в личный диалог попала
+        # платная модель и бюджет «$0» перестал быть нулём.
+        allow_cost = bool(spec.get("allow_cost"))
         out: list[ModelSpec] = []
         for alias in aliases:
             try:
                 model_spec = self.spec_for(alias)
             except KeyError:
                 log.warning("Роль %s: модель '%s' не описана в models.yaml", role, alias)
+                continue
+            if model_spec.cost_hint and not allow_cost:
+                log.info("Роль %s: пропускаю '%s' — платная модель", role, alias)
                 continue
             if personal and self._personal_requires_zero_retention:
                 if not model_spec.is_personal_safe:
