@@ -57,6 +57,10 @@ LIFE_SILENCE_COOLDOWN = 180.0
 LIFE_PROGRESS_COOLDOWN = 60.0
 LIFE_ERROR_COOLDOWN = 45.0
 LIFE_EMPTY_COOLDOWN = 90.0
+# Сколько её собственных записей должно оказаться мусором, чтобы ей стало
+# стыдно, и как часто это повторяется.
+LIFE_TIDY_SHAME_COUNT = 5
+LIFE_TIDY_COOLDOWN = 720.0
 
 DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -694,6 +698,15 @@ class AutonomyLoop:
                     report.get("moved", 0),
                     report.get("deleted", 0),
                 )
+                # Много собственных записей оказалось мусором — это стыд: она
+                # писала, а вышло не то, что она думала.
+                wrong = int(report.get("updated", 0) or 0) + int(report.get("deleted", 0) or 0)
+                if wrong >= LIFE_TIDY_SHAME_COUNT:
+                    self._feel(
+                        "стыд",
+                        detail=f"в базе знаний мусор: {wrong} записей",
+                        cooldown_minutes=LIFE_TIDY_COOLDOWN,
+                    )
         except Exception as exc:  # noqa: BLE001 - уборка не должна ломать тик
             log.info("Базу знаний прибрать не вышло: %s", exc)
 

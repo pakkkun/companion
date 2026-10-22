@@ -88,7 +88,29 @@ LIFE_EVENTS: dict[str, LifeEvent] = {
         0.6,
         "опозорилась своим же текстом",
     ),
+    "его_потеря": LifeEvent(
+        "его_потеря",
+        "грусть",
+        (-0.4, -0.1, -0.3),
+        0.45,
+        "у него плохая новость, и я переживаю её вместе с ним",
+    ),
 }
+
+# Его потеря — по словам, а не по настроению модели. Слова узкие: «умер» в
+# игре говорят иначе («убит», «сдох»), а «скончался» — это про людей.
+LOSS_WORDS = (
+    "умер",
+    "умерла",
+    "умерло",
+    "умерли",
+    "скончал",
+    "скончалась",
+    "скончалось",
+    "похоронили",
+    "не стало",
+    "траур",
+)
 
 
 def life_event(kind: str) -> LifeEvent | None:
@@ -132,6 +154,16 @@ def save_state(core: EmotionCore, conn: sqlite3.Connection, state: EmotionState,
     core.log(conn, state, context=context)
 
 
+def mentions_loss(text: str) -> bool:
+    """Говорит ли он о потере.
+
+    По его словам, а не по настроению модели: чужую потерю она переживает
+    вместе с ним, и это должно происходить одинаково.
+    """
+    lowered = " ".join(str(text or "").lower().split())
+    return any(word in lowered for word in LOSS_WORDS)
+
+
 # --- короткие ответы ---------------------------------------------------------
 
 # Ответы, от которых её раздражает: по характеру («Бесит: когда отвечают
@@ -163,9 +195,11 @@ def short_reply_streak(conn: sqlite3.Connection, channel: str, chat_id: str, lim
 __all__ = [
     "FILLER_REPLIES",
     "LIFE_EVENTS",
+    "LOSS_WORDS",
     "LifeEvent",
     "apply_life_event",
     "life_event",
+    "mentions_loss",
     "save_state",
     "short_reply_streak",
 ]

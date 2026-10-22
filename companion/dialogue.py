@@ -44,7 +44,7 @@ from .emotions.expression import (
     limit_length,
     style_for,
 )
-from .emotions.life import apply_life_event, short_reply_streak
+from .emotions.life import apply_life_event, mentions_loss, short_reply_streak
 from .emotions.scars import (
     HURT_LABELS,
     SCAR_THRESHOLD,
@@ -957,6 +957,17 @@ class Dialogue:
                 "короткий_ответ",
                 detail=f"{streak} раза подряд",
                 scale=min(1.6, 0.5 + 0.3 * streak),
+                now=now,
+            )
+        # Его потеря — грусть, о которой она знает по его словам, а не по
+        # настроению модели: чужую потерю переживают вместе.
+        if mentions_loss(model_text):
+            state = apply_life_event(
+                self.emotions,
+                self.conn,
+                state,
+                "его_потеря",
+                scale=0.8,
                 now=now,
             )
         # Сильно задело — остаётся шрам: на эту тему она и дальше острее.
