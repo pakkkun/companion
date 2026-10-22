@@ -138,6 +138,32 @@ def test_intensity_calms_down_after_a_strong_moment():
     assert state.intensity < loud, "мелочь не должна звучать так же сильно, как хорошая новость"
 
 
+def test_a_new_label_does_not_keep_the_old_reason():
+    """Сменилась метка — старый повод под ней был бы ложью.
+
+    Живой случай: «облегчение; повод: он давно не пишет» — модель вернула
+    новую метку без повода, а старый повод остался как факт.
+    """
+    core = make_core()
+    now = time.time()
+    state = EmotionState(
+        label="тревога", intensity=0.3, reason="он давно не пишет: молчит 3 ч", updated_at=now
+    )
+    after = core.apply_event(state, (0.4, -0.05, 0.1), "облегчение", 0.6, "", now)
+    assert after.label == "облегчение"
+    assert after.reason == ""
+
+
+def test_the_same_label_keeps_the_reason_when_there_is_no_new_one():
+    """Метка та же — старый повод ничем не опровергнут и остаётся."""
+    core = make_core()
+    now = time.time()
+    state = EmotionState(label="тревога", intensity=0.3, reason="он давно не пишет", updated_at=now)
+    after = core.apply_event(state, (0.0, 0.1, 0.0), "тревога", 0.5, "", now)
+    assert after.label == "тревога"
+    assert after.reason == "он давно не пишет"
+
+
 def test_mirroring_moves_but_does_not_copy():
     core = make_core()
     # Полдень: ночью базовая линия сонная, и проверка ломалась бы после полуночи.

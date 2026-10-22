@@ -289,12 +289,16 @@ class EmotionCore:
             )
 
         if intensity >= 0.12:
-            # Гистерезис: лёгкая реплика не снимает сильное чувство, а повод следует
-            # за меткой — иначе в промпте окажется «обида; повод: он похвалил».
+            # Гистерезис: лёгкая реплика не снимает сильное чувство.
             strong_enough = intensity >= state.intensity * self.label_hysteresis
             if label in EMOTIONS and (label == state.label or strong_enough):
+                if label != state.label:
+                    # Метка сменилась — старый повод под ней был бы ложью
+                    # («облегчение; повод: он давно не пишет»). Пусто честнее.
+                    state.reason = reason
+                else:
+                    state.reason = reason or state.reason
                 state.label = label
-                state.reason = reason or state.reason
             # Сила тоже сходится к силе события, а не только растёт. Иначе после
             # одной сильной реплики она навсегда остаётся «очень сильно».
             state.intensity = _clamp(state.intensity + (intensity - state.intensity) * alpha)
