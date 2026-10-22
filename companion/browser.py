@@ -228,6 +228,24 @@ async def settle_page(page: Any, wait_selector: str) -> None:
     await page.wait_for_timeout(SETTLE_MS)
 
 
+async def scroll_page(page: Any, steps: int = 3, pause_ms: int = 900) -> None:
+    """Прокрутить страницу вниз: картинки в ленте подгружаются лениво.
+
+    Без прокрутки в разборе X картинок постов нет вовсе: в разметке стоят
+    пустые заглушки, а настоящий адрес появляется, когда картинка попала в
+    экран. Немного прокрутить и подождать — и адреса на месте.
+    """
+    for _ in range(max(1, int(steps))):
+        try:
+            await page.evaluate(
+                "() => { window.scrollBy(0, Math.max(600, window.innerHeight * 0.8)); }"
+            )
+            await page.wait_for_timeout(pause_ms)
+        except Exception as exc:  # noqa: BLE001 - страница могла закрыться
+            log.debug("Не прокрутилось: %s", exc)
+            return
+
+
 class PageReader:
     """Читает страницу в уже открытом браузере.
 
@@ -254,6 +272,7 @@ class PageReader:
         extract_js: str = "",
         wait_selector: str = "",
         raw: bool = False,
+        scroll: bool = False,
     ) -> dict[str, Any]:
         """Открыть адрес и вернуть заголовки (или текст, если заголовков нет).
 
@@ -261,6 +280,8 @@ class PageReader:
         Так вытаскиваются твиты: их разметка меняется, а текст лежит в статье.
         raw=True — вернуть то, что вернул скрипт, словарями: так отдаются
         посты вместе с картинками.
+        scroll=True — прокрутить страницу перед разбором: X подгружает картинки
+        постов лениво, и без прокрутки в разборе их нет вовсе.
         """
         if not url.startswith(ALLOWED_SCHEMES):
             return {"ok": False, "reason": "только http и https"}
@@ -274,6 +295,7 @@ class PageReader:
                 extract_js=extract_js,
                 wait_selector=wait_selector,
                 raw=raw,
+                scroll=scroll,
             )
         except Exception as exc:  # noqa: BLE001 - страница могла не открыться
             log.info("Страница не прочиталась (%s): %s", type(exc).__name__, exc)
@@ -288,12 +310,15 @@ class PageReader:
         extract_js: str,
         wait_selector: str,
         raw: bool = False,
+        scroll: bool = False,
     ) -> dict[str, Any]:
         page = await self._scratch_page()
         if page is None:
             return {"ok": False, "reason": "не открылась вкладка"}
         await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
         await settle_page(page, wait_selector)
+        if scroll:
+            await scroll_page(page)
         title = ""
         try:
             title = (await page.title()) or ""

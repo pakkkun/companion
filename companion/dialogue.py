@@ -1087,6 +1087,7 @@ class Dialogue:
         # 3. модель (текст -> инструмент -> текст, но не бесконечно)
         tool_notes: list[str] = []
         text = ""
+        last_call: str = ""
         for attempt in range(MAX_TOOL_ROUNDS):
             try:
                 text = await self._stream_text(
@@ -1107,6 +1108,21 @@ class Dialogue:
             if not call or self.gateway is None:
                 break
             name, args = call
+            signature = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)[:200]}"
+            if signature == last_call:
+                # Тот же самый вызов второй раз подряд: он ничего не изменил.
+                # Не выполняем его снова, а говорим модели, что повтор ничего
+                # не дал, — и пусть сделает другое или скажет словами.
+                log.info("Модель повторила вызов %s — не выполняю второй раз", name)
+                tool_notes.append(
+                    f"{name}: повтор — этот вызов уже был, он ничего не изменил"
+                )
+                messages = [
+                    *messages,
+                    {"role": "user", "content": self._tool_hint(tool_notes)},
+                ]
+                continue
+            last_call = signature
             if attempt == MAX_TOOL_ROUNDS - 1:
                 # Хватит действий. Последний круг — только слова, иначе она
                 # так и не ответит, а пользователю улетит служебный JSON.

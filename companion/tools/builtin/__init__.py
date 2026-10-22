@@ -871,13 +871,15 @@ def _register_web(registry: Registry) -> None:
             return {"ok": False, "reason": "браузер не открыт"}
         count = max(1, min(int(limit), 20))
         url = f"https://x.com/{name}"
-        # Разбор свой: к постам нужны ещё и картинки.
+        # Разбор свой: к постам нужны ещё и картинки. Лента подгружает их лениво,
+        # поэтому страницу прокручиваем — иначе адресов картинок в разборе нет.
         data = await reader.read(
             url,
             extract_js=POSTS_WITH_IMAGES_JS,
             wait_selector="article",
             limit=count,
             raw=True,
+            scroll=True,
         )
         if not data.get("ok"):
             return data
