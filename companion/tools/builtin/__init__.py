@@ -918,8 +918,8 @@ def _register_web(registry: Registry) -> None:
     async def web_download(
         url: str, name: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
+        from ...channels.attachments import prepare_image
         from ...config import load_config
-        from ..channels.attachments import prepare_image
         from ..files import save_download
 
         address = str(url or "").strip()
