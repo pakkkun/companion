@@ -72,6 +72,46 @@ from .solo import VERDICT_SKIP, SoloChat, thought_texts
 from .text import clamp
 from .tools.gateway import ToolGateway
 
+# Чужой формат вызова инструмента: модель иногда отвечает им вместо нашего
+# JSON. Пользователю такое видеть нельзя, а выполнять такой вызов мы умеем.
+_DSML_CALLS = re.compile(r"<｜｜DSML｜｜.*?(?:</｜｜DSML｜｜\s*calls>|$)", re.DOTALL)
+_DSML_INVOKE = re.compile(
+    r"<｜｜DSML｜｜\s*invoke\s+name=\"(?P<name>[^\"]+)\"(?P<body>.*?)</｜｜DSML｜｜\s*invoke>",
+    re.DOTALL,
+)
+_DSML_PARAM = re.compile(
+    r"<｜｜DSML｜｜\s*parameter\s+name=\"(?P<name>[^\"]+)\"(?P<flags>[^>]*)>"
+    r"(?P<value>.*?)<｜｜DSML｜｜\s*parameter>",
+    re.DOTALL,
+)
+
+
+def _parse_dsml_call(text: str) -> tuple[str, dict[str, Any]] | None:
+    """Разобрать вызов в разметке DSML: имя инструмента и его аргументы."""
+    for invoke in _DSML_INVOKE.finditer(text or ""):
+        name = invoke.group("name").strip()
+        if not name:
+            continue
+        args: dict[str, Any] = {}
+        for param in _DSML_PARAM.finditer(invoke.group("body")):
+            key = param.group("name").strip()
+            value = param.group("value").strip()
+            if not key:
+                continue
+            args[key] = _dsml_value(value, param.group("flags"))
+        return name, args
+    return None
+
+
+def _dsml_value(value: str, flags: str) -> Any:
+    """Значение из разметки: помечено как строка — оставляем строкой."""
+    if "string=\"false\"" in flags or "string='false'" in flags:
+        if value.lower() in {"true", "false"}:
+            return value.lower() == "true"
+        if value.isdigit():
+            return int(value)
+    return value
+
 
 def _call_signature(args: dict[str, Any]) -> str:
     """Один и тот же вызов — значит, один и тот же вызов.
@@ -765,7 +805,8 @@ class Dialogue:
 
         Наш формат — {"tool": "имя", "args": {...}}. Модель иногда отвечает
         в чужом ({"name": ..., "arguments": {...}}): принимаем и его, иначе
-        она считает, что позвала действие, а действие не происходит.
+        она считает, что позвала действие, а действие не происходит. А ещё
+        бывает разметка вызова DSML — её тоже разбираем.
         """
         for data in _json_objects(text or ""):
             name = data.get("tool") or data.get("name")
@@ -780,7 +821,13 @@ class Dialogue:
             if not isinstance(args, dict):
                 args = {}
             return name, args
-        return None
+        return _parse_dsml_call(text or "")
+
+    @staticmethod
+    def clean_tool_markup(text: str) -> str:
+        """Убрать из ответа чужую разметку вызова: в чат она попадать не должна."""
+        cleaned = _DSML_CALLS.sub("", text or "")
+        return cleaned.strip()
 
     def tool_catalog(self) -> str:
         """Каталог действий в промпте: без него она имитирует действия словами.
@@ -1280,6 +1327,7 @@ class Dialogue:
             for row in recent_messages(self.conn, channel, chat_id, limit=12)
             if row["role"] == "her"
         ]
+        text = self.clean_tool_markup(text)
         text = anti_repeat(limit_length(clean_chat_text(text), state), recent)
 
         # 4а. Ответ, почти такой же, как только что: не отправляем второй раз.
