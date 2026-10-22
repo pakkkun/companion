@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .screen import READ_SCREEN_RULES, active_window_region, capture_screen
+from .screen import READ_SCREEN_RULES, active_window_region, capture_screen, read_text_in_image
 from .verify import known_windows, suspect_names
 
 log = logging.getLogger(__name__)
@@ -284,11 +284,18 @@ class ScreenWatcher:
             return {"ok": False, "reason": "экран не изменился"}
 
         known = await self.known_names()
-        text = await self._describe(
-            shot, role=ROLE_LOOK, precise=False, ask=self._ask_with_truth(
-                precise=False, window=title, known=known
+        # Слова с экрана читает движок OCR: он не понимает картинку, но буквы
+        # достаёт одинаково. Модель на мелком тексте додумывает, и потом говорит
+        # это как правду.
+        ocr_text = read_text_in_image(shot)
+        ask = self._ask_with_truth(precise=False, window=title, known=known)
+        if ocr_text:
+            ask += (
+                "\n\nТекст на картинке, прочитанный движком OCR (это буквально то, "
+                f"что на экране):\n{ocr_text[:900]}\n"
+                "Слова отсюда — настоящие. Чего в списке нет, ты не видишь."
             )
-        )
+        text = await self._describe(shot, role=ROLE_LOOK, precise=False, ask=ask)
         if not text:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "модель не описала кадр"}
@@ -373,12 +380,15 @@ class ScreenWatcher:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "экран не изменился"}
         known = await self.known_names()
-        text = await self._describe(
-            shot,
-            role=ROLE_WATCH,
-            precise=False,
-            ask=self._ask_with_truth(precise=False, window=title, known=known),
-        )
+        ocr_text = read_text_in_image(shot)
+        ask = self._ask_with_truth(precise=False, window=title, known=known)
+        if ocr_text:
+            ask += (
+                "\n\nТекст на картинке, прочитанный движком OCR (это буквально то, "
+                f"что на экране):\n{ocr_text[:900]}\n"
+                "Слова отсюда — настоящие. Чего в списке нет, ты не видишь."
+            )
+        text = await self._describe(shot, role=ROLE_WATCH, precise=False, ask=ask)
         if not text:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "модель не описала кадр"}
@@ -404,6 +414,7 @@ class ScreenWatcher:
             "text": text,
             "window": title,
             "image": str(shot),
+            "ocr": ocr_text,
             "suspects": suspects,
         }
 

@@ -199,7 +199,9 @@ roles:
     primary: zen-minimax
     fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
-    params: { temperature: 0.3 }
+    # Температура 0: один и тот же кадр должен читаться одинаково. При 0.3 модель
+    # зрения на мелком тексте то читала «Godfrey Icon», то «Clifford Icon».
+    params: { temperature: 0 }
     timeout_ms: 20000
     retries: 1
 
@@ -209,7 +211,7 @@ roles:
     primary: zen-minimax
     fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
-    params: { temperature: 0.2 }
+    params: { temperature: 0 }
     timeout_ms: 90000
     retries: 1
 
@@ -219,7 +221,7 @@ roles:
     primary: zen-minimax
     fallbacks: [zen-glm, minimax-m3.1-flash, gemini-flash]
     requires: [vision]
-    params: { temperature: 0.3 }
+    params: { temperature: 0 }
     # Слежение берёт кадр каждые несколько секунд: зависшая модель здесь
     # дороже всего.
     timeout_ms: 15000

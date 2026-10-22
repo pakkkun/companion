@@ -42,6 +42,69 @@ def _tweet_from_url(url: str) -> tuple[str, str] | None:
     return match.group(1), match.group(2)
 
 
+async def _tweet_from_embedder(source: str, handle: str, tweet_id: str) -> dict[str, Any]:
+    """Спросить эмбеддер: fxtwitter отдаёт пост целиком, vxtwitter — в своём формате."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(
+                f"https://api.{source}.com/{handle}/status/{tweet_id}",
+                headers={"User-Agent": USER_AGENT},
+            )
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:  # noqa: BLE001 - сеть может отказать
+        log.info("Эмбеддер %s не ответил: %s", source, type(exc).__name__)
+        return {}
+
+
+async def _tweet_result(
+    tweet: dict[str, Any], handle: str, tweet_id: str, ctx: Any, describe: str = ""
+) -> dict[str, Any]:
+    """Собрать ответ поста: текст, автор, дата и картинки."""
+    from ...channels.attachments import describe_image, fetch_image, prepare_image, save_image
+
+    author = tweet.get("author") or {}
+    media = tweet.get("media") or {}
+    urls = [str(item.get("url") or "") for item in (media.get("all") or [])][:3]
+    if not urls:
+        # Формат vxtwitter: картинки лежат отдельным списком.
+        urls = [str(item) for item in (tweet.get("mediaURLs") or [])][:3]
+    pictures: list[dict[str, Any]] = []
+    for address in urls:
+        if not address:
+            continue
+        fetched = await fetch_image(address)
+        if fetched is None:
+            continue
+        data_bytes, kind = fetched
+        data_bytes, filename = prepare_image(
+            data_bytes, kind, f"x-{tweet_id}-{address.rsplit('/', 1)[-1].split('?')[0]}"
+        )
+        saved = save_image(data_bytes, filename)
+        pictures.append({"url": address, "path": saved})
+    if pictures and str(describe or "").strip():
+        router = ctx.get("router")
+        ask = str(describe).strip()
+        for picture in pictures:
+            fetched = await fetch_image(str(picture.get("url") or ""))
+            if fetched is None:
+                continue
+            picture["description"] = await describe_image(router, fetched[0], ask=ask)
+    screen_name = str(author.get("screen_name") or tweet.get("user_screen_name") or handle)
+    return {
+        "ok": True,
+        "source": f"x.com/{screen_name}",
+        "url": str(tweet.get("url") or tweet.get("tweetURL") or f"https://x.com/{handle}/status/{tweet_id}"),
+        "text": str(tweet.get("text") or "").strip(),
+        "author": str(author.get("name") or tweet.get("user_name") or screen_name),
+        "handle": screen_name,
+        "date": str(tweet.get("created_at") or tweet.get("date") or ""),
+        "images": pictures,
+    }
+
+
 def activity_result_limit() -> int:
     """Сколько знаков её дела хранить в журнале.
 
@@ -938,8 +1001,6 @@ def _register_web(registry: Registry) -> None:
     async def web_read_tweet(
         url: str = "", describe: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...channels.attachments import describe_image, fetch_image, prepare_image, save_image
-
         parsed = _tweet_from_url(str(url or ""))
         if not parsed:
             return {
@@ -947,52 +1008,17 @@ def _register_web(registry: Registry) -> None:
                 "reason": "это не ссылка на пост X: нужен вид x.com/ник/status/номер",
             }
         handle, tweet_id = parsed
-        try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                resp = await client.get(
-                    f"https://api.fxtwitter.com/{handle}/status/{tweet_id}",
-                    headers={"User-Agent": USER_AGENT},
-                )
-                resp.raise_for_status()
-                data = resp.json()
-        except Exception as exc:  # noqa: BLE001 - сеть может отказать
-            log.info("Пост X не прочитан: %s", type(exc).__name__)
-            return {"ok": False, "reason": "эмбеддер не отдал пост"}
-        tweet = data.get("tweet") or {}
-        if not tweet:
-            return {"ok": False, "reason": "пост не найден"}
-        author = tweet.get("author") or {}
-        media = tweet.get("media") or {}
-        pictures: list[dict[str, Any]] = []
-        urls = [str(item.get("url") or "") for item in (media.get("all") or [])][:3]
-        for address in urls:
-            if not address:
+        # Эмбеддеры: fxtwitter отдаёт пост целиком, vxtwitter — другой формат
+        # того же. Кто не ответил, спрашиваем следующего.
+        for source in ("fxtwitter", "vxtwitter"):
+            data = await _tweet_from_embedder(source, handle, tweet_id)
+            if not data:
                 continue
-            fetched = await fetch_image(address)
-            if fetched is None:
+            tweet = data.get("tweet") or data
+            if not tweet or not tweet.get("text"):
                 continue
-            data_bytes, kind = fetched
-            data_bytes, filename = prepare_image(data_bytes, kind, f"x-{tweet_id}-{address.rsplit('/', 1)[-1].split('?')[0]}")
-            saved = save_image(data_bytes, filename)
-            pictures.append({"url": address, "path": saved})
-        if pictures and str(describe or "").strip():
-            router = (ctx or {}).get("router")
-            ask = str(describe).strip()
-            for picture in pictures:
-                fetched = await fetch_image(str(picture.get("url") or ""))
-                if fetched is None:
-                    continue
-                picture["description"] = await describe_image(router, fetched[0], ask=ask)
-        return {
-            "ok": True,
-            "source": f"x.com/{handle}",
-            "url": str(tweet.get("url") or url),
-            "text": str(tweet.get("text") or "").strip(),
-            "author": str(author.get("name") or handle),
-            "handle": str(author.get("screen_name") or handle),
-            "date": str(tweet.get("created_at") or ""),
-            "images": pictures,
-        }
+            return await _tweet_result(tweet, handle, tweet_id, ctx, str(describe or ""))
+        return {"ok": False, "reason": "эмбеддер не отдал пост"}
 
     @registry.tool(
         "web.download",
@@ -2148,6 +2174,7 @@ def _register_screen(registry: Registry) -> None:
             capture_screen,
             find_window,
             list_windows,
+            read_text_in_image,
             virtual_screen,
             window_rect,
         )
@@ -2199,6 +2226,18 @@ def _register_screen(registry: Registry) -> None:
         # Правило честности — всегда, даже когда вопрос задала она сама:
         # размытый текст модель додумывает, а потом говорит это как правду.
         ask = f"{ask}\n\n{READ_SCREEN_RULES}"
+        # Текст с экрана читает движок OCR: он не понимает картинку, но буквы
+        # достаёт одинаково. Слова от него — настоящие, а всё, чего в списке
+        # нет, модель не видела.
+        ocr_text = read_text_in_image(path)
+        if ocr_text:
+            ask += (
+                "\n\nТекст на картинке, прочитанный движком OCR (это буквально то, "
+                "что на экране):\n"
+                f"{ocr_text[:1200]}\n"
+                "Слова отсюда — настоящие. Чего в списке нет, ты не видишь: не "
+                "додумывай и не называй."
+            )
         if window_title:
             # Чтобы названные ею точки совпали с тем, куда кликает инструмент.
             ask += (
@@ -2264,6 +2303,7 @@ def _register_screen(registry: Registry) -> None:
             "ok": True,
             "image": str(path),
             "description": text,
+            "ocr": ocr_text,
             "screen": screen,
             # Широкий снимок: текст на нём половина — догадка. Такое нельзя
             # класть в память как факт.
