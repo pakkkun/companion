@@ -528,7 +528,7 @@ async def _posts_with_images(
     Картинку она видит сама: байты уходят в модель, а в тексте поста остаётся
     её описание — как с вложениями в Discord.
     """
-    from ...channels.attachments import describe_image, fetch_image, save_image
+    from ...channels.attachments import describe_image, fetch_image, prepare_image, save_image
 
     router = (ctx or {}).get("router")
     out: list[dict[str, Any]] = []
@@ -543,9 +543,11 @@ async def _posts_with_images(
             fetched = await fetch_image(str(url))
             if fetched is None:
                 continue
-            data, _kind = fetched
+            data, kind = fetched
             left -= 1
-            saved = save_image(data, f"x-{url.rsplit('/', 1)[-1].split('?')[0] or 'image.jpg'}")
+            # Имя с расширением и без webp: иначе Discord покажет иконку файла.
+            data, filename = prepare_image(data, kind, f"x-{url.rsplit('/', 1)[-1].split('?')[0]}")
+            saved = save_image(data, filename)
             description = await describe_image(router, data)
             pictures.append(
                 {
@@ -917,6 +919,7 @@ def _register_web(registry: Registry) -> None:
         url: str, name: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
         from ...config import load_config
+        from ..channels.attachments import prepare_image
         from ..files import save_download
 
         address = str(url or "").strip()
@@ -929,6 +932,7 @@ def _register_web(registry: Registry) -> None:
                 resp = await client.get(address, headers={"User-Agent": USER_AGENT})
                 resp.raise_for_status()
                 data = resp.content
+                kind = resp.headers.get("content-type", "").split(";")[0].strip().lower()
         except Exception as exc:  # noqa: BLE001 - сеть может отказать
             log.info("Файл не скачался: %s", type(exc).__name__)
             return {"ok": False, "reason": "не скачалось"}
@@ -937,6 +941,10 @@ def _register_web(registry: Registry) -> None:
         if len(data) > limit:
             return {"ok": False, "reason": f"файл слишком большой ({len(data) // 1024} КБ)"}
         filename = str(name or "").strip() or address.rstrip("/").rsplit("/", 1)[-1]
+        if kind.startswith("image/"):
+            # Картинка: имя с расширением и без webp, иначе Discord покажет
+            # иконку файла вместо превью.
+            data, filename = prepare_image(data, kind, filename)
         path = save_download(data, filename, config.root)
         if not path:
             return {"ok": False, "reason": "не сохранился"}

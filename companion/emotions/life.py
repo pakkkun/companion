@@ -137,7 +137,13 @@ def apply_life_event(
     if event is None:
         return state
     moment = time.time() if now is None else now
-    reason = f"{event.reason}: {detail}" if detail else event.reason
+    # Повод — короткая заметка, а не пересказ дела: в промпте он занимает
+    # строку, и длинный повод выглядит как отчёт.
+    note = " ".join(str(detail or "").split())
+    room = max(0, 60 - len(event.reason) - 2)
+    if len(note) > room:
+        note = note[:room].rstrip() + "…"
+    reason = f"{event.reason}: {note}" if note else event.reason
     return core.apply_event(
         state,
         event.deltas,

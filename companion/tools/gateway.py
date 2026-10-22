@@ -60,8 +60,10 @@ class ToolGateway:
         self.root: Path = Path(root) if root is not None else Path.cwd()
         self._last_call: dict[str, float] = {}
         # Что она уже отправляла и куда: повторять тот же файл в ту же беседу
-        # незачем, а человеку прилетает дубль.
-        self._last_send: tuple[str, str, float] | None = None
+        # незачем, а человеку прилетает дубль. Помним все отправки, а не
+        # только последнюю: между двумя одинаковыми файлами может стоять
+        # другая отправка.
+        self._sent_files: dict[tuple[str, str], float] = {}
 
         approval = policy.get("approval") or {}
         # Инструменты, которые выполняются только по его словам: инструмент ->
@@ -296,11 +298,11 @@ class ToolGateway:
 
         self._last_call[tool.name] = time.time()
         if tool.name == "discord.send_file":
-            self._last_send = (
+            key = (
                 str(args.get("path") or ""),
                 str(args.get("friend") or args.get("server") or ""),
-                time.time(),
             )
+            self._sent_files[key] = time.time()
         self._audit(name, args, "ok", summary=clamp(str(value), load_limits().audit_summary))
         return ToolResult(ok=True, value=value)
 
@@ -310,14 +312,15 @@ class ToolGateway:
         Модель иногда отправляет файл дважды, будто не поверила первому разу.
         Человеку прилетает дубль, и это выглядит как сбой.
         """
-        if self._last_send is None:
+        key = (
+            str(args.get("path") or ""),
+            str(args.get("friend") or args.get("server") or ""),
+        )
+        when = self._sent_files.get(key)
+        if when is None:
             return ""
-        path, target, when = self._last_send
         if time.time() - when > SEND_REPEAT_SECONDS:
-            return ""
-        if path != str(args.get("path") or ""):
-            return ""
-        if target != str(args.get("friend") or args.get("server") or ""):
+            self._sent_files.pop(key, None)
             return ""
         return "этот файл я только что отправила"
 

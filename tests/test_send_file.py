@@ -32,16 +32,27 @@ def test_the_same_file_twice_is_refused(gateway):
     """Дубль в личке — это сбой, а не «на всякий случай»."""
     import time
 
-    gateway._last_send = ("data/screenshots/shot.png", "notzer0puck", time.time())
+    gateway._sent_files[("data/screenshots/shot.png", "notzer0puck")] = time.time()
     reason = gateway._send_repeated({"path": "data/screenshots/shot.png", "friend": "notzer0puck"})
     assert reason
     assert "только что отправила" in reason
 
 
+def test_a_repeat_after_another_send_is_still_a_repeat(gateway):
+    """Между двумя одинаковыми файлами могла встать другая отправка."""
+    import time
+
+    now = time.time()
+    gateway._sent_files[("data/screenshots/shot.png", "notzer0puck")] = now - 30
+    gateway._sent_files[("data/downloads/art.webp", "notzer0puck")] = now
+    reason = gateway._send_repeated({"path": "data/screenshots/shot.png", "friend": "notzer0puck"})
+    assert reason
+
+
 def test_another_file_is_allowed(gateway):
     import time
 
-    gateway._last_send = ("data/screenshots/shot.png", "notzer0puck", time.time())
+    gateway._sent_files[("data/screenshots/shot.png", "notzer0puck")] = time.time()
     assert not gateway._send_repeated(
         {"path": "data/downloads/art.webp", "friend": "notzer0puck"}
     )
@@ -50,7 +61,7 @@ def test_another_file_is_allowed(gateway):
 def test_another_target_is_allowed(gateway):
     import time
 
-    gateway._last_send = ("data/screenshots/shot.png", "notzer0puck", time.time())
+    gateway._sent_files[("data/screenshots/shot.png", "notzer0puck")] = time.time()
     assert not gateway._send_repeated({"path": "data/screenshots/shot.png", "friend": "другой"})
 
 
@@ -58,10 +69,8 @@ def test_an_old_send_is_allowed(gateway):
     """Снова отправить тот же файл через несколько минут — можно."""
     import time
 
-    gateway._last_send = (
-        "data/screenshots/shot.png",
-        "notzer0puck",
-        time.time() - SEND_REPEAT_SECONDS - 10,
+    gateway._sent_files[("data/screenshots/shot.png", "notzer0puck")] = (
+        time.time() - SEND_REPEAT_SECONDS - 10
     )
     assert not gateway._send_repeated(
         {"path": "data/screenshots/shot.png", "friend": "notzer0puck"}

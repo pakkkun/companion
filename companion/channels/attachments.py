@@ -191,6 +191,34 @@ def save_image(data: bytes, filename: str = "image.png") -> str:
         return ""
 
 
+def prepare_image(data: bytes, kind: str = "", filename: str = "image.jpg") -> tuple[bytes, str]:
+    """Привести картинку к виду, который Discord покажет как картинку.
+
+    Две беды с картинками из сети: у них часто нет расширения (файл
+    «x-HVJO915WEAAY5T6_3» — Discord не понимает, что это картинка, и
+    показывает иконку), а X отдаёт webp, который Discord не умеет
+    встраивать. Переводим webp в jpeg и даём имя с расширением.
+    """
+    import io
+    from pathlib import Path
+
+    name = filename or "image.jpg"
+    if not Path(name).suffix:
+        name = f"{name}.jpg"
+    if "webp" not in (kind or "").lower():
+        return data, name
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as image:
+            converted = io.BytesIO()
+            image.convert("RGB").save(converted, format="JPEG", quality=90)
+        return converted.getvalue(), f"{Path(name).stem}.jpg"
+    except Exception as exc:  # noqa: BLE001 - не перевели, так отправим как есть
+        log.info("Картинку не перевёл в jpeg: %s", exc)
+        return data, f"{Path(name).stem}.webp"
+
+
 def read_saved_image(path: str) -> tuple[bytes, str] | None:
     """Прочитать сохранённую картинку.
 
