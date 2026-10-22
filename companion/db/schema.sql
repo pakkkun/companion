@@ -206,6 +206,22 @@ CREATE TABLE IF NOT EXISTS solo_thoughts (
 CREATE INDEX IF NOT EXISTS idx_solo_thoughts_ts ON solo_thoughts(ts);
 
 -- ---------------------------------------------------------------------------
+-- Шрамы
+-- ---------------------------------------------------------------------------
+-- Что её задело и помнит: тема, чем она это пережила и насколько сильно.
+-- Не факт о нём, а её собственная отметина: на ту же тему она реагирует
+-- острее.
+CREATE TABLE IF NOT EXISTS scars (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT NOT NULL,
+    topic     TEXT NOT NULL,
+    label     TEXT NOT NULL DEFAULT '',
+    strength  REAL NOT NULL DEFAULT 0.5,
+    detail    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_scars_topic ON scars(topic);
+
+-- ---------------------------------------------------------------------------
 -- Служебное
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS kv (

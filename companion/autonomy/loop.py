@@ -19,6 +19,7 @@ from typing import Any
 from ..db.db import get_kv, set_kv
 from ..emotions.core import EmotionCore
 from ..emotions.life import apply_life_event, save_state
+from ..emotions.scars import remember_scar
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND, ScreenWatcher
 from ..solo import SoloChat, last_thought
@@ -521,6 +522,8 @@ class AutonomyLoop:
             detail=f"молчит {int(hours)} ч",
             cooldown_minutes=LIFE_SILENCE_COOLDOWN,
         )
+        # Тишина оставляет шрам: его молчание она потом замечает острее.
+        remember_scar(self.conn, "молчание", "тревога", 0.4, f"молчал {int(hours)} ч")
 
     def _projects_line(self) -> str:
         """Её проекты — чтобы решение принималось с учётом того, что она бросила."""

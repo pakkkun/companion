@@ -45,6 +45,15 @@ from .emotions.expression import (
     style_for,
 )
 from .emotions.life import apply_life_event, short_reply_streak
+from .emotions.scars import (
+    HURT_LABELS,
+    SCAR_THRESHOLD,
+    active_scars,
+    apply_scars,
+    detect_topic,
+    remember_scar,
+    scar_context,
+)
 from .llm.client import LLMError
 from .llm.images import data_uri as image_data_uri
 from .llm.router import Router
@@ -176,6 +185,40 @@ class Dialogue:
         else:
             stamp = f"{int(age // 3600)} ч назад"
         return f"{stamp} — {text[:300]}"
+
+    def _recent_exchange(self, channel: str, chat_id: str, limit: int = 3) -> str:
+        """Последние реплики разговора: реакция зависит от того, что было до.
+
+        Оценщик смотрит на одну реплику — и потому обижается на «ладно» так же,
+        как на «ты меня забыл». С историей разница видна сразу.
+        """
+        rows = self.conn.execute(
+            "SELECT role, text FROM messages WHERE channel = ? AND chat_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (channel, chat_id, max(1, int(limit))),
+        ).fetchall()
+        parts: list[str] = []
+        for row in reversed(rows):
+            text = " ".join(str(row["text"] or "").split())[:200]
+            if not text:
+                continue
+            who = "он" if str(row["role"] or "") == "user" else "она"
+            parts.append(f"{who}: {text}")
+        return " | ".join(parts)
+
+    def _appraisal_context(self, channel: str, chat_id: str) -> str:
+        """Что оценщик должен знать: что было до, что задевало, чем занята."""
+        parts: list[str] = []
+        exchange = self._recent_exchange(channel, chat_id)
+        if exchange:
+            parts.append(f"Что было до: {exchange}")
+        scars = scar_context(self.conn)
+        if scars:
+            parts.append(f"Что её задевало раньше: {scars}")
+        activity = self._activity_line()
+        if activity:
+            parts.append(activity)
+        return " | ".join(parts)
 
     def _activity_line(self) -> str:
         rows = list_activities(self.conn, limit=3)
@@ -851,10 +894,12 @@ class Dialogue:
         state = self.emotions.load(self.conn)
         appraisal = await self.appraiser.evaluate(
             model_text,
-            context=self._activity_line(),
+            context=self._appraisal_context(channel, chat_id),
             state_hint=state.describe(),
             use_model=self._use_appraisal_model(),
         )
+        # Старая рана болит сильнее: та же тема — та же обида.
+        appraisal = apply_scars(appraisal, active_scars(self.conn, model_text))
         now = time.time()
         state = self.emotions.apply_event(
             state,
@@ -880,6 +925,17 @@ class Dialogue:
                 scale=min(1.6, 0.5 + 0.3 * streak),
                 now=now,
             )
+        # Сильно задело — остаётся шрам: на эту тему она и дальше острее.
+        if appraisal.significance >= SCAR_THRESHOLD and appraisal.label in HURT_LABELS:
+            topic = detect_topic(model_text)
+            if topic:
+                remember_scar(
+                    self.conn,
+                    topic,
+                    appraisal.label,
+                    appraisal.significance,
+                    appraisal.reason,
+                )
         self.emotions.save(self.conn, state)
         self.emotions.log(
             self.conn, state, context=clamp(user_text, self.config.limits.emotion_context)
