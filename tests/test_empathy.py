@@ -174,6 +174,27 @@ async def test_heuristic_reads_him_when_the_model_is_silent():
     assert appraisal.his_intensity > 0
 
 
+@pytest.mark.asyncio()
+async def test_empty_model_reason_falls_back_to_his_words():
+    """Поле повода обязательное, но модель иногда оставляет его пустым.
+
+    Тогда под новой меткой оставался старый повод — «облегчение; он давно не
+    пишет», — и в панели это читалось как ложь.
+    """
+    from companion.emotions.appraisal import Appraiser
+
+    class _SilentReasonJudge(Judge):
+        async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+            data = await super().structured(role, messages, schema, params)
+            data["reason"] = ""
+            return data
+
+    appraisal = await Appraiser(_SilentReasonJudge()).evaluate("спасибо, ты классная")
+    assert appraisal.source == "model"
+    assert appraisal.reason, "повод не должен оставаться пустым"
+    assert "приятн" in appraisal.reason or "похвалил" in appraisal.reason
+
+
 def test_his_state_is_read_from_words():
     label, strength = detect_his_state("мне сегодня очень тяжело")
     assert label == "грусть"
