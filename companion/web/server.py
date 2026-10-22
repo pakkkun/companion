@@ -71,7 +71,12 @@ def _panel_version() -> str:
 
 
 def _canvas_saved(cfg: AppConfig) -> str:
-    """Штрихи последнего рисунка — в страницу, чтобы холст переживал перезагрузку."""
+    """Штрихи последнего рисунка — в страницу, чтобы холст переживал перезагрузку.
+
+    JSON вставляется внутрь <script>, поэтому «<» и «>» экранируются: иначе
+    значение вида «#</script><script>…» закрыло бы тег и выполнился бы чужой
+    код — в той же вкладке, где лежит сессия Discord.
+    """
     path = cfg.root / "data" / "her" / "canvas.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -79,7 +84,12 @@ def _canvas_saved(cfg: AppConfig) -> str:
         return "null"
     if not isinstance(data, dict):
         return "null"
-    return json.dumps(data, ensure_ascii=False)
+    return (
+        json.dumps(data, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def _her_escape(text: str) -> str:

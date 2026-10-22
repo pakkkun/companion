@@ -38,3 +38,27 @@ def test_the_canvas_page_has_a_draw_function():
     assert "__CANVAS_WIDTH__" in html
     # Шаблон не должен попадать в браузер как есть: сервер подставляет размер.
     assert json.dumps("__CANVAS_WIDTH__")  # размер — просто строка в разметке
+
+
+def test_saved_strokes_cannot_break_out_of_the_script_tag(tmp_path):
+    """Рисунок не должен уметь закрыть тег и выполнить свой код.
+
+    Холст открыт в той же вкладке, где лежит сессия Discord, — скрипт из
+    сохранённого рисунка был бы выполнен от её имени.
+    """
+    from dataclasses import replace
+
+    from companion.config import load_config
+    from companion.web.server import _canvas_saved
+
+    root = tmp_path
+    (root / "data" / "her").mkdir(parents=True, exist_ok=True)
+    (root / "data" / "her" / "canvas.json").write_text(
+        json.dumps({"items": [{"color": "#</script><script>alert(1)</script>"}]}),
+        encoding="utf-8",
+    )
+    cfg = replace(load_config(), root=root)
+    saved = _canvas_saved(cfg)
+    assert "<" not in saved
+    assert ">" not in saved
+    assert "\\u003c" in saved

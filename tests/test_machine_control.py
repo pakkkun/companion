@@ -136,6 +136,71 @@ async def test_gateway_allows_focus_without_his_words(db, policy, monkeypatch):
     assert result.ok is True
 
 
+@pytest.mark.asyncio
+async def test_launching_an_app_needs_an_allowlist(db, policy, monkeypatch):
+    """Пустой список — значит, запуск выключен.
+
+    Раньше пустой список снимал проверку целиком, и запускалось что угодно.
+    """
+    import companion.machine.input as input_module
+
+    monkeypatch.setattr(
+        input_module,
+        "launch_app",
+        lambda app, commands=None: {"ok": True, "app": app},
+    )
+    empty = {
+        **policy,
+        "machine_control": {**policy["machine_control"], "launch_allowlist": []},
+    }
+    registry = register_all(Registry())
+    gateway = ToolGateway(registry, empty, db)
+    result = await gateway.execute("apps.launch", {"app": "calc"}, ctx={"policy": empty})
+    assert result.value.get("ok") is False
+    assert "выключен" in str(result.value.get("reason", ""))
+
+
+@pytest.mark.asyncio
+async def test_launching_an_app_not_in_the_allowlist_is_refused(db, policy, monkeypatch):
+    """Список разрешённых — это список, а не первое совпадение."""
+    import companion.machine.input as input_module
+
+    monkeypatch.setattr(
+        input_module,
+        "launch_app",
+        lambda app, commands=None: {"ok": True, "app": app},
+    )
+    registry = register_all(Registry())
+    gateway = ToolGateway(registry, policy, db)
+    result = await gateway.execute(
+        "apps.launch", {"app": "C:/Windows/System32/calc.exe"}, ctx={"policy": policy}
+    )
+    assert result.value.get("ok") is False
+    assert "не в списке" in str(result.value.get("reason", ""))
+
+
+@pytest.mark.asyncio
+async def test_the_rate_limit_actually_stops(db, policy):
+    """Лимит частоты — работающий, а не декоративный.
+
+    Раньше счётчик вёл одну метку на инструмент, и превысить лимит было
+    невозможно: сколько бы раз ни звали, всё проходило.
+    """
+    registry = register_all(Registry())
+    limited = {
+        **policy,
+        "rate_limits": {**policy.get("rate_limits", {}), "per_minute": {"fs.write": 2}},
+    }
+    gateway = ToolGateway(registry, limited, db)
+    reasons: list[str] = []
+    for _ in range(4):
+        result = await gateway.execute(
+            "fs.write", {"path": "data/her/заметка.md", "text": "x"}
+        )
+        reasons.append(result.reason or "")
+    assert any("лимит частоты" in reason for reason in reasons), reasons
+
+
 # --- инструменты ---------------------------------------------------------------
 
 

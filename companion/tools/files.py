@@ -36,19 +36,42 @@ def attach_roots(root: Path, policy: dict[str, Any]) -> list[Path]:
     return [(Path(root) / str(name)).resolve() for name in names]
 
 
-def mentioned_files(conn: Any, root: Path, limit: int = MENTION_WINDOW) -> set[Path]:
+def mentioned_files(
+    conn: Any,
+    root: Path,
+    limit: int = MENTION_WINDOW,
+    *,
+    channel: str = "",
+    chat_id: str = "",
+    forbidden: list[str] | None = None,
+) -> set[Path]:
     """Файлы, которые он назвал в последних сообщениях.
 
     Путь он мог назвать по-разному: целиком, с кавычками, через «например».
     Ищем похожие на путь куски текста и оставляем те, что действительно есть.
+
+    Три правила, иначе «названный файл» становится лазейкой:
+      * путь с «..» не считается названным — иначе «data/her/../../.env»
+        схлопывается в настоящий файл с ключами;
+      * сообщения смотрятся только в той же беседе, откуда пришёл вызов:
+        чужая реплика из серверного канала не должна разрешать отправку;
+      * запрещённые политикой места остаются запрещёнными, даже если он назвал
+        их вслух.
     """
     if conn is None:
         return set()
     try:
-        rows = conn.execute(
-            "SELECT text FROM messages WHERE role = 'user' ORDER BY id DESC LIMIT ?",
-            (int(limit),),
-        ).fetchall()
+        if channel or chat_id:
+            rows = conn.execute(
+                "SELECT text FROM messages WHERE role = 'user' AND channel = ? AND chat_id = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (channel, chat_id, int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT text FROM messages WHERE role = 'user' ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
     except Exception as exc:  # noqa: BLE001 - базы может не быть
         log.debug("Не прочитала его сообщения: %s", exc)
         return set()
@@ -57,16 +80,41 @@ def mentioned_files(conn: Any, root: Path, limit: int = MENTION_WINDOW) -> set[P
     for row in rows:
         text = str(row[0] or "")
         for match in _PATH_RE.findall(text):
-            candidate = Path(match.strip().strip('"\'()[]{}<>'))
+            raw = match.strip().strip('"\'()[]{}<>')
+            if _has_parent_segment(raw):
+                continue
+            candidate = Path(raw)
             if not candidate.is_absolute():
                 candidate = base / candidate
             try:
                 resolved = candidate.resolve()
             except OSError:
                 continue
+            if _is_forbidden(resolved, forbidden):
+                continue
             if resolved.is_file():
                 out.add(resolved)
     return out
+
+
+def _has_parent_segment(raw: str) -> bool:
+    """Есть ли в пути «..» — до того, как путь схлопнется.
+
+    «data/her/../../.env» после resolve() — это настоящий файл с ключами,
+    а называл он папку. Такое имя не считается названным.
+    """
+    parts = str(raw or "").replace("\\", "/").split("/")
+    return ".." in parts
+
+
+def _is_forbidden(resolved: Path, forbidden: list[str] | None) -> bool:
+    """Запрещённые политикой места — даже если он назвал их вслух."""
+    lowered = str(resolved).lower().replace("\\", "/")
+    for entry in forbidden or []:
+        marker = str(entry).lower().replace("\\", "/")
+        if marker and lowered.startswith(marker):
+            return True
+    return False
 
 
 def resolve_sendable(

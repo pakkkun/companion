@@ -129,6 +129,46 @@ def test_nothing_is_remembered_without_his_words(tmp_path: Path):
     assert mentioned_files(conn, tmp_path) == set()
 
 
+def test_a_path_with_dots_is_not_a_named_file(tmp_path: Path):
+    """«data/her/../../.env» — это не названный файл, а обход песочницы.
+
+    После схлопывания такой путь указывает на настоящий файл с ключами,
+    и «он его назвал» превратилось бы в «её можно отправить куда угодно».
+    """
+    root = _root(tmp_path)
+    secret = root / ".env"
+    secret.write_text("KEY=1", encoding="utf-8")
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, role TEXT, text TEXT)")
+    conn.execute(
+        "INSERT INTO messages (role, text) VALUES (?, ?)",
+        ("user", "взгляни на data/her/../../.env"),
+    )
+    assert secret.resolve() not in mentioned_files(conn, root)
+
+
+def test_a_file_named_in_another_chat_is_not_named(tmp_path: Path):
+    """Чужая реплика из другой беседы не разрешает отправку файла."""
+    root = _root(tmp_path)
+    picture = tmp_path / "Desktop" / "кот.png"
+    picture.parent.mkdir(parents=True, exist_ok=True)
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n")
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, role TEXT, text TEXT, "
+        "channel TEXT, chat_id TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO messages (role, text, channel, chat_id) VALUES (?, ?, ?, ?)",
+        ("user", f"скинь {picture}", "discord", "чужой-канал"),
+    )
+    found = mentioned_files(conn, root, channel="web", chat_id="local")
+    assert picture.resolve() not in found
+    # В своей беседе — считается названным.
+    own = mentioned_files(conn, root, channel="discord", chat_id="чужой-канал")
+    assert picture.resolve() in own
+
+
 # --- скачивание из интернета ------------------------------------------------------
 
 

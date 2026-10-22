@@ -2558,7 +2558,17 @@ def _register_control(registry: Registry) -> None:
             return {"ok": False, "reason": denied}
         policy = (ctx or {}).get("policy") or {}
         allowed = launch_allowlist(policy)
-        if allowed and app not in allowed:
+        if not allowed:
+            # Пустой список — значит, запуск выключен: как и с действиями
+            # машины. Раньше пустой список снимал проверку целиком, и
+            # запускалось что угодно.
+            return {
+                "ok": False,
+                "reason": "запуск приложений выключен политикой",
+                "allowed": [],
+            }
+        names = {str(item).casefold() for item in allowed}
+        if str(app).casefold() not in names:
             return {
                 "ok": False,
                 "reason": f"«{app}» не в списке разрешённых",

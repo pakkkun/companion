@@ -59,6 +59,8 @@ class ToolGateway:
         self.audit_enabled = audit_enabled
         self.root: Path = Path(root) if root is not None else Path.cwd()
         self._last_call: dict[str, float] = {}
+        # Отметки времени каждого вызова: по ним считается частота.
+        self._calls: dict[str, list[float]] = {}
         # Что она уже отправляла и куда: повторять тот же файл в ту же беседу
         # незачем, а человеку прилетает дубль. Помним все отправки, а не
         # только последнюю: между двумя одинаковыми файлами может стоять
@@ -130,6 +132,15 @@ class ToolGateway:
             resolved = Path(path).resolve()
         except OSError:
             return False, "не поняла путь"
+        # Тот же запрет — по разрешённому пути: «..» схлопывается, и
+        # «data/her/../../Windows/...» указывает на запрещённое место.
+        resolved_low = str(resolved).lower().replace("\\", "/")
+        for forbidden in self.forbidden:
+            if resolved_low.startswith(forbidden.lower()):
+                return False, f"путь запрещён политикой: {forbidden}"
+        for pattern in self.forbidden_patterns:
+            if pattern.strip("*") and pattern.strip("*") in resolved_low:
+                return False, "путь попадает под запрещённый шаблон"
         roots = list(self.sandbox_roots)
         if not writable:
             roots += self.read_only_roots
@@ -145,13 +156,13 @@ class ToolGateway:
             return False, "путь вне песочницы"
         return False, "путь вне песочницы"
 
-    def check_attach_path(self, path: str) -> tuple[bool, str]:
+    def check_attach_path(self, path: str, *, channel: str = "", chat_id: str = "") -> tuple[bool, str]:
         """Файл, который можно отправить: её собственный или названный им.
 
         Это отдельное правило, а не песочница: читать и писать файлы по-прежнему
         нельзя, а вот приложить один файл к сообщению — можно. Список папок —
         в политике (`filesystem.attach_roots`), а «названные им» проверяются по
-        его последним сообщениям.
+        его последним сообщениям в этой же беседе.
         """
         lowered = path.lower().replace("\\", "/")
         for forbidden in self.forbidden:
@@ -166,24 +177,50 @@ class ToolGateway:
             resolved = Path(path).resolve()
         except OSError:
             return False, "не поняла путь"
+        # Запрет проверяется и по разрешённому пути: «data/her/../../.env»
+        # после схлопывания указывает на настоящий файл с ключами.
+        for forbidden in self.forbidden:
+            if str(resolved).lower().replace("\\", "/").startswith(forbidden.lower()):
+                return False, f"путь запрещён политикой: {forbidden}"
         for folder in self.attach_roots:
             if resolved == folder or folder in resolved.parents:
                 return True, ""
-        named = mentioned_files(self.conn, self.root)
+        named = mentioned_files(
+            self.conn,
+            self.root,
+            channel=channel,
+            chat_id=chat_id,
+            forbidden=self.forbidden,
+        )
         if resolved in named:
             return True, ""
         return False, "это не её файл и ты его не называл"
 
     def _rate_ok(self, tool: Tool) -> tuple[bool, str]:
+        """Частота вызовов: сколько раз инструмент звали за минуту и за час.
+
+        Считаем по списку отметок времени, а не по одной метке на инструмент:
+        с одной меткой счётчик никогда не доходил до лимита, и ограничение
+        частоты не работало вовсе.
+        """
         now = time.time()
-        window_min = sum(
-            1 for name, ts in self._last_call.items() if now - ts < 60 and name == tool.name
-        )
         limit_min = self.per_minute.get(tool.name)
+        limit_hour = self.per_hour.get(tool.name)
+        if limit_min is None and limit_hour is None and not tool.cooldown_s:
+            return True, ""
+        marks = self._calls.setdefault(tool.name, [])
+        marks.append(now)
+        # Древние отметки больше не нужны: час — самый длинный окно.
+        cutoff = now - 3600
+        while marks and marks[0] < cutoff:
+            marks.pop(0)
+        window_min = sum(1 for ts in marks if now - ts < 60)
         if limit_min is not None and window_min >= limit_min:
             return False, f"лимит частоты: {tool.name} (максимум {limit_min}/мин)"
+        if limit_hour is not None and len(marks) >= limit_hour:
+            return False, f"лимит частоты: {tool.name} (максимум {limit_hour}/час)"
         if tool.cooldown_s:
-            last = self._last_call.get(tool.name)
+            last = marks[-2] if len(marks) > 1 else None
             if last and now - last < tool.cooldown_s:
                 return False, f"слишком часто: {tool.name}"
         return True, ""
@@ -285,7 +322,11 @@ class ToolGateway:
             path = str(args.get("path", ""))
             if path:
                 if tool.file_scope == ATTACH:
-                    allowed, reason = self.check_attach_path(path)
+                    allowed, reason = self.check_attach_path(
+                        path,
+                        channel=channel,
+                        chat_id=str((ctx or {}).get("chat_id") or ""),
+                    )
                 else:
                     # Писать можно только в песочницу; читать — ещё и из корней
                     # «только для чтения» (папка загрузок).
