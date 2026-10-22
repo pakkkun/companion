@@ -10,13 +10,16 @@
 
 from __future__ import annotations
 
+import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -33,6 +36,21 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 def _sub(data: dict[str, Any], key: str) -> dict[str, Any]:
     value = data.get(key) or {}
     return value if isinstance(value, dict) else {}
+
+
+def _known(cls: type, raw: dict[str, Any]) -> dict[str, Any]:
+    """Только те поля, которые знает класс.
+
+    Конфиг перечитывается на ходу, и лишний ключ в нём раньше выключал
+    сервис до перезапуска: опечатка или новое поле, которого ещё нет в коде, —
+    и диалог падал с «неизвестным аргументом». Теперь такое просто замечание
+    в логе.
+    """
+    known = {field.name for field in fields(cls)}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        log.warning("В конфиге неизвестные поля (%s): %s", cls.__name__, ", ".join(unknown))
+    return {key: value for key, value in raw.items() if key in known}
 
 
 @dataclass(frozen=True)
@@ -647,14 +665,14 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
 
     cfg = AppConfig(
         root=root,
-        service=ServiceConfig(**{**_sub(raw, "service")}),
+        service=ServiceConfig(**_known(ServiceConfig, _sub(raw, "service"))),
         paths=paths,
-        persona=PersonaConfig(**{**_sub(raw, "persona")}),
+        persona=PersonaConfig(**_known(PersonaConfig, _sub(raw, "persona"))),
         channels=channels,
         news=news,
         browser_pages=browser_pages,
         limits=limits,
-        memory=MemoryConfig(**{**_sub(raw, "memory")}),
+        memory=MemoryConfig(**_known(MemoryConfig, _sub(raw, "memory"))),
         emotions=EmotionsConfig(
             baseline={
                 **_sub(emo_raw, "baseline"),
@@ -679,9 +697,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             appraisal_slow_ms=int(emo_raw.get("appraisal_slow_ms", 12000)),
             appraisal_skip_turns=int(emo_raw.get("appraisal_skip_turns", 5)),
         ),
-        latency=LatencyConfig(**{**_sub(raw, "latency")}),
-        llm=LLMConfig(**{**_sub(raw, "llm")}),
-        tools=ToolsConfig(**{**_sub(raw, "tools")}),
+        latency=LatencyConfig(**_known(LatencyConfig, _sub(raw, "latency"))),
+        llm=LLMConfig(**_known(LLMConfig, _sub(raw, "llm"))),
+        tools=ToolsConfig(**_known(ToolsConfig, _sub(raw, "tools"))),
         autonomy=AutonomyConfig(
             enabled=bool(_sub(raw, "autonomy").get("enabled", False)),
             tick_seconds=int(_sub(raw, "autonomy").get("tick_seconds", 180)),
@@ -710,10 +728,10 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             self_think_minutes=float(_sub(raw, "solo").get("self_think_minutes", 25.0)),
             panel_limit=int(_sub(raw, "solo").get("panel_limit", 40)),
         ),
-        vision=VisionConfig(**{**_sub(raw, "vision")}),
-        knowledge=KnowledgeConfig(**{**_sub(raw, "knowledge")}),
-        canvas=CanvasConfig(**{**_sub(raw, "canvas")}),
-        sleep=SleepConfig(**{**_sub(raw, "sleep")}),
+        vision=VisionConfig(**_known(VisionConfig, _sub(raw, "vision"))),
+        knowledge=KnowledgeConfig(**_known(KnowledgeConfig, _sub(raw, "knowledge"))),
+        canvas=CanvasConfig(**_known(CanvasConfig, _sub(raw, "canvas"))),
+        sleep=SleepConfig(**_known(SleepConfig, _sub(raw, "sleep"))),
         models=models,
         tool_policy=tool_policy,
     )

@@ -800,7 +800,18 @@ class Dialogue:
             return "у меня сейчас не отвечает ни одна модель — лимит бесплатных запросов исчерпан"
         if "timeout" in reason or "timed out" in reason:
             return "модель не успела ответить, я зависла на этом"
-        if "key" in reason or "auth" in reason or "401" in reason or "403" in reason:
+        # Про «ключ» — только про настоящий ключ доступа. Раньше здесь искалось
+        # просто "key", и любая ошибка вроде «unexpected keyword argument»
+        # превращалась в шутку про сломанный ключ.
+        if (
+            "api key" in reason
+            or "api_key" in reason
+            or "unauthorized" in reason
+            or "unauthorised" in reason
+            or "invalid key" in reason
+            or "401" in reason
+            or "403" in reason
+        ):
             return "у меня сломался ключ, я не могу говорить, пока его не починят"
         return "модель недоступна, я не смогла ответить"
 
@@ -851,7 +862,7 @@ class Dialogue:
             # Любая неожиданная ошибка внутри хода не должна оставлять человека
             # перед пустым экраном: говорим честно, что сломалось.
             log.exception("Диалог оборвался: %s", exc)
-            reply = self._unavailable_text(exc)
+            reply = "у меня внутри что-то сломалось, попробуй ещё раз"
             try:
                 await stream.fail(reply)
                 self._remember_reply(channel, chat_id, reply, self.emotions.load(self.conn))
