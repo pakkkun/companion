@@ -145,5 +145,15 @@ def test_the_timeline_text_names_the_real_dates(db):
     create_project(db, "разбор его игр", "смотреть и записывать")
     timeline = build_timeline(db)
     text = timeline_text(timeline)
-    assert "Проект «разбор его игр» заведён" in text
+    assert "Ты завела проект «разбор его игр»" in text
     assert "Сегодня" in text
+
+
+def test_the_timeline_says_the_project_is_hers(db):
+    """Проекты — её. Без «ты» она приписывала их ему: «проект он завёл»."""
+    from companion.autonomy.projects import create_project
+
+    create_project(db, "Выбор в играх", "разбирать решения")
+    text = timeline_text(build_timeline(db))
+    assert "Ты завела проект «Выбор в играх»" in text
+    assert "Проект «" not in text

@@ -1869,6 +1869,22 @@ def _register_notes(registry: Registry) -> None:
             }
         if _thought_repeats(thought, recent_notes(lines=8)):
             return {"ok": False, "reason": "такая мысль уже записана — повтор не пишу"}
+        # Срок, которого нет в данных, — это выдумка: «третью неделю» про
+        # проект, заведённый сегодня утром. Такое переписывается, а если и
+        # после переписки срок остался — записи не будет.
+        from ...core.chronology import build_timeline, unsupported_period
+        from ...solo import repair_period
+
+        timeline = build_timeline(conn)
+        claim = unsupported_period(thought, timeline)
+        if claim:
+            fixed = await repair_period(router, thought, claim, timeline)
+            if not fixed:
+                return {
+                    "ok": False,
+                    "reason": f"в мысли неподтверждённый срок: {claim}",
+                }
+            thought = fixed
 
         daily_note(conn, [f"мысль: {thought}"])
         record_activity(conn, "self", target="self.reflect", result=clamp(thought, activity_result_limit()))

@@ -69,6 +69,36 @@ def screenshot_allowed_in(policy: dict[str, Any] | None) -> bool:
     return "screenshot" in allowed
 
 
+async def repair_period(router, thought: str, claim: str, timeline: Timeline) -> str:
+    """Переписать мысль без срока, которого нет в данных.
+
+    Общая функция: и мысль в одиночном чате, и запись в дневник проходят
+    одну и ту же проверку. Раньше дневник писался мимо неё, и там оставались
+    «третью неделю» про проект, заведённый сегодня утром.
+    """
+    prompt = (
+        f"Ты написала: «{thought}»\n\n"
+        f"Срок «{claim}» в мысли не подтверждается тем, что ты знаешь: "
+        f"{timeline_text(timeline)}\n\n"
+        "Перепиши мысль своими словами без этого срока: можно сказать «давно», "
+        "«с утра», «вчера» или не называть срок вовсе. Смысл сохрани, нового "
+        "ничего не выдумывай. Верни только текст мысли, без кавычек и пояснений."
+    )
+    try:
+        raw = await router.complete("thinking", [{"role": "user", "content": prompt}])
+    except Exception as exc:  # noqa: BLE001 - без переписки мысли не будет
+        log.info("Мысль не переписалась (%s): %s", type(exc).__name__, exc)
+        return ""
+    clean = str(raw or "").strip().strip("«»\"'").strip()
+    clean = clean.splitlines()[0].strip() if clean else ""
+    if not clean:
+        return ""
+    if unsupported_period(clean, timeline):
+        log.info("В переписанной мысли срок остался: %s", claim)
+        return ""
+    return clamp(clean, MAX_THOUGHT)
+
+
 def save_thought(
     conn: sqlite3.Connection,
     text: str,
@@ -309,27 +339,7 @@ class SoloChat:
         и дать переписать. Если и переписанная мысль держит неподтверждённый
         срок — мысль не сохраняется вовсе.
         """
-        prompt = (
-            f"Ты написала: «{thought}»\n\n"
-            f"Срок «{claim}» в мысли не подтверждается тем, что ты знаешь: "
-            f"{timeline_text(timeline)}\n\n"
-            "Перепиши мысль своими словами без этого срока: можно сказать «давно», "
-            "«с утра», «вчера» или не называть срок вовсе. Смысл сохрани, нового "
-            "ничего не выдумывай. Верни только текст мысли, без кавычек и пояснений."
-        )
-        try:
-            raw = await self.router.complete("thinking", [{"role": "user", "content": prompt}])
-        except Exception as exc:  # noqa: BLE001 - без переписки мысли не будет
-            log.info("Мысль не переписалась (%s): %s", type(exc).__name__, exc)
-            return ""
-        clean = str(raw or "").strip().strip("«»\"'").strip()
-        clean = clean.splitlines()[0].strip() if clean else ""
-        if not clean:
-            return ""
-        if unsupported_period(clean, timeline):
-            log.info("В переписанной мысли срок остался: %s", claim)
-            return ""
-        return clamp(clean, MAX_THOUGHT)
+        return await repair_period(self.router, thought, claim, timeline)
 
     # --- взгляд на экран ------------------------------------------------------
 

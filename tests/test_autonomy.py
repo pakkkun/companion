@@ -571,6 +571,36 @@ async def test_reflect_prompt_is_about_her(db, cfg, tmp_path, monkeypatch):
     assert "Привет. Кто ты?" not in prompt
 
 
+async def test_the_diary_refuses_an_unsupported_period(db, cfg, tmp_path, monkeypatch):
+    """Дневник проходит ту же проверку срока, что и мысль.
+
+    Раньше запись шла мимо проверки, и в дневнике оставалось «третью неделю»
+    про проект, который заведён сегодня утром.
+    """
+    from dataclasses import replace
+
+    real = load_config(REPO_ROOT)
+    fake = replace(real, paths=replace(real.paths, data_dir=tmp_path))
+    monkeypatch.setattr("companion.config.load_config", lambda *a, **k: fake)
+
+    class StubbornRouter:
+        """Модель, которая упорно повторяет неподтверждённый срок."""
+
+        async def complete(self, role, messages, params=None):  # noqa: ANN001
+            return (
+                "Проект «Выбор в играх» у меня стоит третью неделю, и я всё "
+                "не начинаю его разбирать как следует."
+            )
+
+    projects.create_project(db, "Выбор в играх", "разбирать решения")
+    tool = register_all(Registry()).get("self.reflect")
+    result = await tool.handler(conn=db, ctx={"router": StubbornRouter()})
+    assert result["ok"] is False
+    assert "срок" in result["reason"]
+    notes = list((tmp_path / "notes").glob("*.md"))
+    assert not notes or "третью неделю" not in notes[0].read_text(encoding="utf-8")
+
+
 def test_memory_fragments_say_whose_words_are_whose(db):
     """В памяти тоже: чьи слова — видно по подписи."""
     from companion.memory.retrieve import retrieve

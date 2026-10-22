@@ -121,10 +121,12 @@ def timeline_text(timeline: Timeline) -> str:
     else:
         parts.append("С какого дня ты его знаешь — неизвестно.")
     for title, created in timeline.projects:
+        # Проекты — её собственные. Без «ты» модель приписывала их ему:
+        # «проект он завёл в 03:52» — и это было неправдой.
         if created.date() == timeline.today.date():
-            parts.append(f"Проект «{title}» заведён сегодня в {created:%H:%M}.")
+            parts.append(f"Ты завела проект «{title}» сегодня в {created:%H:%M}.")
         else:
-            parts.append(f"Проект «{title}» заведён {created:%d.%m}.")
+            parts.append(f"Ты завела проект «{title}» {created:%d.%m}.")
     if timeline.work_since:
         parts.append(f"Свои записи в базе знаний у тебя с {timeline.work_since:%d.%m}.")
     parts.append(f"Сегодня {timeline.today:%d.%m}.")

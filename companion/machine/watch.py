@@ -287,7 +287,7 @@ class ScreenWatcher:
         # Слова с экрана читает движок OCR: он не понимает картинку, но буквы
         # достаёт одинаково. Модель на мелком тексте додумывает, и потом говорит
         # это как правду.
-        ocr_text = read_text_in_image(shot)
+        ocr_text = self._ocr_text(shots_dir, region)
         ask = self._ask_with_truth(precise=False, window=title, known=known)
         if ocr_text:
             ask += (
@@ -382,7 +382,7 @@ class ScreenWatcher:
             self._forget_old(shots_dir, keep=shot)
             return {"ok": False, "reason": "экран не изменился"}
         known = await self.known_names()
-        ocr_text = read_text_in_image(shot)
+        ocr_text = self._ocr_text(shots_dir, region)
         ask = self._ask_with_truth(precise=False, window=title, known=known)
         if ocr_text:
             ask += (
@@ -439,6 +439,19 @@ class ScreenWatcher:
         """Тот же кадр в натуральную величину: когда мелкий текст не читается."""
         path = shots_dir / f"watch-{time.strftime('%Y%m%d-%H%M%S')}-full.png"
         return capture_screen(path, region=region)
+
+    def _ocr_text(self, shots_dir: Path, region: tuple[int, int, int, int]) -> str:
+        """Буквы с экрана — только в натуральную величину.
+
+        Кадр для модели уменьшен (быстрее отвечает), но OCR на уменьшенном
+        не находит ничего: подписи в интерфейсах после уменьшения падают
+        ниже порога распознавания, и список слов выходил пустым. Поэтому
+        для букв снимаем отдельный кадр без уменьшения и читаем уже его.
+        """
+        shot = self._capture_precise(shots_dir, region)
+        if shot is None:
+            return ""
+        return read_text_in_image(shot)
 
     async def _describe(
         self, shot: Path, *, role: str, precise: bool, ask: str | None = None

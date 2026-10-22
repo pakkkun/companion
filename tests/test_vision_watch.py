@@ -116,6 +116,48 @@ async def test_unclear_text_is_re_read_in_full_size(shots: Path, tmp_path: Path)
     assert len(router.calls) == 2
 
 
+async def test_the_ocr_reads_the_frame_in_full_size(shots: Path, tmp_path: Path, monkeypatch):
+    """Буквы читаются с кадра в натуральную величину.
+
+    Уменьшенный кадр годится модели (она отвечает быстрее), но OCR на нём
+    не находит ничего: подписи в интерфейсах после уменьшения падают ниже
+    порога распознавания, и список слов выходил пустым.
+    """
+    captured: list[tuple[int, Path]] = []
+    current_capture = watch_mod.capture_screen
+
+    def fake_capture(dest, *, max_width=0, primary=False, region=None):
+        captured.append((max_width, Path(dest)))
+        return current_capture(
+            dest, max_width=max_width, primary=primary, region=region
+        )
+
+    monkeypatch.setattr(watch_mod, "capture_screen", fake_capture)
+
+    read: list[Path] = []
+    prompts: list[str] = []
+
+    def fake_read(path):
+        read.append(Path(path))
+        return "СЛОВА С ЭКРАНА"
+
+    monkeypatch.setattr(watch_mod, "read_text_in_image", fake_read)
+
+    class PromptRouter(FakeRouter):
+        async def describe_image(self, role: str, image: bytes, prompt: str) -> str:
+            prompts.append(prompt)
+            return await super().describe_image(role, image, prompt)
+
+    router = PromptRouter(["окно открыто"])
+    watcher = ScreenWatcher(FakeConfig(tmp_path), router)
+    result = await watcher.look()
+    assert result["ok"] is True
+    assert read, "OCR должен был прочитать кадр"
+    ocr_width = next(width for width, path in captured if path in read)
+    assert ocr_width == 0, "OCR читает уменьшенный кадр, а буквы там не читаются"
+    assert any("СЛОВА С ЭКРАНА" in prompt for prompt in prompts)
+
+
 async def test_a_hanging_model_does_not_hang_the_tick(shots: Path, tmp_path: Path):
     """Зависшая модель зрения не должна держать тик автономии."""
     router = FakeRouter(hang=True)
