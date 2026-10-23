@@ -637,7 +637,10 @@ async def test_media_hint_does_not_swallow_the_text():
         browser_message(content="посмотри", images=[], has_media=True)
     )
 
-    assert browser.api_messages == [("42", "1561790000000000000")]
+    assert browser.api_messages == [
+        ("42", "1561790000000000000"),
+        ("42", "1561790000000000000"),
+    ]
     assert bot.dialogue.calls, "текст должен дойти до диалога"
     assert browser.sent == [("42", ["Слышу"])]
 
@@ -656,7 +659,10 @@ async def test_empty_message_with_broken_media_is_not_answered():
         browser_message(content="", images=[], has_media=True)
     )
 
-    assert browser.api_messages == [("42", "1561790000000000000")]
+    assert browser.api_messages == [
+        ("42", "1561790000000000000"),
+        ("42", "1561790000000000000"),
+    ]
     assert bot.dialogue.calls == []
     assert browser.sent == []
 

@@ -48,6 +48,9 @@ from .discord_browser import (
 log = logging.getLogger(__name__)
 
 MESSAGE_LIMIT = 2000  # жёсткий лимит Discord на длину одного сообщения
+# Пауза перед повтором запроса к API: после перезапуска страница могла ещё
+# не догрузиться, и первый запрос за вложением возвращает пустоту.
+API_RETRY_DELAY_S = 0.4
 CHANNEL_NAME = "discord"
 # Сколько «помнит» канал последнего разговора: пока это свежо, она пишет первой туда.
 RECENT_CHAT_SECONDS = 3 * 3600
@@ -1135,17 +1138,35 @@ class DiscordCompanion:
         browser = self.browser
         if browser is None or not message_id:
             return []
-        try:
-            message = await browser.message_from_api(channel_id, message_id)
-        except Exception as exc:  # noqa: BLE001 - API мог не ответить
-            log.info("Discord: вложение через API не достала: %s", exc)
-            return []
+        message: dict[str, Any] | None = None
+        for attempt in (1, 2):
+            try:
+                message = await browser.message_from_api(channel_id, message_id)
+            except Exception as exc:  # noqa: BLE001 - API мог не ответить
+                log.info(
+                    "Discord: вложение через API не достала (попытка %s): %s",
+                    attempt,
+                    exc,
+                )
+                message = None
+            if message:
+                break
+            if attempt == 1:
+                # После перезапуска страница могла ещё не догрузиться.
+                await asyncio.sleep(API_RETRY_DELAY_S)
         if not message:
+            log.info(
+                "Discord: API не отдал сообщение %s (канал %s)",
+                message_id,
+                channel_id,
+            )
             return []
         items = from_message(message)
         if items:
             names = ", ".join(item.label for item in items)
             log.info("Discord: вложение взяла из API (%s)", names)
+        else:
+            log.info("Discord: в сообщении %s API не увидел вложений", message_id)
         return items
 
     def _note_attachments(self, channel_id: str, attachments: list[Attachment]) -> None:

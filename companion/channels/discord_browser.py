@@ -1694,9 +1694,18 @@ class DiscordBrowser:
             return None
         result = await self._api_get(f"/channels/{channel_id}/messages/{message_id}")
         if not isinstance(result, dict) or not result.get("ok"):
+            status = result.get("status") if isinstance(result, dict) else "?"
+            log.info(
+                "Discord: API сообщения %s ответил %s",
+                message_id,
+                status,
+            )
             return None
         message = result.get("data")
-        return message if isinstance(message, dict) else None
+        if not isinstance(message, dict):
+            log.info("Discord: API сообщения %s вернул пустой ответ", message_id)
+            return None
+        return message
 
     async def _dom_list(self, script: str, page: Any = None) -> list[dict[str, Any]]:
         """Список прямо из разметки окна: запасной путь, если API не ответил."""
