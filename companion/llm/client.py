@@ -49,6 +49,9 @@ _QUOTA_MARKERS = (
     "free limit",
     "free-limit",
     "free usage",
+    # zen-proxy отдаёт тип ошибки с подчёркиваниями:
+    # free_usage_limit_error, а не «Free usage limit».
+    "free_usage",
     "usage limit reached",
     "usage limit exceeded",
     "quota exceeded",

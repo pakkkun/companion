@@ -267,6 +267,10 @@ def test_free_usage_limit_is_not_a_plain_rate_limit():
 
     assert is_quota_message("provider.free-limit: Free usage limit reached")
     assert is_quota_message("Free usage limit reached. Subscribe to OpenCode Go")
+    assert is_quota_message(
+        '{"type":"error","error":{"type":"free_usage_limit_error",'
+        '"message":"all free models are rate-limited"}}'
+    )
     assert not is_quota_message("429 Too Many Requests")
     assert not is_quota_message("rate limit exceeded")
 
