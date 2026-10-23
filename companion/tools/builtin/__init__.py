@@ -117,6 +117,7 @@ def activity_result_limit() -> int:
 def register_all(registry: Registry) -> Registry:
     _register_clock(registry)
     _register_memory(registry)
+    _register_images(registry)
     _register_empathy(registry)
     _register_web(registry)
     _register_browser(registry)
@@ -470,6 +471,105 @@ def _register_memory(registry: Registry) -> None:
             "fact_id": row["id"],
             "importance": float(row["importance"] or 0.6),
         }
+
+
+# --- картинки ---------------------------------------------------------------
+
+
+def _register_images(registry: Registry) -> None:
+    @registry.tool(
+        "image.recall",
+        "Найти картинку в памяти: по описанию, тегу или имени файла. "
+        "Возвращает id, описание, важность и путь к файлу.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "что вспомнить: «эльф», «кот», «кухня»"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["query"],
+        },
+        policy=READ,
+    )
+    async def image_recall(
+        query: str, limit: int = 5, conn: Any = None, **_: Any
+    ) -> list[dict[str, Any]]:
+        from ...memory.images import list_images
+
+        return list_images(conn, query, limit=max(1, min(20, int(limit))))
+
+    @registry.tool(
+        "image.importance",
+        "Изменить важность картинки или закрепить её. importance: 0..1; "
+        "pinned=true — картинка всегда перед глазами. image_id — из image.recall.",
+        {
+            "type": "object",
+            "properties": {
+                "image_id": {"type": "integer", "description": "id картинки из image.recall"},
+                "importance": {"type": "number", "description": "0..1"},
+                "pinned": {"type": "boolean"},
+            },
+            "required": ["image_id"],
+        },
+        policy=WRITE,
+    )
+    async def image_importance(
+        image_id: int,
+        importance: float | None = None,
+        pinned: bool | None = None,
+        conn: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...memory.images import set_image_importance
+        from ...memory.store import record_activity
+
+        row = set_image_importance(
+            conn, int(image_id), importance=importance, pinned=pinned
+        )
+        if row is None:
+            return {"ok": False, "error": "нет такой картинки"}
+        record_activity(
+            conn,
+            "notes",
+            target="images",
+            result=f"важность картинки #{row['id']}: {row['importance']}",
+            note="решила сама",
+        )
+        return {
+            "ok": True,
+            "id": row["id"],
+            "importance": row["importance"],
+            "pinned": bool(row["pinned"]),
+            "description": row["description"],
+        }
+
+    @registry.tool(
+        "image.forget",
+        "Забыть картинку: убрать её из памяти, файл — в мусорку. "
+        "image_id — из image.recall. Не удаляет историю переписки.",
+        {
+            "type": "object",
+            "properties": {
+                "image_id": {"type": "integer", "description": "id картинки из image.recall"},
+            },
+            "required": ["image_id"],
+        },
+        policy=WRITE,
+    )
+    async def image_forget(
+        image_id: int, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...config import load_config
+        from ...memory.images import forget_image
+        from ...memory.store import record_activity
+
+        config = load_config()
+        if not forget_image(conn, int(image_id), str(config.memory.image_trash_dir)):
+            return {"ok": False, "error": "нет такой картинки"}
+        record_activity(
+            conn, "notes", target="images", result=f"забыла картинку #{int(image_id)}", note="решила сама"
+        )
+        return {"ok": True, "forgotten": int(image_id)}
 
 
 # --- чтение людей ------------------------------------------------------------

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -52,6 +53,32 @@ EMOTIONS: dict[str, dict[str, Any]] = {
 }
 
 
+# Явное примирение — не «мне стало легче», а закрытие темы. Шаблоны короткие:
+# проверяются только когда «не отпускает» уже есть, поэтому редкие ложные
+# срабатывания не создают, а снимают напряжение.
+_RESOLUTION_PATTERNS = (
+    r"(?<!\w)(извин|прости)",
+    r"(?<!\w)(?:я\s+)?(?:был|была)\s+неправ",
+    r"(?<!\w)я\s+не\s+хотел",
+    r"(?<!\w)(перегнул|перегнула|погорячил|погорячила)",
+    r"(?<!\w)(забудем|забудь|проехали|замяли)",
+    r"(?<!\w)(помирил|помирились|поговорили)",
+    r"(?<!\w)(?:всё|все)\s+(?:решили|понял|поняла|хорошо|в\s+порядке)",
+    r"(?<!\w)вопрос\s+закрыт",
+    r"(?<!\w)решено(?!\w)",
+    r"(?<!\w)больше\s+не\s+повторится",
+    r"(?<!\w)ты\s+прав(?:а)?(?!\w)",
+    r"(?<!\w)(согласен|согласна)(?!\w)",
+    r"(?<!\w)не\s+(?:злись|обижайся)",
+)
+
+
+def detects_resolution(text: str) -> bool:
+    """Есть ли в его словах явное «тема закрыта»: извинение, примирение, итог."""
+    low = str(text or "").lower()
+    return any(re.search(pattern, low) for pattern in _RESOLUTION_PATTERNS)
+
+
 @dataclass
 class EmotionState:
     """Текущее состояние. Значения ядра лежат в диапазоне -1..1."""
@@ -65,6 +92,9 @@ class EmotionState:
     updated_at: float = 0.0
     rumination: str | None = None
     rumination_at: float = 0.0
+    # Насколько сильным было событие, оставившее тему. Нужно, чтобы новое
+    # событие могло честно перебить старое, а не тонуло в нём.
+    rumination_strength: float = 0.0
     # Возвращалась ли она к этой теме уже. Возврат бывает один: иначе сильное
     # чувство поджигает состояние на каждом ходу и не даёт ей успокоиться.
     rumination_fired: bool = False
@@ -121,6 +151,10 @@ class EmotionCore:
         )
         # ...и через сколько минут тема наконец отпускает.
         self.rumination_ttl_minutes = float(getattr(config, "rumination_ttl_minutes", 720.0))
+        # Новое событие перебивает старую тему, только если оно заметно сильнее.
+        self.rumination_override_margin = float(
+            getattr(config, "rumination_override_margin", 0.08)
+        )
         self.baseline = config.baseline
         self.saturation_gamma = float(getattr(config, "saturation_gamma", 2.0))
         self.saturation_floor = float(getattr(config, "saturation_floor", 0.12))
@@ -180,7 +214,27 @@ class EmotionCore:
             return
         state.rumination = None
         state.rumination_at = 0.0
+        state.rumination_strength = 0.0
         state.rumination_fired = False
+
+    def release_rumination(
+        self, state: EmotionState, *, reason: str = "", now: float | None = None
+    ) -> EmotionState:
+        """Закрыть тему: он извинился, вопрос решили или действие выполнено.
+
+        reason не попадает в состояние — это только повод для решения, а не
+        новая мысль. Тема снимается целиком, чтобы она не возвращалась к ней
+        через час после того, как всё уже сказано.
+        """
+        if not state.rumination:
+            return state
+        state.rumination = None
+        state.rumination_at = 0.0
+        state.rumination_strength = 0.0
+        state.rumination_fired = False
+        if now is not None:
+            state.updated_at = max(state.updated_at, float(now))
+        return state
 
     def decay(self, state: EmotionState, now: float) -> EmotionState:
         """Возврат к базовой линии. Обида не затухает сама — для неё tau огромный."""
@@ -310,12 +364,20 @@ class EmotionCore:
         if state.label == "спокойно":
             state.intensity = min(state.intensity, self.calm_intensity_cap)
 
+        # Новая сильная тема перебивает старую. Это не «забыла» — просто
+        # случившееся важнее, и старая мысль больше не держит.
+        if state.rumination:
+            old_strength = float(state.rumination_strength or 0.0)
+            if significance >= max(0.6, old_strength + self.rumination_override_margin):
+                state = self.release_rumination(state, reason="перебило", now=now)
+
         # руминация: сильная эмоция может не отпустить и вернуться позже
         if significance >= 0.6 and random.random() < self.rumination_chance:
             # Своя короткая фраза, а не разбор события: «не отпускает» должно
             # быть названием темы, а не пересказом диалога.
             state.rumination = phrase or reason or label
             state.rumination_at = now
+            state.rumination_strength = significance
             # Новая тема — новый незакрытый гештальт, к ней можно вернуться.
             state.rumination_fired = False
 

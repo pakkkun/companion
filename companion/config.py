@@ -277,6 +277,9 @@ class MemoryTiers:
     forget: float = 0.3
     always: float = 0.6
     always_items: int = 8
+    # Выше этого порога память не тускнеет вообще: это уже не «важное», а
+    # то, что не должно исчезнуть, даже если о нём долго не говорить.
+    unforgettable: float = 0.8
 
     def tier(self, importance: float) -> str:
         """Имя яруса: low | minor | always."""
@@ -285,6 +288,9 @@ class MemoryTiers:
         if importance < self.always:
             return "minor"
         return "always"
+
+    def is_unforgettable(self, importance: float) -> bool:
+        return float(importance) >= self.unforgettable
 
 
 @dataclass(frozen=True)
@@ -300,12 +306,26 @@ class MemoryConfig:
     forget_threshold: float = 0.3
     always_threshold: float = 0.6
     always_items: int = 8
+    # Выше этого порога факт не тускнеет вообще.
+    unforgettable_threshold: float = 0.8
+
+    # Картинки живут по тем же правилам, но у них своя скорость затухания:
+    # увиденное один раз не должно исчезать так же быстро, как случайная фраза.
+    image_importance: float = 0.55
+    image_forget_threshold: float = 0.15
+    image_decay_per_day: float = 0.97
+    image_retrieval_items: int = 3
+    image_always_items: int = 2
+    # Насколько слабее действует повторная картинка: 1 / (1 + k*(n-1)).
+    image_repeat_attenuation: float = 0.55
+    image_trash_dir: str = "data/trash/attachments"
 
     def tiers(self) -> MemoryTiers:
         return MemoryTiers(
             forget=self.forget_threshold,
             always=self.always_threshold,
             always_items=self.always_items,
+            unforgettable=self.unforgettable_threshold,
         )
 
 
@@ -322,6 +342,8 @@ class EmotionsConfig:
     # и через сколько минут она наконец отпускает.
     rumination_delay_minutes: float = 60.0
     rumination_ttl_minutes: float = 720.0
+    # Насколько новое событие должно быть сильнее старой темы, чтобы перебить её.
+    rumination_override_margin: float = 0.08
     # Насыщение прибавки (запасной путь, если метка неизвестна модели)
     saturation_gamma: float = 2.0
     saturation_floor: float = 0.12
@@ -773,6 +795,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             rumination_chance=float(emo_raw.get("rumination_chance", 0.15)),
             rumination_delay_minutes=float(emo_raw.get("rumination_delay_minutes", 60.0)),
             rumination_ttl_minutes=float(emo_raw.get("rumination_ttl_minutes", 720.0)),
+            rumination_override_margin=float(
+                emo_raw.get("rumination_override_margin", 0.08)
+            ),
             saturation_gamma=float(emo_raw.get("saturation_gamma", 2.0)),
             saturation_floor=float(emo_raw.get("saturation_floor", 0.12)),
             target_pull_k=float(emo_raw.get("target_pull_k", 1.6)),

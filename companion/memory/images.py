@@ -1,0 +1,652 @@
+"""Память о картинках: описание, теги, важность и повторные показы.
+
+Сырые файлы остаются в ``data/attachments``, а здесь — то, что она запомнила.
+Одна и та же картинка не задваивается: повтор только увеличивает ``seen_count``
+и слегка подкрепляет важность. По важности картинки живут по тем же ярусам,
+что и факты: ниже порога забывания уходят в мусорку, выше незабываемого
+порога не тускнеют вовсе.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import shutil
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from ..channels.attachments import ATTACHMENT_DIR
+from .store import MemoryFragment
+
+log = logging.getLogger(__name__)
+
+IMAGE_KIND = "image"
+DEFAULT_IMPORTANCE = 0.55
+# Слова, которые не помогают искать картинку: без них теги — это шум.
+_TAG_STOP = {
+    "это",
+    "как",
+    "что",
+    "где",
+    "когда",
+    "очень",
+    "ещё",
+    "уже",
+    "если",
+    "или",
+    "для",
+    "при",
+    "над",
+    "под",
+    "без",
+    "есть",
+    "быть",
+    "был",
+    "была",
+    "было",
+    "были",
+    "она",
+    "оно",
+    "они",
+    "его",
+    "её",
+    "их",
+    "на",
+    "в",
+    "с",
+    "и",
+    "а",
+    "но",
+    "не",
+    "по",
+    "из",
+    "от",
+    "до",
+    "же",
+    "ли",
+    "то",
+    "там",
+    "тут",
+}
+_TAG_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9_-]{2,}")
+_FILE_NOTE_RE = re.compile(r"\s*\(файл:\s*[^)]+\)\s*$")
+
+_SEXUAL_MARKERS = (
+    "эрот",
+    "секс",
+    "обнаж",
+    "голый",
+    "голая",
+    "голое",
+    "груд",
+    "сосок",
+    "поп",
+    "ягод",
+    "трус",
+    "бель",
+    "купальник",
+    "интим",
+    "поцел",
+    "возбужд",
+    "соблазн",
+    "страст",
+    "порн",
+    "ню",
+    "нижн",
+    "откровен",
+)
+_CUTE_MARKERS = (
+    "кот",
+    "кош",
+    "щен",
+    "собак",
+    "мил",
+    "улыб",
+    "смеш",
+    "красив",
+    "люб",
+    "нежн",
+    "обним",
+    "цвет",
+    "зай",
+    "плюш",
+)
+_SCARY_MARKERS = (
+    "кров",
+    "труп",
+    "рана",
+    "ран",
+    "насил",
+    "ужас",
+    "страш",
+    "смерт",
+    "боль",
+    "плач",
+    "монстр",
+)
+
+
+def parse_tags(raw: Any) -> list[str]:
+    """Теги из базы: JSON-массив, но старые записи могут быть строкой."""
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        data = None
+    if isinstance(data, list):
+        return [str(item).strip() for item in data if str(item).strip()]
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def tags_from_description(text: str, *, limit: int = 12) -> list[str]:
+    """Простые теги из описания: слова длиной от четырёх букв, без стоп-слов.
+
+    Это не замена CLIP: теги помогают найти картинку по слову «эльф» или
+    «кухня», а узнавание образов пока держится на описании.
+    """
+    counts: dict[str, int] = {}
+    for match in _TAG_RE.findall((text or "").lower()):
+        if match in _TAG_STOP:
+            continue
+        counts[match] = counts.get(match, 0) + 1
+    ordered = sorted(counts, key=lambda word: (-counts[word], -len(word), word))
+    return ordered[:limit]
+
+
+def description_from_note(note: str) -> str:
+    """Вытащить описание из строки истории «[картинка x: ...] (файл: ...)»."""
+    text = _FILE_NOTE_RE.sub("", str(note or "").strip())
+    if text.startswith("[картинка") and text.endswith("]"):
+        inner = text[len("[картинка") : -1].strip()
+        if ":" in inner:
+            return inner.split(":", 1)[1].strip()
+    return text
+
+
+def _read_bytes(path: str) -> bytes:
+    if not path:
+        return b""
+    try:
+        target = Path(path)
+        if not target.is_absolute():
+            target = Path.cwd() / target
+        return target.read_bytes()
+    except OSError:
+        return b""
+
+
+def _digest(data: bytes, path: str) -> str:
+    if not data:
+        data = _read_bytes(path)
+    return hashlib.sha256(data).hexdigest() if data else ""
+
+
+def _file_size(data: bytes, path: str) -> int:
+    if data:
+        return len(data)
+    try:
+        target = Path(path)
+        if not target.is_absolute():
+            target = Path.cwd() / target
+        return int(target.stat().st_size)
+    except OSError:
+        return 0
+
+
+def _merge_tags(existing: Any, fresh: list[str]) -> list[str]:
+    merged = list(dict.fromkeys([*parse_tags(existing), *fresh]))
+    return merged[:16]
+
+
+def link_image(
+    conn: sqlite3.Connection,
+    image_id: int,
+    kind: str,
+    target_id: int | None,
+    note: str = "",
+) -> None:
+    """Связать картинку с сообщением, фактом или проектом — без дублей."""
+    if target_id is None:
+        row = conn.execute(
+            "SELECT 1 FROM image_links WHERE image_id = ? AND kind = ? AND target_id IS NULL",
+            (int(image_id), kind),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM image_links WHERE image_id = ? AND kind = ? AND target_id = ?",
+            (int(image_id), kind, int(target_id)),
+        ).fetchone()
+    if row:
+        return
+    conn.execute(
+        "INSERT INTO image_links(image_id, kind, target_id, note) "
+        "VALUES (?, ?, ?, ?)",
+        (int(image_id), kind, target_id, str(note or "")[:300]),
+    )
+
+
+def remember_pictures(
+    conn: sqlite3.Connection,
+    pictures: list[dict[str, Any]],
+    *,
+    source: str = "",
+    channel: str = "",
+    chat_id: str = "",
+    message_id: int | None = None,
+    importance: float = DEFAULT_IMPORTANCE,
+) -> list[dict[str, Any]]:
+    """Запомнить картинки хода. Возвращает записи с текущим ``seen_count``.
+
+    Повтор узнаётся по sha256: файл мог быть сохранён под другим именем, но
+    это та же картинка. Повтор не создаёт вторую запись, а подкрепляет старую.
+    """
+    out: list[dict[str, Any]] = []
+    base = max(0.0, min(1.0, float(importance)))
+    for item in pictures or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        data = item.get("data") or b""
+        if not path and not data:
+            continue
+        description = str(item.get("description") or "").strip()
+        if not description:
+            description = description_from_note(str(item.get("note") or ""))
+        filename = str(item.get("label") or item.get("filename") or Path(path).name or "картинка")
+        tags = tags_from_description(f"{description} {filename}")
+        digest = _digest(bytes(data), path)
+        if not digest:
+            continue
+        size = _file_size(bytes(data), path)
+        mime = str(item.get("mime") or "").strip()
+        if not mime:
+            from ..channels.attachments import sniff_image_kind
+
+            mime = sniff_image_kind(bytes(data)) or ""
+
+        # «Не разглядела» — это не полноценное воспоминание: важность ниже,
+        # но путь и факт показа остаются, чтобы картинку можно было открыть.
+        weak = not description or "не разглядела" in description or "не получилось" in description
+        initial = min(base, 0.35) if weak else base
+
+        existing = conn.execute(
+            "SELECT id, importance, seen_count, path, description, tags FROM attachments "
+            "WHERE sha256 = ? ORDER BY id DESC LIMIT 1",
+            (digest,),
+        ).fetchone()
+        if existing is not None:
+            seen = int(existing["seen_count"] or 1) + 1
+            # Повтор — слабое подкрепление. Он не воскрешает специально
+            # забытую картинку, но и не даёт важной угаснуть от одного показа.
+            old_importance = float(existing["importance"] or initial)
+            new_importance = min(1.0, max(old_importance, old_importance + 0.02))
+            old_description = str(existing["description"] or "").strip()
+            new_description = description if len(description) > len(old_description) else old_description
+            merged_tags = _merge_tags(existing["tags"], tags)
+            conn.execute(
+                "UPDATE attachments SET seen_count = ?, last_seen_ts = datetime('now'), "
+                "message_id = COALESCE(?, message_id), "
+                "path = CASE WHEN path = '' THEN ? ELSE path END, "
+                "description = ?, tags = ?, importance = ? WHERE id = ?",
+                (
+                    seen,
+                    message_id if message_id is not None else None,
+                    path,
+                    new_description,
+                    json.dumps(merged_tags, ensure_ascii=False),
+                    new_importance,
+                    int(existing["id"]),
+                ),
+            )
+            image_id = int(existing["id"])
+            result = {
+                "id": image_id,
+                "description": new_description,
+                "tags": merged_tags,
+                "importance": new_importance,
+                "seen_count": seen,
+                "path": str(existing["path"] or path),
+                "weak": weak,
+            }
+        else:
+            cur = conn.execute(
+                "INSERT INTO attachments(ts, path, filename, mime, sha256, size, "
+                "description, tags, source, channel, chat_id, message_id, importance, "
+                "last_seen_ts) "
+                "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                (
+                    path,
+                    filename,
+                    mime,
+                    digest,
+                    size,
+                    description,
+                    json.dumps(tags, ensure_ascii=False),
+                    str(source or channel or ""),
+                    str(channel or ""),
+                    str(chat_id or ""),
+                    message_id,
+                    initial,
+                ),
+            )
+            image_id = int(cur.lastrowid or 0)
+            result = {
+                "id": image_id,
+                "description": description,
+                "tags": tags,
+                "importance": initial,
+                "seen_count": 1,
+                "path": path,
+                "weak": weak,
+            }
+        if message_id is not None:
+            link_image(conn, image_id, "message", int(message_id))
+        if result["id"]:
+            out.append(result)
+    return out
+
+
+def link_recent_images_to_facts(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    chat_id: str,
+    fact_ids: list[int],
+    limit: int = 4,
+) -> int:
+    """Связать свежие факты с недавними картинками беседы.
+
+    Точную привязку «этот факт родился из этой картинки» модель не отдаёт,
+    поэтому связываем с последними картинками разговора: для памяти важнее,
+    что связь есть и её можно показать, чем идеальная точность.
+    """
+    if not fact_ids:
+        return 0
+    rows = conn.execute(
+        "SELECT id FROM attachments WHERE channel = ? AND chat_id = ? "
+        "ORDER BY id DESC LIMIT ?",
+        (str(channel or ""), str(chat_id or ""), int(limit)),
+    ).fetchall()
+    for image in rows:
+        for fact_id in fact_ids:
+            link_image(conn, int(image["id"]), "fact", int(fact_id))
+    return len(rows) * len(fact_ids)
+
+
+def image_fragment(row: Any, score: float = 0.5) -> MemoryFragment:
+    """Фрагмент памяти для промпта: описание, теги и путь к файлу."""
+    data = dict(row)
+    description = str(data.get("description") or "").strip() or "без описания"
+    tags = parse_tags(data.get("tags"))
+    pinned = bool(data.get("pinned"))
+    parts = [f"[картинка #{data.get('id')}" + (" 📌" if pinned else "") + f": {description[:500]}]"]
+    if tags:
+        parts.append("теги: " + ", ".join(tags[:8]))
+    seen = int(data.get("seen_count") or 1)
+    if seen > 1:
+        parts.append(f"показана {seen} раз")
+    path = str(data.get("path") or "").strip()
+    if path:
+        parts.append(f"файл: {path}")
+    return MemoryFragment(
+        kind=IMAGE_KIND,
+        text="; ".join(parts),
+        score=float(score),
+        ts=str(data.get("last_seen_ts") or data.get("ts") or ""),
+        source_id=data.get("id"),
+    )
+
+
+def list_images(
+    conn: sqlite3.Connection,
+    query: str = "",
+    *,
+    limit: int = 60,
+    min_importance: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Картинки в памяти: для панели и для инструмента recall."""
+    sql = "SELECT * FROM attachments WHERE importance >= ?"
+    params: list[Any] = [float(min_importance)]
+    query = (query or "").strip()
+    if query:
+        like = f"%{query[:80]}%"
+        sql += " AND (description LIKE ? OR tags LIKE ? OR filename LIKE ?)"
+        params += [like, like, like]
+    sql += " ORDER BY pinned DESC, importance DESC, last_seen_ts DESC, id DESC LIMIT ?"
+    params.append(int(limit))
+    rows = conn.execute(sql, params).fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        data = dict(row)
+        data["tags"] = parse_tags(data.get("tags"))
+        data["tier"] = "pinned" if data.get("pinned") else ""
+        data["seen"] = f"видел(а) {int(data.get('seen_count') or 1)} раз"
+        data["links"] = [
+            dict(link)
+            for link in conn.execute(
+                "SELECT kind, target_id, note, ts FROM image_links "
+                "WHERE image_id = ? ORDER BY id DESC LIMIT 20",
+                (int(data["id"]),),
+            ).fetchall()
+        ]
+        result.append(data)
+    return result
+
+
+def search_images(
+    conn: sqlite3.Connection,
+    terms: list[str],
+    *,
+    limit: int = 3,
+    min_importance: float = 0.15,
+) -> list[dict[str, Any]]:
+    if not terms:
+        return []
+    where = " OR ".join(["(description LIKE ? OR tags LIKE ? OR filename LIKE ?)"] * len(terms))
+    params: list[Any] = [float(min_importance)]
+    for term in terms:
+        like = f"%{term}%"
+        params += [like, like, like]
+    params.append(int(limit))
+    rows = conn.execute(
+        f"SELECT * FROM attachments WHERE importance >= ? AND ({where}) "
+        "ORDER BY pinned DESC, importance DESC, last_seen_ts DESC LIMIT ?",
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def always_images(
+    conn: sqlite3.Connection, threshold: float, limit: int = 2
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM attachments WHERE pinned = 1 OR importance >= ? "
+        "ORDER BY pinned DESC, importance DESC, last_seen_ts DESC LIMIT ?",
+        (float(threshold), int(limit)),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def set_image_importance(
+    conn: sqlite3.Connection,
+    image_id: int,
+    *,
+    importance: float | None = None,
+    pinned: bool | None = None,
+) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM attachments WHERE id = ?", (int(image_id),)).fetchone()
+    if row is None:
+        return None
+    updates: list[str] = []
+    params: list[Any] = []
+    if importance is not None:
+        updates.append("importance = ?")
+        params.append(max(0.0, min(1.0, float(importance))))
+    if pinned is not None:
+        updates.append("pinned = ?")
+        params.append(int(bool(pinned)))
+    if updates:
+        params.append(int(image_id))
+        conn.execute(f"UPDATE attachments SET {', '.join(updates)} WHERE id = ?", params)
+    fresh = conn.execute("SELECT * FROM attachments WHERE id = ?", (int(image_id),)).fetchone()
+    return dict(fresh) if fresh is not None else None
+
+
+def _move_to_trash(path: str, trash_dir: str) -> None:
+    """Убрать файл из рабочей папки, не выходя за её пределы."""
+    if not path:
+        return
+    target = Path(path)
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    try:
+        target = target.resolve()
+        root = Path(ATTACHMENT_DIR).resolve()
+    except OSError:
+        return
+    if root not in target.parents or not target.exists():
+        return
+    try:
+        folder = Path(trash_dir)
+        if not folder.is_absolute():
+            folder = Path.cwd() / folder
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / target.name
+        index = 1
+        while dest.exists():
+            dest = folder / f"{target.stem}_{index}{target.suffix}"
+            index += 1
+        shutil.move(str(target), str(dest))
+    except OSError as exc:
+        log.info("Картинку не убрала в мусорку: %s", exc)
+
+
+def forget_image(conn: sqlite3.Connection, image_id: int, trash_dir: str) -> bool:
+    row = conn.execute("SELECT id, path FROM attachments WHERE id = ?", (int(image_id),)).fetchone()
+    if row is None:
+        return False
+    _move_to_trash(str(row["path"] or ""), trash_dir)
+    conn.execute("DELETE FROM attachments WHERE id = ?", (int(image_id),))
+    return True
+
+
+def decay_images(
+    conn: sqlite3.Connection,
+    *,
+    factor: float,
+    unforgettable: float,
+    forget: float,
+    trash_dir: str,
+) -> int:
+    """Ночное затухание картинок. Возвращает, сколько ушло в мусорку.
+
+    Незабываемые и закреплённые не тускнеют. Остальные медленно сползают;
+    ниже порога забывания запись и файл уходят в мусорку, но не стираются
+    молча из истории чата.
+    """
+    conn.execute(
+        "UPDATE attachments SET importance = ROUND(importance * ?, 3) "
+        "WHERE pinned = 0 AND importance < ?",
+        (float(factor), float(unforgettable)),
+    )
+    rows = conn.execute(
+        "SELECT id, path FROM attachments WHERE pinned = 0 AND importance < ?",
+        (float(forget),),
+    ).fetchall()
+    for row in rows:
+        _move_to_trash(str(row["path"] or ""), trash_dir)
+        conn.execute("DELETE FROM attachments WHERE id = ?", (int(row["id"]),))
+    return len(rows)
+
+
+def apply_image_emotion(
+    appraisal: Any,
+    images: list[dict[str, Any]],
+    *,
+    attenuation: float = 0.55,
+) -> Any:
+    """Картинка может задеть сильнее слов. Повторная — слабее.
+
+    Это не подмена оценки модели, а добавка к ней: если модель уже назвала
+    сильное чувство, её метка сохраняется. Если она промолчала, картинка
+    говорит за себя.
+    """
+    if not images:
+        return appraisal
+    strongest: tuple[float, str, tuple[float, float, float], str] | None = None
+    for image in images:
+        text = " ".join(
+            [
+                str(image.get("description") or ""),
+                " ".join(parse_tags(image.get("tags"))),
+            ]
+        ).lower()
+        if any(marker in text for marker in _SEXUAL_MARKERS):
+            candidate = (
+                0.42,
+                "смущение",
+                (0.12, 0.28, -0.08),
+                "на картинке слишком личное",
+            )
+        elif any(marker in text for marker in _SCARY_MARKERS):
+            candidate = (
+                0.36,
+                "тревога",
+                (-0.16, 0.18, -0.10),
+                "на картинке что-то тяжёлое",
+            )
+        elif any(marker in text for marker in _CUTE_MARKERS):
+            candidate = (
+                0.26,
+                "тепло",
+                (0.20, 0.04, 0.04),
+                "на картинке что-то милое",
+            )
+        else:
+            continue
+        if strongest is None or candidate[0] > strongest[0]:
+            strongest = candidate
+    if strongest is None:
+        return appraisal
+
+    significance, label, deltas, reason = strongest
+    seen = max(int(image.get("seen_count") or 1) for image in images)
+    repeat = max(0.15, 1.0 / (1.0 + float(attenuation) * max(0, seen - 1)))
+    significance *= repeat
+    deltas = tuple(value * repeat for value in deltas)
+    appraisal.deltas = tuple(
+        current + extra for current, extra in zip(appraisal.deltas, deltas, strict=False)
+    )
+    if significance > float(appraisal.significance or 0.0):
+        appraisal.significance = significance
+        appraisal.label = label
+        appraisal.reason = reason
+        if not appraisal.rumination and significance >= 0.35:
+            appraisal.rumination = reason
+    return appraisal
+
+
+__all__ = [
+    "IMAGE_KIND",
+    "always_images",
+    "apply_image_emotion",
+    "decay_images",
+    "description_from_note",
+    "forget_image",
+    "image_fragment",
+    "link_image",
+    "link_recent_images_to_facts",
+    "list_images",
+    "parse_tags",
+    "remember_pictures",
+    "search_images",
+    "set_image_importance",
+    "tags_from_description",
+]

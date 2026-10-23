@@ -47,6 +47,7 @@ class Dreamer:
         # начинается только с ответа ему.
         await self._leave_thought(summary)
         self._decay_importance()
+        images_forgotten = self._decay_images()
         self._prune_old()
         forgotten = self._forget_low()
         corrections = self._purge_corrections()
@@ -71,12 +72,14 @@ class Dreamer:
 
         record_activity(self.conn, "self", target="sleep", result="поспала и собрала день")
         log.info(
-            "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, пометок убрано: %d, "
+            "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, "
+            "картинок забыто: %d, пометок убрано: %d, "
             "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
             "без свидетельств %d, знаний: %d%s",
             today,
             stats["messages"],
             forgotten,
+            images_forgotten,
             corrections,
             retracted,
             backup or "не вышла",
@@ -267,17 +270,19 @@ class Dreamer:
         """
         factor = float(self.config.memory.importance_decay_per_day)
         always = float(self.config.memory.always_threshold)
-        # Помнит всегда: тускнеет, но из яруса не выходит.
+        unforgettable = float(self.config.memory.unforgettable_threshold)
+        # Помнит всегда: тускнеет до яруса, но не выходит из него. А то, что
+        # выше незабываемого порога, не тускнеет вовсе.
         self.conn.execute(
             "UPDATE facts SET importance = ROUND(MAX(importance * ?, ?), 3) "
-            "WHERE pinned = 0 AND importance >= ?",
-            (factor, always, always),
+            "WHERE pinned = 0 AND importance >= ? AND importance < ?",
+            (factor, always, always, unforgettable),
         )
         # Остальное тускнеет как раньше и имеет право упасть ниже порога.
         self.conn.execute(
             "UPDATE facts SET importance = ROUND(importance * ?, 3) "
             "WHERE pinned = 0 AND importance < ?",
-            (factor, always),
+            (factor, unforgettable),
         )
 
     def _forget_low(self) -> int:
@@ -292,14 +297,32 @@ class Dreamer:
         )
         return int(cur.rowcount or 0)
 
+    def _decay_images(self) -> int:
+        """Картинки тускнеют медленнее фактов, а забытые уходят в мусорку."""
+        from .images import decay_images
+
+        try:
+            return decay_images(
+                self.conn,
+                factor=float(self.config.memory.image_decay_per_day),
+                unforgettable=float(self.config.memory.unforgettable_threshold),
+                forget=float(self.config.memory.image_forget_threshold),
+                trash_dir=str(self.config.memory.image_trash_dir),
+            )
+        except Exception as exc:  # noqa: BLE001 - сон не должен падать из-за уборки
+            log.info("Уборка картинок не вышла: %s", exc)
+            return 0
+
     def _prune_old(self) -> None:
         """Старое забывается, но не выбрасывается молча."""
         cutoff = db_ts(
             datetime.now(UTC) - timedelta(days=int(self.config.memory.keep_recent_days))
         )
+        unforgettable = float(self.config.memory.unforgettable_threshold)
         self.conn.execute(
-            "UPDATE facts SET importance = 0.05 WHERE ts < ? AND pinned = 0 AND importance > 0.05",
-            (cutoff,),
+            "UPDATE facts SET importance = 0.05 "
+            "WHERE ts < ? AND pinned = 0 AND importance > 0.05 AND importance < ?",
+            (cutoff, unforgettable),
         )
 
     def _purge_corrections(self) -> int:

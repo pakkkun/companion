@@ -13,6 +13,8 @@ from typing import Any
 
 from ..config import MemoryTiers, load_memory
 from ..core.clock import local_stamp, seconds_since
+from .images import always_images as _image_always
+from .images import image_fragment, search_images
 from .store import MemoryFragment, not_probe_sql
 
 _STOP = {
@@ -218,12 +220,14 @@ def retrieve(
     channel: str | None = None,
     chat_id: str | None = None,
     tiers: MemoryTiers | None = None,
+    image_limit: int = 3,
+    image_always_limit: int = 2,
 ) -> list[MemoryFragment]:
-    """Что она «помнит» по этому запросу: реплики + факты + её собственные дела.
+    """Что она «помнит» по этому запросу: реплики + факты + картинки + дела.
 
-    Факты приходят по ярусам: «помнит всегда» стоят в промпте независимо от
-    запроса, маловажные — только если запрос их нашёл, а мусор (ниже порога
-    забывания) не попадает в память вовсе.
+    Факты и картинки приходят по ярусам: «помнит всегда» стоят в промпте
+    независимо от запроса, маловажное — только если запрос его нашёл, а мусор
+    (ниже порога забывания) не попадает в память вовсе.
     """
     tiers = tiers or load_memory().tiers()
     fragments: list[MemoryFragment] = []
@@ -266,6 +270,17 @@ def retrieve(
                 _fact_fragment(fact, round(0.5 + 0.3 * float(fact["importance"] or 0.5), 3))
             )
 
+        # Картинки ищутся по описанию и тегам: «тот эльф», «кухня», «кот».
+        for row in search_images(
+            conn, terms, limit=max(0, int(image_limit)), min_importance=tiers.forget
+        ):
+            fragments.append(
+                image_fragment(
+                    row,
+                    round(0.48 + 0.3 * float(row.get("importance") or 0.5), 3),
+                )
+            )
+
     # её собственные дела: по совпадению с вопросом и просто последние.
     # Второе нужно, чтобы на «а ты?» ей было что вспомнить, даже когда слово
     # в журнале не встречается.
@@ -287,8 +302,11 @@ def retrieve(
             break
 
     # «Помнит всегда» идёт первым и не вытесняется находками: это её база,
-    # а не ответ на текущий вопрос.
+    # а не ответ на текущий вопрос. Незабываемые картинки — такая же база.
     always_fragments = _always_facts(conn, tiers)
+    if image_always_limit:
+        for row in _image_always(conn, tiers.unforgettable, int(image_always_limit)):
+            always_fragments.append(image_fragment(row, 0.93))
     always_seen = {fragment.text[:80] for fragment in always_fragments}
     return [
         *always_fragments,

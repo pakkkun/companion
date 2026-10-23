@@ -36,7 +36,7 @@ from .core.prompt_builder import (
 from .core.session import SessionRegistry
 from .db.db import transaction
 from .emotions.appraisal import Appraiser
-from .emotions.core import EMOTIONS, EmotionCore
+from .emotions.core import EMOTIONS, EmotionCore, detects_resolution
 from .emotions.expression import (
     anti_repeat,
     clean_chat_text,
@@ -88,6 +88,25 @@ _DSML_PARAM = re.compile(
     r"<｜｜DSML｜｜\s*parameter\s+name=\"(?P<name>[^\"]+)\"(?P<flags>[^>]*)>"
     r"(?P<value>.*?)<｜｜DSML｜｜\s*parameter>",
     re.DOTALL,
+)
+
+
+# Слова, которыми он просит действие. Если инструмент выполнился, а тема всё
+# ещё «не отпускает», это повод закрыть её: дело сделано, а не обдумывается.
+_ACTION_CUES = (
+    "нажми",
+    "напиши",
+    "открой",
+    "включи",
+    "выключи",
+    "сделай",
+    "проверь",
+    "попробуй",
+    "перейди",
+    "запусти",
+    "пришли",
+    "скинь",
+    "покажи",
 )
 
 
@@ -477,6 +496,8 @@ class Dialogue:
             channel=channel,
             chat_id=chat_id,
             tiers=self.config.memory.tiers(),
+            image_limit=self.config.memory.image_retrieval_items,
+            image_always_limit=self.config.memory.image_always_items,
         )
         history = [
             {
@@ -897,6 +918,17 @@ class Dialogue:
         saved = await self.extractor.extract(self.conn, payload)
         if saved:
             log.info("Извлечено фактов: %s", len(saved))
+            from .memory.images import link_recent_images_to_facts
+
+            try:
+                link_recent_images_to_facts(
+                    self.conn,
+                    channel=channel,
+                    chat_id=chat_id,
+                    fact_ids=[int(item["id"]) for item in saved if item.get("id")],
+                )
+            except Exception as exc:  # noqa: BLE001 - связи не должны ломать память
+                log.info("Факты не связались с картинками: %s", exc)
         return saved
 
     # --- разбор вызова инструмента ------------------------------------------
@@ -1241,8 +1273,9 @@ class Dialogue:
         # последняя метка — его же слово, и пауза всегда выходит нулевой.
         silence_seconds = self._silence_before_turn()
 
+        image_rows: list[dict[str, Any]] = []
         with transaction(self.conn):
-            save_message(
+            user_message_id = save_message(
                 self.conn,
                 channel=channel,
                 chat_id=chat_id,
@@ -1252,6 +1285,23 @@ class Dialogue:
                 # нажимать, а чужие — никогда.
                 meta={"owner": bool(owner)},
             )
+            # Картинки запоминаем вместе с репликой: в описании, тегах и с
+            # числом показов. По нему видно, повторная это картинка или новая.
+            if picture and picture.get("items"):
+                from .memory.images import remember_pictures
+
+                try:
+                    image_rows = remember_pictures(
+                        self.conn,
+                        list(picture.get("items") or []),
+                        source=channel,
+                        channel=channel,
+                        chat_id=chat_id,
+                        message_id=user_message_id,
+                        importance=self.config.memory.image_importance,
+                    )
+                except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
+                    log.info("Картинку не запомнила: %s", exc)
 
         # 1. оценка события и сдвиг состояния
         state = self.emotions.load(self.conn)
@@ -1263,7 +1313,21 @@ class Dialogue:
         )
         # Старая рана болит сильнее: та же тема — та же обида.
         appraisal = apply_scars(appraisal, active_scars(self.conn, model_text))
+        if image_rows:
+            from .memory.images import apply_image_emotion
+
+            appraisal = apply_image_emotion(
+                appraisal,
+                image_rows,
+                attenuation=self.config.memory.image_repeat_attenuation,
+            )
         now = time.time()
+        # Явное примирение закрывает старую тему до того, как новая оценка
+        # начнёт двигать состояние.
+        if state.rumination and detects_resolution(model_text):
+            state = self.emotions.release_rumination(
+                state, reason="он закрыл тему", now=now
+            )
         state = self.emotions.apply_event(
             state,
             appraisal.deltas,
@@ -1459,6 +1523,19 @@ class Dialogue:
                 ctx=self._tool_context(channel, chat_id),
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
+            # Дело сделано — тема, которая «не отпускала», закрыта. Проверяем
+            # только его просьбу о действии: иначе любой успешный инструмент
+            # снимал бы чувство, к которому не имеет отношения.
+            if (
+                getattr(result, "ok", False)
+                and state.rumination
+                and any(cue in user_text.lower() for cue in _ACTION_CUES)
+            ):
+                state = self.emotions.release_rumination(
+                    state, reason="действие выполнено", now=now
+                )
+                self.emotions.save(self.conn, state)
+                self.emotions.log(self.conn, state, context="действие выполнено")
             if name == "emotions.read" and isinstance(result.value, dict) and result.value.get("ok"):
                 # Прочитанные чужие чувства её слегка задевают: не сильно, но задевают.
                 dominant = result.value.get("dominant") or {}

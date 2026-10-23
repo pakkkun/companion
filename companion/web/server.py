@@ -202,6 +202,7 @@ class PictureRequest(BaseModel):
     filename: str = ""
     note: str = ""
     mark: str = ""
+    description: str = ""
 
 
 class ChatRequest(BaseModel):
@@ -229,6 +230,13 @@ class PinRequest(BaseModel):
     """Закрепить факт (или снять закрепление)."""
 
     pinned: bool = True
+
+
+class ImageImportanceRequest(BaseModel):
+    """Изменить важность картинки или закрепить её."""
+
+    importance: float | None = None
+    pinned: bool | None = None
 
 
 def _budget_spent(router: Router, cfg: AppConfig) -> dict[str, Any]:
@@ -560,7 +568,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             if saved is None:
                 log.info("Веб-картинка пропущена: путь вне разрешённых папок")
                 continue
-            data, _kind = saved
+            data, kind = saved
             label = item.filename or Path(item.path).name or "картинка"
             note = item.note.strip()
             mark = item.mark.strip()
@@ -568,7 +576,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 note = f"[картинка {label}: не разглядела] (файл: {item.path})"
             if not mark:
                 mark = f"[картинка {label}]"
-            pictures.append({"note": note, "mark": mark, "data": data, "path": item.path})
+            pictures.append(
+                {
+                    "note": note,
+                    "mark": mark,
+                    "data": data,
+                    "path": item.path,
+                    "label": label,
+                    "mime": kind,
+                    "description": item.description.strip(),
+                }
+            )
         return attachment_files.as_picture(pictures)
 
     @app.post("/api/attachments")
@@ -823,6 +841,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_memory(q: str = "") -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
         search = store.list_facts(conn, limit=200)
+        from ..memory.images import list_images
         from ..memory.retrieve import retrieve
 
         found = [fragment.to_dict() for fragment in retrieve(conn, q, limit=15)] if q else []
@@ -836,6 +855,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "counts": store.counts(conn),
             "facts": search,
             "profile": store.list_profile(conn),
+            "images": list_images(conn, q, limit=40),
             "found": found,
             "recent": [
                 dict(row) for row in store.recent_messages_anywhere(conn, limit=20)
@@ -902,6 +922,39 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not store.pin_fact(conn, fact_id, request.pinned):
             return {"ok": False, "error": "нет такого факта"}
         return {"ok": True, "pinned": fact_id, "value": request.pinned}
+
+    @app.post("/api/images/{image_id}/importance")
+    async def api_image_importance(
+        image_id: int, request: ImageImportanceRequest
+    ) -> dict[str, Any]:
+        """Важность картинки: она или человек могут передумать."""
+        from ..memory.images import set_image_importance
+
+        conn: sqlite3.Connection = state["conn"]
+        row = set_image_importance(
+            conn,
+            image_id,
+            importance=request.importance,
+            pinned=request.pinned,
+        )
+        if row is None:
+            return {"ok": False, "error": "нет такой картинки"}
+        return {
+            "ok": True,
+            "id": row["id"],
+            "importance": row["importance"],
+            "pinned": bool(row["pinned"]),
+        }
+
+    @app.delete("/api/images/{image_id}")
+    async def api_forget_image(image_id: int) -> dict[str, Any]:
+        """Забыть картинку: запись из памяти, файл — в мусорку."""
+        from ..memory.images import forget_image
+
+        conn: sqlite3.Connection = state["conn"]
+        if not forget_image(conn, image_id, str(cfg.memory.image_trash_dir)):
+            return {"ok": False, "error": "нет такой картинки"}
+        return {"ok": True, "forgotten": image_id}
 
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:

@@ -6,7 +6,13 @@ import time
 from datetime import datetime
 
 from companion.config import load_config
-from companion.emotions.core import EMOTIONS, EmotionCore, EmotionState, heuristic_deltas
+from companion.emotions.appraisal import heuristic_deltas
+from companion.emotions.core import (
+    EMOTIONS,
+    EmotionCore,
+    EmotionState,
+    detects_resolution,
+)
 
 REPO_ROOT = load_config().root
 
@@ -333,3 +339,59 @@ def test_new_theme_can_be_returned_to(monkeypatch):
     )
     assert fresh.rumination == "он извинился"
     assert fresh.rumination_fired is False
+
+
+def test_explicit_resolution_releases_the_topic(monkeypatch):
+    """Извинение или «вопрос закрыт» снимает тему, а не оставляет её на потом."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    released = core.release_rumination(state, reason="он извинился", now=now + 5)
+    assert released.rumination is None
+    assert released.rumination_strength == 0.0
+    assert "не отпускает" not in released.describe()
+
+
+def test_stronger_event_overrides_the_old_topic(monkeypatch):
+    """Событие сильнее старой темы перебивает её, даже если новая не зацепилась."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    state.rumination_strength = 0.4
+    monkeypatch.setattr("companion.emotions.core.random.random", lambda: 1.0)
+    fresh = core.apply_event(
+        state,
+        (0.3, 0.2, 0.2),
+        "радость",
+        0.9,
+        "он сделал что-то важное",
+        now + 10,
+    )
+    assert fresh.rumination is None
+    assert fresh.rumination_strength == 0.0
+
+
+def test_weaker_event_does_not_override_the_topic(monkeypatch):
+    """Слабая реплика не должна стирать то, что действительно не отпускает."""
+    core = make_core()
+    now = time.time()
+    state = _forced_rumination(core, monkeypatch, now=now)
+    monkeypatch.setattr("companion.emotions.core.random.random", lambda: 1.0)
+    fresh = core.apply_event(
+        state,
+        (0.0, 0.0, 0.0),
+        "спокойно",
+        0.2,
+        "короткая реплика",
+        now + 10,
+    )
+    assert fresh.rumination == "он сказал грубость"
+
+
+def test_resolution_cues_are_recognised_but_not_everything():
+    assert detects_resolution("Прости, я был неправ")
+    assert detects_resolution("Давай забудем это, всё хорошо")
+    assert detects_resolution("Ты права, вопрос закрыт")
+    assert not detects_resolution("Я правда не понимаю, что случилось")
+    assert not detects_resolution("Расскажи, что нового")
+

@@ -82,6 +82,54 @@ CREATE TABLE IF NOT EXISTS facts (
 
 CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject, ts);
 
+-- ---------------------------------------------------------------------------
+-- Картинки в памяти
+-- ---------------------------------------------------------------------------
+-- Сырые файлы лежат в data/attachments (вне git), а здесь — то, что она
+-- запомнила: описание, теги, важность и сколько раз картинку присылали.
+-- Один и тот же файл (sha256) не задваивается: повтор лишь подкрепляет запись.
+CREATE TABLE IF NOT EXISTS attachments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            TEXT    NOT NULL,
+    path          TEXT    NOT NULL DEFAULT '',
+    filename      TEXT    NOT NULL DEFAULT '',
+    mime          TEXT    NOT NULL DEFAULT '',
+    sha256        TEXT    NOT NULL DEFAULT '',
+    size          INTEGER NOT NULL DEFAULT 0,
+    description   TEXT    NOT NULL DEFAULT '',
+    tags          TEXT    NOT NULL DEFAULT '',   -- JSON-массив слов
+    source        TEXT    NOT NULL DEFAULT '',   -- web | discord | screen
+    channel       TEXT    NOT NULL DEFAULT '',
+    chat_id       TEXT    NOT NULL DEFAULT '',
+    message_id    INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    importance    REAL    NOT NULL DEFAULT 0.55,
+    pinned        INTEGER NOT NULL DEFAULT 0,
+    seen_count    INTEGER NOT NULL DEFAULT 1,
+    last_seen_ts  TEXT,
+    phash         TEXT    NOT NULL DEFAULT '',
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_hash ON attachments(sha256);
+CREATE INDEX IF NOT EXISTS idx_attachments_importance
+    ON attachments(pinned DESC, importance DESC, last_seen_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+
+-- Связи картинки с другими воспоминаниями: сообщением, фактом, проектом.
+-- Таблица нужна, чтобы «эта картинка связана с тем событием» не оставалось
+-- только фразой в описании.
+CREATE TABLE IF NOT EXISTS image_links (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    image_id  INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    kind      TEXT    NOT NULL,                -- message | fact | project | manual
+    target_id INTEGER,
+    note      TEXT    NOT NULL DEFAULT '',
+    ts        TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_links_image ON image_links(image_id, kind);
+CREATE INDEX IF NOT EXISTS idx_image_links_target ON image_links(kind, target_id);
+
 -- Профиль — короткие пары ключ/значение (имя, обращение, часовой пояс...)
 CREATE TABLE IF NOT EXISTS profile (
     key        TEXT PRIMARY KEY,

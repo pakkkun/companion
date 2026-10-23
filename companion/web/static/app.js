@@ -5,7 +5,7 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 // Внутренние имена слоёв памяти — на панели они должны быть человеческими.
-const KIND_WORDS = { message: "реплика", fact: "факт", activity: "её дела" };
+const KIND_WORDS = { message: "реплика", fact: "факт", image: "картинка", activity: "её дела" };
 
 const api = {
   async get(path) {
@@ -367,6 +367,7 @@ $("#chat-form").addEventListener("submit", async (event) => {
           filename: item.filename,
           note: item.note,
           mark: item.mark,
+          description: item.description,
         })),
       }),
     });
@@ -730,6 +731,30 @@ const SUBJECT_WORDS = {
   project: "проект",
 };
 
+function imageMemoryCard(images) {
+  if (!images || !images.length) return '<span class="pill">пока пусто</span>';
+  return (
+    '<div class="image-grid">' +
+    images
+      .map((img) => {
+        const src = img.path ? `/api/attachment?path=${encodeURIComponent(img.path)}` : "";
+        const tags = (img.tags || []).slice(0, 8).map((tag) => `<span>${esc(tag)}</span>`).join("");
+        return `<div class="image-card">
+          ${src ? `<a href="${src}" target="_blank" rel="noopener"><img class="image-thumb" src="${src}" alt="${esc(img.description || "картинка")}" loading="lazy" /></a>` : '<div class="image-missing">нет файла</div>'}
+          <div class="image-copy"><b>#${esc(img.id)}</b> ${esc(img.description || "без описания")}</div>
+          <div class="image-meta">важность ${Math.round((img.importance || 0) * 100)}% · ${esc(img.seen || "")}${img.pinned ? " · 📌" : ""}${(img.links || []).length ? ` · связей ${img.links.length}` : ""}</div>
+          ${tags ? `<div class="image-tags">${tags}</div>` : ""}
+          <div class="image-actions">
+            <button data-image-pin="${esc(img.id)}" data-pinned="${img.pinned ? 1 : 0}" title="${img.pinned ? "снять закрепление" : "закрепить: всегда перед глазами"}">📌</button>
+            <button data-image-forget="${esc(img.id)}" title="забыть: убрать из памяти, файл — в мусорку">✕</button>
+          </div>
+        </div>`;
+      })
+      .join("") +
+    "</div>"
+  );
+}
+
 async function refreshMemory(query) {
   const data = await api.get(`/api/memory${query ? `?q=${encodeURIComponent(query)}` : ""}`);
   const cols = [
@@ -765,6 +790,21 @@ async function refreshMemory(query) {
     { label: "роль", key: "role" },
     { label: "текст", key: "text" },
   ]);
+  $("#image-memory").innerHTML = imageMemoryCard(data.images);
+  $$("[data-image-pin]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const pinned = btn.dataset.pinned !== "1";
+      await api.post(`/api/images/${btn.dataset.imagePin}/importance`, { pinned });
+      refreshMemory($("#memory-query").value.trim());
+    }),
+  );
+  $$("[data-image-forget]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm("Забыть картинку? Из памяти она уйдёт, файл — в мусорку.")) return;
+      await api.del(`/api/images/${btn.dataset.imageForget}`);
+      refreshMemory($("#memory-query").value.trim());
+    }),
+  );
   if (query) {
     $("#found").innerHTML = table(data.found, [
       { label: "тип", get: (r) => KIND_WORDS[r.kind] || r.kind },

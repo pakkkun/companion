@@ -755,11 +755,11 @@ async def test_dream_summarizes_day_once(db, cfg):
 
 async def test_dream_declines_importance_but_keeps_pinned(db, cfg):
     store.add_fact(db, "его зовут Саша", subject="user", pinned=True, importance=1.0)
-    store.add_fact(db, "он любит тишину", subject="user", importance=0.8)
+    store.add_fact(db, "он любит тишину", subject="user", importance=0.7)
     Dreamer(cfg, db, FakeRouter())._decay_importance()
     rows = {row["text"]: row for row in db.execute("SELECT * FROM facts").fetchall()}
     assert rows["его зовут Саша"]["importance"] == 1.0
-    assert rows["он любит тишину"]["importance"] < 0.8
+    assert rows["он любит тишину"]["importance"] < 0.7
 
 
 async def test_dream_skips_day_without_events(db, cfg):

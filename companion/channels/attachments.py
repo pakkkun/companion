@@ -447,6 +447,9 @@ def as_picture(pictures: list[dict[str, Any]]) -> dict[str, Any] | None:
         "note": "\n".join(str(item.get("note") or "") for item in pictures).strip(),
         "mark": "\n".join(str(item.get("mark") or "") for item in pictures).strip(),
         "data": data,
+        # Полный список нужен памяти: в модель уходит одна картинка, а
+        # запомнить надо все, с описаниями и путями.
+        "items": pictures,
     }
 
 

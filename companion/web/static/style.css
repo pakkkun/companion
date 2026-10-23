@@ -137,6 +137,28 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 .solo-thought .meta-line { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
 .solo-shot { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; }
 
+/* Картинки в памяти: маленькие карточки с описанием и тегами */
+.image-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.image-card {
+  background: #12151a; border: 1px solid var(--line); border-radius: 10px;
+  overflow: hidden; display: flex; flex-direction: column; min-width: 0;
+}
+.image-thumb { display: block; width: 100%; height: 130px; object-fit: cover; background: #0b0d12; }
+.image-missing {
+  height: 130px; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 12px; background: #0b0d12;
+}
+.image-copy { padding: 7px 9px 0; font-size: 12px; line-height: 1.35; }
+.image-meta { padding: 4px 9px; color: var(--muted); font-size: 11px; }
+.image-tags { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 9px 6px; }
+.image-tags span { background: #232833; border-radius: 6px; padding: 1px 6px; font-size: 10px; color: var(--muted); }
+.image-actions { display: flex; gap: 6px; padding: 6px 9px 9px; margin-top: auto; }
+.image-actions button {
+  background: #232833; color: var(--text); border: 1px solid var(--line);
+  border-radius: 7px; padding: 3px 8px; cursor: pointer; font-size: 12px;
+}
+.image-actions button:hover { border-color: var(--accent); }
+
 /* Виджет слежения: всегда в углу, но не поверх поля ввода */
 .watch-widget {
   position: fixed; right: 18px; bottom: 18px; z-index: 40;

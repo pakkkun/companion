@@ -118,6 +118,16 @@ def test_retrieval_uses_configured_tiers(db: sqlite3.Connection):
     assert not any("Heroes" in text for text in texts)
 
 
+def test_unforgettable_fact_does_not_decay(db: sqlite3.Connection):
+    """Выше незабываемого порога память не тускнеет даже от времени."""
+    config = load_config(REPO_ROOT)
+    store.add_fact(db, "он доверил мне самое важное", subject="user", importance=0.9)
+    dreamer = Dreamer(config, db, router=None)
+    dreamer._decay_importance()
+    row = db.execute("SELECT importance FROM facts").fetchone()
+    assert float(row["importance"]) == 0.9
+
+
 def test_fact_survives_the_nightly_cleanup(db: sqlite3.Connection):
     """Маловажный факт не удаляется сразу: он лежит, пока не постареет."""
     config = load_config(REPO_ROOT)
