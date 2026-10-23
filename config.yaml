@@ -346,10 +346,10 @@ llm:
   max_tool_iterations: 5
   # Сброс бесплатной квоты внешним инструментом. Запускается только когда
   # провайдер явно сказал «free usage limit», а не после любого таймаута.
-  # Пока WARP не установлен, инструмент отвечает ошибкой и сброс не работает;
-  # включим, когда будет понятно, чем именно он сбрасывает лимит.
+  # После смены IP обязательно синхронизируем модели в zen-proxy: иначе он
+  # держит старый список и новые бесплатные модели не подхватываются.
   quota_reset:
-    enabled: false
+    enabled: true
     executable: tools/oplire/oplire-v2.6.0.exe
     args: ["reset"]
     sha256: "1135C52AFF844846EF788E9254C9F5AC63C32B1F6FA9A30A7051E8CCDDE4783B"
@@ -358,6 +358,13 @@ llm:
     max_runs_per_hour: 3
     # oplire возвращает 0 даже при ошибке; по этой метке видно, что сброс не вышел.
     failure_markers: ["[ERROR]", "WARP is not installed"]
+    # Установщик WARP не добавил свой каталог в PATH, а oplire ищет warp-cli.
+    extra_path: 'C:\Program Files\Cloudflare\Cloudflare WARP'
+    sync_url: "http://127.0.0.1:8787/api/sync"
+    sync_timeout_seconds: 60
+    # Первый sync сразу после смены IP может не успеть: туннель ещё поднимается.
+    sync_attempts: 3
+    sync_retry_seconds: 5
 
 tools:
   policy_file: tools_policy.yaml

@@ -8,11 +8,15 @@ OpenCode. В git его бинарник не попадает: путь и SHA2
 
 - файл: `oplire-v2.6.0.exe`, 3 257 344 байта;
 - SHA256: `1135C52AFF844846EF788E9254C9F5AC63C32B1F6FA9A30A7051E8CCDDE4783B`;
-- `oplire status` сообщает `WARP: Not installed`, `Tunnel: Not connected`;
-- `oplire reset --dry-run` и `quick-reset --dry-run` упираются в
-  `[ERROR] WARP is not installed`;
-- обе команды возвращают код 0 даже при этой ошибке, поэтому сервис
-  дополнительно проверяет метку `[ERROR]` в выводе.
+- WARP установлен (`Cloudflare One Client 26.8.2110.0`), но `warp-cli.exe`
+  не попал в `PATH`;
+- если добавить `C:\Program Files\Cloudflare\Cloudflare WARP` в `PATH`,
+  `oplire status` показывает `Tunnel: Connected`, `WARP: Active`;
+- `oplire reset` в таком окружении печатает `WARP tunnel reset complete!`;
+- обе команды возвращают код 0 даже при ошибке, поэтому сервис
+  дополнительно проверяет метку `[ERROR]` в выводе;
+- после сброса сервис делает `POST http://127.0.0.1:8787/api/sync`:
+  без синхронизации zen-proxy может держать старый список моделей.
 
 ## Важно
 
@@ -21,6 +25,6 @@ OpenCode. В git его бинарник не попадает: путь и SHA2
 только команду из `llm.quota_reset.args` в `config.yaml` и никогда не
 берёт команду из текста модели.
 
-Пока WARP не установлен, автоматический сброс выключен
-(`llm.quota_reset.enabled: false`). Включать его без явного согласия
-пользователя нельзя: это меняет сетевую конфигурацию машины.
+Автоматический сброс включается только явно (`llm.quota_reset.enabled`) и
+только после того, как пользователь согласился менять сетевую конфигурацию
+машины. Сам сервис WARP не устанавливает и не запускает.

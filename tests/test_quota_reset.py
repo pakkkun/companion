@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,11 @@ def _config(tmp_path: Path, **overrides) -> QuotaResetConfig:
         "cooldown_seconds": 0.0,
         "max_runs_per_hour": 3,
         "failure_markers": ("[ERROR]",),
+        "extra_path": "",
+        "sync_url": "",
+        "sync_timeout_seconds": 10.0,
+        "sync_attempts": 1,
+        "sync_retry_seconds": 0.0,
     }
     values.update(overrides)
     return QuotaResetConfig(**values)
@@ -36,10 +43,14 @@ def _config(tmp_path: Path, **overrides) -> QuotaResetConfig:
 def test_quota_reset_section_is_in_config():
     cfg = load_config()
     reset = cfg.llm.quota_reset
+    assert reset.enabled is True
     assert reset.executable == "tools/oplire/oplire-v2.6.0.exe"
     assert reset.args == ("reset",)
     assert reset.sha256.startswith("1135C52A")
     assert "[ERROR]" in reset.failure_markers
+    assert reset.extra_path.endswith("Cloudflare WARP")
+    assert reset.sync_url.endswith("/api/sync")
+    assert reset.sync_attempts == 3
 
 
 @pytest.mark.asyncio()
@@ -76,19 +87,90 @@ async def test_tool_error_is_not_reported_as_success(tmp_path):
 
 
 @pytest.mark.asyncio()
-async def test_cooldown_blocks_second_run(tmp_path):
+async def test_recent_success_is_reused_without_second_run(tmp_path):
+    """Второй ход, ждавший сброс, не должен запускать инструмент ещё раз."""
     service = QuotaResetService(_config(tmp_path, cooldown_seconds=3600.0), tmp_path)
     assert await service.reset() is True
+    assert await service.reset() is True
+    assert service.status()["runs_last_hour"] == 1
+
+
+@pytest.mark.asyncio()
+async def test_cooldown_blocks_repeated_failed_run(tmp_path):
+    service = QuotaResetService(
+        _config(
+            tmp_path,
+            cooldown_seconds=3600.0,
+            args=("-c", "print('[ERROR] WARP is not installed')"),
+        ),
+        tmp_path,
+    )
+    assert await service.reset() is False
     assert await service.reset() is False
 
 
 @pytest.mark.asyncio()
-async def test_hourly_limit_blocks_extra_runs(tmp_path):
+async def test_hourly_limit_blocks_extra_failed_runs(tmp_path):
     service = QuotaResetService(
-        _config(tmp_path, cooldown_seconds=0.0, max_runs_per_hour=1), tmp_path
+        _config(
+            tmp_path,
+            cooldown_seconds=0.0,
+            max_runs_per_hour=1,
+            args=("-c", "print('[ERROR] WARP is not installed')"),
+        ),
+        tmp_path,
     )
-    assert await service.reset() is True
     assert await service.reset() is False
+    assert await service.reset() is False
+
+
+async def _one_shot_server(body: bytes):
+    async def handle(reader, writer):
+        with suppress(Exception):
+            await reader.read(4096)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, port
+
+
+@pytest.mark.asyncio()
+async def test_reset_syncs_models_after_ip_change(tmp_path):
+    server, port = await _one_shot_server(b'{"ok": true}')
+    try:
+        service = QuotaResetService(
+            _config(tmp_path, sync_url=f"http://127.0.0.1:{port}/api/sync"),
+            tmp_path,
+        )
+        assert await service.reset() is True
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio()
+async def test_reset_fails_when_zen_proxy_sync_fails(tmp_path):
+    server, port = await _one_shot_server(b'{"ok": false}')
+    try:
+        service = QuotaResetService(
+            _config(tmp_path, sync_url=f"http://127.0.0.1:{port}/api/sync"),
+            tmp_path,
+        )
+        assert await service.reset() is False
+        assert service.status()["last_error"] == "model sync not ok"
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 class _FakeReset:

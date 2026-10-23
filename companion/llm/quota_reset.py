@@ -16,8 +16,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import time
 from pathlib import Path
+
+import httpx
 
 from ..config import QuotaResetConfig
 
@@ -35,6 +38,7 @@ class QuotaResetService:
         self.root = Path(root)
         self._lock = asyncio.Lock()
         self._last_run = 0.0
+        self._last_success = 0.0
         self._runs: list[float] = []
         self._last_error = ""
 
@@ -86,6 +90,68 @@ class QuotaResetService:
             return False
         return True
 
+    def _environment(self) -> dict[str, str]:
+        """PATH для инструмента: WARP ставится отдельно и не всегда в PATH."""
+        env = os.environ.copy()
+        extra = self.config.extra_path.strip()
+        if extra:
+            current = env.get("PATH", "")
+            env["PATH"] = f"{extra}{os.pathsep}{current}" if current else extra
+        return env
+
+    async def _sync_once(self, url: str) -> bool:
+        try:
+            async with httpx.AsyncClient(
+                timeout=max(1.0, self.config.sync_timeout_seconds),
+                trust_env=False,
+            ) as client:
+                response = await client.post(url)
+        except httpx.HTTPError as exc:
+            log.warning("Сброс квоты: синхронизация моделей не удалась: %s", exc)
+            self._last_error = "model sync failed"
+            return False
+        if response.status_code >= 400:
+            log.warning(
+                "Сброс квоты: zen-proxy ответил %s на синхронизацию",
+                response.status_code,
+            )
+            self._last_error = f"sync http {response.status_code}"
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            log.warning("Сброс квоты: zen-proxy сообщил, что синхронизация не удалась")
+            self._last_error = "model sync not ok"
+            return False
+        self._last_error = ""
+        return True
+
+    async def _sync_models(self) -> bool:
+        """Перепроверить список моделей в zen-proxy после смены IP.
+
+        Без этого прокси может держать старый список: модели уже доступны,
+        а он всё ещё считает их мёртвыми. Первый запрос сразу после смены IP
+        часто приходит, пока туннель ещё поднимается, поэтому есть повторы.
+        """
+        url = self.config.sync_url.strip()
+        if not url:
+            return True
+        attempts = max(1, self.config.sync_attempts)
+        for attempt in range(1, attempts + 1):
+            log.info(
+                "Сброс квоты: синхронизирую модели в zen-proxy (попытка %s/%s)",
+                attempt,
+                attempts,
+            )
+            if await self._sync_once(url):
+                log.info("Сброс квоты: модели в zen-proxy синхронизированы")
+                return True
+            if attempt < attempts:
+                await asyncio.sleep(max(0.0, self.config.sync_retry_seconds))
+        return False
+
     async def reset(self, reason: str = "free-limit") -> bool:
         """Один запуск. True — инструмент завершился успешно."""
         if not self.enabled:
@@ -93,13 +159,19 @@ class QuotaResetService:
             return False
 
         async with self._lock:
+            now = time.monotonic()
+            # Пока один сброс шёл, другой ход мог тоже упереться в лимит и
+            # ждать здесь. Ему не нужен второй запуск: достаточно повторить
+            # запрос, сброс уже сделан.
+            if self._last_success and now - self._last_success < self.config.cooldown_seconds:
+                log.info("Сброс квоты: только что сбрасывали — повторный запуск не нужен")
+                return True
             path = self._path()
             if not path.is_file():
                 log.warning("Сброс квоты: инструмент не найден: %s", path)
                 return False
             if not self._hash_ok(path):
                 return False
-            now = time.monotonic()
             if not self._within_limits(now):
                 return False
 
@@ -109,7 +181,9 @@ class QuotaResetService:
                 process = await asyncio.create_subprocess_exec(
                     str(path),
                     *args,
-                    cwd=str(self.root),
+                    # Как в ручной команде: сначала cd в папку инструмента.
+                    cwd=str(path.parent),
+                    env=self._environment(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -155,6 +229,9 @@ class QuotaResetService:
                 return False
 
             self._last_error = ""
+            if not await self._sync_models():
+                return False
+            self._last_success = time.monotonic()
             log.info("Сброс квоты: готово, бесплатные сообщения должны вернуться")
             return True
 
@@ -163,6 +240,7 @@ class QuotaResetService:
         return {
             "enabled": self.enabled,
             "executable": self.config.executable,
+            "sync_url": self.config.sync_url,
             "cooldown_seconds": self.config.cooldown_seconds,
             "max_runs_per_hour": self.config.max_runs_per_hour,
             "runs_last_hour": len(

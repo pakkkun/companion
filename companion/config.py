@@ -383,6 +383,17 @@ class QuotaResetConfig:
     # Инструмент может вернуть 0 даже при ошибке. Эти метки в выводе
     # означают «не сработало», иначе сервис соврёт об успехе.
     failure_markers: tuple[str, ...] = ("[ERROR]",)
+    # oplire ищет warp-cli в PATH, а установщик WARP не всегда его туда
+    # добавляет. Путь задан в конфиге, а не угадывается в коде.
+    extra_path: str = ""
+    # После смены IP zen-proxy нужно перепроверить модели: без этого
+    # список остаётся старым и новые бесплатные модели не подхватываются.
+    sync_url: str = ""
+    sync_timeout_seconds: float = 60.0
+    # Сразу после смены IP туннель ещё поднимается, и первый sync может
+    # ответить «не получилось». Повторяем, но не бесконечно.
+    sync_attempts: int = 3
+    sync_retry_seconds: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -629,6 +640,11 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             str(item)
             for item in (quota_raw.get("failure_markers") or ["[ERROR]"])
         ),
+        extra_path=str(quota_raw.get("extra_path", "")).strip(),
+        sync_url=str(quota_raw.get("sync_url", "")).strip(),
+        sync_timeout_seconds=float(quota_raw.get("sync_timeout_seconds", 60.0)),
+        sync_attempts=int(quota_raw.get("sync_attempts", 3)),
+        sync_retry_seconds=float(quota_raw.get("sync_retry_seconds", 5.0)),
     )
     models = _load_yaml(root / str(llm_raw.get("models_file") or "models.yaml"))
     tool_policy = _load_yaml(root / str(tools_raw.get("policy_file") or "tools_policy.yaml"))
