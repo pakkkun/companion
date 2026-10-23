@@ -20,6 +20,7 @@ from companion.autonomy.loop import (
 from companion.autonomy.sleep import Phase, SleepController
 from companion.config import load_config
 from companion.core.clock import db_ts
+from companion.core.failures import is_technical_failure
 from companion.db.db import connect, init_db
 from companion.dialogue import Dialogue
 from companion.emotions.core import EmotionCore, EmotionState
@@ -96,11 +97,50 @@ def test_progress_wakes_her_interest(core, db):
     assert state.pleasure > 0.1
 
 
-def test_a_failed_tool_irritates(core, db):
-    before = EmotionState().pleasure
-    state = apply_life_event(core, db, EmotionState(), "ошибка", detail="страница не открылась")
-    assert state.label == "раздражение"
-    assert state.pleasure < before
+def test_a_failed_tool_does_not_change_her_mood(core, db):
+    """Провал инструмента — техническая причина, а не событие её жизни."""
+    before = EmotionState()
+    state = apply_life_event(
+        core, db, before, "ошибка", detail="страница не открылась"
+    )
+    assert state is before
+    assert state.label == before.label
+
+
+def test_technical_failure_context_is_not_in_emotion_history(core, db):
+    """«429» и «ни одна модель» — не её чувства, в историю им нельзя."""
+    core.log(
+        db,
+        EmotionState(label="раздражение", intensity=0.5),
+        context="Ни одна модель роли 'summary' не ответила: Модель недоступна (429)",
+    )
+    rows = db.execute(
+        "SELECT COUNT(*) AS c FROM machine_observations WHERE kind='emotion'"
+    ).fetchone()
+    assert rows["c"] == 0
+
+
+def test_poisoned_state_from_failure_loads_neutral(core, db):
+    """Если в состоянии остался технический провал, он не должен её держать."""
+    core.save(
+        db,
+        EmotionState(
+            label="раздражение",
+            intensity=0.5,
+            reason="Ни одна модель роли 'summary' не ответила: 429",
+        ),
+    )
+    state = core.load(db)
+    assert state.label != "раздражение"
+    assert not is_technical_failure(state.reason)
+
+
+def test_technical_failure_recognises_provider_errors():
+    assert is_technical_failure("Ни одна модель роли 'summary' не ответила")
+    assert is_technical_failure("Free usage limit reached")
+    assert is_technical_failure("OpenCode CLI не ответил вовремя")
+    assert not is_technical_failure("он не ответил на моё сообщение")
+    assert not is_technical_failure("")
 
 
 def test_scale_makes_the_event_weaker(core, db):

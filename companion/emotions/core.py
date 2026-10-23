@@ -425,6 +425,7 @@ class EmotionCore:
         """Читает состояние из kv. Значение там — JSON-строка, а не готовый объект."""
         import json
 
+        from ..core.failures import is_technical_failure
         from ..db.db import get_kv
 
         raw = get_kv(conn, STATE_KEY)
@@ -435,7 +436,12 @@ class EmotionCore:
         except json.JSONDecodeError:
             log.warning("Повреждённое состояние эмоций в kv, начинаю с нуля")
             return EmotionState()
-        return EmotionState.from_dict(data) if isinstance(data, dict) else EmotionState()
+        state = EmotionState.from_dict(data) if isinstance(data, dict) else EmotionState()
+        # Сбой модели или инструмента не должен оставлять её раздражённой:
+        # это была техническая причина, а не событие её жизни.
+        if is_technical_failure(state.reason):
+            return EmotionState()
+        return state
 
     def save(self, conn: sqlite3.Connection, state: EmotionState) -> None:
         import json
@@ -446,6 +452,11 @@ class EmotionCore:
 
     def log(self, conn: sqlite3.Connection, state: EmotionState, context: str = "") -> None:
         """История состояний — по ней рисуется график эмоций в панели."""
+        from ..core.failures import is_technical_failure
+
+        if is_technical_failure(context):
+            # Технические провалы не должны выглядеть как её чувства.
+            return
         conn.execute(
             "INSERT INTO machine_observations(ts, kind, payload) VALUES (datetime('now'), 'emotion', ?)",
             (

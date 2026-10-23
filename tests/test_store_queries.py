@@ -45,6 +45,36 @@ def test_recent_messages_are_chronological(db: sqlite3.Connection):
     assert [row["text"] for row in rows] == ["первое", "второе"]
 
 
+def test_system_fallbacks_do_not_enter_history(db: sqlite3.Connection):
+    """Провал системы не должен выглядеть репликой в истории."""
+    store.save_message(db, channel="web", chat_id="local", role="user", text="ты тут?")
+    store.save_message(
+        db,
+        channel="web",
+        chat_id="local",
+        role="her",
+        text="модель недоступна",
+        meta={"fallback": True},
+    )
+    store.save_message(db, channel="web", chat_id="local", role="her", text="я тут")
+    rows = store.recent_messages(db, "web", "local", limit=10)
+    assert [row["text"] for row in rows] == ["ты тут?", "я тут"]
+
+
+def test_failed_activities_do_not_enter_her_day(db: sqlite3.Connection):
+    """Провал инструмента — аудит, а не то, чем она занималась."""
+    store.record_activity(db, "self", target="self.reflect", result="не вышло: 429")
+    store.record_activity(
+        db,
+        "self",
+        target="self.reflect",
+        result="Ни одна модель роли 'summary' не ответила",
+    )
+    store.record_activity(db, "self", target="web.read_news", result="читала новости")
+    rows = store.list_activities(db, kind="self")
+    assert [row["result"] for row in rows] == ["читала новости"]
+
+
 def test_last_user_ts_sees_all_channels(db: sqlite3.Connection):
     """Он один и тот же человек: его голос слышен в любом канале."""
     store.save_message(db, channel="discord", chat_id="100", role="user", text="в дискорде")

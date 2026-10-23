@@ -315,7 +315,7 @@ def recent_messages(
         f"""
         SELECT id, ts, role, text, emotion, mood_intensity, meta
         FROM messages
-        WHERE channel = ? AND chat_id = ? AND {not_probe_sql()}
+        WHERE channel = ? AND chat_id = ? AND {not_probe_sql()} AND {not_fallback_sql()}
         ORDER BY id DESC LIMIT ?
         """,
         (channel, chat_id, limit),
@@ -404,12 +404,26 @@ def list_profile(conn: sqlite3.Connection) -> dict[str, str]:
     return {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM profile")}
 
 
-def list_activities(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
-    return [
-        dict(row)
-        for row in conn.execute(
+def list_activities(
+    conn: sqlite3.Connection, limit: int = 50, kind: str = ""
+) -> list[dict[str, Any]]:
+    from ..core.failures import is_technical_failure
+
+    if kind:
+        rows = conn.execute(
+            "SELECT * FROM activities WHERE kind = ? ORDER BY id DESC LIMIT ?",
+            (kind, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
             "SELECT * FROM activities ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
+    # Провал — это запись аудита, а не её дело. В историю активности он не идёт.
+    return [
+        dict(row)
+        for row in rows
+        if not str(row["result"] or "").startswith("не вышло")
+        and not is_technical_failure(row["result"])
     ]
 
 

@@ -162,13 +162,16 @@ async def do_activity(
     if kind in forbidden:
         return {"ok": False, "reason": f"политика запрещает: {kind}"}
     result = await gateway.execute(kind, args or {}, channel=channel, ctx=ctx or {})
-    record_activity(
-        conn,
-        kind="self",
-        target=kind,
-        result=summarize_result(result.value) if result.ok else f"не вышло: {result.reason}",
-        note="сама, без просьбы",
-    )
+    if result.ok:
+        record_activity(
+            conn,
+            kind="self",
+            target=kind,
+            result=summarize_result(result.value),
+            note="сама, без просьбы",
+        )
+    # Провал остаётся в tool_audit, но не в её истории дел: «не вышло» —
+    # это техническая запись, а не то, чем она занималась.
     return result.to_dict()
 
 

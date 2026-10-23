@@ -21,6 +21,31 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# PowerShell — отдельный процесс, и DPI-осознанность Python ему не передаётся.
+# Без этого на масштабе 125–150% CopyFromScreen снимает кадр в логических
+# пикселях: правый край окна обрезается, а координаты не совпадают с экраном.
+$dpiCode = @'
+using System;
+using System.Runtime.InteropServices;
+public static class DpiAwareness {
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+}
+'@
+try {
+    Add-Type -TypeDefinition $dpiCode -ErrorAction Stop
+    try {
+        [DpiAwareness]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
+    } catch {
+        [DpiAwareness]::SetProcessDPIAware() | Out-Null
+    }
+} catch {
+    # Старая Windows: пусть снимает как умеет, но не падает до снимка.
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 

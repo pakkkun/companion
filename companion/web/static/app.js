@@ -570,6 +570,21 @@ $("#watch-toggle").addEventListener("click", async () => {
   }
 });
 
+async function refreshWatch() {
+  // Виджет обновляется отдельно от чата: ошибка истории не должна
+  // оставлять его навсегда в «проверяю…».
+  try {
+    const state = await api.get("/api/watch");
+    renderWatch(state);
+  } catch (err) {
+    renderWatch({
+      ...watchState,
+      available: false,
+      reason: "не удалось проверить слежение",
+    });
+  }
+}
+
 /* --- обновление панелей --- */
 async function refreshState() {
   const s = await api.get("/api/state");
@@ -617,7 +632,6 @@ async function refreshState() {
       .join(" · ");
   }
   $("#now-state").innerHTML = emotionCard(s.emotion);
-  renderWatch(s.watch);
   await refreshContext();
 }
 
@@ -1146,6 +1160,7 @@ async function refreshTab(name) {
 
 function refreshAll() {
   refreshTab("chat");
+  refreshWatch();
   const active = $$(".tab").find((t) => t.classList.contains("active"))?.dataset.tab;
   if (active && active !== "chat") refreshTab(active);
 }

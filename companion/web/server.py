@@ -37,6 +37,7 @@ from ..browser import PageReader, TabManager
 from ..channels import attachments as attachment_files
 from ..config import AppConfig, load_config, load_env
 from ..core.bus import DialogueStream
+from ..core.failures import is_technical_failure
 from ..core.persona import persona_summary
 from ..core.session import SessionRegistry
 from ..db.db import connect, init_db, set_kv
@@ -125,9 +126,7 @@ def _her_list(items: list[str], empty: str) -> str:
 
 def _her_activity(conn: sqlite3.Connection) -> str:
     """Чем она занималась последней — по журналу её собственных действий."""
-    rows = conn.execute(
-        "SELECT result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 4"
-    ).fetchall()
+    rows = store.list_activities(conn, limit=4, kind="self")
     items = [
         _her_escape(str(row["result"] or "")[:220])
         for row in rows
@@ -179,7 +178,17 @@ def _watch_payload(cfg: AppConfig, autonomy: Any) -> dict[str, Any]:  # noqa: AN
             "window": "",
             "reason": "слежение не запущено",
         }
-    mode = watcher.mode()
+    try:
+        mode = watcher.mode()
+    except Exception as exc:  # noqa: BLE001 - статус не должен ронять панель
+        log.warning("Слежение: не удалось прочитать режим: %s", exc)
+        return {
+            "available": False,
+            "on": False,
+            "until": 0.0,
+            "window": "",
+            "reason": "не удалось проверить режим слежения",
+        }
     watch_enabled = bool(getattr(cfg.vision, "watch_enabled", True))
     live_enabled = bool(getattr(cfg.vision, "live_enabled", True))
     allowed = False
@@ -988,10 +997,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn: sqlite3.Connection = state["conn"]
         dialogue: Dialogue = state["dialogue"]
         history = [
-            json.loads(row["payload"])
+            payload
             for row in conn.execute(
                 "SELECT payload FROM machine_observations WHERE kind='emotion' ORDER BY id DESC LIMIT 120"
             ).fetchall()
+            for payload in (json.loads(row["payload"]),)
+            if not is_technical_failure(payload.get("context"))
         ]
         history.reverse()
         return {
@@ -1120,13 +1131,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_projects() -> dict[str, Any]:
         """Её проекты и след того, что она по ним делала."""
         conn: sqlite3.Connection = state["conn"]
-        activities = [
-            dict(row)
-            for row in conn.execute(
-                "SELECT * FROM activities WHERE kind = 'self' "
-                "ORDER BY id DESC LIMIT 120"
-            ).fetchall()
-        ]
+        activities = store.list_activities(conn, limit=120, kind="self")
         return {
             "projects": list_projects(conn),
             "activities": activities,

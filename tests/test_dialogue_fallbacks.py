@@ -205,6 +205,46 @@ async def test_plain_message_gets_the_honest_refusal(db: sqlite3.Connection, cfg
         events.append(stream.queue.get_nowait())
     errors = [event for event in events if event.type == "error"]
     assert errors and "не смогла" in errors[-1].data["reason"]
+    # Провал не остаётся в истории: иначе она читает его как свои слова.
+    her = [row for row in recent_messages(db, "discord", "1561782365972603040") if row["role"] == "her"]
+    assert her == []
+
+
+@pytest.mark.asyncio()
+async def test_english_reply_is_retried_in_russian(db: sqlite3.Connection, cfg):
+    """«Need to look at screen…» — не её голос: просим ответить по-русски."""
+    dialogue = Dialogue(cfg, db, _DeadRouter())
+
+    async def fake_stream(messages, conversation, stream, **kwargs):  # noqa: ARG001
+        return "Хорошо, сейчас посмотрю экран и скажу, что вижу."
+
+    dialogue._stream_text = fake_stream
+    text = await dialogue._russian_reply(
+        "Need to look at screen to find the button, then click and type.",
+        [],
+        "web:local",
+        "посмотри, что на экране",
+    )
+    assert text == "Хорошо, сейчас посмотрю экран и скажу, что вижу."
+
+
+@pytest.mark.asyncio()
+async def test_english_reply_never_slips_through(db: sqlite3.Connection, cfg):
+    """Если модель снова ответила по-английски — отправляем русскую фразу."""
+    dialogue = Dialogue(cfg, db, _DeadRouter())
+
+    async def fake_stream(messages, conversation, stream, **kwargs):  # noqa: ARG001
+        return "Need to look at screen and find the button."
+
+    dialogue._stream_text = fake_stream
+    text = await dialogue._russian_reply(
+        "Need to look at screen and find the button.",
+        [],
+        "web:local",
+        "посмотри, что на экране",
+    )
+    assert "Прости" in text
+    assert "screen" not in text
 
 
 @pytest.mark.asyncio()

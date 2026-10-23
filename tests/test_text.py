@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from companion.text import clamp, clip
+from companion.text import clamp, clip, looks_english, mostly_russian
 
 
 def test_short_text_is_untouched():
@@ -49,3 +49,16 @@ def test_clip_keeps_the_beginning():
     out = clip("а" * 500, 100)
     assert out.startswith("а")
     assert out.endswith("…")
+
+
+def test_english_plan_is_recognised():
+    """«Need to look at screen…» — не её голос, а внутренний план модели."""
+    assert looks_english("Need to look at screen to find the button, then click and type.")
+    assert looks_english("He says check how the agent is doing. It is on request.")
+    assert not looks_english("Хорошо, сейчас посмотрю экран и скажу, что вижу.")
+
+
+def test_russian_with_english_names_is_still_russian():
+    assert not looks_english("Открыла Discord и канал #болото — там всё как обычно.")
+    assert mostly_russian("продолжай")
+    assert not mostly_russian("continue please")

@@ -370,10 +370,11 @@ async def test_she_speaks_after_the_last_tool(db: sqlite3.Connection):
 
 
 
-async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):
-    """Сказала «молчу» — значит, это тоже её реплика и она её помнит.
+async def test_honest_refusal_does_not_enter_history(db: sqlite3.Connection):
+    """Провал модели — не её реплика, даже если сообщение было честным.
 
-    Иначе на следующем ходе она снова «впервые» сообщает, что модели нет.
+    Иначе на следующем ходе она читает «модели нет» как собственную мысль
+    и начинает молчать там, где могла бы ответить.
     """
     from companion.llm.client import LLMUnavailable
 
@@ -396,8 +397,7 @@ async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):
 
     rows = store.recent_messages(db, "web", "local", limit=10)
     said = [row["text"] for row in rows if row["role"] == "her"]
-    assert said, "честный отказ должен остаться в истории"
-    assert any("молч" in text or "лимит" in text for text in said)
+    assert said == []
 
 
 # --- личность --------------------------------------------------------------

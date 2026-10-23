@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import re
+
 # Границы, по которым режем. Сначала ищем конец предложения, и только если его
 # нет — более слабую границу: обрыв на запятой лучше, чем обрыв внутри фразы.
 _SENTENCE_ENDS = (". ", "! ", "? ")
@@ -78,6 +80,34 @@ _SHOT_NO = (
     "нельзя",
 )
 
+_LATIN = re.compile(r"[A-Za-z]")
+_CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+_URL_OR_CODE = re.compile(r"https?://\S+|`[^`]*`|[A-Za-z]:\\\S+")
+
+
+def looks_english(text: str) -> bool:
+    """Реплика в основном на английском, хотя разговор идёт по-русски.
+
+    Модель иногда уходит в английский и выдаёт свои планы вместо ответа:
+    «Need to look at screen…». Это не её голос, и отправлять это человеку
+    нельзя. Считаем по буквам, а не по словам: имена и ссылки не в счёт.
+    """
+    cleaned = _URL_OR_CODE.sub(" ", str(text or ""))
+    latin = len(_LATIN.findall(cleaned))
+    cyrillic = len(_CYRILLIC.findall(cleaned))
+    letters = latin + cyrillic
+    if letters < 20:
+        return False
+    return latin / letters >= 0.85 and cyrillic < 5
+
+
+def mostly_russian(text: str) -> bool:
+    """Он пишет по-русски — значит, ответ тоже должен быть русским."""
+    return len(_CYRILLIC.findall(str(text or ""))) >= 5
+
+
+__all__ = ["clamp", "clip", "looks_english", "mostly_russian", "wants_screenshot"]
+
 
 def wants_screenshot(text: str) -> bool:
     """Он прямо просит снимок экрана — по его словам, без догадок.
@@ -93,6 +123,3 @@ def wants_screenshot(text: str) -> bool:
     if any(phrase in lowered for phrase in _SHOT_NO):
         return False
     return any(word in lowered for word in _SHOT_ASKS)
-
-
-__all__ = ["clamp", "clip", "wants_screenshot"]

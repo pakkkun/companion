@@ -35,6 +35,11 @@ class FakeWatcher:
         return self._allowed
 
 
+class BrokenWatcher(FakeWatcher):
+    def mode(self) -> dict:
+        raise RuntimeError("state is broken")
+
+
 def _cfg(live_enabled: bool = True):
     return SimpleNamespace(vision=SimpleNamespace(live_enabled=live_enabled))
 
@@ -61,3 +66,10 @@ def test_watch_widget_is_unavailable_when_live_mode_is_off():
     )
     assert payload["available"] is False
     assert "конфиге" in payload["reason"]
+
+
+def test_watch_widget_survives_broken_state():
+    """Сломанное состояние не должно ронять /api/state и оставлять «проверяю…»."""
+    payload = _watch_payload(_cfg(), SimpleNamespace(watcher=BrokenWatcher()))
+    assert payload["available"] is False
+    assert "не удалось" in payload["reason"]

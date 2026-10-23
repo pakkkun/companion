@@ -74,7 +74,7 @@ from .memory.store import (
     save_message,
 )
 from .solo import VERDICT_SKIP, SoloChat, thought_texts
-from .text import clamp, wants_screenshot
+from .text import clamp, looks_english, mostly_russian, wants_screenshot
 from .tools.gateway import ToolGateway
 
 # Чужой формат вызова инструмента: модель иногда отвечает им вместо нашего
@@ -822,24 +822,55 @@ class Dialogue:
         """Она слишком долго просила инструменты и так и не сказала ничего."""
         return "Я так и не смогла это сказать словами. Спроси ещё раз — постараюсь ответить."
 
+    async def _russian_reply(
+        self,
+        text: str,
+        messages: list[dict[str, Any]],
+        conversation: str,
+        user_text: str,
+    ) -> str:
+        """Не отдавать человеку английский план модели вместо её голоса.
+
+        glm иногда уходит в английский и пишет «Need to look at screen…» —
+        это не реплика, а её внутренняя кухня. Просим ответить по-русски
+        один раз; если снова английский — честно говорим об этом по-русски.
+        """
+        if not mostly_russian(user_text) or not looks_english(text):
+            return text
+        log.info("Реплика пришла на английском — прошу по-русски")
+        hint = {
+            "role": "user",
+            "content": (
+                "Ответь по-русски, только живой репликой для чата. Не пиши "
+                "свои планы и не объясняй, что собираешься сделать."
+            ),
+        }
+        try:
+            fixed = await self._stream_text([*messages, hint], conversation, None)
+        except LLMError as exc:
+            log.info("Переписать по-русски не вышло: %s", exc)
+            fixed = ""
+        if (
+            fixed
+            and not looks_english(fixed)
+            and not self.parse_tool_call(fixed)
+            and not NATIVE_TOOL_MARKERS.search(fixed)
+        ):
+            return fixed
+        return "Прости, я сбилась на английский. Скажи ещё раз, пожалуйста."
+
     def _remember_reply(self, channel: str, chat_id: str, text: str, state, fallback: bool = False) -> None:
         """Сохранить её реплику вместе с состоянием в момент произнесения.
 
-        Отдельный метод, потому что реплика появляется в двух местах: обычный
-        ответ и честный отказ, когда модель молчит. Обе должны остаться в
-        истории, иначе диалог теряет собственную непрерывность.
-
-        Отказ помечается: это сообщение системы, а не её слова. Без пометки она
-        читала его как своё утверждение и верила ему дальше — «у меня сломался
-        ключ, я не могу говорить» — а потом молчала там, где говорить могла.
+        Провал системы — не её слова и не событие диалога: такие сообщения
+        в историю не пишутся. Иначе она потом читает отказ как собственное
+        утверждение и злится на таймаут.
         """
+        if fallback:
+            return
         with transaction(self.conn):
             meta: dict[str, Any] = {}
-            if fallback:
-                # Это не её слова, а сообщение системы: без пометки она
-                # принимала отказ за собственное утверждение.
-                meta["fallback"] = True
-            elif self._turn_model:
+            if self._turn_model:
                 meta["model"] = self._turn_model
             save_message(
                 self.conn,
@@ -1119,7 +1150,7 @@ class Dialogue:
             )
             return False
         text = "вот, как сейчас выглядит экран"
-        self._remember_reply(channel, chat_id, text, state, fallback=True)
+        self._remember_reply(channel, chat_id, text, state)
         # Подпись ушла вместе с файлом: отдельной репликой её повторять незачем.
         await stream.finish(text="", emotion=state.as_dict())
         log.info("Модель молчала, но снимок экрана отправлен по его просьбе")
@@ -1210,9 +1241,6 @@ class Dialogue:
             reply = "у меня внутри что-то сломалось, попробуй ещё раз"
             try:
                 await stream.fail(reply)
-                self._remember_reply(
-                    channel, chat_id, reply, self.emotions.load(self.conn), fallback=True
-                )
             except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
                 log.exception("Диалог: не удалось отправить отказ")
             return stream
@@ -1477,10 +1505,8 @@ class Dialogue:
                     return stream
                 reply = self._unavailable_text(exc)
                 await stream.fail(reply)
-                # И это тоже её реплика: значит, дальше она помнит, что уже
-                # сказала «молчу», и не начинает каждый раз заново объяснять.
-                # Помечено как отказ: это слова системы, а не её утверждение.
-                self._remember_reply(channel, chat_id, reply, state, fallback=True)
+                # Провал модели — не её реплика. В историю он не попадает:
+                # иначе она потом помнит отказ как свои слова и злится на него.
                 return stream
             call = self.parse_tool_call(text)
             if not call:
@@ -1637,6 +1663,7 @@ class Dialogue:
             if row["role"] == "her"
         ]
         text = self.clean_tool_markup(text)
+        text = await self._russian_reply(text, messages, conversation, user_text)
         text = anti_repeat(limit_length(clean_chat_text(text), state), recent)
 
         # 4а. Ответ, почти такой же, как только что: не отправляем второй раз.

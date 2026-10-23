@@ -52,10 +52,8 @@ SELF_THINK_KEY = "solo:last_self_think"
 # повторяется. Сон — не тревога: спит она тихо.
 LIFE_SILENCE_HOURS = 3.0
 LIFE_SILENCE_COOLDOWN = 180.0
-# Как часто повторяются прочие поводы: двинула проект, сломался инструмент,
-# нечем заняться.
+# Как часто повторяются прочие поводы: двинула проект, нечем заняться.
 LIFE_PROGRESS_COOLDOWN = 60.0
-LIFE_ERROR_COOLDOWN = 45.0
 LIFE_EMPTY_COOLDOWN = 90.0
 # Сколько её собственных записей должно оказаться мусором, чтобы ей стало
 # стыдно, и как часто это повторяется.
@@ -706,11 +704,10 @@ class AutonomyLoop:
                         self.emotions, self.conn, state, context="проект сдвинулся"
                     )
         else:
-            self._feel(
-                "ошибка",
-                detail=str(tool_result.get("reason") or "")[:80],
-                cooldown_minutes=LIFE_ERROR_COOLDOWN,
-            )
+            # Провал инструмента — факт для журнала, но не событие её жизни.
+            # Раньше таймаут или 429 становились «раздражением» и оставались
+            # в истории чувств, хотя к ней и к нему отношения не имеют.
+            log.info("Автономия: провал %s — без эмоции", tool)
         self.last_plan = {}
         log.info("Автономия: %s (%s) -> %s", action, tool, str(tool_result)[:80])
         return result

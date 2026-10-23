@@ -71,14 +71,17 @@ def test_roles_do_not_name_dead_models(cfg):
         assert not dead, f"Роль '{role}' зовёт мёртвые модели: {sorted(dead)}"
 
 
-def test_dialog_starts_with_glm_and_has_cli_backup(cfg):
-    """Голос — glm, запас — deepseek, и оба есть через локальный CLI."""
+def test_dialog_does_not_route_through_opencode_cli(cfg):
+    """OpenCode CLI отвечает как агент OpenCode, а не как Зера.
+
+    В диалоге это выглядело как «у меня нет screen.capture» и рабочий стол
+    вместо ответа. Лучше честно промолчать, чем сказать это её голосом.
+    """
     dialog = cfg.role_models()["dialog"]
     assert dialog["primary"] == "zen-glm"
     assert dialog["fallbacks"][0] == "zen-deepseek"
-    # Если прокси ляжет, она продолжит говорить через CLI, а не замолчит.
-    assert "glm-5.3-flash" in dialog["fallbacks"]
-    assert "deepseek-v4.1-flash" in dialog["fallbacks"]
+    assert "glm-5.3-flash" not in dialog["fallbacks"]
+    assert "deepseek-v4.1-flash" not in dialog["fallbacks"]
 
 
 def test_dialog_does_not_wait_a_minute_for_the_first_word(cfg):
@@ -273,17 +276,16 @@ def test_reply_remembers_which_model_said_it(dialogue, db):
     assert json.loads(row["meta"] or "{}")["model"] == "zen-glm"
 
 
-def test_system_fallback_does_not_pretend_a_model_spoke(dialogue, db):
-    """Честный отказ — это сообщение системы, а не её слова."""
+def test_system_fallback_does_not_enter_history(dialogue, db):
+    """Провал модели — не её реплика: в истории ему нечего делать."""
     dialogue._turn_model = "zen-glm"  # модель пыталась, но ответ не дошёл
+    before = db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
     dialogue._remember_reply(
         "web", "local", "у меня внутри что-то сломалось", dialogue.emotions.load(db), fallback=True
     )
 
-    row = db.execute("SELECT meta FROM messages ORDER BY id DESC LIMIT 1").fetchone()
-    meta = json.loads(row["meta"] or "{}")
-    assert meta.get("fallback") is True
-    assert "model" not in meta
+    after = db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
+    assert after == before
 
 
 class _NamedRouter:
@@ -339,4 +341,4 @@ def test_all_models_benched_still_tried(cfg):
 
     aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
     assert aliases[0] == "zen-glm"
-    assert len(aliases) >= 3
+    assert len(aliases) >= 2

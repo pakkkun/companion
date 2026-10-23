@@ -62,7 +62,7 @@ def _save(db, text: str, meta: dict | None = None) -> None:
 
 
 def test_a_refusal_is_not_part_of_her_memory(db):
-    """Отказ системы — не её слова: в истории он помечен, и верить ему нельзя."""
+    """Отказ системы — не её слова: в историю диалога он не попадает."""
     from companion.memory.store import recent_messages
 
     _save(db, "у меня сломался ключ, я не могу говорить", meta={"fallback": True})
@@ -70,12 +70,8 @@ def test_a_refusal_is_not_part_of_her_memory(db):
     rows = recent_messages(db, "discord", "c1", limit=10)
     texts = [row["text"] for row in rows]
     assert "обычная её реплика" in texts
-    # Отказ в истории остаётся (разговор не теряет нить), но он помечен.
-    assert any("сломался ключ" in text for text in texts)
-    from companion.dialogue import _history_text
-
-    marked = [_history_text(row) for row in rows]
-    assert any("отказ системы" in text for text in marked)
+    # Провал остаётся в базе для разбора, но она его не читает как свою реплику.
+    assert not any("сломался ключ" in text for text in texts)
 
 
 def test_the_refusal_is_still_in_the_database(db):
