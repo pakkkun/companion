@@ -57,6 +57,34 @@ def test_quota_reset_section_is_in_config():
 async def test_disabled_reset_does_nothing(tmp_path):
     service = QuotaResetService(_config(tmp_path, enabled=False), tmp_path)
     assert await service.reset() is False
+    result = await service.reset_manual()
+    assert result["ok"] is False
+    assert "выключен" in str(result["reason"])
+
+
+@pytest.mark.asyncio()
+async def test_manual_reset_reports_success_and_cooldown(tmp_path):
+    """Кнопка получает понятный ответ и не может обойти паузу."""
+    service = QuotaResetService(_config(tmp_path, cooldown_seconds=3600.0), tmp_path)
+    first = await service.reset_manual()
+    assert first["ok"] is True
+    assert first["status"]["cooldown_remaining"] > 0
+    second = await service.reset_manual()
+    assert second["ok"] is True
+    assert second["already"] is True
+    assert service.status()["runs_last_hour"] == 1
+
+
+@pytest.mark.asyncio()
+async def test_manual_reset_reports_failure_reason(tmp_path):
+    service = QuotaResetService(
+        _config(tmp_path, args=("-c", "print('[ERROR] WARP is not installed')")),
+        tmp_path,
+    )
+    result = await service.reset_manual()
+    assert result["ok"] is False
+    assert result["reason"] == "tool reported error"
+    assert result["status"]["last_error"] == "tool reported error"
 
 
 @pytest.mark.asyncio()

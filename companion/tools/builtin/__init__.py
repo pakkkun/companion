@@ -1866,12 +1866,14 @@ def _register_notes(registry: Registry) -> None:
 
     @registry.tool(
         "projects.progress",
-        "Отметить, что сделала по своему проекту",
+        "Отметить, что сделала по своему проекту. next_step — что собираешься "
+        "делать дальше; это план, а не сделанное.",
         {
             "type": "object",
             "properties": {
                 "project_id": {"type": "integer"},
-                "note": {"type": "string"},
+                "note": {"type": "string", "description": "что именно сделала"},
+                "next_step": {"type": "string", "description": "следующий шаг"},
             },
             "required": ["note"],
         },
@@ -1879,7 +1881,11 @@ def _register_notes(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def projects_progress(
-        project_id: int = 0, note: str = "", conn: Any = None, **_: Any
+        project_id: int = 0,
+        note: str = "",
+        next_step: str = "",
+        conn: Any = None,
+        **_: Any,
     ) -> dict[str, Any]:
         from ...autonomy.projects import list_projects, rotate
 
@@ -1889,7 +1895,42 @@ def _register_notes(registry: Registry) -> None:
             target = active[0]["id"] if active else 0
         if not target:
             return {"ok": False, "reason": "нет проектов"}
-        return {"ok": True, "project": _add_progress(conn, target, note)}
+        row = _add_progress(conn, target, note, next_step=next_step or None)
+        return {"ok": True, "project": row}
+
+    @registry.tool(
+        "projects.plan",
+        "Поставить себе следующий шаг по проекту, не выдавая его за сделанное. "
+        "Так у тебя есть свои планы между разговорами.",
+        {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "если 0 — выбери сама"},
+                "next_step": {"type": "string", "description": "что сделать дальше"},
+            },
+            "required": ["next_step"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def projects_plan(
+        project_id: int = 0,
+        next_step: str = "",
+        conn: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import list_projects, rotate, set_next_step
+
+        target = project_id or (rotate(conn) or {}).get("id", 0)
+        if not target:
+            active = list_projects(conn, only_active=True)
+            target = active[0]["id"] if active else 0
+        if not target:
+            return {"ok": False, "reason": "нет проектов"}
+        row = set_next_step(conn, int(target), next_step)
+        if row is None:
+            return {"ok": False, "reason": "нет такого проекта"}
+        return {"ok": True, "project": row}
 
     @registry.tool(
         "self.reflect",
@@ -1992,10 +2033,12 @@ def _register_notes(registry: Registry) -> None:
         return {"ok": True, "thought": thought}
 
 
-def _add_progress(conn: Any, project_id: int, note: str) -> Any:
+def _add_progress(
+    conn: Any, project_id: int, note: str, *, next_step: str | None = None
+) -> Any:
     from ...autonomy.projects import add_progress
 
-    return add_progress(conn, project_id, note)
+    return add_progress(conn, project_id, note, next_step=next_step)
 
 
 # --- её файлы ----------------------------------------------------------------

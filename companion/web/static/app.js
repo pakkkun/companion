@@ -6,6 +6,30 @@ const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 // Внутренние имена слоёв памяти — на панели они должны быть человеческими.
 const KIND_WORDS = { message: "реплика", fact: "факт", image: "картинка", activity: "её дела" };
+const SELF_WORDS = {
+  "projects.progress": "двигала проект",
+  "projects.plan": "планировала проект",
+  "self.reflect": "думала о себе",
+  "notes.write": "записала мысль",
+  "web.read_news": "читала новости",
+  "web.read_twitter": "читала X",
+  "web.find_books": "искала книги",
+  "browser.open": "открывала страницу",
+  "browser.read": "читала страницу",
+  "machine.observe": "смотрела на машину",
+  "screen.watch": "смотрела на экран",
+  "discord.read_channel": "читала канал",
+  "discord.servers": "смотрела серверы",
+  "discord.friends": "смотрела друзей",
+  "discord.chats": "смотрела беседы",
+  "discord.open_chat": "переключила беседу",
+};
+const PROJECT_STATUS = {
+  active: "в работе",
+  paused: "на паузе",
+  done: "закончен",
+  dropped: "брошен",
+};
 
 const api = {
   async get(path) {
@@ -909,6 +933,47 @@ async function refreshActivity() {
   ]);
 }
 
+function projectCards(projects) {
+  if (!projects || !projects.length) {
+    return '<span class="pill">проектов пока нет — она ещё не завела своё дело</span>';
+  }
+  return (
+    '<div class="project-grid">' +
+    projects
+      .map((p) => {
+        const status = PROJECT_STATUS[p.status] || p.status || "—";
+        const next = p.next_step
+          ? `<div class="project-next"><span>следующий шаг</span> ${esc(p.next_step)}</div>`
+          : '<div class="project-next muted">следующий шаг пока не поставлен</div>';
+        const notes = p.notes
+          ? `<pre class="project-notes">${esc(p.notes)}</pre>`
+          : '<div class="project-notes muted">пока ничего не записано</div>';
+        return `<div class="project-card status-${esc(p.status || "active")}">
+          <div class="project-head"><b>${esc(p.title || "без названия")}</b><span class="pill">${esc(status)}</span></div>
+          ${p.goal ? `<div class="project-goal">цель: ${esc(p.goal)}</div>` : ""}
+          ${next}
+          <div class="project-meta">последний прогресс: ${p.last_progress_ts ? localTime(p.last_progress_ts, true) : "ещё не было"}</div>
+          ${notes}
+        </div>`;
+      })
+      .join("") +
+    "</div>"
+  );
+}
+
+async function refreshProjects() {
+  const data = await api.get("/api/projects");
+  const active = (data.projects || []).filter((p) => p.status === "active").length;
+  $("#projects-status").textContent = `активных: ${active} · всего: ${(data.projects || []).length}`;
+  $("#projects-explain").textContent = data.explain || "";
+  $("#project-cards").innerHTML = projectCards(data.projects || []);
+  $("#project-feed").innerHTML = table(data.activities || [], [
+    { label: "когда", get: (r) => localTime(r.ts, true) },
+    { label: "что", get: (r) => SELF_WORDS[r.target] || r.target },
+    { label: "итог", key: "result" },
+  ]);
+}
+
 async function refreshMachine() {
   const data = await api.get("/api/machine");
   const s = data.snapshot;
@@ -952,8 +1017,29 @@ async function refreshTools() {
   ]);
 }
 
+function renderQuota(status, explain) {
+  const state = status || {};
+  const button = $("#quota-reset");
+  const label = $("#quota-status");
+  if (explain) $("#quota-explain").textContent = explain;
+  const remaining = Number(state.cooldown_remaining || 0);
+  const runs = Number(state.runs_last_hour || 0);
+  const maxRuns = Number(state.max_runs_per_hour || 0);
+  const exhausted = maxRuns > 0 && runs >= maxRuns;
+  let text = "готово";
+  if (!state.enabled) text = "выключено в config.yaml";
+  else if (remaining > 0) text = `пауза ещё ${Math.ceil(remaining)} с`;
+  else if (exhausted) text = `лимит ${maxRuns} в час`;
+  else if (state.last_error) text = `ошибка: ${state.last_error}`;
+  label.textContent = text;
+  label.className = `pill ${state.enabled && !remaining && !exhausted && !state.last_error ? "" : "warn"}`;
+  button.disabled = !state.enabled || remaining > 0 || exhausted;
+  button.textContent = "сбросить квоту";
+}
+
 async function refreshSettings() {
   const data = await api.get("/api/settings");
+  renderQuota(data.quota, data.quota_explain);
   $("#settings-service").innerHTML = kvTable({ ...data.service, ...data.latency });
   $("#settings-memory").innerHTML = kvTable({ ...data.memory, ...data.autonomy, ...data.sleep });
   $("#settings-privacy").innerHTML = kvTable({ privacy: data.privacy, budgets: data.budgets });
@@ -1004,6 +1090,7 @@ async function refreshSettings() {
 const REFRESHERS = {
   chat: refreshState,
   life: refreshLife,
+  projects: refreshProjects,
   solo: refreshSolo,
   memory: refreshMemory,
   knowledge: refreshKnowledge,
@@ -1016,6 +1103,7 @@ const REFRESHERS = {
 const TAB_NAMES = {
   chat: "чат",
   life: "жизнь",
+  projects: "проекты",
   solo: "размышления",
   memory: "память",
   knowledge: "знания",
@@ -1148,6 +1236,28 @@ $("#life-write").addEventListener("click", async () => {
     btn.disabled = false;
     btn.textContent = "написать первой сейчас";
     refreshLife();
+  }
+});
+
+$("#quota-reset").addEventListener("click", async () => {
+  const button = $("#quota-reset");
+  const label = $("#quota-status");
+  button.disabled = true;
+  label.textContent = "сбрасываю…";
+  try {
+    const result = await api.post("/api/quota/reset");
+    if (result.status) renderQuota(result.status, "");
+    if (result.ok) {
+      label.textContent = result.already ? "уже сбрасывали только что" : "сброс прошёл";
+    } else {
+      label.textContent = result.reason || "сброс не прошёл";
+      label.className = "pill warn";
+      button.disabled = false;
+    }
+  } catch (err) {
+    label.textContent = "сброс не прошёл";
+    label.className = "pill warn";
+    button.disabled = false;
   }
 });
 

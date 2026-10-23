@@ -261,6 +261,20 @@ def test_progress_on_missing_project_returns_none(db):
     assert projects.add_progress(db, 999, "несуществующий") is None
 
 
+def test_project_has_a_next_step_that_is_not_a_report(db):
+    """Следующий шаг — план, а не запись о том, что уже сделано."""
+    projects.create_project(db, "свой рассказ")
+    project = projects.rotate(db)
+    updated = projects.add_progress(
+        db, project["id"], "написала абзац", next_step="придумать финал"
+    )
+    assert updated["next_step"] == "придумать финал"
+    assert "написала абзац" in updated["notes"]
+    planned = projects.set_next_step(db, project["id"], "перечитать черновик")
+    assert planned["next_step"] == "перечитать черновик"
+    assert "перечитать черновик" not in (planned["notes"] or "")
+
+
 # --- выбор занятия -------------------------------------------------------------
 
 

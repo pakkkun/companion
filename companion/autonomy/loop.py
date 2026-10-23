@@ -75,6 +75,10 @@ DECISION_SCHEMA: dict[str, Any] = {
         },
         "detail": {"type": "string", "description": "что именно, по-русски"},
         "mood": {"type": "string", "description": "как она сейчас, одной меткой"},
+        "next_step": {
+            "type": "string",
+            "description": "если работаешь над проектом — что сделаешь в следующий раз",
+        },
     },
     "required": ["action", "detail", "mood"],
 }
@@ -397,6 +401,10 @@ class AutonomyLoop:
         projects_line = self._projects_line()
         if projects_line:
             prompt += f"\nТвои проекты:\n{projects_line}"
+            prompt += (
+                "\nЕсли выбираешь «работать» — в next_step напиши, что сделаешь "
+                "в следующий раз. Это твой собственный план, а не отчёт."
+            )
         duty = self.duty()
         if duty:
             prompt += f"\nТебя тянет: {duty['why']}. Возьмись за это, если можешь."
@@ -616,6 +624,7 @@ class AutonomyLoop:
         plan = await self.decide()
         action = str(plan.get("action", "ничего")).lower().strip()
         detail = str(plan.get("detail", ""))[:PLAN_DETAIL_LIMIT]
+        next_step = str(plan.get("next_step", ""))[:300]
         tool = ACTION_TO_TOOL.get(action, "")
         if not tool and action:
             # Модель может ответить «почитать что-нибудь» или «выпить чай».
@@ -653,6 +662,7 @@ class AutonomyLoop:
                 "ts": datetime.now().isoformat(timespec="seconds"),
                 "action": action,
                 "detail": detail,
+                "next_step": next_step,
             }
             return result
 
@@ -662,6 +672,7 @@ class AutonomyLoop:
             project_id=int(duty.get("project_id") or 0)
             if duty and tool == duty["tool"]
             else 0,
+            next_step=next_step,
         )
         tool_result = await do_activity(
             tool,
@@ -685,6 +696,15 @@ class AutonomyLoop:
         if tool_result.get("ok"):
             if tool == "projects.progress":
                 self._feel("прогресс", detail=detail[:80], cooldown_minutes=LIFE_PROGRESS_COOLDOWN)
+                # Проект сдвинулся — незакрытая тема о нём закрыта.
+                state = self.emotions.load(self.conn)
+                if state.rumination:
+                    state = self.emotions.release_rumination(
+                        state, reason="проект сдвинулся", now=time.time()
+                    )
+                    save_state(
+                        self.emotions, self.conn, state, context="проект сдвинулся"
+                    )
         else:
             self._feel(
                 "ошибка",
@@ -1031,7 +1051,9 @@ class AutonomyLoop:
             return
         await self.dreamer.run_once()
 
-    def _args_for(self, tool: str, detail: str, project_id: int = 0) -> dict[str, Any]:
+    def _args_for(
+        self, tool: str, detail: str, project_id: int = 0, next_step: str = ""
+    ) -> dict[str, Any]:
         """Аргументы для выбранного действия. Тема интереса — из её планов, не из выдумок."""
         if tool == "web.read_news":
             return {"limit": 5}
@@ -1078,7 +1100,11 @@ class AutonomyLoop:
             if target is None:
                 target = projects.rotate(self.conn)
             note = detail.strip() or f"поработала над «{(target or {}).get('title', 'своим')}»"
-            return {"project_id": (target or {}).get("id", 0), "note": note}
+            return {
+                "project_id": (target or {}).get("id", 0),
+                "note": note,
+                "next_step": next_step.strip(),
+            }
         return {}
 
 

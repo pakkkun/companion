@@ -235,16 +235,63 @@ class QuotaResetService:
             log.info("Сброс квоты: готово, бесплатные сообщения должны вернуться")
             return True
 
+    async def reset_manual(self) -> dict[str, object]:
+        """Сброс по кнопке: тот же инструмент, но с понятным ответом панели.
+
+        Ручной запуск не обходит ограничения: пауза и лимит в час остаются.
+        Иначе кнопка превращается в способ долбить провайдера без конца.
+        """
+        if not self.enabled:
+            return {
+                "ok": False,
+                "reason": "сброс выключен в config.yaml",
+                "status": self.status(),
+            }
+        now = time.monotonic()
+        if self._last_success and now - self._last_success < self.config.cooldown_seconds:
+            return {
+                "ok": True,
+                "already": True,
+                "reason": "квоту уже сбрасывали только что",
+                "status": self.status(),
+            }
+        if not self._within_limits(now):
+            remaining = max(
+                0.0,
+                self.config.cooldown_seconds - (now - self._last_run),
+            ) if self._last_run else 0.0
+            if remaining > 0:
+                reason = f"нужно подождать ещё {int(remaining) + 1} с"
+            else:
+                reason = "исчерпан лимит запусков в час"
+            return {"ok": False, "reason": reason, "status": self.status()}
+        ok = await self.reset("manual")
+        return {
+            "ok": ok,
+            "reason": "" if ok else (self._last_error or "сброс не получился"),
+            "status": self.status(),
+        }
+
     def status(self) -> dict[str, object]:
         """Состояние для панели и логов: без секретов."""
+        now = time.monotonic()
+        last_run = self._last_run
+        cooldown_remaining = (
+            max(0.0, self.config.cooldown_seconds - (now - last_run)) if last_run else 0.0
+        )
         return {
             "enabled": self.enabled,
             "executable": self.config.executable,
             "sync_url": self.config.sync_url,
             "cooldown_seconds": self.config.cooldown_seconds,
+            # Панель по этому числу гасит кнопку, а не пытается угадать сама.
+            "cooldown_remaining": round(cooldown_remaining, 1),
             "max_runs_per_hour": self.config.max_runs_per_hour,
             "runs_last_hour": len(
-                [started for started in self._runs if time.monotonic() - started < RUN_WINDOW_SECONDS]
+                [started for started in self._runs if now - started < RUN_WINDOW_SECONDS]
+            ),
+            "last_success_seconds_ago": (
+                round(now - self._last_success, 1) if self._last_success else None
             ),
             "last_error": self._last_error,
         }

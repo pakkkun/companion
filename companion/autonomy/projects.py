@@ -115,19 +115,44 @@ def seed_projects(conn: sqlite3.Connection, seeds: list[dict[str, Any]] | None) 
     return created
 
 
-def add_progress(conn: sqlite3.Connection, project_id: int, note: str) -> dict[str, Any] | None:
+def add_progress(
+    conn: sqlite3.Connection,
+    project_id: int,
+    note: str,
+    *,
+    next_step: str | None = None,
+) -> dict[str, Any] | None:
     """Отметить продвижение. Это и есть «биография» проекта."""
-    row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    row = conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone()
     if row is None:
         return None
+    text = str(note or "").strip()[:400]
     merged = (row["notes"] or "").strip()
     stamp = datetime.now().strftime("%d.%m %H:%M")
-    merged = f"{merged}\n- [{stamp}] {note}".strip()
+    if text:
+        merged = f"{merged}\n- [{stamp}] {text}".strip()
+    fields = ["notes = ?", "last_progress_ts = datetime('now')"]
+    params: list[Any] = [merged]
+    if next_step is not None:
+        fields += ["next_step = ?", "next_step_ts = datetime('now')"]
+        params.append(str(next_step or "").strip()[:300])
+    params.append(int(project_id))
+    conn.execute(f"UPDATE projects SET {', '.join(fields)} WHERE id = ?", params)
+    return dict(conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone())
+
+
+def set_next_step(
+    conn: sqlite3.Connection, project_id: int, next_step: str
+) -> dict[str, Any] | None:
+    """Поставить себе следующий шаг, не выдавая его за уже сделанное."""
+    row = conn.execute("SELECT id FROM projects WHERE id = ?", (int(project_id),)).fetchone()
+    if row is None:
+        return None
     conn.execute(
-        "UPDATE projects SET notes = ?, last_progress_ts = datetime('now') WHERE id = ?",
-        (merged, project_id),
+        "UPDATE projects SET next_step = ?, next_step_ts = datetime('now') WHERE id = ?",
+        (str(next_step or "").strip()[:300], int(project_id)),
     )
-    return dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+    return dict(conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone())
 
 
 def rotate(conn: sqlite3.Connection) -> dict[str, Any] | None:
@@ -148,4 +173,5 @@ __all__ = [
     "list_projects",
     "rotate",
     "seed_projects",
+    "set_next_step",
 ]

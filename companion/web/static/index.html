@@ -22,6 +22,7 @@
 <nav>
   <button class="tab active" data-tab="chat">Чат</button>
   <button class="tab" data-tab="life">Жизнь</button>
+  <button class="tab" data-tab="projects">Проекты</button>
   <button class="tab" data-tab="solo">Размышления</button>
   <button class="tab" data-tab="memory">Память</button>
   <button class="tab" data-tab="knowledge">Знания</button>
@@ -98,6 +99,24 @@
         <h3>Её дневник</h3>
         <div id="life-diary" class="card small scroll"></div>
         <div id="life-diary-updated" class="meta-line">—</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ПРОЕКТЫ -->
+  <section id="tab-projects" class="panel">
+    <div class="row">
+      <span class="pill" id="projects-status">—</span>
+    </div>
+    <p id="projects-explain" class="meta-line"></p>
+    <div class="grid">
+      <div>
+        <h3>Её проекты и планы</h3>
+        <div id="project-cards" class="card scroll"></div>
+      </div>
+      <div>
+        <h3>Что она по ним делала</h3>
+        <div id="project-feed" class="card scroll"></div>
       </div>
     </div>
   </section>
@@ -231,6 +250,16 @@
   <section id="tab-settings" class="panel">
     <div class="grid">
       <div><h3>Сервис и латентность</h3><div id="settings-service" class="card small"></div></div>
+      <div>
+        <h3>Сброс бесплатной квоты</h3>
+        <div class="card small">
+          <div class="row">
+            <button id="quota-reset" type="button">сбросить квоту</button>
+            <span id="quota-status" class="pill">—</span>
+          </div>
+          <p id="quota-explain" class="meta-line"></p>
+        </div>
+      </div>
       <div><h3>Память и автономия</h3><div id="settings-memory" class="card small"></div></div>
       <div><h3>Приватность и бюджеты</h3><div id="settings-privacy" class="card small"></div></div>
       <div><h3>Модели: кто отвечает</h3><div id="settings-models" class="card small"></div></div>

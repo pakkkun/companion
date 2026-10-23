@@ -194,7 +194,9 @@ CREATE TABLE IF NOT EXISTS projects (
     status           TEXT NOT NULL DEFAULT 'active',   -- active | paused | done | dropped
     created_at       TEXT NOT NULL,
     last_progress_ts TEXT,
-    notes            TEXT
+    notes            TEXT,
+    next_step        TEXT,                    -- что она планирует сделать дальше
+    next_step_ts     TEXT                     -- когда поставила себе этот план
 );
 
 -- ---------------------------------------------------------------------------

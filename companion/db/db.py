@@ -103,6 +103,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # База знаний появилась позже: у старой базы её просто нет.
         conn.executescript(_KNOWLEDGE_SCHEMA)
         log.info("База обновлена: добавлена база знаний")
+    project_columns = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
+    if "next_step" not in project_columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN next_step TEXT")
+        log.info("База обновлена: в projects добавлена колонка next_step")
+    if "next_step_ts" not in project_columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN next_step_ts TEXT")
+        log.info("База обновлена: в projects добавлена колонка next_step_ts")
 
 
 @contextmanager

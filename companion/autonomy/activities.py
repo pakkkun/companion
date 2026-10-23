@@ -335,6 +335,7 @@ _RESULT_KEYS: dict[str, str] = {
     "saved": "",
     "title": "проект",
     "goal": "цель",
+    "next_step": "следующий шаг",
 }
 
 # Эти ключи в журнале только мешают.
@@ -354,6 +355,7 @@ _RESULT_SKIP = frozenset(
         "people",
         "dominant",
         "summary",
+        "next_step_ts",
     }
 )
 

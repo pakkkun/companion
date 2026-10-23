@@ -58,6 +58,18 @@ log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+# Что делает кнопка сброса. Это видит и человек в панели, и Зера в настройках:
+# важно не обещать «сброс квоты» вообще, а объяснить, что именно запускается.
+QUOTA_RESET_EXPLAIN = (
+    "«oplire reset» — локальная утилита на этой машине. Она поднимает "
+    "WARP-туннель и меняет выходной IP, после чего сервис просит zen-proxy "
+    "перечитать список моделей (POST /api/sync). Запускается только "
+    "закреплённая команда из config.yaml, с проверкой SHA256, паузой между "
+    "запусками и лимитом в час. Утилита возвращает 0 даже при ошибке, поэтому "
+    "сервис отдельно проверяет метки [ERROR] и «WARP is not installed». "
+    "Кнопка делает то же самое вручную и не обходит эти ограничения."
+)
+
 # Панель после обновления не должна остаться на старой версии из кэша браузера.
 _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
 
@@ -237,6 +249,12 @@ class ImageImportanceRequest(BaseModel):
 
     importance: float | None = None
     pinned: bool | None = None
+
+
+class ProjectPlanRequest(BaseModel):
+    """Следующий шаг проекта: её план, а не отчёт о сделанном."""
+
+    next_step: str = ""
 
 
 def _budget_spent(router: Router, cfg: AppConfig) -> dict[str, Any]:
@@ -462,6 +480,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             autonomy=autonomy,
             dreamer=dreamer,
             initiator=initiator,
+            quota_reset=quota_reset,
             # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы
             # сборщик мусора не убил реплику на середине.
             background=set(),
@@ -1097,14 +1116,45 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dreamer: Dreamer = state["dreamer"]
         return await dreamer.run_once(force=True)
 
+    @app.get("/api/projects")
+    async def api_projects() -> dict[str, Any]:
+        """Её проекты и след того, что она по ним делала."""
+        conn: sqlite3.Connection = state["conn"]
+        activities = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM activities WHERE kind = 'self' "
+                "ORDER BY id DESC LIMIT 120"
+            ).fetchall()
+        ]
+        return {
+            "projects": list_projects(conn),
+            "activities": activities,
+            "explain": (
+                "Проекты — это то, что она делает сама между разговорами: "
+                "разбирается в теме, ведёт заметки, доводит до результата. "
+                "Следующий шаг — её собственный план, а не отчёт."
+            ),
+        }
+
     @app.post("/api/projects")
     async def api_add_project(title: str, goal: str = "") -> dict[str, Any]:
+        from ..autonomy.projects import create_project
+
         conn: sqlite3.Connection = state["conn"]
-        cur = conn.execute(
-            "INSERT INTO projects(title, goal, status, created_at) VALUES (?, ?, 'active', datetime('now'))",
-            (title, goal),
-        )
-        return {"ok": True, "id": int(cur.lastrowid or 0)}
+        return create_project(conn, title, goal)
+
+    @app.post("/api/projects/{project_id}/plan")
+    async def api_project_plan(
+        project_id: int, request: ProjectPlanRequest
+    ) -> dict[str, Any]:
+        from ..autonomy.projects import set_next_step
+
+        conn: sqlite3.Connection = state["conn"]
+        row = set_next_step(conn, project_id, request.next_step)
+        if row is None:
+            return {"ok": False, "error": "нет такого проекта"}
+        return {"ok": True, "project": row}
 
     # --- машина --------------------------------------------------------------
 
@@ -1198,8 +1248,29 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     # --- настройки и логи ----------------------------------------------------
 
+    @app.get("/api/quota")
+    async def api_quota() -> dict[str, Any]:
+        """Состояние ручного сброса квоты: что именно делает кнопка."""
+        service: QuotaResetService | None = state.get("quota_reset")
+        if service is None:
+            return {"ok": False, "status": {"enabled": False}, "explain": ""}
+        return {
+            "ok": True,
+            "status": service.status(),
+            "explain": QUOTA_RESET_EXPLAIN,
+        }
+
+    @app.post("/api/quota/reset")
+    async def api_quota_reset() -> dict[str, Any]:
+        """Ручной сброс — только закреплённую команду и с теми же лимитами."""
+        service: QuotaResetService | None = state.get("quota_reset")
+        if service is None:
+            return {"ok": False, "reason": "сброс квоты не настроен"}
+        return await service.reset_manual()
+
     @app.get("/api/settings")
     async def api_settings() -> dict[str, Any]:
+        service: QuotaResetService | None = state.get("quota_reset")
         return {
             "service": {
                 "host": cfg.service.host,
@@ -1222,6 +1293,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "budgets": cfg.models.get("budgets"),
             "budget_spent": _budget_spent(state["router"], cfg),
             "models": _models_view(cfg, state["router"]),
+            "quota": service.status() if service is not None else {"enabled": False},
+            "quota_explain": QUOTA_RESET_EXPLAIN,
         }
 
     @app.get("/api/facts/{fact_id}/evidence")
