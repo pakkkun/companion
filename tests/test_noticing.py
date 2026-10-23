@@ -312,6 +312,35 @@ def test_a_screen_look_is_an_observation_too(db, cfg):
     assert pending[0]["kind"] == "screen"
 
 
+def test_a_long_look_keeps_the_name_whole(db, cfg):
+    """Раньше наблюдение резалось ровно по 200 знакам — и рвало имена.
+
+    Настоящий случай: в конце списка участников стояло «Болотный лорд»,
+    срез приходился на последнюю букву, и она потом называла «Болотный лор».
+    """
+    noticer = make_noticer(db, cfg)
+    head = "увидела в окне «#болото | Гоев квчег - Discord»: "
+    # Имя начинается до 200-го знака и заканчивается после — как было на кадре.
+    text = head + "а" * (200 - len(head) - 3) + " Болотный лорд"
+    noticer.record(text, kind="screen")
+    stored = db.execute(
+        "SELECT payload FROM machine_observations ORDER BY id DESC LIMIT 1"
+    ).fetchone()["payload"]
+    assert "Болотный лорд" in stored
+    assert len(stored) > 200
+
+
+def test_a_very_long_look_is_cut_between_words(db, cfg):
+    """Если описание всё-таки длиннее лимита, срез идёт по границе слова."""
+    noticer = make_noticer(db, cfg)
+    noticer.record("увидела в окне «Discord»: " + "слово " * 200, kind="screen")
+    stored = db.execute(
+        "SELECT payload FROM machine_observations ORDER BY id DESC LIMIT 1"
+    ).fetchone()["payload"]
+    assert stored.endswith("…")
+    assert stored[:-1].endswith("слово")
+
+
 async def test_what_she_saw_on_screen_can_be_remembered(db, cfg):
     """Прочитанное с экрана она запоминает: он это написал или показал — это его."""
     router = ReactionRouter({"reaction": "запомнить", "fact": "он рисует в Clip Studio"})

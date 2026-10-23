@@ -107,6 +107,26 @@ class _VisionRouter:
         return {"label": "спокойно", "deltas": [0, 0, 0], "significance": 0.1, "reason": ""}
 
 
+async def test_what_she_saw_reaches_the_dialogue_whole(db: sqlite3.Connection):
+    """Прочитанное на экране идёт в разговор без второго среза.
+
+    Раньше строка обрезалась по 300 знакам, и имя на конце («Болотный лорд»)
+    превращалось в «Болотный лор» — а потом звучало как факт.
+    """
+    text = (
+        "увидела в окне «#болото | Гоев квчег - Discord»: "
+        + "а" * 250
+        + " Болотный лорд"
+    )
+    db.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) "
+        "VALUES (datetime('now'), 'screen', ?)",
+        (text,),
+    )
+    dialogue = Dialogue(load_config(REPO_ROOT), db, _VisionRouter())
+    assert "Болотный лорд" in dialogue._seen_line()
+
+
 async def test_picture_reaches_the_model_itself(db: sqlite3.Connection):
     """Картинка из сообщения уходит в модель вместе с текстом."""
     router = _VisionRouter()

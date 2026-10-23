@@ -21,6 +21,7 @@ from typing import Any
 
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND
+from ..text import clamp
 from .presence import AWAY_SECONDS
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,11 @@ FRESH_SECONDS = 2 * 3600
 SCREEN_FRESH_SECONDS = 15 * 60
 # Насколько длинным может быть факт о нём.
 FACT_LIMIT = 200
+# Насколько длинным может быть наблюдение. Лимит с запасом: описание кадра
+# редко длиннее четырёхсот знаков, а жёсткий срез по двести рвал имена —
+# «Болотный лорд» на конце списка участников превращался в «Болотный лор»,
+# и она потом называла это как факт. Режем по границе слова (см. clamp).
+OBSERVATION_LIMIT = 600
 
 
 def _age_seconds(ts: str) -> float:
@@ -159,7 +165,7 @@ class Noticer:
         self.conn.execute(
             "INSERT INTO machine_observations(ts, kind, payload) "
             "VALUES (datetime('now'), ?, ?)",
-            (kind, text[:200]),
+            (kind, clamp(text, OBSERVATION_LIMIT)),
         )
 
     def record(self, text: str, kind: str = OBSERVATION_KIND) -> None:

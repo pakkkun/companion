@@ -190,6 +190,27 @@ async def test_switch_in_config_keeps_her_quiet(db, cfg):
 # --- текст и запись ---------------------------------------------------------------
 
 
+def test_the_look_she_quotes_keeps_names_whole(db, cfg):
+    """В промпт инициативы кадр идёт без второго среза: имена не рвутся.
+
+    Было два среза подряд — 200 знаков при записи и 300 при подстановке
+    в промпт. Любой из них мог превратить «Болотный лорд» в «Болотный лор»,
+    и она называла это как факт.
+    """
+    text = (
+        "увидела в окне «#болото | Гоев квчег - Discord»: "
+        + "а" * 250
+        + " Болотный лорд"
+    )
+    db.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) "
+        "VALUES (datetime('now'), 'screen', ?)",
+        (text,),
+    )
+    look = Initiator(cfg, db, FakeRouter())._last_look()
+    assert "Болотный лорд" in look
+
+
 async def test_she_stays_quiet_without_a_model(db, cfg):
     """Нет модели — нет выдуманной реплики. Молчание честнее выдумки."""
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)

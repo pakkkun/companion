@@ -349,7 +349,9 @@ class Dialogue:
             stamp = f"{int(age // 60)} мин назад"
         else:
             stamp = f"{int(age // 3600)} ч назад"
-        return f"{stamp} — {text[:300]}"
+        # Наблюдение уже обрезано по границе слова при записи: второй срез
+        # здесь рвал имена («Болотный лорд» → «Болотный лор»).
+        return f"{stamp} — {text}"
 
     def _recent_exchange(self, channel: str, chat_id: str, limit: int = 3) -> str:
         """Последние реплики разговора: реакция зависит от того, что было до.
