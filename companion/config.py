@@ -402,6 +402,9 @@ class AutonomyConfig:
     # Пишет ли она первой по делу. Ограничений по частоте нет: сколько она
     # успеет написать первой — решает бюджет часа и настоящий повод.
     write_first: bool = True
+    # Пауза после её собственной реплики: второе сообщение подряд читается
+    # как эхо, даже если повод настоящий.
+    write_first_after_reply_minutes: float = 15.0
     # Сколько он должен молчать, чтобы «вернулся за компьютер» считалось поводом
     write_first_absence_hours: float = 2.0
     # Долги: что тянет её, пока она свободна. Проект, который стоит, и дневник,
@@ -743,6 +746,9 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
                 _sub(raw, "autonomy").get("presence_away_seconds", 900)
             ),
             write_first=bool(_sub(raw, "autonomy").get("write_first", True)),
+            write_first_after_reply_minutes=float(
+                _sub(raw, "autonomy").get("write_first_after_reply_minutes", 15.0)
+            ),
             write_first_absence_hours=float(
                 _sub(raw, "autonomy").get("write_first_absence_hours", 2.0)
             ),

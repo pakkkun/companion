@@ -68,6 +68,15 @@ def add_activity(db: sqlite3.Connection, target: str = "web.read_news", result: 
     store.record_activity(db, "self", target=target, result=result, note="сама, без просьбы")
 
 
+def add_her_message(db: sqlite3.Connection, minutes_ago: float = 1) -> None:
+    """Её недавняя реплика — чтобы проверить паузу после собственного слова."""
+    db.execute(
+        "INSERT INTO messages(ts, channel, chat_id, role, text, meta) "
+        "VALUES (datetime('now', ?), 'web', 'local', 'her', 'уже сказала', '{}')",
+        (f"-{minutes_ago} minutes",),
+    )
+
+
 # --- повод ---------------------------------------------------------------------
 
 
@@ -138,6 +147,45 @@ def test_never_writes_when_he_is_away(db, cfg):
     assert reason == "он отошёл"
 
 
+def test_she_does_not_write_right_after_her_own_reply(db, cfg):
+    """Ответ и инициатива одним залпом — это эхо, а не разговор."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    add_her_message(db, minutes_ago=1)
+    ok, reason = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value)
+    assert ok is False
+    assert reason == "она только что сказала"
+
+
+def test_she_may_write_when_the_pause_has_passed(db, cfg):
+    """Пауза — не запрет: через четверть часа повод снова работает."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    add_her_message(db, minutes_ago=30)
+    ok, _ = Initiator(cfg, db, FakeRouter()).may_write(Phase.IDLE.value)
+    assert ok is True
+
+
+def test_zero_pause_turns_the_guard_off(db, cfg):
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    add_her_message(db, minutes_ago=1)
+    no_pause = replace(
+        cfg, autonomy=replace(cfg.autonomy, write_first_after_reply_minutes=0)
+    )
+    ok, _ = Initiator(no_pause, db, FakeRouter()).may_write(Phase.IDLE.value)
+    assert ok is True
+
+
+async def test_his_request_ignores_the_pause(db, cfg):
+    """Он позвал — пауза не повод молчать."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+    add_her_message(db, minutes_ago=1)
+    result = await Initiator(cfg, db, FakeRouter()).write(force=True)
+    assert result["wrote"] is True
+
+
 async def test_personal_request_ignores_his_absence(db, cfg):
     """Его личная просьба — даже когда его рядом нет: человек позвал, ждать нечего."""
     set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
@@ -157,7 +205,9 @@ async def test_no_frequency_limits_left(db, cfg):
     first = await initiator.write()
     assert first["wrote"] is True
 
-    # Сразу после этого — можно: никакой паузы и никакого «на сегодня хватит».
+    # Пауза после собственной реплики — единственное ограничение, и время
+    # здесь уже прошло: проверяем именно отсутствие дневного лимита.
+    db.execute("UPDATE messages SET ts = datetime('now', '-1 hour') WHERE role = 'her'")
     state = initiator._initiative_state()
     state["last_ts"] = 0.0
     initiator._save_state(state)

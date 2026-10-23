@@ -8,10 +8,11 @@
 Ночи в часах нет: человек бывает за компьютером и в два часа, и спать ей в это
 время незачем. Спит она, когда его рядом нет, — тогда же отдыхает и думает.
 
-Ограничений по времени больше нет: ни паузы между репликами, ни «не больше
-двух за день». Сколько она может написать первой — решает бюджет часа
-(autonomy.hourly_call_budget) и настоящий повод. Фильтры по частоте были
-лишь заменой живого повода: повод всё равно остаётся главным условием.
+Ограничений по времени почти нет: ни дневного лимита, ни «не больше двух
+за день». Сколько она может написать первой — решает бюджет часа
+(autonomy.hourly_call_budget) и настоящий повод. Единственная пауза — после
+её собственной реплики: второе сообщение подряд читается как эхо, даже если
+повод настоящий.
 
 Текст тоже не выдумывается: модель получает факты и должна сказать о них.
 """
@@ -99,6 +100,8 @@ class Initiator:
             return False, "идёт разговор"
         if not force and not around:
             return False, "он отошёл"
+        if not force and self._said_just_now():
+            return False, "она только что сказала"
 
         label, intensity = self._mood()
         if not force and label in SILENT_AFTER_HURT and intensity >= 0.5:
@@ -172,6 +175,31 @@ class Initiator:
             ))
         except (json.JSONDecodeError, TypeError, ValueError):
             return 0.0
+
+    def _said_just_now(self) -> bool:
+        """Её последняя реплика была только что: второе сообщение подряд — эхо.
+
+        Было: ответ в 04:42:00 и инициатива в 04:42:48 с поводом «после
+        разговора облегчение». Повод настоящий, но человек получал две реплики
+        об одном и том же. Пауза меряется от её реплики в любом канале: если
+        она только что ответила в Discord, писать первой в панель тоже рано.
+        """
+        minutes = float(self.config.autonomy.write_first_after_reply_minutes)
+        if minutes <= 0:
+            return False
+        from ..core.clock import seconds_since
+        from ..memory.store import not_fallback_sql, not_probe_sql
+
+        row = self.conn.execute(
+            "SELECT MAX(ts) AS ts FROM messages WHERE role = 'her' "
+            f"AND {not_probe_sql()} AND {not_fallback_sql()}"
+        ).fetchone()
+        if row is None or not row["ts"]:
+            return False
+        age = seconds_since(row["ts"])
+        if age is None:
+            return False
+        return age < minutes * 60.0
 
     def _recent_user_return(self) -> bool:
         from ..machine import sensors
