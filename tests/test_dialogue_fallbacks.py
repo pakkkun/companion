@@ -90,6 +90,20 @@ class _RefusingGlmRouter(_DeadRouter):
         return "Да, это порно-арт. И что ты хочешь услышать?"
 
 
+class _RefusingGlmAboutPicture(_RefusingGlmRouter):
+    """Отказ приходит на картинку, а его текст не просит описать её."""
+
+    async def stream(self, role: str, messages, params=None, **kwargs):
+        self.calls.append(role)
+        on_model = kwargs.get("on_model")
+        if on_model:
+            on_model("zen-glm")
+        yield (
+            "Это откровенный порно-арт, и «оценить» его я не буду — "
+            "не моя тема."
+        )
+
+
 class _FakeGateway:
     """Шлюз-заглушка: запоминает, что у него попросили, и ничего не делает."""
 
@@ -205,6 +219,30 @@ async def test_glm_refusal_on_adult_talk_goes_to_deepseek(db: sqlite3.Connection
         "1561782365972603040",
         "На картинке 2B обнажена и раздвигает ягодицы. Что думаешь?",
         stream,
+        owner=True,
+    )
+
+    assert router.alias_calls == ["zen-deepseek"]
+    assert stream.final_text.startswith("Да, это порно-арт")
+
+
+@pytest.mark.asyncio()
+async def test_adult_picture_refusal_goes_to_deepseek(db: sqlite3.Connection, cfg):
+    """Взрослое — в картинке, а его слова обычные: отказ всё равно виден."""
+    router = _RefusingGlmAboutPicture()
+    dialogue = Dialogue(cfg, db, router)
+    stream = DialogueStream()
+
+    await dialogue.handle(
+        "discord",
+        "1561782365972603040",
+        "Попробуй ещё раз",
+        stream,
+        picture={
+            "note": "на картинке откровенный порно-арт: обнажённая женщина",
+            "mark": "[картинка image.png]",
+            "data": b"\x89PNG\r\n\x1a\n" + b"0" * 16,
+        },
         owner=True,
     )
 

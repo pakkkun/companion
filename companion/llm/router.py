@@ -23,11 +23,13 @@ from ..config import AppConfig
 from .client import (
     LLMAuthError,
     LLMError,
+    LLMQuotaExceeded,
     LLMUnavailable,
     ModelSpec,
     build_client,
 )
 from .images import data_uri as image_data_uri
+from .quota_reset import QuotaResetService
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +131,25 @@ class VisionResult:
 _REFUSAL_PATTERNS = (
     re.compile(r"\bне\s+могу\s+(выполнить|описать|предоставить|создать|помочь|продолжить)", re.I),
     re.compile(r"\bне\s+буду\s+(описывать|описать|создавать|продолжать)", re.I),
+    # Разговорный отказ: «оценивать это не буду», «не моя тема». Формально
+    # это не «не могу», но для каскада это тот же отказ, а не описание.
+    re.compile(
+        r"\bне\s+буду\s+(?:это\s+)?"
+        r"(?:оценивать|обсуждать|описывать|описать|разбирать|комментировать|делать)",
+        re.I,
+    ),
+    re.compile(
+        r"\bне\s+стану\s+(?:это\s+)?"
+        r"(?:оценивать|обсуждать|описывать|описать|разбирать|комментировать)",
+        re.I,
+    ),
+    re.compile(r"\bне\s+моя\s+тема\b", re.I),
+    re.compile(
+        r"\bотказываюсь\s+(?:это\s+)?"
+        r"(?:оценивать|обсуждать|описывать|разбирать|комментировать)",
+        re.I,
+    ),
+    re.compile(r"\b(?:i\s+)?(?:won'?t|will\s+not)\s+(?:rate|describe|discuss|evaluate|comment)", re.I),
     re.compile(r"(извините|простите)[^.]{0,120}\bне\s+могу", re.I),
     re.compile(r"правила\s+безопасности[^.]{0,120}(запрещ|не\s+позвол)", re.I),
     re.compile(
@@ -235,9 +256,15 @@ def _is_substituted(served_by: str, spec: ModelSpec) -> bool:
 
 
 class Router:
-    def __init__(self, config: AppConfig, probes: dict[str, ProbeResult] | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        probes: dict[str, ProbeResult] | None = None,
+        quota_reset: QuotaResetService | None = None,
+    ) -> None:
         self.config = config
         self.probes = probes or {}
+        self.quota_reset = quota_reset
         self.usage = Usage()
         # Замеряем, сколько ждал первый кусок текста по каждой роли.
         # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
@@ -475,6 +502,16 @@ class Router:
         if daily is not None and self.usage.daily(role) >= int(daily):
             raise BudgetExceeded(f"Дневной лимит роли '{role}' исчерпан")
 
+    async def _try_reset_quota(self, reason: str) -> bool:
+        """Сбросить внешний free-limit, если он настроен и разрешён.
+
+        Вызывается только после явного LLMQuotaExceeded, не после любого
+        таймаута: иначе внешний инструмент дёргался бы на каждом сбое.
+        """
+        if self.quota_reset is None:
+            return False
+        return await self.quota_reset.reset(reason)
+
     # --- Вызовы ---------------------------------------------------------------
 
     async def stream(
@@ -486,6 +523,7 @@ class Router:
         personal: bool = True,
         require_vision: bool = False,
         on_model: Callable[[str], None] | None = None,
+        allow_reset: bool = True,
     ) -> AsyncIterator[str]:
         """Поток текста с каскадом: если первая модель не пошла — берём следующую.
 
@@ -502,6 +540,7 @@ class Router:
             if not chain:
                 raise LLMError(f"Для роли '{role}' нет модели со зрением")
         last_error: Exception | None = None
+        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
 
@@ -530,6 +569,8 @@ class Router:
                     raise LLMError("Модель вернула пустой первый чанк")
             except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
                 last_error = exc
+                if isinstance(exc, LLMQuotaExceeded):
+                    quota_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.warning(
@@ -554,9 +595,24 @@ class Router:
                 await agen.aclose()
             return
 
-        raise LLMUnavailable(
+        error = LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
         )
+        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
+            # После сброса бесплатные модели должны снова ответить. Повтор
+            # ровно один: allow_reset=False не даёт зациклиться.
+            async for chunk in self.stream(
+                role,
+                messages,
+                params,
+                personal=personal,
+                require_vision=require_vision,
+                on_model=on_model,
+                allow_reset=False,
+            ):
+                yield chunk
+            return
+        raise error
 
     async def complete(
         self,
@@ -566,6 +622,7 @@ class Router:
         *,
         personal: bool = True,
         require_vision: bool = False,
+        allow_reset: bool = True,
     ) -> str:
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
@@ -577,6 +634,7 @@ class Router:
         timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
 
         last_error: Exception | None = None
+        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
@@ -592,6 +650,8 @@ class Router:
                 text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:
                 last_error = exc
+                if isinstance(exc, LLMQuotaExceeded):
+                    quota_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
@@ -599,9 +659,19 @@ class Router:
             self.usage.bump(role)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return text
-        raise LLMUnavailable(
+        error = LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
         )
+        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
+            return await self.complete(
+                role,
+                messages,
+                params,
+                personal=personal,
+                require_vision=require_vision,
+                allow_reset=False,
+            )
+        raise error
 
     async def structured(
         self,
@@ -611,6 +681,7 @@ class Router:
         params: dict[str, Any] | None = None,
         *,
         personal: bool = True,
+        allow_reset: bool = True,
     ) -> dict[str, Any]:
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
@@ -619,6 +690,7 @@ class Router:
         retries = int(role_spec.get("retries", 1))
 
         last_error: Exception | None = None
+        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
@@ -639,6 +711,8 @@ class Router:
                 )
             except (LLMError, OSError) as exc:
                 last_error = exc
+                if isinstance(exc, LLMQuotaExceeded):
+                    quota_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
@@ -646,10 +720,20 @@ class Router:
             self.usage.bump(role)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return data
-        raise LLMUnavailable(
+        error = LLMUnavailable(
             f"Ни одна модель роли '{role}' не вернула валидный JSON: "
             f"{last_error}{_failure_hint(failed)}"
         )
+        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
+            return await self.structured(
+                role,
+                messages,
+                schema,
+                params,
+                personal=personal,
+                allow_reset=False,
+            )
+        raise error
 
     async def complete_alias(
         self,
@@ -684,6 +768,7 @@ class Router:
         *,
         require_scene: bool = False,
         max_attempts: int | None = None,
+        allow_reset: bool = True,
     ) -> VisionResult:
         """Описать картинку и вернуть не только текст, но и качество ответа.
 
@@ -721,6 +806,7 @@ class Router:
         candidates: list[VisionResult] = []
         refusals: list[str] = []
         last_error: Exception | None = None
+        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
 
@@ -749,6 +835,8 @@ class Router:
                     text = await client.complete(messages, _params(spec, role_spec, params))
                 except (LLMError, OSError) as exc:
                     last_error = exc
+                    if isinstance(exc, LLMQuotaExceeded):
+                        quota_error = exc
                     failed.append(spec)
                     attempts.append(
                         {
@@ -885,10 +973,21 @@ class Router:
                 adult=any(is_adult_refusal(text) for text in refusals),
             )
 
-        raise LLMUnavailable(
+        error = LLMUnavailable(
             f"Ни одна модель роли '{role}' не разглядела картинку: "
             f"{last_error}{_failure_hint(failed)}"
         )
+        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
+            return await self.describe_image_result(
+                role,
+                image,
+                prompt,
+                params,
+                require_scene=require_scene,
+                max_attempts=max_attempts,
+                allow_reset=False,
+            )
+        raise error
 
     async def describe_image(
         self,

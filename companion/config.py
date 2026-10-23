@@ -365,11 +365,33 @@ class LatencyConfig:
 
 
 @dataclass(frozen=True)
+class QuotaResetConfig:
+    """Внешний сброс бесплатной квоты провайдера.
+
+    Инструмент запускается только по явному free-limit и только если включён.
+    Путь, аргументы и SHA256 — из конфига: текст модели не может стать
+    командой, а подменённый бинарник не запустится.
+    """
+
+    enabled: bool = False
+    executable: str = ""
+    args: tuple[str, ...] = ()
+    sha256: str = ""
+    timeout_seconds: float = 60.0
+    cooldown_seconds: float = 300.0
+    max_runs_per_hour: int = 3
+    # Инструмент может вернуть 0 даже при ошибке. Эти метки в выводе
+    # означают «не сработало», иначе сервис соврёт об успехе.
+    failure_markers: tuple[str, ...] = ("[ERROR]",)
+
+
+@dataclass(frozen=True)
 class LLMConfig:
     models_file: str = "models.yaml"
     privacy_require_zero_retention: bool = True
     request_timeout_ms: int = 25000
     max_tool_iterations: int = 3
+    quota_reset: QuotaResetConfig = field(default_factory=QuotaResetConfig)
 
 
 @dataclass(frozen=True)
@@ -594,6 +616,20 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
     # Имена файлов — из конфига: иначе правка в config.yaml ничего не значила.
     llm_raw = raw.get("llm") or {}
     tools_raw = raw.get("tools") or {}
+    quota_raw = _sub(llm_raw, "quota_reset")
+    quota_reset = QuotaResetConfig(
+        enabled=bool(quota_raw.get("enabled", False)),
+        executable=str(quota_raw.get("executable", "")),
+        args=tuple(str(item) for item in (quota_raw.get("args") or [])),
+        sha256=str(quota_raw.get("sha256", "")).strip(),
+        timeout_seconds=float(quota_raw.get("timeout_seconds", 60.0)),
+        cooldown_seconds=float(quota_raw.get("cooldown_seconds", 300.0)),
+        max_runs_per_hour=int(quota_raw.get("max_runs_per_hour", 3)),
+        failure_markers=tuple(
+            str(item)
+            for item in (quota_raw.get("failure_markers") or ["[ERROR]"])
+        ),
+    )
     models = _load_yaml(root / str(llm_raw.get("models_file") or "models.yaml"))
     tool_policy = _load_yaml(root / str(tools_raw.get("policy_file") or "tools_policy.yaml"))
 
@@ -736,7 +772,14 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             appraisal_skip_turns=int(emo_raw.get("appraisal_skip_turns", 5)),
         ),
         latency=LatencyConfig(**_known(LatencyConfig, _sub(raw, "latency"))),
-        llm=LLMConfig(**_known(LLMConfig, _sub(raw, "llm"))),
+        llm=LLMConfig(
+            **{
+                key: value
+                for key, value in _known(LLMConfig, llm_raw).items()
+                if key != "quota_reset"
+            },
+            quota_reset=quota_reset,
+        ),
         tools=ToolsConfig(**_known(ToolsConfig, _sub(raw, "tools"))),
         autonomy=AutonomyConfig(
             enabled=bool(_sub(raw, "autonomy").get("enabled", False)),

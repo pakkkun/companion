@@ -65,6 +65,8 @@ def _wire(monkeypatch, clients: dict[str, FakeClient]) -> None:
 def test_refusal_is_recognised_without_swallowing_unclear():
     assert is_refusal(REFUSAL)
     assert is_refusal("I'm sorry, but I can't assist with that.")
+    assert is_refusal("Это откровенный порно-арт, и «оценить» его я не буду — не моя тема.")
+    assert is_refusal("Не стану это обсуждать.")
     assert not is_refusal("Не могу разобрать, что написано: текст размыт.")
     assert is_adult_refusal(REFUSAL)
     assert is_adult_content("2B обнажена и раздвигает ягодицы.")

@@ -40,6 +40,7 @@ from ..core.session import SessionRegistry
 from ..db.db import connect, init_db, set_kv
 from ..dialogue import Dialogue
 from ..llm.probe import aliases_to_probe, run_probes
+from ..llm.quota_reset import QuotaResetService
 from ..llm.router import Router
 from ..machine import sensors
 from ..memory import store
@@ -348,7 +349,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn = connect(cfg.paths.db_file)
         init_db(conn)
 
-        router = Router(cfg)
+        quota_reset = QuotaResetService(cfg.llm.quota_reset, cfg.root)
+        router = Router(cfg, quota_reset=quota_reset)
         router.load_probes(conn)
 
         registry = register_all(Registry())

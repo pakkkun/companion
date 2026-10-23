@@ -344,6 +344,20 @@ llm:
   # цепочка «переключить окно -> снять кадр -> найти кнопку -> нажать»
   # занимает четыре хода, и на трёх клик просто не помещался.
   max_tool_iterations: 5
+  # Сброс бесплатной квоты внешним инструментом. Запускается только когда
+  # провайдер явно сказал «free usage limit», а не после любого таймаута.
+  # Пока WARP не установлен, инструмент отвечает ошибкой и сброс не работает;
+  # включим, когда будет понятно, чем именно он сбрасывает лимит.
+  quota_reset:
+    enabled: false
+    executable: tools/oplire/oplire-v2.6.0.exe
+    args: ["reset"]
+    sha256: "1135C52AFF844846EF788E9254C9F5AC63C32B1F6FA9A30A7051E8CCDDE4783B"
+    timeout_seconds: 90
+    cooldown_seconds: 300
+    max_runs_per_hour: 3
+    # oplire возвращает 0 даже при ошибке; по этой метке видно, что сброс не вышел.
+    failure_markers: ["[ERROR]", "WARP is not installed"]
 
 tools:
   policy_file: tools_policy.yaml
