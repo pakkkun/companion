@@ -236,6 +236,21 @@ async def test_router_resets_and_retries_stream(monkeypatch):
     assert reset.calls == 1
 
 
+@pytest.mark.asyncio()
+async def test_complete_alias_resets_and_retries(monkeypatch):
+    cfg = load_config()
+    reset = _FakeReset()
+    _wire_quota_clients(monkeypatch, reset)
+    router = Router(cfg, quota_reset=reset)
+
+    result = await router.complete_alias(
+        "zen-deepseek", [{"role": "user", "content": "привет"}]
+    )
+
+    assert result.startswith("ok:")
+    assert reset.calls == 1
+
+
 class _DeadClient:
     async def complete(self, messages, params=None):  # noqa: ANN001, ARG002
         raise LLMUnavailable("timed out")

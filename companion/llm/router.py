@@ -757,7 +757,15 @@ class Router:
             int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms)),
         )
         client = build_client(spec, _api_key(spec), timeout_ms)
-        return await client.complete(messages, _params(spec, role_spec, params))
+        try:
+            return await client.complete(messages, _params(spec, role_spec, params))
+        except LLMQuotaExceeded as exc:
+            # Этот путь идёт мимо каскада (например, отказ glm на взрослой
+            # картинке). Free-limit здесь так же требует сброса и повтора.
+            if not await self._try_reset_quota(str(exc)):
+                raise
+            client = build_client(spec, _api_key(spec), timeout_ms)
+            return await client.complete(messages, _params(spec, role_spec, params))
 
     async def describe_image_result(
         self,
