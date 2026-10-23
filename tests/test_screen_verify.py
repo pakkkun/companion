@@ -52,12 +52,16 @@ def tool():
 def screen(monkeypatch, tmp_path: Path):
     """Снимок экрана — фейковый, чтобы тест не зависел от машины."""
     import companion.machine.screen as screen_mod
+    import companion.solo as solo_mod
 
     def fake_capture(dest, **kwargs):
         path = Path(dest)
         path.write_bytes(PNG)
         return path
 
+    # Снимки — только во временную папку теста: иначе тест пишет мусорные
+    # PNG в настоящий data/screenshots и они попадают в чистку и в панель.
+    monkeypatch.setattr(solo_mod, "SCREENSHOT_DIR", tmp_path)
     monkeypatch.setattr(screen_mod, "capture_screen", fake_capture)
     monkeypatch.setattr(
         screen_mod, "active_window_region", lambda: ((0, 0, 800, 600), "Окно теста")
