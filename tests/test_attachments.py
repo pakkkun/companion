@@ -120,6 +120,31 @@ def test_dom_rejects_foreign_attachment_url():
     assert items == []
 
 
+# --- загрузка из веб-чата -----------------------------------------------------
+
+
+def test_upload_type_is_taken_from_bytes_not_headers():
+    """Браузер может назвать файл картинкой, а внутри лежать HTML."""
+    assert att.sniff_image_kind(PNG) == "image/png"
+    assert att.sniff_image_kind(b"\xff\xd8\xff" + b"0" * 8) == "image/jpeg"
+    assert att.sniff_image_kind(b"<html>not an image</html>") == ""
+
+
+def test_upload_without_suffix_gets_one(monkeypatch, tmp_path):
+    """У скриншота из буфера может не быть имени — расширение нужно для показа."""
+    monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
+    saved = att.save_upload(PNG, "screenshot")
+    assert saved.endswith("screenshot.png")
+    assert (tmp_path / "attachments" / "screenshot.png").exists()
+
+
+def test_upload_rejects_non_image(monkeypatch, tmp_path):
+    """Не картинку не сохраняем: иначе её потом попытаются показать как image."""
+    monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
+    assert att.save_upload(b"<script>alert(1)</script>", "evil.png") == ""
+    assert not (tmp_path / "attachments").exists()
+
+
 # --- скачивание ---------------------------------------------------------------
 
 

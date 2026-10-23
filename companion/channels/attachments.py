@@ -39,6 +39,17 @@ IMAGE_TYPES = {
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif")
 
+# Расширение по настоящему содержимому файла: браузер присылает имя, но тип
+# в заголовке можно подделать. Для показа картинки важны именно байты.
+_SUFFIX_BY_KIND = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/avif": ".avif",
+}
+
 # Discord отдаёт вложения и через cdn, и через media-прокси: media умеет
 # резать картинку под размер окна, поэтому в разметке чаще стоит он.
 DISCORD_MEDIA_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
@@ -62,11 +73,14 @@ def image_dirs() -> tuple[str, ...]:
 
 DESCRIBE_ASK = (
     "Опиши эту картинку по-русски: что на ней изображено, какой текст на ней "
-    "написан (перепиши важное дословно) и что это значит. Отвечай обычным "
-    "текстом, без разметки и заголовков. Если это таблица, список или документ — "
-    "перепиши пункты. Не выдумывай того, чего на картинке нет. Если текст "
-    "мелкий или размытый и прочитать его не вышло — так и напиши «неразборчиво», "
-    "вместо того чтобы догадываться."
+    "написан (перепиши важное дословно) и что это значит. Если узнаёшь "
+    "персонажа, серию, игру, фильм, место или стиль — назови их, но только "
+    "если действительно узнаёшь; если сомневаешься, напиши «похоже на», а не "
+    "выдавай догадку за факт. Отвечай обычным текстом, без разметки и "
+    "заголовков. Если это таблица, список или документ — перепиши пункты. Не "
+    "выдумывай того, чего на картинке нет. Если текст мелкий или размытый и "
+    "прочитать его не вышло — так и напиши «неразборчиво», вместо того чтобы "
+    "догадываться."
 )
 
 # Сколько места описание занимает в разговоре: длинный пересказ всё равно
@@ -203,6 +217,45 @@ async def fetch_image(
     finally:
         if own:
             await client.aclose()
+
+
+def sniff_image_kind(data: bytes) -> str:
+    """Настоящий тип картинки по первым байтам.
+
+    Заголовку Content-Type от браузера верить нельзя: под image/png может
+    прийти HTML или SVG со скриптом. Показываем только растровые форматы,
+    которые умеет открыть браузер, и определяем их по содержимому.
+    """
+    if not data:
+        return ""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if len(data) >= 12 and data[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    return ""
+
+
+def save_upload(data: bytes, filename: str = "image.png") -> str:
+    """Сохранить картинку из веб-чата. Пустая строка — это не картинка.
+
+    Имя приводим к безопасному и добавляем расширение по содержимому: файл
+    без расширения браузер позже не покажет как картинку.
+    """
+    kind = sniff_image_kind(data)
+    if not kind:
+        return ""
+    name = Path(filename or "image").name
+    if not Path(name).suffix:
+        name = f"{name}{_SUFFIX_BY_KIND.get(kind, '.png')}"
+    return save_image(data, name)
 
 
 def save_image(data: bytes, filename: str = "image.png") -> str:
@@ -410,4 +463,6 @@ __all__ = [
     "is_discord_attachment_url",
     "read_saved_image",
     "save_image",
+    "save_upload",
+    "sniff_image_kind",
 ]

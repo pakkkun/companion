@@ -11,13 +11,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -25,7 +26,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..autonomy.activities import notes_updated_at, recent_notes
 from ..autonomy.initiative import Initiator
@@ -33,6 +34,7 @@ from ..autonomy.loop import AutonomyLoop
 from ..autonomy.projects import list_projects
 from ..autonomy.sleep import SleepController
 from ..browser import PageReader, TabManager
+from ..channels import attachments as attachment_files
 from ..config import AppConfig, load_config, load_env
 from ..core.bus import DialogueStream
 from ..core.persona import persona_summary
@@ -139,10 +141,82 @@ def _her_knowledge(conn: sqlite3.Connection) -> str:
     return _her_list(items, "Записей пока нет.")
 
 
+# Путь к картинке в истории реплики: «… (файл: data/attachments/x.png)».
+# Это не разметка, а служебная пометка, которую писала старая версия чата.
+_IMAGE_FILE_RE = re.compile(r"\(файл:\s*([^)]+)\)")
+
+
+def _image_paths(text: str | None) -> list[str]:
+    """Пути картинок, приложенных к реплике."""
+    return [match.strip() for match in _IMAGE_FILE_RE.findall(str(text or "")) if match.strip()]
+
+
+def _watch_payload(cfg: AppConfig, autonomy: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Состояние виджета слежения за экраном.
+
+    Виджет не должен обещать кнопку, которая ничего не сделает: если снимки
+    запрещены политикой или режим выключен в конфиге, он честно говорит об
+    этом и не притворяется, что слежение доступно.
+    """
+    watcher = getattr(autonomy, "watcher", None)
+    if watcher is None:
+        return {
+            "available": False,
+            "on": False,
+            "until": 0.0,
+            "window": "",
+            "reason": "слежение не запущено",
+        }
+    mode = watcher.mode()
+    watch_enabled = bool(getattr(cfg.vision, "watch_enabled", True))
+    live_enabled = bool(getattr(cfg.vision, "live_enabled", True))
+    allowed = False
+    try:
+        allowed = bool(watcher.enabled())
+    except Exception:  # noqa: BLE001 - статус не должен ронять панель
+        allowed = False
+    reason = ""
+    if not watch_enabled:
+        reason = "взгляд на экран выключен в конфиге"
+    elif not live_enabled:
+        reason = "режим слежения выключен в конфиге"
+    elif not allowed:
+        reason = "снимки экрана запрещены политикой"
+    return {
+        "available": bool(watch_enabled and live_enabled and allowed),
+        "on": bool(mode.get("on")),
+        "until": float(mode.get("until") or 0.0),
+        "window": str(mode.get("window") or ""),
+        "reason": reason,
+    }
+
+
+class PictureRequest(BaseModel):
+    """Картинка, уже сохранённая веб-чатом.
+
+    Путь проверяется заново: клиент не должен получить доступ к произвольному
+    файлу на диске, даже если он прислал красивую строку в JSON.
+    """
+
+    path: str
+    filename: str = ""
+    note: str = ""
+    mark: str = ""
+
+
 class ChatRequest(BaseModel):
-    text: str
+    text: str = ""
     channel: str = "web"
     chat_id: str = "local"
+    pictures: list[PictureRequest] = Field(default_factory=list)
+
+
+class WatchRequest(BaseModel):
+    """Кнопка слежения за экраном."""
+
+    on: bool = True
+    minutes: float | None = None
+    window: str = ""
 
 
 class FactRequest(BaseModel):
@@ -473,12 +547,97 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         raw = chat_id.split(":", 1)[-1]
         return f"discord:{raw}"
 
+    async def _pictures_for_turn(items: list[PictureRequest]) -> dict[str, Any] | None:
+        """Собрать картинки из запроса: только файлы из разрешённых папок.
+
+        В модель уходит первая картинка (её она видит глазами), а в историю —
+        описания всех: иначе при загрузке нескольких файлов часть просто
+        исчезнет из разговора.
+        """
+        pictures: list[dict[str, Any]] = []
+        for item in items:
+            saved = await asyncio.to_thread(attachment_files.read_saved_image, item.path)
+            if saved is None:
+                log.info("Веб-картинка пропущена: путь вне разрешённых папок")
+                continue
+            data, _kind = saved
+            label = item.filename or Path(item.path).name or "картинка"
+            note = item.note.strip()
+            mark = item.mark.strip()
+            if not note:
+                note = f"[картинка {label}: не разглядела] (файл: {item.path})"
+            if not mark:
+                mark = f"[картинка {label}]"
+            pictures.append({"note": note, "mark": mark, "data": data, "path": item.path})
+        return attachment_files.as_picture(pictures)
+
+    @app.post("/api/attachments")
+    async def api_upload_attachment(request: Request, filename: str = "image.png") -> dict[str, Any]:
+        """Принять картинку из веб-чата и сразу описать её.
+
+        Файл приходит сырым телом запроса, без multipart: так не нужна
+        дополнительная зависимость, а браузер всё равно отдаёт File как Blob.
+        """
+        dialogue: Dialogue = state["dialogue"]
+        length = int(request.headers.get("content-length") or 0)
+        if length > attachment_files.MAX_IMAGE_BYTES + 4096:
+            raise HTTPException(status_code=413, detail="картинка слишком большая")
+        data = await request.body()
+        if not data:
+            raise HTTPException(status_code=400, detail="пустой файл")
+        if len(data) > attachment_files.MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="картинка слишком большая")
+        kind = attachment_files.sniff_image_kind(data)
+        if not kind:
+            raise HTTPException(status_code=400, detail="это не картинка")
+        saved = await asyncio.to_thread(attachment_files.save_upload, data, filename)
+        if not saved:
+            raise HTTPException(status_code=500, detail="картинка не сохранилась")
+        label = Path(saved).name
+        description = await attachment_files.describe_image(dialogue.router, data)
+        if description:
+            note = f"[картинка {label}: {description}] (файл: {saved})"
+        else:
+            note = f"[картинка {label}: не разглядела] (файл: {saved})"
+        return {
+            "ok": True,
+            "path": saved,
+            "filename": label,
+            "mime": kind,
+            "description": description,
+            "note": note,
+            "mark": f"[картинка {label}]",
+        }
+
+    @app.get("/api/attachment")
+    async def api_attachment(path: str) -> FileResponse:
+        """Отдать картинку из её папок. Только картинки и только оттуда."""
+        target = Path(path)
+        if not target.is_absolute():
+            target = cfg.root / target
+        try:
+            resolved = target.resolve()
+            roots = [
+                (cfg.paths.data_dir / "attachments").resolve(),
+                (cfg.paths.data_dir / "screenshots").resolve(),
+            ]
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="картинка недоступна") from exc
+        if not any(root == resolved or root in resolved.parents for root in roots):
+            raise HTTPException(status_code=404, detail="картинка недоступна")
+        if resolved.suffix.lower() not in attachment_files.IMAGE_SUFFIXES:
+            raise HTTPException(status_code=404, detail="картинка недоступна")
+        if not resolved.exists() or not resolved.is_file():
+            raise HTTPException(status_code=404, detail="картинка недоступна")
+        return FileResponse(resolved, headers=_NO_CACHE)
+
     @app.post("/api/chat")
     async def chat(request: ChatRequest) -> StreamingResponse:
         """Диалог в виде потока событий: пауза, состояние, контекст, текст, финал."""
         dialogue: Dialogue = state["dialogue"]
         lifecycle: SleepController = state["lifecycle"]
         chat_id = _normalize_chat_id(request.channel, request.chat_id)
+        picture = await _pictures_for_turn(request.pictures)
         # любая реплика будит её, после разговора она снова «свободна»
         lifecycle.on_message(text=request.text)
 
@@ -490,7 +649,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         async def run_dialogue() -> None:
             try:
                 await dialogue.handle(
-                    request.channel, chat_id, request.text, stream=stream
+                    request.channel, chat_id, request.text, stream=stream, picture=picture
                 )
             finally:
                 lifecycle.mark_idle()
@@ -517,6 +676,32 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    # --- слежение за экраном -------------------------------------------------
+
+    @app.get("/api/watch")
+    async def api_watch() -> dict[str, Any]:
+        """Виджет в углу: следит ли она сейчас за экраном и до какого времени."""
+        return _watch_payload(cfg, state.get("autonomy"))
+
+    @app.post("/api/watch")
+    async def api_set_watch(request: WatchRequest) -> dict[str, Any]:
+        """Включить или выключить слежение кнопкой.
+
+        Это ручное действие владельца, поэтому оно не требует отдельного
+        словесного подтверждения. Ограничение по времени остаётся: забытый
+        режим не должен смотреть в экран до утра.
+        """
+        autonomy = state.get("autonomy")
+        watcher = getattr(autonomy, "watcher", None)
+        if watcher is None:
+            raise HTTPException(status_code=400, detail="слежение не запущено")
+        if request.on and not bool(getattr(cfg.vision, "live_enabled", True)):
+            return {"ok": False, "reason": "режим слежения выключен в конфиге"}
+        if request.on and not watcher.enabled():
+            return {"ok": False, "reason": "снимки экрана запрещены политикой"}
+        result = watcher.set_mode(request.on, request.minutes, request.window)
+        return {**result, "status": _watch_payload(cfg, autonomy)}
 
     # --- состояние -----------------------------------------------------------
 
@@ -624,6 +809,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             },
             "channels": {name: ch.enabled for name, ch in cfg.channels.items()},
             "discord": await _discord_info_full(state.get("discord")),
+            "watch": _watch_payload(cfg, state.get("autonomy")),
             "lifecycle": lifecycle.state.as_dict(),
             "privacy_strict": not bool(
                 (cfg.models.get("privacy") or {}).get("allow_non_zero_retention", False)
@@ -820,8 +1006,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """История диалога для панели: после перезагрузки чат не должен быть пустым."""
         conn: sqlite3.Connection = state["conn"]
         chat_id = _normalize_chat_id(channel, chat_id)
-        # recent_messages уже отдаёт от старых к новым — в чате нужен тот же порядок
-        return {"messages": store.recent_messages(conn, channel, chat_id, limit=limit)}
+        # recent_messages уже отдаёт от старых к новым — в чате нужен тот же порядок.
+        # Картинки отдаём отдельным списком: панель не должна выковыривать путь
+        # из текста регуляркой и показывать служебную пометку как реплику.
+        rows = []
+        for row in store.recent_messages(conn, channel, chat_id, limit=limit):
+            item = dict(row)
+            item["images"] = _image_paths(item.get("text"))
+            rows.append(item)
+        return {"messages": rows}
 
     @app.post("/api/write-first")
     async def api_write_first(channel: str = "web", chat_id: str = "local") -> dict[str, Any]:

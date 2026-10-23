@@ -41,13 +41,51 @@ $$(".tab").forEach((btn) =>
 /* --- чат: поток событий --- */
 const messages = $("#messages");
 
-function addMessage(role, text, meta) {
+function addMessage(role, text, meta, images = []) {
   const el = document.createElement("div");
   el.className = `msg ${role}`;
-  el.innerHTML = `<div>${esc(text)}</div>` + (meta ? `<div class="meta-line">${esc(meta)}</div>` : "");
+  // Первый div — всегда текст: в него дописываются токены, когда она отвечает.
+  const body = document.createElement("div");
+  body.textContent = text || "";
+  el.appendChild(body);
+  if (images && images.length) {
+    const box = document.createElement("div");
+    box.className = "msg-images";
+    images.forEach((src) => {
+      const link = document.createElement("a");
+      link.href = src;
+      link.target = "_blank";
+      link.rel = "noopener";
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = "картинка из переписки";
+      img.loading = "lazy";
+      link.appendChild(img);
+      box.appendChild(link);
+    });
+    el.appendChild(box);
+  }
+  if (meta) {
+    const note = document.createElement("div");
+    note.className = "meta-line";
+    note.textContent = meta;
+    el.appendChild(note);
+  }
   messages.appendChild(el);
   messages.scrollTop = messages.scrollHeight;
   return el;
+}
+
+// Путь к картинке в истории: сервер отдаёт его отдельным списком.
+function historyImages(message) {
+  const paths = Array.isArray(message.images) ? message.images : [];
+  return paths.map((path) => `/api/attachment?path=${encodeURIComponent(path)}`);
+}
+
+// В старой истории путь лежал прямо в тексте. Показываем картинку, но
+// служебную пометку «(файл: …)» в пузыре не оставляем.
+function historyText(message) {
+  return String(message.text || "").replace(/\s*\(файл:\s*[^)]+\)/g, "").trim();
 }
 
 /* История диалога: после перезагрузки страницы чат не должен выглядеть пустым */
@@ -96,7 +134,7 @@ async function loadHistory() {
   if (chatTarget.channel !== target.channel) return;
   (data.messages || []).forEach((m) => {
     const note = [localTime(m.ts, true), modelNote(parseMeta(m.meta))].filter(Boolean).join(" · ");
-    addMessage(m.role, m.text, note);
+    addMessage(m.role, historyText(m), note, historyImages(m));
   });
   historyLoaded = true;
 }
@@ -114,7 +152,7 @@ async function renderDiscordHistory(target = chatTarget) {
       const note = [localTime(m.ts, true), modelNote(parseMeta(m.meta)), deliveryNote(parseMeta(m.meta))]
         .filter(Boolean)
         .join(" · ");
-      addMessage(m.role, m.text, note);
+      addMessage(m.role, historyText(m), note, historyImages(m));
     });
   if (rows.length) lastRenderedId = rows[rows.length - 1].id;
 }
@@ -127,6 +165,8 @@ function setChatTarget(target) {
   $$(".chan").forEach((b) => b.classList.toggle("active", b.dataset.chan === target.channel));
   const isDiscord = target.channel === "discord";
   $("#chat-input").disabled = isDiscord;
+  $("#chat-attach").disabled = isDiscord;
+  if (isDiscord) clearImageFiles();
   $("#chat-input").placeholder = isDiscord
     ? "здесь показывают её переписку в Discord"
     : "напиши ей…";
@@ -183,21 +223,152 @@ $("#chan-check").addEventListener("click", async () => {
   }
 });
 
+/* --- картинки в веб-чате -------------------------------------------------- */
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+let pendingImages = [];
+
+function imageFiles(files) {
+  return Array.from(files || []).filter((file) => file && String(file.type || "").startsWith("image/"));
+}
+
+function renderImagePreviews() {
+  const box = $("#chat-previews");
+  box.innerHTML = "";
+  pendingImages.forEach((item, index) => {
+    const preview = document.createElement("div");
+    preview.className = "preview";
+    const img = document.createElement("img");
+    img.src = item.url;
+    img.alt = item.file.name || "картинка";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.title = "убрать";
+    remove.textContent = "×";
+    remove.addEventListener("click", () => {
+      URL.revokeObjectURL(item.url);
+      pendingImages.splice(index, 1);
+      renderImagePreviews();
+    });
+    preview.append(img, remove);
+    box.appendChild(preview);
+  });
+  box.classList.toggle("hidden", pendingImages.length === 0);
+}
+
+function addImageFiles(files) {
+  const images = imageFiles(files);
+  if (!images.length) return;
+  images.forEach((file) => {
+    if (file.size > MAX_IMAGE_BYTES) {
+      setStatus(`картинка больше ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)} МБ — не прикрепил`, true);
+      return;
+    }
+    pendingImages.push({ file, url: URL.createObjectURL(file) });
+  });
+  renderImagePreviews();
+}
+
+function clearImageFiles() {
+  pendingImages.forEach((item) => URL.revokeObjectURL(item.url));
+  pendingImages = [];
+  renderImagePreviews();
+}
+
+$("#chat-attach").addEventListener("click", () => $("#chat-file").click());
+$("#chat-file").addEventListener("change", (event) => {
+  addImageFiles(event.target.files);
+  event.target.value = "";
+});
+
+// Вставка из буфера: скриншот или картинка, скопированная в браузере.
+document.addEventListener("paste", (event) => {
+  if (chatTarget.channel !== "web") return;
+  const files = imageFiles(event.clipboardData?.files || []);
+  if (!files.length) return;
+  event.preventDefault();
+  addImageFiles(files);
+});
+
+// Перетаскивание: подсвечиваем зону, чтобы было понятно, куда бросать.
+const chatWrap = $(".chat-wrap");
+["dragenter", "dragover"].forEach((name) =>
+  chatWrap.addEventListener(name, (event) => {
+    if (chatTarget.channel !== "web") return;
+    event.preventDefault();
+    chatWrap.classList.add("dragging");
+  }),
+);
+["dragleave", "drop"].forEach((name) =>
+  chatWrap.addEventListener(name, (event) => {
+    event.preventDefault();
+    chatWrap.classList.remove("dragging");
+  }),
+);
+chatWrap.addEventListener("drop", (event) => {
+  if (chatTarget.channel !== "web") return;
+  addImageFiles(event.dataTransfer?.files || []);
+});
+
+async function uploadImage(item) {
+  const name = item.file.name || "image.png";
+  const res = await fetch(`/api/attachments?filename=${encodeURIComponent(name)}`, {
+    method: "POST",
+    headers: { "Content-Type": item.file.type || "application/octet-stream" },
+    body: item.file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) throw new Error(data.detail || "картинка не загрузилась");
+  return data;
+}
+
 $("#chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = $("#chat-input");
   const text = input.value.trim();
-  if (!text) return;
+  const queued = pendingImages.slice();
+  if (!text && !queued.length) return;
   input.value = "";
-  addMessage("user", text);
-  const bubble = addMessage("her", "");
   $("#thinking").classList.remove("hidden");
+  $("#thinking").innerHTML = queued.length
+    ? '<span class="dots">загружаю картинку</span>'
+    : '<span class="dots">печатает</span>';
+
+  const uploaded = [];
+  for (const item of queued) {
+    try {
+      uploaded.push(await uploadImage(item));
+    } catch (err) {
+      setStatus(err.message || "картинка не загрузилась", true);
+    }
+  }
+  clearImageFiles();
+  if (!text && !uploaded.length) {
+    $("#thinking").classList.add("hidden");
+    return;
+  }
+  addMessage(
+    "user",
+    text,
+    "",
+    uploaded.map((item) => `/api/attachment?path=${encodeURIComponent(item.path)}`),
+  );
+  const bubble = addMessage("her", "");
 
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, channel: chatTarget.channel, chat_id: chatTarget.chat_id }),
+      body: JSON.stringify({
+        text,
+        channel: chatTarget.channel,
+        chat_id: chatTarget.chat_id,
+        pictures: uploaded.map((item) => ({
+          path: item.path,
+          filename: item.filename,
+          note: item.note,
+          mark: item.mark,
+        })),
+      }),
     });
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -332,6 +503,48 @@ function localTime(ts, withDate = false) {
     : date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 }
 
+/* --- виджет слежения за экраном --- */
+let watchState = { available: false, on: false, until: 0, reason: "проверяю…" };
+
+function renderWatch(state) {
+  watchState = state || watchState;
+  const dot = $("#watch-dot");
+  const title = $("#watch-title");
+  const status = $("#watch-status");
+  const button = $("#watch-toggle");
+  const on = !!watchState.on;
+  const available = !!watchState.available;
+  dot.className = `watch-dot${on ? " on" : available ? "" : " warn"}`;
+  title.textContent = on ? "Следит за экраном" : "Слежение за экраном";
+  if (on) {
+    const until = watchState.until
+      ? new Date(watchState.until * 1000).toLocaleTimeString("ru-RU", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : "";
+    status.textContent = until ? `включено до ${until}` : "включено";
+  } else {
+    status.textContent = available ? "выключено" : watchState.reason || "недоступно";
+  }
+  button.textContent = on ? "остановить" : "включить";
+  button.disabled = !available && !on;
+}
+
+$("#watch-toggle").addEventListener("click", async () => {
+  const button = $("#watch-toggle");
+  button.disabled = true;
+  try {
+    const res = await api.post("/api/watch", { on: !watchState.on });
+    if (res.status) renderWatch(res.status);
+    else if (!res.ok) setStatus(res.reason || "слежение не переключилось", true);
+  } catch (err) {
+    setStatus("слежение не переключилось", true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 /* --- обновление панелей --- */
 async function refreshState() {
   const s = await api.get("/api/state");
@@ -379,6 +592,7 @@ async function refreshState() {
       .join(" · ");
   }
   $("#now-state").innerHTML = emotionCard(s.emotion);
+  renderWatch(s.watch);
   await refreshContext();
 }
 
