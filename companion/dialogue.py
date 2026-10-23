@@ -59,7 +59,7 @@ from .emotions.scars import (
     remember_scar,
     scar_context,
 )
-from .llm.client import LLMError
+from .llm.client import LLMError, is_quota_message
 from .llm.images import data_uri as image_data_uri
 from .llm.router import Router, is_adult_content, is_refusal
 from .machine import sensors
@@ -1099,7 +1099,15 @@ class Dialogue:
     def _unavailable_text(exc: Exception) -> str:
         """Что она скажет, когда модель молчит: правда вместо выдумки."""
         reason = str(exc).lower()
-        if "quota" in reason or "rate limit" in reason or "429" in reason:
+        # "Free usage limit reached" и "provider.free-limit" — та же квота, но
+        # без слова quota: раньше из-за этого она говорила общее «модель
+        # недоступна» вместо честного «лимит исчерпан».
+        if (
+            is_quota_message(reason)
+            or "quota" in reason
+            or "rate limit" in reason
+            or "429" in reason
+        ):
             return "у меня сейчас не отвечает ни одна модель — лимит бесплатных запросов исчерпан"
         if "timeout" in reason or "timed out" in reason:
             return "модель не успела ответить, я зависла на этом"

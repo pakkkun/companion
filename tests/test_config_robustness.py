@@ -63,6 +63,18 @@ def test_a_quota_problem_says_so():
     assert "лимит" in text
 
 
+def test_a_free_usage_limit_is_reported_as_quota():
+    """Провайдер пишет "Free usage limit", а не "quota" — это тот же лимит."""
+    text = Dialogue._unavailable_text(
+        RuntimeError(
+            "deepseek-v4.1-flash-free: provider.free-limit: "
+            "Free usage limit reached. Connect a provider or subscribe to OpenCode Go"
+        )
+    )
+    assert "лимит" in text
+    assert "не смогла ответить" not in text
+
+
 def test_a_timeout_says_so():
     text = Dialogue._unavailable_text(RuntimeError("request timed out"))
     assert "не успела" in text

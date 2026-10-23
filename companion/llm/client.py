@@ -34,6 +34,38 @@ class LLMUnavailable(LLMError):
     """Модель недоступна: 429, 5xx, таймаут."""
 
 
+class LLMQuotaExceeded(LLMUnavailable):
+    """Бесплатная квота провайдера исчерпана, а не временный rate limit.
+
+    Отдельный тип нужен, чтобы автоматика не путала исчерпанную квоту с
+    обычным 429: сброс внешнего лимита помогает только в первом случае.
+    """
+
+
+# Фразы, по которым провайдер прямо говорит, что бесплатный лимит кончился.
+# Обычные "429 Too Many Requests" и "rate limit" сюда не входят: это может
+# быть временное ограничение, и внешний сброс для него не нужен.
+_QUOTA_MARKERS = (
+    "free limit",
+    "free-limit",
+    "free usage",
+    "usage limit reached",
+    "usage limit exceeded",
+    "quota exceeded",
+    "quota reached",
+    "quota exhausted",
+    "provider.quota",
+    "out of credits",
+    "credit limit",
+)
+
+
+def is_quota_message(text: str) -> bool:
+    """Похоже ли сообщение на исчерпанную бесплатную квоту."""
+    value = (text or "").lower()
+    return any(marker in value for marker in _QUOTA_MARKERS)
+
+
 class LLMBadOutput(LLMError):
     """Ответ не прошёл валидацию (например, не разобрался JSON)."""
 
@@ -119,15 +151,25 @@ class BaseClient:
 
     @staticmethod
     async def _raise_for_status(resp: httpx.Response) -> None:
+        if resp.status_code < 400:
+            return
+        # Тело ошибки — единственный источник, по которому можно отличить
+        # исчерпанную бесплатную квоту от обычного 429/5xx. В потоке тело ещё
+        # не прочитано: без aread() обращение к .text падает с ResponseNotRead.
+        await resp.aread()
+        body = resp.text[:300].strip()
+        detail = f": {body}" if body else ""
         if resp.status_code in (401, 403):
-            raise LLMAuthError(f"Ключ отклонён ({resp.status_code})")
-        if resp.status_code == 429 or resp.status_code >= 500:
-            raise LLMUnavailable(f"Модель недоступна ({resp.status_code})")
-        if resp.status_code >= 400:
-            # Тело потока ещё не прочитано: без aread() обращение к .text падает
-            # с httpx.ResponseNotRead, и настоящая причина ошибки теряется.
-            await resp.aread()
-            raise LLMError(f"Ошибка модели ({resp.status_code}): {resp.text[:200]}")
+            if is_quota_message(body):
+                raise LLMQuotaExceeded(f"Квота исчерпана ({resp.status_code}){detail}")
+            raise LLMAuthError(f"Ключ отклонён ({resp.status_code}){detail}")
+        if resp.status_code == 429:
+            if is_quota_message(body):
+                raise LLMQuotaExceeded(f"Модель недоступна (429){detail}")
+            raise LLMUnavailable(f"Модель недоступна (429){detail}")
+        if resp.status_code >= 500:
+            raise LLMUnavailable(f"Модель недоступна ({resp.status_code}){detail}")
+        raise LLMError(f"Ошибка модели ({resp.status_code}){detail}")
 
     async def complete(
         self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
@@ -450,6 +492,10 @@ class OpenCodeCliClient(BaseClient):
             raise LLMUnavailable(f"{self.spec.id}: не запустился OpenCode CLI: {exc}") from exc
         out = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode != 0:
+            if is_quota_message(out):
+                raise LLMQuotaExceeded(f"{self.spec.id}: {out[:200]}")
+            if "quota" in out.lower() or "429" in out:
+                raise LLMUnavailable(f"{self.spec.id}: {out[:200]}")
             raise LLMError(f"OpenCode CLI вернул ошибку: {out[:200]}")
         out = out.strip()
         if not out:
@@ -524,6 +570,8 @@ class OpenCodeCliClient(BaseClient):
             text = self._last_assistant_text(context or [])
             if not text:
                 reason = self._session_error(context or [])
+                if is_quota_message(reason):
+                    raise LLMQuotaExceeded(f"{self.spec.id}: {reason}")
                 if "quota" in reason or "429" in reason:
                     raise LLMUnavailable(f"{self.spec.id}: {reason}")
                 raise LLMError(f"{self.spec.id}: {reason}")

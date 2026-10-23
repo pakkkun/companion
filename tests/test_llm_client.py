@@ -261,6 +261,92 @@ async def test_timeout_is_a_readable_model_failure(monkeypatch):
     assert "не ответила вовремя" in str(excinfo.value)
 
 
+def test_free_usage_limit_is_not_a_plain_rate_limit():
+    """Сброс квоты нужен только для free-limit, а не для любого 429."""
+    from companion.llm.client import is_quota_message
+
+    assert is_quota_message("provider.free-limit: Free usage limit reached")
+    assert is_quota_message("Free usage limit reached. Subscribe to OpenCode Go")
+    assert not is_quota_message("429 Too Many Requests")
+    assert not is_quota_message("rate limit exceeded")
+
+
+@pytest.mark.asyncio
+async def test_free_limit_body_is_kept_for_diagnostics(monkeypatch):
+    """Тело 429 не теряется: по нему видно, что именно кончилось."""
+    import httpx
+
+    from companion.llm.client import LLMQuotaExceeded, OpenAICompatClient
+
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            content=json.dumps(
+                {
+                    "error": {
+                        "type": "provider.free-limit",
+                        "message": "Free usage limit reached",
+                    }
+                }
+            ).encode(),
+        )
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    with pytest.raises(LLMQuotaExceeded) as excinfo:
+        await client.complete([{"role": "user", "content": "привет"}])
+    assert "Free usage limit reached" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_generic_429_is_not_mistaken_for_exhausted_quota(monkeypatch):
+    """Обычный rate limit не должен запускать сброс бесплатной квоты."""
+    import httpx
+
+    from companion.llm.client import LLMQuotaExceeded, LLMUnavailable, OpenAICompatClient
+
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, content=b"Too Many Requests")
+
+    def fake_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("companion.llm.client.httpx.AsyncClient", fake_client)
+
+    spec = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "http://127.0.0.1:9/v1", {})
+    client = OpenAICompatClient(spec, "key", timeout_ms=1000)
+    with pytest.raises(LLMUnavailable) as excinfo:
+        await client.complete([{"role": "user", "content": "привет"}])
+    assert not isinstance(excinfo.value, LLMQuotaExceeded)
+    assert "Too Many Requests" in str(excinfo.value)
+
+
+def test_opencode_session_free_limit_is_recognized():
+    """CLI отдаёт причину в тексте сессии — её тоже надо классифицировать."""
+    from companion.llm.client import OpenCodeCliClient, is_quota_message
+
+    reason = OpenCodeCliClient._session_error(
+        [
+            {
+                "error": {
+                    "type": "provider.free-limit",
+                    "message": "Free usage limit reached",
+                }
+            }
+        ]
+    )
+    assert is_quota_message(reason)
+
+
 @pytest.mark.asyncio
 async def test_timeout_does_not_break_the_cascade(monkeypatch):
     """Зависшая модель не должна обрывать каскад: следующая модель отвечает.
