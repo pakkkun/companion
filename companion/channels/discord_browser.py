@@ -250,17 +250,57 @@ WATCH_SCRIPT = r"""
         return out.reverse();
     };
 
-    // Картинки в сообщении: у вложений адрес содержит /attachments/, а
-    // аватарки и эмодзи живут по другим путям. Без этого фильтра она бы
-    // «посмотрела» на аватарку отправителя.
+    // Картинки в сообщении: у вложений адрес содержит /attachments/, у
+    // внешних вставок — /external/ на прокси Discord, а аватарки и эмодзи
+    // живут по другим путям. Без этого фильтра она бы «посмотрела» на
+    // аватарку отправителя.
+    const absoluteUrl = (raw) => {
+        if (!raw) return '';
+        try { return new URL(raw, location.href).href; } catch (e) { return ''; }
+    };
+    const attachmentUrl = (raw) => {
+        const url = absoluteUrl(raw);
+        if (!url) return '';
+        let parsed;
+        try { parsed = new URL(url); } catch (e) { return ''; }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+        const host = parsed.hostname.toLowerCase();
+        if (host !== 'cdn.discordapp.com' && host !== 'media.discordapp.net'
+            && !host.endsWith('.discordapp.com') && !host.endsWith('.discordapp.net')) return '';
+        const path = parsed.pathname;
+        if (path.includes('/avatars/') || path.includes('/emojis/') || path.includes('/icons/')) return '';
+        if (path.includes('/attachments/') || path.includes('/stickers/') || path.includes('/external/')) return url;
+        return '';
+    };
     const imagesOf = (el) => {
         const out = [];
+        const add = (raw) => {
+            const url = attachmentUrl(raw);
+            if (url && !out.includes(url)) out.push(url);
+        };
+        // Ссылка вокруг картинки: адрес есть сразу, даже если src ещё пустой
+        // — Discord подставляет его лениво, когда картинка попала в экран.
+        el.querySelectorAll('a[href]').forEach((a) => add(a.getAttribute('href')));
         el.querySelectorAll('img').forEach((img) => {
-            const src = img.getAttribute('src') || '';
-            if (!src.startsWith('https://cdn.discordapp.com/attachments/')) return;
-            if (!out.includes(src)) out.push(src);
+            add(img.currentSrc || img.src || img.getAttribute('src'));
+            (img.getAttribute('srcset') || '').split(',').forEach((part) => {
+                add((part || '').trim().split(/\s+/)[0]);
+            });
         });
         return out;
+    };
+    // Есть ли в сообщении что-то похожее на картинку, даже если адрес ещё
+    // не подставился. Тогда его можно добрать через API, а не потерять.
+    const hasMedia = (el) => {
+        for (const img of el.querySelectorAll('img')) {
+            const src = (img.currentSrc || img.src || img.getAttribute('src') || '').toLowerCase();
+            if (src.includes('/avatars/') || src.includes('/emojis/') || src.includes('/icons/')) continue;
+            return true;
+        }
+        for (const a of el.querySelectorAll('a[href]')) {
+            if (attachmentUrl(a.getAttribute('href'))) return true;
+        }
+        return false;
     };
 
     const publish = (el, ids) => {
@@ -269,8 +309,10 @@ WATCH_SCRIPT = r"""
         const author = authorOf(el);
         const text = content ? (content.innerText || '').trim() : '';
         const images = imagesOf(el);
-        // Сообщение без текста, но с картинкой — тоже сообщение.
-        if (!text && !images.length) return;
+        const media = hasMedia(el);
+        // Сообщение без текста, но с картинкой — тоже сообщение. Картинка
+        // могла ещё не загрузиться, поэтому смотрим и на само место под неё.
+        if (!text && !images.length && !media) return;
         const mentioned = mentionsHer(el);
         const payload = {
             id: ids.message,
@@ -279,6 +321,8 @@ WATCH_SCRIPT = r"""
             avatar: avatarOf(el),
             content: text,
             images: images,
+            // Картинка могла быть в сообщении, но её адрес ещё не подставлен.
+            has_media: media,
             ts: time ? (time.getAttribute('datetime') || '') : '',
             // Где это написано: личная переписка или серверный канал.
             // В чат пересылается только личка, поэтому канал известен сразу.
@@ -461,14 +505,41 @@ MESSAGES_JS = r"""
     return '';
   };
   const out = [];
-  // Картинки в сообщении: у вложений адрес содержит /attachments/, а
-  // аватарки и эмодзи живут по другим путям.
+  // Картинки в сообщении: у вложений адрес содержит /attachments/, у
+  // внешних вставок — /external/ на прокси Discord, а аватарки и эмодзи
+  // живут по другим путям.
+  const absoluteUrl = (raw) => {
+    if (!raw) return '';
+    try { return new URL(raw, location.href).href; } catch (e) { return ''; }
+  };
+  const attachmentUrl = (raw) => {
+    const url = absoluteUrl(raw);
+    if (!url) return '';
+    let parsed;
+    try { parsed = new URL(url); } catch (e) { return ''; }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'cdn.discordapp.com' && host !== 'media.discordapp.net'
+        && !host.endsWith('.discordapp.com') && !host.endsWith('.discordapp.net')) return '';
+    const path = parsed.pathname;
+    if (path.includes('/avatars/') || path.includes('/emojis/') || path.includes('/icons/')) return '';
+    if (path.includes('/attachments/') || path.includes('/stickers/') || path.includes('/external/')) return url;
+    return '';
+  };
   const imagesOf = (el) => {
     const found = [];
+    const add = (raw) => {
+      const url = attachmentUrl(raw);
+      if (url && !found.includes(url)) found.push(url);
+    };
+    // Ссылка вокруг картинки: адрес есть сразу, даже если src ещё пустой
+    // — Discord подставляет его лениво, когда картинка попала в экран.
+    el.querySelectorAll('a[href]').forEach((a) => add(a.getAttribute('href')));
     el.querySelectorAll('img').forEach((img) => {
-      const src = img.getAttribute('src') || '';
-      if (!src.startsWith('https://cdn.discordapp.com/attachments/')) return;
-      if (!found.includes(src)) found.push(src);
+      add(img.currentSrc || img.src || img.getAttribute('src'));
+      (img.getAttribute('srcset') || '').split(',').forEach((part) => {
+        add((part || '').trim().split(/\s+/)[0]);
+      });
     });
     return found;
   };
@@ -1607,6 +1678,25 @@ class DiscordBrowser:
         except Exception as exc:  # noqa: BLE001 - запрос мог не пройти
             log.debug("Discord: запрос %s не удался: %s", path, exc)
             return None
+
+    async def message_from_api(
+        self, channel_id: str, message_id: str
+    ) -> dict[str, Any] | None:
+        """Сообщение из API: запасной путь, если в окне не разобрался адрес.
+
+        В разметке картинка может быть ещё не загружена, а в ответе API у
+        вложения всегда есть настоящий адрес. Запрос идёт из самой страницы,
+        поэтому выглядит как действие веб-клиента, а не стороннего бота.
+        """
+        channel_id = str(channel_id or "").strip()
+        message_id = str(message_id or "").strip()
+        if not channel_id or not message_id:
+            return None
+        result = await self._api_get(f"/channels/{channel_id}/messages/{message_id}")
+        if not isinstance(result, dict) or not result.get("ok"):
+            return None
+        message = result.get("data")
+        return message if isinstance(message, dict) else None
 
     async def _dom_list(self, script: str, page: Any = None) -> list[dict[str, Any]]:
         """Список прямо из разметки окна: запасной путь, если API не ответил."""

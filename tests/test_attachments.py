@@ -88,6 +88,38 @@ def test_dom_keeps_only_attachments():
     assert "image.png" in items[0].filename
 
 
+def test_dom_accepts_media_host():
+    """В окне Discord картинка часто отдаётся через media-прокси.
+
+    media.discordapp.net умеет резать вложение под размер окна, поэтому в
+    разметке стоит именно он. Раньше такой адрес отбрасывался, и картинка
+    молча не доезжала.
+    """
+    items = att.from_dom(
+        {"images": ["https://media.discordapp.net/attachments/42/77/image.png?width=400"]}
+    )
+    assert len(items) == 1
+    assert items[0].filename == "image.png"
+    assert items[0].is_image is True
+
+
+def test_dom_accepts_extensionless_image():
+    """У вложения может не быть расширения: тогда тип проверяет скачивание."""
+    items = att.from_dom(
+        {"images": ["https://media.discordapp.net/attachments/42/77/x-HVJO915WEAAY5T6"]}
+    )
+    assert len(items) == 1
+    assert items[0].is_image is True
+
+
+def test_dom_rejects_foreign_attachment_url():
+    """Чужой сайт с путём /attachments/ — не вложение Discord."""
+    items = att.from_dom(
+        {"images": ["https://evil.example/attachments/42/77/image.png"]}
+    )
+    assert items == []
+
+
 # --- скачивание ---------------------------------------------------------------
 
 

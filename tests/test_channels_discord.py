@@ -143,6 +143,10 @@ class FakeBrowser:
         self.above_guilds: list[str] = []
         # Куда писали в серверный канал: сервер, канал, текст.
         self.sent_to: list[tuple[str, str, list[str]]] = []
+        # Какие сообщения добирали через API, когда в окне не было адреса.
+        self.api_messages: list[tuple[str, str]] = []
+        # Что API вернёт на такой запрос.
+        self.api_message_data: dict | None = None
 
     async def start(self) -> bool:
         return True
@@ -210,6 +214,12 @@ class FakeBrowser:
         self.above_reads.append((limit, channel_id))
         self.above_guilds.append(guild_id)
         return [{"author": "он", "text": "то, что было выше"}]
+
+    async def message_from_api(
+        self, channel_id: str, message_id: str
+    ) -> dict | None:
+        self.api_messages.append((channel_id, message_id))
+        return self.api_message_data
 
     def status(self) -> dict:
         return {"running": True, "logged_in": self.logged_in}
@@ -510,6 +520,7 @@ def browser_message(
     guild: str = "",
     before: list[dict] | None = None,
     images: list[str] | None = None,
+    has_media: bool = False,
 ) -> dict:
     """Сообщение, прочитанное из окна: там видно имя, а не id."""
     return {
@@ -518,6 +529,7 @@ def browser_message(
         "author": author,
         "content": content,
         "images": images or [],
+        "has_media": has_media,
         "ts": "2026-10-19T20:00:00.000Z",
         "mentioned": mentioned,
         "guild": guild,
@@ -568,6 +580,85 @@ async def test_picture_without_words_reaches_the_dialogue(monkeypatch):
     assert picture["data"], "она должна увидеть картинку своими глазами"
     assert "бинго-лист" in picture["note"]
     assert browser.sent == [("42", ["Вижу"])]
+
+
+@pytest.mark.asyncio()
+async def test_picture_without_address_is_taken_from_api(monkeypatch):
+    """Адрес картинки не подставился — сообщение не теряется, его доберут из API.
+
+    В окне Discord картинка может быть ещё не загружена. Тогда в разметке
+    видно только место под неё, а настоящий адрес вложения знает API.
+    """
+    seen: list[list] = []
+
+    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+        seen.append(list(items))
+        return [fake_picture()]
+
+    monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
+    browser = FakeBrowser()
+    browser.api_message_data = {
+        "attachments": [
+            {
+                "url": "https://media.discordapp.net/attachments/42/77/image.png",
+                "filename": "image.png",
+                "content_type": "image/png",
+            }
+        ]
+    }
+    bot = make_bot(
+        FakeDialogue([("done", {"text": "Вижу"})]),
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(
+        browser_message(content="", images=[], has_media=True)
+    )
+
+    assert browser.api_messages == [("42", "1561790000000000000")]
+    assert seen, "картинку из API должны были разглядеть"
+    assert bot.dialogue.calls, "сообщение с картинкой должно дойти до диалога"
+    assert bot.dialogue.pictures[0] is not None
+    assert browser.sent == [("42", ["Вижу"])]
+
+
+@pytest.mark.asyncio()
+async def test_media_hint_does_not_swallow_the_text():
+    """Картинка не досталась, но слова есть — на слова всё равно отвечаем."""
+    browser = FakeBrowser()
+    bot = make_bot(
+        FakeDialogue([("done", {"text": "Слышу"})]),
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(
+        browser_message(content="посмотри", images=[], has_media=True)
+    )
+
+    assert browser.api_messages == [("42", "1561790000000000000")]
+    assert bot.dialogue.calls, "текст должен дойти до диалога"
+    assert browser.sent == [("42", ["Слышу"])]
+
+
+@pytest.mark.asyncio()
+async def test_empty_message_with_broken_media_is_not_answered():
+    """Картинка не досталась и слов нет — молчим, а не отвечаем в пустоту."""
+    browser = FakeBrowser()
+    bot = make_bot(
+        FakeDialogue([("done", {"text": "Что?"})]),
+        browser=browser,
+        allowed_user_names=("notzer0puck",),
+        self_name="Zera",
+    )
+    await bot._handle_browser_message(
+        browser_message(content="", images=[], has_media=True)
+    )
+
+    assert browser.api_messages == [("42", "1561790000000000000")]
+    assert bot.dialogue.calls == []
+    assert browser.sent == []
 
 
 @pytest.mark.asyncio()

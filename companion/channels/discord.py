@@ -880,9 +880,12 @@ class DiscordCompanion:
         channel_id = str(data.get("channel_id") or "")
         # Картинка в сообщении: в окне у неё только адрес, без текста.
         attachments = from_dom(data)
+        # В сообщении есть что-то похожее на картинку, даже если её адрес
+        # ещё не загрузился: такое сообщение нельзя выбрасывать как пустое.
+        has_media = bool(data.get("has_media"))
         # Тегнули её: к ней обратились, а не просто написали рядом.
         mentioned = bool(data.get("mentioned"))
-        if not (text or attachments) or not channel_id:
+        if not (text or attachments or has_media) or not channel_id:
             return
         guild_id = str(data.get("guild") or "").strip()
         in_context = bool(guild_id) and not mentioned and self._context_open(channel_id)
@@ -904,6 +907,19 @@ class DiscordCompanion:
             return
         # Как и в шлюзе: прочитано — значит прочитано, даже если ответ не ушёл.
         self._remember_id(channel_id, str(data.get("id") or ""))
+        if has_media and not attachments:
+            # В окне видно картинку, но адрес ещё не подставился. API знает
+            # настоящее вложение; без этого сообщение с одной картинкой
+            # выглядело бы пустым и терялось бы.
+            attachments = await self._attachments_from_api(
+                channel_id, str(data.get("id") or "")
+            )
+        if not (text or attachments):
+            log.info(
+                "Discord: в сообщении была картинка, но адрес не удалось достать (канал %s)",
+                channel_id,
+            )
+            return
         if mentioned:
             # Запоминаем, где позвали: «читать выше» нужно в той же беседе.
             self._mention_channel = channel_id
@@ -1111,6 +1127,26 @@ class DiscordCompanion:
         )
 
     # --- вложения -------------------------------------------------------------
+
+    async def _attachments_from_api(
+        self, channel_id: str, message_id: str
+    ) -> list[Attachment]:
+        """Вложения из API, если в окне адрес картинки не разобрался."""
+        browser = self.browser
+        if browser is None or not message_id:
+            return []
+        try:
+            message = await browser.message_from_api(channel_id, message_id)
+        except Exception as exc:  # noqa: BLE001 - API мог не ответить
+            log.info("Discord: вложение через API не достала: %s", exc)
+            return []
+        if not message:
+            return []
+        items = from_message(message)
+        if items:
+            names = ", ".join(item.label for item in items)
+            log.info("Discord: вложение взяла из API (%s)", names)
+        return items
 
     def _note_attachments(self, channel_id: str, attachments: list[Attachment]) -> None:
         """Картинки из сообщения: разглядеть и запомнить, что она увидела."""

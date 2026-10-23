@@ -15,7 +15,9 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
 
@@ -37,8 +39,12 @@ IMAGE_TYPES = {
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif")
 
-# Адрес картинки в окне Discord: аватарки и эмодзи живут по другим путям.
-ATTACHMENT_URL_MARK = "/attachments/"
+# Discord отдаёт вложения и через cdn, и через media-прокси: media умеет
+# резать картинку под размер окна, поэтому в разметке чаще стоит он.
+DISCORD_MEDIA_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+DISCORD_MEDIA_SUFFIXES = (".discordapp.com", ".discordapp.net")
+# Пути, по которым видно, что это вложение, а не аватарка или эмодзи.
+ATTACHMENT_PATH_MARKS = ("/attachments/", "/stickers/", "/external/")
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -94,6 +100,29 @@ class Attachment:
         return self.filename or self.url.rsplit("/", 1)[-1].split("?")[0] or "картинка"
 
 
+def is_discord_attachment_url(url: str) -> bool:
+    """Адрес вложения Discord, а не аватарки, эмодзи или чужого сайта.
+
+    В окне Discord картинка может быть отдана и с ``cdn.discordapp.com``, и с
+    ``media.discordapp.net``. Аватарки и эмодзи лежат по другим путям, их
+    показывать модели нельзя. Чужие сайты тоже не берём: скачивание по
+    произвольной ссылке из переписки — это уже не «посмотреть вложение».
+    """
+    try:
+        parsed = urlparse(str(url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in DISCORD_MEDIA_HOSTS and not host.endswith(DISCORD_MEDIA_SUFFIXES):
+        return False
+    path = parsed.path or ""
+    if any(mark in path for mark in ("/avatars/", "/emojis/", "/icons/")):
+        return False
+    return any(mark in path for mark in ATTACHMENT_PATH_MARKS)
+
+
 def from_message(message: dict[str, Any]) -> list[Attachment]:
     """Вложения из сообщения API Discord."""
     out: list[Attachment] = []
@@ -120,14 +149,20 @@ def from_dom(entry: dict[str, Any]) -> list[Attachment]:
     """Картинки из окна браузера: там у сообщения есть только адреса.
 
     Адрес вытаскивает сам скрипт в окне: только вложения, без аватарок.
+    У таких адресов нет имени файла и типа, поэтому картинку определяем по
+    пути: если расширения нет, пробуем скачать и посмотреть на content-type.
     """
     out: list[Attachment] = []
     for url in entry.get("images") or []:
         text = str(url or "").strip()
-        if not text.startswith("http") or ATTACHMENT_URL_MARK not in text:
+        if not is_discord_attachment_url(text):
             continue
         name = text.split("?")[0].rsplit("/", 1)[-1]
-        out.append(Attachment(url=text, filename=name))
+        # Скрипт в окне уже отобрал только картинки. У вложения без
+        # расширения иначе is_image вернул бы False, и картинка молча
+        # превратилась бы в «файл, который не открывают».
+        content_type = "" if Path(name).suffix else "image/*"
+        out.append(Attachment(url=text, filename=name, content_type=content_type))
     return out
 
 
@@ -172,8 +207,6 @@ async def fetch_image(
 
 def save_image(data: bytes, filename: str = "image.png") -> str:
     """Положить картинку в data/attachments: чтобы можно было посмотреть и позже."""
-    from pathlib import Path
-
     try:
         folder = Path(ATTACHMENT_DIR)
         folder.mkdir(parents=True, exist_ok=True)
@@ -200,7 +233,6 @@ def prepare_image(data: bytes, kind: str = "", filename: str = "image.jpg") -> t
     встраивать. Переводим webp в jpeg и даём имя с расширением.
     """
     import io
-    from pathlib import Path
 
     name = filename or "image.jpg"
     if not Path(name).suffix:
@@ -226,7 +258,6 @@ def read_saved_image(path: str) -> tuple[bytes, str] | None:
     Путь не должен превращаться в способ прочитать что угодно на диске.
     """
     import mimetypes
-    from pathlib import Path
 
     try:
         roots = [Path(folder).resolve() for folder in image_dirs()]
@@ -376,6 +407,7 @@ __all__ = [
     "fetch_image",
     "from_dom",
     "from_message",
+    "is_discord_attachment_url",
     "read_saved_image",
     "save_image",
 ]
