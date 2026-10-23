@@ -32,6 +32,14 @@ _QUOTED_ENTITY = re.compile(
 # Любой кусок в кавычках: из него вырезаем, чтобы слова внутри не мешали.
 _QUOTED_SPAN = re.compile(r"[«\"][^»\"]{0,60}[»\"]")
 
+# Кавычки в заголовке и разделители: «#болото | Гоев ковчег - Discord»,
+# «Диалог — Discord», «Пост - Google Chrome».
+_TITLE_SPLIT = re.compile(r"\s+[|—–-]\s+")
+# Сами слова «сервер» и «канал» названиями не бывают: после вырезания кавычек
+# «канала «#болото» сервера «Гоев ковчег»» превращается в «канала  сервера»,
+# и «сервера» попадает на место названия канала.
+_ENTITY_WORD = re.compile(r"(?:сервер|канал)[а-яё]*", re.IGNORECASE)
+
 # Слова, после которых «канал/сервер» — это не название, а слово.
 _NOT_A_NAME = {
     "он",
@@ -66,6 +74,8 @@ def normalize(name: str) -> str:
 def _clean(raw: str) -> str:
     name = " ".join(str(raw or "").split()).strip("«»\"'# \t.,;:")
     if not name or normalize(name) in _NOT_A_NAME:
+        return ""
+    if _ENTITY_WORD.fullmatch(normalize(name)):
         return ""
     return name
 
@@ -106,11 +116,34 @@ def suspect_names(text: str, known: Iterable[str]) -> list[str]:
     return suspects
 
 
+def name_parts(title: str) -> list[str]:
+    """Названия внутри заголовка окна: «#болото | Гоев ковчег - Discord».
+
+    Заголовок — единственное место, где видно настоящие сервер и канал с его
+    экрана. Целиком он не совпадает ни с одним названием, поэтому сверка
+    объявляла настоящие «болото» и «Гоев ковчег» выдумкой и гоняла кадр
+    по второму кругу.
+    """
+    parts: list[str] = []
+    for chunk in _TITLE_SPLIT.split(str(title or "")):
+        name = chunk.strip()
+        if name and name not in parts:
+            parts.append(name)
+    return parts
+
+
 def known_windows() -> list[str]:
-    """Названия открытых окон: настоящие, а не прочитанные с картинки."""
+    """Названия открытых окон и их части: настоящие, а не прочитанные с картинки."""
     from .screen import list_windows
 
-    return [str(item.get("title") or "") for item in list_windows(limit=20)]
+    out: list[str] = []
+    for item in list_windows(limit=20):
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        out.append(title)
+        out.extend(name_parts(title))
+    return out
 
 
-__all__ = ["suspect_names", "normalize", "known_windows"]
+__all__ = ["known_windows", "name_parts", "normalize", "suspect_names"]
