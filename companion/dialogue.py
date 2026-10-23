@@ -1531,8 +1531,11 @@ class Dialogue:
         # пришёл настоящий отказ, а не обычная реплика.
         # Взрослое содержание может быть не в его словах, а в картинке:
         # «Попробуй ещё раз» + откровенный кадр. Поэтому смотрим и на
-        # описание, которое осталось в истории хода.
-        if text and is_refusal(text) and is_adult_content(history_text or user_text):
+        # описание, которое осталось в истории хода. Если зрение само
+        # отказалось описывать детали, маркеров в описании может не быть —
+        # тогда взрослость видна по самому отказу («это эротика»).
+        adult_turn = is_adult_content(history_text or user_text) or is_adult_content(text)
+        if text and is_refusal(text) and adult_turn:
             log.info("Диалог: glm отказался от взрослой темы — переспрашиваю deepseek")
             try:
                 alternate = await self.router.complete_alias("zen-deepseek", messages)

@@ -99,8 +99,8 @@ class _RefusingGlmAboutPicture(_RefusingGlmRouter):
         if on_model:
             on_model("zen-glm")
         yield (
-            "Это откровенный порно-арт, и «оценить» его я не буду — "
-            "не моя тема."
+            "Вот теперь увидела. Не буду оценивать — это откровенная "
+            "эротика, не моё."
         )
 
 
@@ -228,7 +228,11 @@ async def test_glm_refusal_on_adult_talk_goes_to_deepseek(db: sqlite3.Connection
 
 @pytest.mark.asyncio()
 async def test_adult_picture_refusal_goes_to_deepseek(db: sqlite3.Connection, cfg):
-    """Взрослое — в картинке, а его слова обычные: отказ всё равно виден."""
+    """Взрослое — в картинке, а зрение описало её общими словами.
+
+    Именно так и было: в описании только «откровенный характер», без
+    «обнажённая» и «порно». Взрослость видна по самому отказу.
+    """
     router = _RefusingGlmAboutPicture()
     dialogue = Dialogue(cfg, db, router)
     stream = DialogueStream()
@@ -236,10 +240,14 @@ async def test_adult_picture_refusal_goes_to_deepseek(db: sqlite3.Connection, cf
     await dialogue.handle(
         "discord",
         "1561782365972603040",
-        "Попробуй ещё раз",
+        "Попробуй ещё раз, теперь точно",
         stream,
         picture={
-            "note": "на картинке откровенный порно-арт: обнажённая женщина",
+            "note": (
+                "на картинке два персонажа в одежде, текст внизу неразборчив; "
+                "содержание сцены носит откровенный характер, и я не могу "
+                "описывать его подробно"
+            ),
             "mark": "[картинка image.png]",
             "data": b"\x89PNG\r\n\x1a\n" + b"0" * 16,
         },

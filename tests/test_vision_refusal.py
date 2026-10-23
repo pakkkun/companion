@@ -70,6 +70,9 @@ def test_refusal_is_recognised_without_swallowing_unclear():
     assert not is_refusal("Не могу разобрать, что написано: текст размыт.")
     assert is_adult_refusal(REFUSAL)
     assert is_adult_content("2B обнажена и раздвигает ягодицы.")
+    # Слабое описание без «обнажённая», но сам отказ называет кадр эротикой.
+    assert not is_adult_content("содержание сцены носит откровенный характер")
+    assert is_adult_content("Не буду оценивать — это откровенная эротика.")
     assert not is_adult_content("Как пройти в библиотеку?")
     assert is_vague_adult("В окне двое обнажённых людей в интимной позе.")
     assert not is_vague_adult("Он играет в Heroes III на ноутбуке.")
