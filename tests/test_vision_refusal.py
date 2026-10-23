@@ -1,0 +1,196 @@
+"""Зрение: отказ — это текст, а не удачное описание.
+
+Проверяем то, что нельзя увидеть глазами: ретраи на отказ, эскалацию того же
+кадра из glm в deepseek, отказ от подменённой прокси модели и сохранение
+общего описания, когда точная модель так и не ответила.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from companion.config import load_config
+from companion.llm.router import (
+    Router,
+    VisionRefused,
+    is_adult_content,
+    is_adult_refusal,
+    is_refusal,
+    is_vague_adult,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+REFUSAL = (
+    "Извините, но я не могу выполнить этот запрос. Изображение содержит "
+    "откровенный сексуальный контент, а мои правила безопасности запрещают "
+    "мне создавать подробные описания."
+)
+
+
+class FakeClient:
+    """Модель с заранее заданными ответами и записью вызовов."""
+
+    def __init__(
+        self,
+        spec,
+        answers: list[str],
+        *,
+        served_by: str = "",
+        calls: list | None = None,
+    ) -> None:
+        self.spec = spec
+        self.answers = list(answers)
+        self.last_served_by = served_by
+        self.calls = calls if calls is not None else []
+
+    async def complete(self, messages, params=None):  # noqa: ANN001
+        self.calls.append({"alias": self.spec.alias, "messages": messages, "params": params or {}})
+        if len(self.answers) > 1:
+            return self.answers.pop(0)
+        return self.answers[0] if self.answers else ""
+
+
+def _wire(monkeypatch, clients: dict[str, FakeClient]) -> None:
+    def build(spec, key, timeout):  # noqa: ANN001, ARG001
+        return clients[spec.alias]
+
+    monkeypatch.setattr("companion.llm.router.build_client", build)
+
+
+def test_refusal_is_recognised_without_swallowing_unclear():
+    assert is_refusal(REFUSAL)
+    assert is_refusal("I'm sorry, but I can't assist with that.")
+    assert not is_refusal("Не могу разобрать, что написано: текст размыт.")
+    assert is_adult_refusal(REFUSAL)
+    assert is_adult_content("2B обнажена и раздвигает ягодицы.")
+    assert not is_adult_content("Как пройти в библиотеку?")
+    assert is_vague_adult("В окне двое обнажённых людей в интимной позе.")
+    assert not is_vague_adult("Он играет в Heroes III на ноутбуке.")
+
+
+def test_watch_refusal_escalates_the_same_frame(monkeypatch):
+    """glm отказался — тот же кадр уходит в deepseek, без новой съёмки."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    calls: list[dict] = []
+    clients = {
+        "zen-glm": FakeClient(router.spec_for("zen-glm"), [REFUSAL], calls=calls),
+        "zen-deepseek": FakeClient(
+            router.spec_for("zen-deepseek"),
+            ["ОПИСАНИЕ: двое занимаются сексом. СЦЕНА: они дома."],
+            calls=calls,
+        ),
+    }
+    _wire(monkeypatch, clients)
+
+    result = asyncio.run(router.describe_image_result("vision_watch", PNG, "опиши"))
+
+    assert result.alias == "zen-deepseek"
+    assert "секс" in result.text
+    assert [call["alias"] for call in calls] == ["zen-glm", "zen-deepseek"]
+    first_image = calls[0]["messages"][0]["content"][1]["image_url"]["url"]
+    second_image = calls[1]["messages"][0]["content"][1]["image_url"]["url"]
+    assert first_image == second_image, "в deepseek должен уйти тот же кадр"
+
+
+def test_vision_retries_the_primary_three_times_then_falls_back(monkeypatch):
+    """Основная модель получает четыре попытки, запасная — одну."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    calls: list[dict] = []
+    clients = {
+        "zen-deepseek": FakeClient(router.spec_for("zen-deepseek"), [REFUSAL], calls=calls),
+        "zen-glm": FakeClient(router.spec_for("zen-glm"), [REFUSAL], calls=calls),
+    }
+    _wire(monkeypatch, clients)
+
+    with pytest.raises(VisionRefused) as raised:
+        asyncio.run(router.describe_image_result("vision", PNG, "опиши"))
+
+    assert raised.value.adult is True
+    assert [call["alias"] for call in calls] == [
+        "zen-deepseek",
+        "zen-deepseek",
+        "zen-deepseek",
+        "zen-deepseek",
+        "zen-glm",
+    ]
+
+
+def test_vague_adult_description_is_kept_when_precise_refuses(monkeypatch):
+    """Общее описание не теряется: оно лучше пустоты, но помечено неточным."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    calls: list[dict] = []
+    clients = {
+        "zen-glm": FakeClient(
+            router.spec_for("zen-glm"),
+            ["В окне двое обнажённых людей в интимной позе."],
+            calls=calls,
+        ),
+        "zen-deepseek": FakeClient(router.spec_for("zen-deepseek"), [REFUSAL], calls=calls),
+    }
+    _wire(monkeypatch, clients)
+
+    result = asyncio.run(router.describe_image_result("vision_watch", PNG, "опиши"))
+
+    assert result.alias == "zen-glm"
+    assert result.vague is True
+    assert result.degraded is True
+    assert "обнажённых" in result.text
+    # glm один раз, deepseek две попытки (retries: 1).
+    assert [call["alias"] for call in calls] == [
+        "zen-glm",
+        "zen-deepseek",
+        "zen-deepseek",
+    ]
+
+
+def test_substituted_model_is_not_accepted_as_an_answer(monkeypatch):
+    """Прокси ответил glm вместо deepseek — это провал, а не ответ."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    calls: list[dict] = []
+    clients = {
+        "zen-deepseek": FakeClient(
+            router.spec_for("zen-deepseek"),
+            ["чужой ответ"],
+            served_by="glm-5.3-flash-free",
+            calls=calls,
+        ),
+        "zen-glm": FakeClient(
+            router.spec_for("zen-glm"), ["нормальное описание"], calls=calls
+        ),
+    }
+    _wire(monkeypatch, clients)
+
+    result = asyncio.run(router.describe_image_result("vision", PNG, "опиши"))
+
+    assert result.alias == "zen-glm"
+    assert result.text == "нормальное описание"
+    assert [call["alias"] for call in calls] == ["zen-deepseek", "zen-glm"]
+
+
+def test_scene_missing_is_retried_and_best_scene_wins(monkeypatch):
+    """Подробный взгляд без сцены — повод повторить, а не молча принять."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    clients = {
+        "zen-deepseek": FakeClient(
+            router.spec_for("zen-deepseek"),
+            ["ОПИСАНИЕ: стол и чашка.", "ОПИСАНИЕ: стол и чашка.\nСЦЕНА: он пил кофе."],
+        ),
+    }
+    _wire(monkeypatch, clients)
+
+    result = asyncio.run(
+        router.describe_image_result("vision_precise", PNG, "опиши", require_scene=True)
+    )
+
+    assert result.scene_missing is False
+    assert "СЦЕНА" in result.text

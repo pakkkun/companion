@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import io
 
 from companion.channels.attachments import prepare_image
+from companion.llm.images import data_uri
 
 
 def _webp() -> bytes:
@@ -43,3 +45,16 @@ def test_a_broken_image_is_not_lost():
     data, name = prepare_image(b"not an image", "image/webp", "broken")
     assert data == b"not an image"
     assert name.endswith(".webp")
+
+
+def test_a_large_image_is_downscaled_before_the_model_sees_it():
+    """8-мегабайтный PNG deepseek не успевает прочитать: уменьшаем заранее."""
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (3000, 2000), (20, 40, 60)).save(buffer, format="PNG")
+    uri = data_uri(buffer.getvalue(), max_side=1000, quality=85)
+    assert uri.startswith("data:image/jpeg;base64,")
+    payload = base64.b64decode(uri.split(",", 1)[1])
+    with Image.open(io.BytesIO(payload)) as image:
+        assert max(image.size) <= 1000

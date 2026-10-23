@@ -61,7 +61,7 @@ from .emotions.scars import (
 )
 from .llm.client import LLMError
 from .llm.images import data_uri as image_data_uri
-from .llm.router import Router
+from .llm.router import Router, is_adult_content, is_refusal
 from .machine import sensors
 from .memory.extract import FactExtractor
 from .memory.retrieve import retrieve
@@ -1518,6 +1518,19 @@ class Dialogue:
                 # Служебный мусор не показываем: вместо него — честная фраза.
                 log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
                 text = self._no_words_text()
+        # glm иногда отказывается говорить на взрослую тему, хотя deepseek
+        # её держит. Переключаемся только на таком содержании и только если
+        # пришёл настоящий отказ, а не обычная реплика.
+        if text and is_refusal(text) and is_adult_content(user_text):
+            log.info("Диалог: glm отказался от взрослой темы — переспрашиваю deepseek")
+            try:
+                alternate = await self.router.complete_alias("zen-deepseek", messages)
+            except LLMError as exc:
+                log.warning("Диалог: deepseek тоже не ответил: %s", exc)
+            else:
+                if alternate and not is_refusal(alternate) and not self.parse_tool_call(alternate):
+                    text = alternate
+                    self._turn_model = "zen-deepseek"
         # Проверка имён перед отправкой: выдуманный сервер или канал уходит
         # в чат только один раз — и возвращается потом как правда.
         text = await self._fix_false_names(text, messages, conversation)

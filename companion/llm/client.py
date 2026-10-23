@@ -106,6 +106,10 @@ class BaseClient:
         self.spec = spec
         self.api_key = api_key
         self.timeout = httpx.Timeout(timeout_ms / 1000, connect=10.0)
+        # Прокси может тихо отдать другую модель и назвать её запрошенным
+        # именем. Настоящее имя приходит только в zen_served_by; роутер
+        # сверяет его и не принимает чужой отказ за ответ deepseek.
+        self.last_served_by = ""
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -297,6 +301,7 @@ class OpenAICompatClient(BaseClient):
                 raise LLMBadOutput(f"Модель вернула не JSON: {exc}") from exc
             if not isinstance(data, dict):
                 raise LLMBadOutput("Модель вернула не объект")
+            self.last_served_by = str(data.get("zen_served_by") or "")
             choices = data.get("choices") or []
             if not choices:
                 raise LLMBadOutput("Пустой ответ модели")

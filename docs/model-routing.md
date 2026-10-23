@@ -86,12 +86,21 @@ requires: [stream, tool_call]          # или [stream], [vision], [json_schema
 privacy_default: zero_retention        # личные каналы — только такие
 
 models:
-  zen-minimax:
-    id: minimax-m3.1-flash-free
+  zen-glm:
+    id: glm-5.3-flash-free
     protocol: openai_chat              # авто-определение из каталога
     privacy: zero_retention
+    caps: { context: 131072, output: 8192, vision: true, tools: true }
+  zen-deepseek:
+    id: deepseek-v4.1-flash-free
+    protocol: openai_chat
+    privacy: zero_retention
     caps: { context: 200000, output: 32000, vision: true, tools: true }
-  glm-5.3-flash:
+  zen-nemotron:
+    id: nemotron-3.5-super-vl-free
+    protocol: openai_chat
+    privacy: zero_retention
+  glm-5.3-flash:                       # тот же голос через локальный CLI
     id: glm-5.3-flash-free
     protocol: openai_chat
     privacy: zero_retention
@@ -103,13 +112,6 @@ models:
     id: longcat-2.5-preview-free
     protocol: openai_chat
     privacy: zero_retention
-  nemotron-vl:
-    id: nemotron-3.5-super-vl-free
-    protocol: openai_chat
-    privacy: trial_no_personal_data    # только для не-личных задач
-  jev:
-    id: jev-1.13-free
-    protocol: systemone
   haiku:                                # платный «режим качества», по желанию
     id: claude-haiku-5-5
     protocol: anthropic_messages
@@ -118,47 +120,68 @@ models:
 
 roles:
   dialog:
-    primary: zen-minimax
-    fallbacks: [zen-beam, zen-deepseek, glm-5.3-flash, deepseek-v4.1-flash, longcat-2.5]
-    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 400 }
-    timeout_ms: 25000
+    primary: zen-glm
+    fallbacks: [zen-deepseek, glm-5.3-flash, deepseek-v4.1-flash]
+    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 1000 }
+    timeout_ms: 90000
     retries: 1
 
   appraisal:
-    primary: jev                          # структурный оценщик
-    fallbacks: [zen-minimax, glm-5.3-flash]
-    params: { temperature: 0.2, schema: emotion_v1 }
-    timeout_ms: 6000
-    retries: 2
+    primary: zen-glm
+    fallbacks: [zen-deepseek]
+    params: { temperature: 0.2 }
+    timeout_ms: 12000
+    retries: 0
 
   autonomy:
-    primary: zen-minimax
-    fallbacks: [glm-5.3-flash]
-    params: { temperature: 0.6, schema: decision_v1 }
-    timeout_ms: 8000
+    primary: zen-glm
+    fallbacks: [zen-deepseek]
+    params: { temperature: 0.6 }
+    timeout_ms: 90000
     retries: 1
 
   summary:
-    primary: longcat-2.5                   # длинный ввод
-    fallbacks: [zen-minimax]
+    primary: zen-glm
+    fallbacks: [zen-deepseek]
     params: { temperature: 0.3, max_output_tokens: 2000 }
 
-  vision:
-    primary: nemotron-vl
-    fallbacks: [zen-minimax]
-    params: { temperature: 0.3 }
+  vision:                               # 3 ретрая на отказ и пустоту
+    primary: zen-deepseek
+    fallbacks: [zen-glm]
+    params: { temperature: 0, max_tokens: 1500 }
+    image_max_side: 2000
+    timeout_ms: 45000
+    retries: 3
 
-  thinking:                               # одиночный чат: мысль и её решение
-    primary: zen-minimax
-    fallbacks: [glm-5.3-flash]
+  vision_precise:                       # подробное чтение, сцена по желанию
+    primary: zen-deepseek
+    fallbacks: [zen-glm]
+    params: { temperature: 0, max_tokens: 4000 }
+    image_max_side: 2600
+    timeout_ms: 90000
+    retries: 3
+
+  vision_watch:                         # быстрый датчик, отказ — эскалация
+    primary: zen-glm
+    fallbacks: [zen-deepseek]
+    params: { temperature: 0, max_tokens: 400 }
+    image_max_side: 1600
+    timeout_ms: 15000
+    retries: 1
+    fallback_retries: 1
+    escalate_on_refusal: true
+    escalate_on_vague: true
+
+  thinking:                             # одиночный чат: мысль и её решение
+    primary: zen-glm
+    fallbacks: [zen-deepseek]
     requires: [structured]
     params: { temperature: 0.7 }
     timeout_ms: 60000
     retries: 1
 
-  quality:                                # включается флагом «подумай получше»
+  quality:                              # включается флагом «подумай получше»
     primary: haiku
-    fallbacks: [space-bunny]
     allow_cost: true
 
 budgets:

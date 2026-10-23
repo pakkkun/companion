@@ -66,6 +66,19 @@ def test_her_own_thoughts_are_not_marked_as_data():
     assert "прочитанное" not in text.split("О чём ты думала недавно:")[1][:200]
 
 
+def test_a_thought_is_internal_and_the_reply_addresses_him_as_you():
+    """23.10 она пересказала мысль в Discord: «Он просит запустить её»."""
+    bundle = ContextBundle(
+        channel="discord",
+        thought="Он просит запустить Touhou Luna Nights",
+        thoughts=["Он просит включить игру"],
+    )
+    text = bundle.as_text()
+    assert "внутренняя заметка" in text
+    assert "обращайся к нему «ты», а не «он»" in text
+    assert "не называй его «он» в ответе" in text
+
+
 # --- результаты инструментов --------------------------------------------------
 
 

@@ -22,7 +22,14 @@ from companion.llm.router import ProbeResult, Router
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Модели, которые ушли из апстрима или недоступны: в цепочках их быть не должно.
-DEAD_ALIASES = {"zen-minimax", "minimax-m3.1-flash", "zen-beam", "gemini-flash", "groq-fast"}
+DEAD_ALIASES = {
+    "zen-minimax",
+    "minimax-m3.1-flash",
+    "zen-beam",
+    "zen-mimo",
+    "gemini-flash",
+    "groq-fast",
+}
 
 
 @pytest.fixture()
@@ -123,24 +130,24 @@ def test_failed_probe_benches_model_until_next_check(cfg):
 def test_a_json_only_failure_does_not_silence_the_voice(cfg):
     """Модель, провалившая JSON, остаётся в диалоге: говорить она умеет.
 
-    mimo провалила только JSON — и отстранение от диалога из-за этого
+    deepseek провалил только JSON — и отстранение от диалога из-за этого
     оставило бы её без запасного голоса.
     """
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    router.probes["zen-mimo"] = ProbeResult(
+    router.probes["zen-deepseek"] = ProbeResult(
         ok=False,
         probed_at=now,
         details={
-            "model_id": router.spec_for("zen-mimo").id,
+            "model_id": router.spec_for("zen-deepseek").id,
             "stream": {"ok": True},
             "tool_plan": {"ok": True},
             "json_schema": {"ok": False},
         },
     )
-    assert "zen-mimo" in [s.alias for s in router.chain("dialog", personal=True)]
-    # А на оценку эмоций, где нужен JSON, она не годится.
-    assert "zen-mimo" not in [s.alias for s in router.chain("appraisal", personal=True)]
+    assert "zen-deepseek" in [s.alias for s in router.chain("dialog", personal=True)]
+    # А на оценку эмоций, где нужен JSON, он не годится.
+    assert "zen-deepseek" not in [s.alias for s in router.chain("appraisal", personal=True)]
 
 
 def test_a_dead_stream_benches_the_model_everywhere(cfg):
@@ -253,7 +260,7 @@ def test_failed_call_does_not_claim_the_reply(cfg):
     """Провалившаяся модель ничего не сказала — приписывать ей реплику нельзя."""
     router = Router(cfg)
     router.record_call("dialog", 500.0, True, "zen-glm")
-    router.record_call("dialog", 900.0, False, "zen-mimo")
+    router.record_call("dialog", 900.0, False, "zen-deepseek")
     assert router.alias_for("dialog") == "zen-glm"
 
 
@@ -327,7 +334,7 @@ def test_all_models_benched_still_tried(cfg):
     """
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    for alias in ["zen-glm", "zen-deepseek", "zen-mimo", "glm-5.3-flash", "deepseek-v4.1-flash"]:
+    for alias in ["zen-glm", "zen-deepseek", "glm-5.3-flash", "deepseek-v4.1-flash"]:
         router.probes[alias] = ProbeResult(ok=False, probed_at=now)
 
     aliases = [spec.alias for spec in router.chain("dialog", personal=True)]

@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from companion.memory.extract import _is_transient
-from companion.tools.builtin import register_all
+from companion.tools.builtin import _named_block, register_all
 from companion.tools.registry import Registry
 
 
@@ -182,3 +182,10 @@ def test_the_rubric_tells_her_not_to_store_what_she_read():
     from companion.memory.extract import RUBRIC
 
     assert "прочитала на снимке экрана" in RUBRIC
+
+
+def test_scene_blocks_split_fact_from_fiction():
+    """Сцену нельзя выдать за увиденное: блоки разбираются отдельно."""
+    text = "ОПИСАНИЕ:\nНа экране окно игры.\n\nСЦЕНА:\nОна только что вошла в игру."
+    assert _named_block(text, "ОПИСАНИЕ") == "На экране окно игры."
+    assert _named_block(text, "СЦЕНА") == "Она только что вошла в игру."

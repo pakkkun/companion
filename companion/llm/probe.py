@@ -14,6 +14,8 @@ import sqlite3
 import time
 from typing import Any
 
+import httpx
+
 from ..config import AppConfig
 from .client import LLMAuthError, LLMBadOutput, LLMError, ModelSpec, build_client
 from .router import Router
@@ -132,6 +134,68 @@ async def _check_systemone(client) -> dict[str, Any]:
         return {"ok": bool(data), "sample": data}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": type(exc).__name__}
+
+
+async def check_catalog(config: AppConfig, timeout_s: float = 2.0) -> dict[str, Any]:
+    """Сверить модели из ролей с тем, что реально отдаёт локальный прокси.
+
+    Каталог — единственный честный список: если модели нет в /v1/models,
+    прокси молча подменит её default-моделью. Проверка best-effort: прокси
+    может быть ещё не запущен, и это не повод не стартовать.
+    """
+    router = Router(config)
+    expected: dict[str, str] = {}
+    for role_spec in config.role_models().values():
+        for alias in [role_spec.get("primary"), *(role_spec.get("fallbacks") or [])]:
+            if not alias:
+                continue
+            try:
+                spec = router.spec_for(alias)
+            except KeyError:
+                continue
+            if spec.transport != "http" or not spec.base_url.startswith(
+                ("http://127.0.0.1", "http://localhost")
+            ):
+                continue
+            expected[alias] = spec.id
+    if not expected:
+        return {"ok": True, "checked": 0, "missing": []}
+
+    # Все ожидаемые модели приходят с одного локального прокси.
+    first = router.spec_for(next(iter(expected)))
+    url = first.base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {_key(first)}"}
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception as exc:  # noqa: BLE001 - проверка не должна мешать старту
+        log.info("Каталог моделей не проверен: %s", exc)
+        return {"ok": False, "checked": len(expected), "error": str(exc), "missing": []}
+
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    available = {
+        str(item.get("id") or "")
+        for item in (data or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    missing = sorted(
+        f"{alias}={model_id}" for alias, model_id in expected.items() if model_id not in available
+    )
+    if missing:
+        log.warning(
+            "В каталоге прокси нет моделей из ролей: %s. Прокси подменит их default-моделью.",
+            ", ".join(missing),
+        )
+    else:
+        log.info("Каталог моделей сверен: все %s моделей на месте", len(expected))
+    return {
+        "ok": not missing,
+        "checked": len(expected),
+        "missing": missing,
+        "available": sorted(available),
+    }
 
 
 async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True) -> dict[str, Any]:
@@ -260,4 +324,4 @@ def aliases_to_probe(config: AppConfig, roles: list[str] | None = None) -> list[
     return out
 
 
-__all__ = ["probe_model", "run_probes", "aliases_to_probe"]
+__all__ = ["check_catalog", "probe_model", "run_probes", "aliases_to_probe"]

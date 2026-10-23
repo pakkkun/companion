@@ -256,13 +256,24 @@ async def describe_image(router: Any, data: bytes, *, ask: str = "") -> str:
     if router is None:
         return ""
     question = ask or DESCRIBE_ASK
+    from ..llm.router import VisionRefused
+    from ..text import clamp
+
     try:
-        text = await router.describe_image("vision", data, question)
+        if hasattr(router, "describe_image_result"):
+            result = await router.describe_image_result("vision", data, question)
+            text = result.text
+            if result.degraded:
+                text = f"неточно: {text}"
+        else:
+            text = await router.describe_image("vision", data, question)
+    except VisionRefused:
+        # Это не «пусто», а честный отказ всех моделей: пусть она так и
+        # скажет, вместо того чтобы выдумывать содержание.
+        return "все модели зрения отказались"
     except Exception as exc:  # noqa: BLE001 - модель молчит, это не повод падать
         log.info("Картинку не разглядели: %s", exc)
         return ""
-    from ..text import clamp
-
     return clamp((text or "").strip(), DESCRIPTION_LIMIT)
 
 

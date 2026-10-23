@@ -71,6 +71,25 @@ class _DeadRouter:
         yield  # pragma: no cover - нужен, чтобы функция осталась генератором
 
 
+class _RefusingGlmRouter(_DeadRouter):
+    """glm отказывается от взрослой темы, deepseek — нет."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alias_calls: list[str] = []
+
+    async def stream(self, role: str, messages, params=None, **kwargs):
+        self.calls.append(role)
+        on_model = kwargs.get("on_model")
+        if on_model:
+            on_model("zen-glm")
+        yield "Извините, но я не могу выполнить этот запрос: правила безопасности запрещают."
+
+    async def complete_alias(self, alias: str, messages, **kwargs):
+        self.alias_calls.append(alias)
+        return "Да, это порно-арт. И что ты хочешь услышать?"
+
+
 class _FakeGateway:
     """Шлюз-заглушка: запоминает, что у него попросили, и ничего не делает."""
 
@@ -172,6 +191,25 @@ async def test_plain_message_gets_the_honest_refusal(db: sqlite3.Connection, cfg
         events.append(stream.queue.get_nowait())
     errors = [event for event in events if event.type == "error"]
     assert errors and "не смогла" in errors[-1].data["reason"]
+
+
+@pytest.mark.asyncio()
+async def test_glm_refusal_on_adult_talk_goes_to_deepseek(db: sqlite3.Connection, cfg):
+    """На взрослой теме отказ glm — повод дать слово deepseek, а не сдаться."""
+    router = _RefusingGlmRouter()
+    dialogue = Dialogue(cfg, db, router)
+    stream = DialogueStream()
+
+    await dialogue.handle(
+        "discord",
+        "1561782365972603040",
+        "На картинке 2B обнажена и раздвигает ягодицы. Что думаешь?",
+        stream,
+        owner=True,
+    )
+
+    assert router.alias_calls == ["zen-deepseek"]
+    assert stream.final_text.startswith("Да, это порно-арт")
 
 
 @pytest.mark.asyncio()

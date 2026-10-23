@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..llm.router import VisionRefused, VisionResult
 from .screen import (
     READ_SCREEN_RULES,
     active_window_region,
@@ -136,6 +137,9 @@ class ScreenWatcher:
         # Насколько замедлиться после отказа апстрима.
         self.backoff_seconds = 0.0
         self.last_error = ""
+        # Последний отказ был именно на взрослый кадр: это сигнал «заметила»,
+        # даже если детали прочитать не удалось.
+        self.last_refused_adult = False
 
     # --- режим слежения -----------------------------------------------------
 
@@ -306,15 +310,21 @@ class ScreenWatcher:
                 "Движок мог пропустить мелкое: видишь слово, которого в списке "
                 "нет, — напиши, но скажи, что не уверена."
             )
-        text = await self._describe(shot, role=ROLE_LOOK, precise=False, ask=ask)
-        if not text:
+        result = await self._describe_result(shot, role=ROLE_LOOK, precise=False, ask=ask)
+        if result is None or not result.text:
             self._forget_old(shots_dir, keep=shot)
-            return {"ok": False, "reason": "модель не описала кадр"}
+            reason = (
+                "все модели зрения отказались"
+                if self.last_refused_adult or self.last_error == "все модели зрения отказались"
+                else "модель не описала кадр"
+            )
+            return {"ok": False, "reason": reason}
+        text = result.text
         suspects = suspect_names(text, known)
         if suspects:
             # Назвала то, чего нет: она перечитывает кадр с подсказкой.
             log.info("Взгляд на экран: названы несуществующие имена: %s", ", ".join(suspects))
-            fixed = await self._describe(
+            fixed = await self._describe_result(
                 shot,
                 role=ROLE_LOOK,
                 precise=False,
@@ -323,19 +333,21 @@ class ScreenWatcher:
                 )
                 + self._correction(suspects),
             )
-            if fixed:
-                text = fixed
+            if fixed is not None and fixed.text:
+                result = fixed
+                text = result.text
                 suspects = suspect_names(text, known)
         if self._unclear(text) and bool(self._setting("escalate", True)):
             # Что-то не разобралось: она перечитывает кадр в натуральную
             # величину. Дороже, но зато не остаётся с догадкой.
             precise_shot = self._capture_precise(shots_dir, region)
             if precise_shot is not None:
-                precise_text = await self._describe(
+                precise = await self._describe_result(
                     precise_shot, role=ROLE_PRECISE, precise=True
                 )
-                if precise_text:
-                    text = precise_text
+                if precise is not None and precise.text:
+                    result = precise
+                    text = result.text
                     shot = precise_shot
         self._last_digest = digest
         self._last_look = time.monotonic()
@@ -347,6 +359,8 @@ class ScreenWatcher:
             "window": title,
             "image": str(shot),
             "suspects": suspects,
+            "vague": result.vague,
+            "model": result.alias,
         }
 
     async def known_names(self) -> list[str]:
@@ -401,22 +415,42 @@ class ScreenWatcher:
                 "Движок мог пропустить мелкое: видишь слово, которого в списке "
                 "нет, — напиши, но скажи, что не уверена."
             )
-        text = await self._describe(shot, role=ROLE_WATCH, precise=False, ask=ask)
-        if not text:
+        result = await self._describe_result(shot, role=ROLE_WATCH, precise=False, ask=ask)
+        if result is None or not result.text:
             self._forget_old(shots_dir, keep=shot)
+            if self.last_refused_adult:
+                # Отказ — это уже «заметила». Детали deepseek не дал, но
+                # факт откровенного кадра честнее сохранить с пометкой, чем
+                # делать вид, что ничего не было.
+                self._last_digest = digest
+                self._last_look = time.monotonic()
+                self._last_describe = self._last_look
+                return {
+                    "ok": True,
+                    "text": "",
+                    "noticed": True,
+                    "refused": True,
+                    "vague": True,
+                    "window": title,
+                    "image": str(shot),
+                    "ocr": ocr_text,
+                    "suspects": [],
+                }
             return {"ok": False, "reason": "модель не описала кадр"}
+        text = result.text
         suspects = suspect_names(text, known)
         if suspects:
             log.info("Слежение: названы несуществующие имена: %s", ", ".join(suspects))
-            fixed = await self._describe(
+            fixed = await self._describe_result(
                 shot,
                 role=ROLE_WATCH,
                 precise=False,
                 ask=self._ask_with_truth(precise=False, window=title, known=known)
                 + self._correction(suspects),
             )
-            if fixed:
-                text = fixed
+            if fixed is not None and fixed.text:
+                result = fixed
+                text = result.text
                 suspects = suspect_names(text, known)
         self._last_digest = digest
         self._last_look = time.monotonic()
@@ -429,6 +463,8 @@ class ScreenWatcher:
             "image": str(shot),
             "ocr": ocr_text,
             "suspects": suspects,
+            "vague": result.vague,
+            "model": result.alias,
         }
 
     # --- детали -------------------------------------------------------------
@@ -462,30 +498,58 @@ class ScreenWatcher:
             return ""
         return read_text_in_image(shot)
 
-    async def _describe(
-        self, shot: Path, *, role: str, precise: bool, ask: str | None = None
-    ) -> str:
+    async def _describe_result(
+        self,
+        shot: Path,
+        *,
+        role: str,
+        precise: bool,
+        ask: str | None = None,
+        max_attempts: int | None = None,
+    ) -> VisionResult | None:
         """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
-        # Наружный предел ожидания — не меньше, чем таймаут самой роли: иначе
-        # роль с длинным ответом (точное чтение кадра — 90 с) недостижима.
+        # Наружный предел ожидания — не меньше, чем самый долгий таймаут
+        # модели в роли: deepseek в слежении думает дольше glm.
+        self.last_refused_adult = False
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
         try:
-            role_timeout = float(self.router.role_timeout_seconds(role))
+            role_spec = self.router.config.role_models().get(role, {})
+            per_model = role_spec.get("timeouts_ms") or {}
+            role_timeout = max(
+                [float(role_spec.get("timeout_ms", 0) or 0), *[float(v) for v in per_model.values()]]
+            ) / 1000.0
         except Exception:  # noqa: BLE001 - таймаут роли — украшение, а не причина
-            role_timeout = 0.0
+            try:
+                role_timeout = float(self.router.role_timeout_seconds(role))
+            except Exception:  # noqa: BLE001
+                role_timeout = 0.0
         timeout = max(timeout, role_timeout + 5.0)
         try:
             data = await asyncio.to_thread(shot.read_bytes)
-            description = await asyncio.wait_for(
-                self.router.describe_image(
-                    role, data, ask if ask is not None else self._ask(precise=precise)
-                ),
-                timeout=timeout,
-            )
+            prompt = ask if ask is not None else self._ask(precise=precise)
+            if hasattr(self.router, "describe_image_result"):
+                result = await asyncio.wait_for(
+                    self.router.describe_image_result(
+                        role, data, prompt, max_attempts=max_attempts
+                    ),
+                    timeout=timeout,
+                )
+            else:
+                # Тесты и внешние роутеры могут уметь только простой вызов.
+                text = await asyncio.wait_for(
+                    self.router.describe_image(role, data, prompt), timeout=timeout
+                )
+                result = VisionResult(text=str(text or "").strip())
         except TimeoutError:
             log.info("Взгляд на экран: модель не ответила за %s с", timeout)
             self.last_error = "модель не ответила вовремя"
-            return ""
+            return None
+        except VisionRefused as exc:
+            # Отказ — не пустота и не ошибка сети: о нём надо сказать честно.
+            self.last_refused_adult = bool(exc.adult)
+            self.last_error = str(exc) or "все модели зрения отказались"
+            log.info("Взгляд на экран: %s", self.last_error)
+            return None
         except Exception as exc:  # noqa: BLE001 - взгляд не обязан получаться
             # У некоторых ошибок сообщение пустое, и в логе оставалось «не
             # удался: » — по такой строке не понять, что стряслось.
@@ -493,10 +557,22 @@ class ScreenWatcher:
             log.info("Взгляд на экран не удался: %s", detail)
             self.last_error = detail
             self._note_failure(exc)
-            return ""
+            return None
+        if not isinstance(result, VisionResult):
+            result = VisionResult(text=str(result or "").strip())
+        if not result.text:
+            self.last_error = "модель не описала кадр"
+            return None
         self.last_error = ""
         self.backoff_seconds = 0.0
-        return str(description or "").strip()
+        return result
+
+    async def _describe(
+        self, shot: Path, *, role: str, precise: bool, ask: str | None = None
+    ) -> str:
+        """Текст описания — для перечитывания кадра с подсказкой."""
+        result = await self._describe_result(shot, role=role, precise=precise, ask=ask)
+        return result.text if result is not None else ""
 
     def _unclear(self, text: str) -> bool:
         """Призналась ли модель, что не разобрала кадр."""

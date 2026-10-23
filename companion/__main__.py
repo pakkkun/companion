@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from pathlib import Path
 
@@ -44,6 +45,15 @@ def _serve(args: argparse.Namespace) -> int:
         prune_screenshots(cfg.paths.screenshots_dir, keep=cfg.paths.screenshots_keep)
     except Exception as exc:  # noqa: BLE001 - уборка не должна мешать старту
         print(f"Старые снимки не убраны: {exc}")
+    # Сверить роли с каталогом прокси до первого запроса: неизвестный id
+    # прокси молча подменяет default-моделью, и зрение «на deepseek» может
+    # на деле оказаться glm.
+    try:
+        from .llm.probe import check_catalog
+
+        asyncio.run(check_catalog(cfg))
+    except Exception as exc:  # noqa: BLE001 - сверка не должна мешать старту
+        print(f"Каталог моделей не проверен: {exc}")
     print(f"Companion v{__version__}: http://{host}:{port}")
     print(f"Панель: http://{host}:{port}/   Health: http://{host}:{port}/api/health")
     uvicorn.run(

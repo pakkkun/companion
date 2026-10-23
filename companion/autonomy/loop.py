@@ -290,7 +290,17 @@ class AutonomyLoop:
         look = await self.watcher.look_live()
         if not look.get("ok"):
             return
-        note = f"увидела в окне «{look.get('window') or ''}»: {look.get('text')}"
+        text = str(look.get("text") or "").strip()
+        if not text and look.get("noticed"):
+            # Отказ модели уже значит «там что-то есть». Не выдумываем
+            # деталей, но и не делаем вид, что кадр был пустым.
+            text = "что-то откровенное, но детали не разглядела"
+            look["text"] = text
+        if not text:
+            return
+        if look.get("vague"):
+            text = f"неточно: {text}"
+        note = f"увидела в окне «{look.get('window') or ''}»: {text}"
         self.noticer.record(note, kind=WATCH_KIND)
         log.info("Слежение: %s", note[:140])
         self._remember_look(look)
@@ -309,6 +319,9 @@ class AutonomyLoop:
         text = str(look.get("text") or "").strip()
         if not text:
             return
+        vague = bool(look.get("vague"))
+        if vague:
+            text = f"неточно: {text}"
         try:
             category = ensure_category(self.conn, "На его экране")
             existing = find_by_title(self.conn, window or "что было на экране")
@@ -318,7 +331,7 @@ class AutonomyLoop:
                 text=text,
                 category_id=int(category["id"]) if category else None,
                 source="слежение",
-                confidence=0.5,
+                confidence=0.3 if vague else 0.5,
                 record_id=int(existing["id"]) if existing else None,
             )
         except Exception as exc:  # noqa: BLE001 - база знаний не должна ломать слежение

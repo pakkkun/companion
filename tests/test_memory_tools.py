@@ -1,4 +1,4 @@
-"""Проверки памяти, инструментов и разбора вызовов."""
+﻿"""Проверки памяти, инструментов и разбора вызовов."""
 
 from __future__ import annotations
 
@@ -266,7 +266,7 @@ def test_unavailable_model_is_reported_honestly():
     """Правда вместо выдумки: без модели она не сочиняет реплику."""
     from companion.llm.client import LLMUnavailable
 
-    quota = Dialogue._unavailable_text(LLMUnavailable("minimax-m3.1-flash-free: provider.quota: Rate limit"))
+    quota = Dialogue._unavailable_text(LLMUnavailable("deepseek-v4.1-flash-free: provider.quota: Rate limit"))
     assert "лимит" in quota
     assert Dialogue._unavailable_text(TimeoutError("timed out")) != quota
 
@@ -385,11 +385,11 @@ async def test_honest_refusal_stays_in_history(db: sqlite3.Connection):
             return False
 
         async def stream(self, *args, **kwargs):
-            raise LLMUnavailable("zen-minimax: provider.quota: limit reached")
+            raise LLMUnavailable("zen-deepseek: provider.quota: limit reached")
             yield  # pragma: no cover - генератор ради сигнатуры
 
         async def structured(self, *args, **kwargs):
-            raise LLMUnavailable("zen-minimax: provider.quota: limit reached")
+            raise LLMUnavailable("zen-deepseek: provider.quota: limit reached")
 
     dialogue = Dialogue(load_config(REPO_ROOT), db, DeadRouter())
     await dialogue.handle("web", "local", "привет")

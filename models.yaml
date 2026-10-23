@@ -55,38 +55,16 @@ providers:
 
 models:
   # --- Бесплатные через локальный zen-proxy (zero-retention) -----------------
-  # 22.10: minimax исчез из апстрима («provider.no-route» и через прокси, и
-  # через CLI). Алиас оставлен на память: появится снова — его возвращает
-  # одна строка в роли. В ролях его больше нет, иначе каждый ход тратит
-  # попытку на мёртвую модель.
   # Порядок неслучаен: glm отвечает быстрее всех (3 с) и держит JSON и зрение,
-  # deepseek и mimo точнее в JSON, но думают дольше.
-  zen-minimax:
-    id: minimax-m3.1-flash-free
-    provider: zen_proxy
-    privacy: zero_retention
-    params: { reasoning_effort: minimal }   # меньше размышлений — меньше пауза перед ответом
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
-  # 22.10: beam недоступен в стране и отваливается таймаутом. Из ролей убран.
-  zen-beam:
-    id: beam-free
-    provider: zen_proxy
-    privacy: zero_retention
-    params: { reasoning_effort: minimal }
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
+  # deepseek точнее в JSON и на откровенных кадрах, но думает дольше.
   zen-deepseek:
     id: deepseek-v4.1-flash-free
     provider: zen_proxy
     privacy: zero_retention
     params: { reasoning_effort: minimal }
     caps: { context: 200000, output: 32000, vision: true, tools: true }
-  zen-mimo:
-    id: mimo-v2.6-flash-free
-    provider: zen_proxy
-    privacy: zero_retention
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
-  # Зрение, которое отвечает быстро: на кадр уходит 3–10 с, а у minimax
-  # 20–45 с — для живого режима это разница между «смотрю» и «отстала».
+  # Зрение, которое отвечает быстро: на кадр уходит 3–10 с — для живого
+  # режима это разница между «смотрю» и «отстала».
   zen-nemotron:
     id: nemotron-3.5-super-vl-free
     provider: zen_proxy
@@ -103,11 +81,6 @@ models:
     caps: { context: 131072, output: 8192, vision: true, tools: true }
 
   # --- Бесплатные через OpenCode CLI (zero-retention) ------------------------
-  minimax-m3.1-flash:
-    id: minimax-m3.1-flash-free
-    provider: opencode_cli
-    privacy: zero_retention
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
   glm-5.3-flash:
     id: glm-5.3-flash-free
     provider: opencode_cli
@@ -149,14 +122,12 @@ models:
 
 roles:
   dialog:
-    # 22.10: минимакс ушёл из апстрима (provider.no-route и через прокси, и
-    # через CLI), beam недоступен в стране, gemini и groq без ключей.
     # Замер по пять ответов на модель: glm 3.2 с и самый живой голос,
-    # deepseek 3.9 с, mimo 17 с. Поэтому glm первым, deepseek запасным.
+    # deepseek 3.9 с. Поэтому glm первым, deepseek запасным.
     primary: zen-glm
     # Две последние — тот же glm и deepseek, но через локальный CLI: если
     # прокси ляжет, она продолжит говорить, а не замолчит.
-    fallbacks: [zen-deepseek, zen-mimo, glm-5.3-flash, deepseek-v4.1-flash]
+    fallbacks: [zen-deepseek, glm-5.3-flash, deepseek-v4.1-flash]
     requires: [stream, tool_call]
     # Лимит ответа — 1000, а не 400: модель на длинном промпте часть лимита
     # съедает размышлениями, и до текста не доходит (в логах было видно
@@ -186,7 +157,7 @@ roles:
 
   autonomy:
     primary: zen-glm
-    fallbacks: [zen-deepseek, zen-mimo]
+    fallbacks: [zen-deepseek]
     requires: [structured]
     params: { temperature: 0.6 }
     timeout_ms: 90000
@@ -194,7 +165,7 @@ roles:
 
   summary:
     primary: zen-glm
-    fallbacks: [zen-deepseek, zen-mimo]
+    fallbacks: [zen-deepseek]
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
     timeout_ms: 90000
@@ -202,44 +173,64 @@ roles:
     retries: 1
 
   vision:
-    # Экран — это личное: сначала zero-retention модель, у которой есть зрение.
-    # 22.10 замер на картинке с текстом: glm 1.1 с, deepseek 2.0 с,
-    # nemotron 2.5 с, mimo 4.7 с — и все четыре прочитали надпись. Первым glm.
-    primary: zen-glm
-    fallbacks: [zen-deepseek, zen-mimo]
+    # Экран — это личное: только zero-retention модели со зрением.
+    # Откровенные кадры glm часто отказывается читать, deepseek читает
+    # точнее — поэтому здесь он первый, а glm остаётся запасным на случай
+    # ошибки сети. Три ретрая: отказ бесплатной модели стохастичен.
+    primary: zen-deepseek
+    fallbacks: [zen-glm]
     requires: [vision]
-    # Температура 0: один и тот же кадр должен читаться одинаково. При 0.3 модель
-    # зрения на мелком тексте то читала «Godfrey Icon», то «Clifford Icon».
-    params: { temperature: 0 }
-    timeout_ms: 20000
-    retries: 1
+    # Температура 0: один и тот же кадр должен читаться одинаково.
+    # 1500 токенов: deepseek часть лимита съедает размышлениями; если текст
+    # всё равно пуст, клиент повторит с тройным лимитом.
+    params: { temperature: 0, max_tokens: 1500 }
+    # 8-мегабайтный PNG deepseek не успевает прочитать за 45 с: кадр
+    # уменьшается до 2000 px, чего хватает для описания и крупного текста.
+    image_max_side: 2000
+    image_quality: 90
+    timeout_ms: 45000
+    retries: 3
 
   vision_precise:
-    # Перечитывание кадра в натуральную величину, когда текст не разобрался.
-    primary: zen-glm
-    fallbacks: [zen-deepseek, zen-mimo]
+    # Подробное чтение кадра: описание и (по запросу) сцена. Дольше, поэтому
+    # таймаут и лимит ответа больше.
+    primary: zen-deepseek
+    fallbacks: [zen-glm]
     requires: [vision]
-    params: { temperature: 0 }
+    params: { temperature: 0, max_tokens: 4000 }
+    # Точный взгляд: больше пикселей, чтобы не потерять мелкий текст.
+    image_max_side: 2600
+    image_quality: 92
     timeout_ms: 90000
-    retries: 1
+    retries: 3
 
   vision_watch:
     # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
     # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
+    # glm — быстрый датчик; его отказ на откровенном кадре сразу отправляет
+    # тот же кадр в deepseek. Две попытки у deepseek: дольше ждать нельзя,
+    # экран уже уедет.
     primary: zen-glm
     fallbacks: [zen-deepseek]
     requires: [vision]
-    params: { temperature: 0 }
-    # Слежение берёт кадр каждые несколько секунд: зависшая модель здесь
-    # дороже всего.
+    params: { temperature: 0, max_tokens: 400 }
+    # Слежение смотрит на окно, а не на фотографию: 1600 px достаточно.
+    image_max_side: 1600
+    image_quality: 85
     timeout_ms: 15000
-    retries: 0
+    retries: 1
+    # У deepseek две попытки: одна — эскалация, вторая — запас на отказ.
+    fallback_retries: 1
+    escalate_on_refusal: true
+    escalate_on_vague: true
+    # deepseek думает дольше glm: на одном кадре ему нужен свой запас.
+    timeouts_ms: { zen-deepseek: 30000 }
 
   thinking:
     # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
     # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
     primary: zen-glm
-    fallbacks: [zen-deepseek, zen-mimo]
+    fallbacks: [zen-deepseek]
     requires: [structured]
     params: { temperature: 0.7 }
     timeout_ms: 60000
@@ -247,8 +238,7 @@ roles:
 
   quality:
     # Запасная роль «подороже и поумнее»: в коде пока не вызывается, но
-    # пусть будет живой. 22.10: fallback на minimax был мёртвым (модель ушла
-    # из апстрима) — лучше бесплатная glm, чем пустая строка в цепочке.
+    # пусть будет живой.
     primary: haiku
     fallbacks: [zen-glm]
     allow_cost: true

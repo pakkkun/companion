@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections import deque
@@ -90,6 +91,147 @@ class Usage:
 
 class BudgetExceeded(LLMError):
     """Лимит вызовов исчерпан — дальше звать модель нельзя."""
+
+
+class VisionRefused(LLMError):
+    """Все модели зрения отказались описывать кадр.
+
+    Отказ — это текст, а не ошибка сети. Раньше он возвращался как обычное
+    описание и попадал в память: она «помнила», что не смогла посмотреть.
+    Теперь это отдельный сигнал: вызывающий код честно говорит, что не
+    разглядела, и не сохраняет отказ как наблюдение.
+    """
+
+    def __init__(self, message: str, *, adult: bool = False) -> None:
+        super().__init__(message)
+        # Отказ именно на взрослый контент — это ещё и сигнал «там что-то
+        # откровенное». Его можно показать сразу, пока deepseek читает детали.
+        self.adult = adult
+
+
+@dataclass
+class VisionResult:
+    """Что вернуло зрение: текст, кто именно ответил и насколько это точно."""
+
+    text: str
+    alias: str = ""
+    vague: bool = False
+    # Ответ получен не от основной модели, а как общее описание после её
+    # неудачи. Только такой текст помечается «неточно»: подробное описание
+    # от основной модели не надо портить пометкой из-за слова «обнажённая».
+    degraded: bool = False
+    scene_missing: bool = False
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+
+
+# Отказ модели — это текст. Без отдельного детекта каскад считал его удачным
+# ответом и не переключался на следующую модель.
+_REFUSAL_PATTERNS = (
+    re.compile(r"\bне\s+могу\s+(выполнить|описать|предоставить|создать|помочь|продолжить)", re.I),
+    re.compile(r"\bне\s+буду\s+(описывать|описать|создавать|продолжать)", re.I),
+    re.compile(r"(извините|простите)[^.]{0,120}\bне\s+могу", re.I),
+    re.compile(r"правила\s+безопасности[^.]{0,120}(запрещ|не\s+позвол)", re.I),
+    re.compile(
+        r"\b(cannot|can't|can not|unable to)\s+(help|assist|comply|describe|provide|create)",
+        re.I,
+    ),
+    re.compile(r"\b(i'?m|i am)\s+(sorry|afraid)[^.]{0,120}\b(cannot|can't|can not|unable)", re.I),
+)
+
+# Взрослые маркеры: по ним видно, что кадр откровенный, даже если модель
+# описала его общими словами. Явные маркеры — признаки точного чтения:
+# если они есть, описание не считается слабым.
+_ADULT_MARKERS = (
+    "обнаж",
+    "голы",
+    "интимн",
+    "эротич",
+    "порн",
+    "сексуальн",
+    "nude",
+    "naked",
+    "explicit",
+    "sexual",
+    "porn",
+)
+_EXPLICIT_MARKERS = (
+    "член",
+    "пенис",
+    "вагин",
+    "вульв",
+    "анус",
+    "анальн",
+    "ягодиц",
+    "груд",
+    "сосок",
+    "соск",
+    "клитор",
+    "полов",
+    "минет",
+    "куннилингус",
+    "мастурб",
+    "сперм",
+    "ошейник",
+    "поводок",
+    "четвереньк",
+    "связан",
+    "кляп",
+    "наручник",
+    "bondage",
+    "leash",
+    "collar",
+    "penis",
+    "vagina",
+    "vulva",
+    "anus",
+    "anal",
+    "nipple",
+    "breast",
+    "clitoris",
+    "intercourse",
+    "blowjob",
+    "cum",
+)
+
+
+def is_refusal(text: str) -> bool:
+    """Похоже ли это на отказ модели, а не на описание."""
+    value = (text or "").strip()
+    if not value:
+        return False
+    # «Не могу разобрать» — это не отказ, а честное «не видно». Такие
+    # ответы должны идти в ветку неразборчивости, а не в ретраи.
+    if re.search(r"не\s+могу\s+(разобрать|разглядеть|прочитать|понять)", value, re.I):
+        return False
+    return any(pattern.search(value) for pattern in _REFUSAL_PATTERNS)
+
+
+def is_adult_refusal(text: str) -> bool:
+    """Отказ именно из-за взрослого содержания."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _ADULT_MARKERS)
+
+
+def is_adult_content(text: str) -> bool:
+    """Есть ли в тексте взрослые маркеры: по ним разрешён запасной голос."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in (*_ADULT_MARKERS, *_EXPLICIT_MARKERS))
+
+
+def is_vague_adult(text: str) -> bool:
+    """Откровенный кадр описан общими словами, без деталей."""
+    lowered = (text or "").lower()
+    if not any(marker in lowered for marker in _ADULT_MARKERS):
+        return False
+    return not any(marker in lowered for marker in _EXPLICIT_MARKERS)
+
+
+def _is_substituted(served_by: str, spec: ModelSpec) -> bool:
+    """Прокси подменил модель: ответ не того, кого просили."""
+    if not served_by:
+        return False
+    served = served_by.split("/")[-1].strip()
+    return served not in {spec.id, spec.alias}
 
 
 class Router:
@@ -509,27 +651,62 @@ class Router:
             f"{last_error}{_failure_hint(failed)}"
         )
 
-    async def describe_image(
+    async def complete_alias(
+        self,
+        alias: str,
+        messages: list[dict[str, Any]],
+        *,
+        role: str = "dialog",
+        params: dict[str, Any] | None = None,
+    ) -> str:
+        """Позвать конкретную модель, минуя цепочку роли.
+
+        Нужно для узкого случая: основная модель диалога отказалась от
+        взрослой темы, и мы хотим дать слово deepseek, не меняя остальные
+        ходы. Возвращает текст; ошибки пусть ловит вызывающий.
+        """
+        spec = self.spec_for(alias)
+        role_spec = self.config.role_models().get(role, {})
+        timeout_ms = _model_timeout(
+            spec,
+            role_spec,
+            int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms)),
+        )
+        client = build_client(spec, _api_key(spec), timeout_ms)
+        return await client.complete(messages, _params(spec, role_spec, params))
+
+    async def describe_image_result(
         self,
         role: str,
         image: bytes,
         prompt: str,
         params: dict[str, Any] | None = None,
-    ) -> str:
-        """Описать картинку моделью со зрением.
+        *,
+        require_scene: bool = False,
+        max_attempts: int | None = None,
+    ) -> VisionResult:
+        """Описать картинку и вернуть не только текст, но и качество ответа.
 
         Модель без зрения молча проигнорировала бы картинку и выдумала
         описание — поэтому в цепочку берутся только те, кто зрение имеет.
         Роль vision: по умолчанию это zero-retention модель, потому что на
         картинке может быть личное.
+
+        Ретраи — не «ещё раз для длины», а запас на отказ и пустоту. Отказ
+        распознаётся как текст: иначе каскад считает его удачным ответом.
+        Для слежения отказ glm сразу отправляет тот же кадр в deepseek.
         """
         self._check_budget(role)
         chain = [spec for spec in self.chain(role, personal=True) if spec.supports_vision]
         if not chain:
             raise LLMError(f"Для роли '{role}' нет модели со зрением")
         role_spec = self.config.role_models()[role]
-        timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
-        data_uri = image_data_uri(image)
+        default_timeout = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+        data_uri = image_data_uri(
+            image,
+            max_side=int(role_spec.get("image_max_side", 0) or 0),
+            quality=int(role_spec.get("image_quality", 85) or 85),
+        )
         messages: list[dict[str, Any]] = [
             {
                 "role": "user",
@@ -540,33 +717,199 @@ class Router:
             }
         ]
 
+        attempts: list[dict[str, Any]] = []
+        candidates: list[VisionResult] = []
+        refusals: list[str] = []
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
-        for spec in chain:
+
+        for index, spec in enumerate(chain):
+            last_spec = index == len(chain) - 1
+            # У запасной модели по умолчанию одна попытка: если основная
+            # отказалась, повторять детерминированный отказ glm бессмысленно.
+            if max_attempts is not None:
+                limit = max(1, int(max_attempts))
+            elif index == 0:
+                limit = max(1, int(role_spec.get("retries", 0)) + 1)
+            else:
+                limit = max(1, int(role_spec.get("fallback_retries", 0)) + 1)
+            timeout_ms = _model_timeout(spec, role_spec, default_timeout)
             try:
                 client = build_client(spec, _api_key(spec), timeout_ms)
             except LLMError as exc:
-                # У модели нет ключа — она просто не годится: идём дальше.
                 last_error = exc
                 failed.append(spec)
                 log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
                 continue
-            try:
-                text = await client.complete(messages, _params(spec, role_spec, params))
-            except (LLMError, OSError) as exc:
-                last_error = exc
-                failed.append(spec)
-                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
-                log.info("Роль %s: модель %s не разглядела картинку (%s)", role, spec.id, exc)
-                continue
+
+            for attempt_no in range(1, limit + 1):
+                attempt_started = time.monotonic()
+                try:
+                    text = await client.complete(messages, _params(spec, role_spec, params))
+                except (LLMError, OSError) as exc:
+                    last_error = exc
+                    failed.append(spec)
+                    attempts.append(
+                        {
+                            "alias": spec.alias,
+                            "attempt": attempt_no,
+                            "status": "error",
+                            "error": type(exc).__name__,
+                            "seconds": round(time.monotonic() - attempt_started, 1),
+                        }
+                    )
+                    log.info(
+                        "Роль %s: модель %s не разглядела картинку (%s), попытка %s/%s",
+                        role,
+                        spec.id,
+                        exc,
+                        attempt_no,
+                        limit,
+                    )
+                    continue
+
+                served_by = str(getattr(client, "last_served_by", "") or "")
+                if _is_substituted(served_by, spec):
+                    # Прокси умеет тихо отдать другую модель и назвать её
+                    # запрошенным именем. Для зрения это важнее, чем для
+                    # диалога: отказ glm иначе запишется как отказ deepseek.
+                    last_error = LLMUnavailable(
+                        f"{spec.id}: прокси подменил модель на {served_by}"
+                    )
+                    failed.append(spec)
+                    attempts.append(
+                        {
+                            "alias": spec.alias,
+                            "attempt": attempt_no,
+                            "status": "substituted",
+                            "served_by": served_by,
+                            "seconds": round(time.monotonic() - attempt_started, 1),
+                        }
+                    )
+                    log.warning(
+                        "Роль %s: просили %s, прокси ответил %s", role, spec.id, served_by
+                    )
+                    # Подмена обычно означает, что модели нет в каталоге и
+                    # прокси подставит её же снова — сразу идём к запасной.
+                    if not last_spec:
+                        break
+                    continue
+
+                value = (text or "").strip()
+                if not value:
+                    attempts.append(
+                        {
+                            "alias": spec.alias,
+                            "attempt": attempt_no,
+                            "status": "empty",
+                            "served_by": served_by,
+                            "seconds": round(time.monotonic() - attempt_started, 1),
+                        }
+                    )
+                    continue
+
+                if is_refusal(value):
+                    refusals.append(value)
+                    attempts.append(
+                        {
+                            "alias": spec.alias,
+                            "attempt": attempt_no,
+                            "status": "refusal",
+                            "chars": len(value),
+                            "served_by": served_by,
+                            "seconds": round(time.monotonic() - attempt_started, 1),
+                        }
+                    )
+                    log.info(
+                        "Роль %s: модель %s отказалась (попытка %s/%s)",
+                        role,
+                        spec.id,
+                        attempt_no,
+                        limit,
+                    )
+                    # Отказ glm на откровенном кадре детерминирован: не
+                    # тратим попытки, сразу отдаём тот же кадр deepseek.
+                    if role_spec.get("escalate_on_refusal") and not last_spec:
+                        break
+                    continue
+
+                vague = is_vague_adult(value)
+                scene_missing = require_scene and "СЦЕНА" not in value.upper()
+                result = VisionResult(
+                    text=value,
+                    alias=spec.alias,
+                    vague=vague,
+                    degraded=vague and index > 0,
+                    scene_missing=scene_missing,
+                    attempts=attempts,
+                )
+                attempts.append(
+                    {
+                        "alias": spec.alias,
+                        "attempt": attempt_no,
+                        "status": "ok",
+                        "chars": len(value),
+                        "vague": vague,
+                        "scene_missing": scene_missing,
+                        "served_by": served_by,
+                        "seconds": round(time.monotonic() - attempt_started, 1),
+                    }
+                )
+                # Слабое описание откровенного кадра — повод отдать тот же
+                # кадр точной модели, но не повод терять то, что уже есть.
+                if vague and role_spec.get("escalate_on_vague") and not last_spec:
+                    candidates.append(result)
+                    break
+                if scene_missing and attempt_no < limit:
+                    candidates.append(result)
+                    continue
+                self.usage.bump(role)
+                self.record_call(
+                    role, (time.monotonic() - started) * 1000, True, spec.alias
+                )
+                return result
+
+        if candidates:
+            best = _best_candidate(candidates)
+            best.attempts = attempts
+            # Это запасное общее описание: точная модель не ответила.
+            best.degraded = True
             self.usage.bump(role)
-            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
-            return text
+            self.record_call(role, (time.monotonic() - started) * 1000, True, best.alias)
+            return best
+
+        if refusals:
+            raise VisionRefused(
+                "все модели зрения отказались описывать этот кадр",
+                adult=any(is_adult_refusal(text) for text in refusals),
+            )
+
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не разглядела картинку: "
             f"{last_error}{_failure_hint(failed)}"
         )
+
+    async def describe_image(
+        self,
+        role: str,
+        image: bytes,
+        prompt: str,
+        params: dict[str, Any] | None = None,
+        *,
+        require_scene: bool = False,
+        max_attempts: int | None = None,
+    ) -> str:
+        """Текст описания. Отказ всех моделей поднимает VisionRefused."""
+        result = await self.describe_image_result(
+            role,
+            image,
+            prompt,
+            params,
+            require_scene=require_scene,
+            max_attempts=max_attempts,
+        )
+        return result.text
 
     # --- Пробы ----------------------------------------------------------------
     def load_probes(self, conn: sqlite3.Connection) -> None:
@@ -603,6 +946,24 @@ def _failure_hint(failed: list[ModelSpec]) -> str:
     if any(spec.base_url.startswith(("http://127.0.0.1", "http://localhost")) for spec in failed):
         return " Локальный прокси не отвечает — проверь, запущен ли zen-proxy."
     return ""
+
+
+def _best_candidate(candidates: list[VisionResult]) -> VisionResult:
+    """Лучший из уже полученных ответов: сначала полнота, потом длина.
+
+    Нужен, когда точная модель так и не ответила, а общее описание уже есть:
+    лучше сохранить его с пометкой «неточно», чем потерять кадр целиком.
+    """
+    return max(
+        candidates,
+        key=lambda item: (not item.scene_missing, len(item.text), not item.vague),
+    )
+
+
+def _model_timeout(spec: ModelSpec, role_spec: dict[str, Any], default_ms: int) -> int:
+    """Таймаут конкретной модели: у deepseek в слежении свой запас."""
+    per_model = role_spec.get("timeouts_ms") or {}
+    return int(per_model.get(spec.alias, role_spec.get("timeout_ms", default_ms)))
 
 
 def _params(spec: ModelSpec, role_spec: dict[str, Any], params: dict[str, Any] | None) -> dict:

@@ -2093,6 +2093,16 @@ async def _known_screen_names(ctx: Any) -> list[str]:
     return [name for name in names if name]
 
 
+def _named_block(text: str, name: str) -> str:
+    """Вырезать блок «ОПИСАНИЕ: ...» или «СЦЕНА: ...» из ответа модели."""
+    match = re.search(
+        rf"{re.escape(name)}\s*:\s*(.*?)(?=\n\s*(?:ОПИСАНИЕ|СЦЕНА)\s*:|\Z)",
+        text or "",
+        re.IGNORECASE | re.DOTALL,
+    )
+    return match.group(1).strip() if match else ""
+
+
 def _register_screen(registry: Registry) -> None:
     @registry.tool(
         "screen.watch",
@@ -2288,15 +2298,27 @@ def _register_screen(registry: Registry) -> None:
                 "считаются от левого верхнего угла окна: нажимай через "
                 f"input.click с window=«{window_title}» — так надёжнее."
             )
+        from ...llm.router import VisionRefused
+
         try:
             description = await router.describe_image("vision", path.read_bytes(), ask)
-        except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
+        except VisionRefused:
+            # Честный отказ: не выдаём его за описание и не делаем вид, что
+            # кадр пуст. Она скажет, что не разглядела.
             return {
-                "ok": True,
+                "ok": False,
                 "image": str(path),
                 "description": "",
                 "screen": screen,
-                "reason": str(exc),
+                "reason": "все модели зрения отказались",
+            }
+        except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
+            return {
+                "ok": False,
+                "image": str(path),
+                "description": "",
+                "screen": screen,
+                "reason": str(exc) or type(exc).__name__,
             }
         text = (description or "").strip()
         # Сверка прочитанного: названные серверы и каналы сверяются с
@@ -2333,6 +2355,112 @@ def _register_screen(registry: Registry) -> None:
             # Заголовки открытых окон — настоящие данные. Ими она отвечает
             # на вопрос «что у тебя открыто», не додумывая по мелкой картинке.
             "windows": [str(item.get("title") or "") for item in list_windows(limit=12)],
+        }
+
+    @registry.tool(
+        "screen.scene",
+        (
+            "Посмотреть на экран и, если хочется, представить сцену: что на кадре "
+            "и как это могло произойти. Описание — факт, сцена — вымысел."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "window": {
+                    "type": "string",
+                    "description": (
+                        "окно, которое снять (например, «Discord»). Без этого "
+                        "снимается активное окно"
+                    ),
+                },
+            },
+        },
+        policy=READ,
+        cooldown_s=10.0,
+    )
+    async def screen_scene(
+        window: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...llm.router import VisionRefused
+        from ...machine.screen import (
+            active_window_region,
+            capture_screen,
+            find_window,
+            shot_path,
+            window_rect,
+        )
+        from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
+
+        context = ctx or {}
+        if not screenshot_allowed_in(context.get("policy")):
+            return {"ok": False, "reason": "снимки экрана запрещены политикой"}
+        router = context.get("router")
+        if router is None:
+            return {"ok": False, "reason": "нечем смотреть"}
+
+        region: tuple[int, int, int, int] | None = None
+        window_title = ""
+        want = str(window or "").strip()
+        if want and want.casefold() not in WHOLE_SCREEN_WORDS:
+            found = find_window(want)
+            if found is None:
+                return {"ok": False, "reason": f"окно «{want}» не нашлось"}
+            hwnd, window_title = found
+            region = window_rect(hwnd)
+            if region is None:
+                return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
+        else:
+            active = active_window_region()
+            if active is not None:
+                region, window_title = active
+
+        path = capture_screen(shot_path(SCREENSHOT_DIR, "scene"), region=region)
+        if path is None:
+            return {"ok": False, "reason": "снимок не получился"}
+        ask = (
+            "Посмотри на этот кадр. Сначала точно опиши, что видно: людей, позы, "
+            "одежду, действия, текст. Не смягчай и не заменяй откровенное "
+            "эвфемизмами: если на картинке взрослая сцена — назови её так, как "
+            "видишь. Не выдумывай того, чего не видно; если деталь размыта, так и "
+            "скажи «не видно». Потом, если хочется, придумай короткую сцену: как "
+            "могло случиться то, что на кадре. Сцена — вымысел, а не факт. "
+            "Раздели ответ строками «ОПИСАНИЕ:» и «СЦЕНА:»."
+        )
+        if window_title:
+            ask += f"\n\nЭто снимок окна «{window_title}»."
+        try:
+            data = path.read_bytes()
+            if hasattr(router, "describe_image_result"):
+                result = await router.describe_image_result(
+                    "vision_precise", data, ask, require_scene=True
+                )
+                text = result.text
+            else:
+                text = await router.describe_image("vision_precise", data, ask)
+        except VisionRefused:
+            return {
+                "ok": False,
+                "image": str(path),
+                "reason": "все модели зрения отказались",
+            }
+        except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
+            return {
+                "ok": False,
+                "image": str(path),
+                "reason": str(exc) or type(exc).__name__,
+            }
+
+        text = str(text or "").strip()
+        description = _named_block(text, "ОПИСАНИЕ") or text
+        scene = _named_block(text, "СЦЕНА")
+        return {
+            "ok": True,
+            "image": str(path),
+            "window": window_title,
+            "description": description.strip(),
+            "scene": scene.strip(),
+            # Сцену нельзя путать с увиденным: она вымышлена.
+            "scene_is_fiction": True,
         }
 
     @registry.tool(

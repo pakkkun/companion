@@ -46,13 +46,13 @@ def test_zen_models_lead_the_roles(cfg):
 
 def test_no_secret_needed_for_zen(cfg, monkeypatch):
     monkeypatch.delenv("ZEN_PROXY_KEY", raising=False)
-    spec = Router(cfg).spec_for("zen-minimax")
+    spec = Router(cfg).spec_for("zen-deepseek")
     assert _api_key(spec) == "public"
 
 
 def test_env_key_overrides_default(cfg, monkeypatch):
     monkeypatch.setenv("ZEN_PROXY_KEY", "из-окружения")
-    assert _api_key(Router(cfg).spec_for("zen-minimax")) == "из-окружения"
+    assert _api_key(Router(cfg).spec_for("zen-deepseek")) == "из-окружения"
 
 
 def test_missing_key_without_default_still_fails(monkeypatch):
@@ -65,7 +65,7 @@ def test_missing_key_without_default_still_fails(monkeypatch):
 
 def test_params_precedence_model_then_role_then_call(cfg):
     """Роль может переопределить модель, разовый вызов — всё остальное."""
-    spec = Router(cfg).spec_for("zen-minimax")
+    spec = Router(cfg).spec_for("zen-deepseek")
     role = {"params": {"temperature": 0.2, "reasoning_effort": None}}
     merged = _params(spec, role, {"temperature": 0.9})
     assert merged["temperature"] == 0.9
@@ -175,7 +175,7 @@ async def test_heuristic_appraisal_does_not_call_the_model():
 
 
 def test_first_chunk_timeout_is_role_decided(cfg):
-    spec = Router(cfg).spec_for("zen-minimax")
+    spec = Router(cfg).spec_for("zen-deepseek")
     assert _first_chunk_timeout(spec, {"first_chunk_timeout_ms": 25000}) == 25.0
     assert 0 < _first_chunk_timeout(spec, {}) < 30
     cli = ModelSpec("c", "i", "openai_chat", "zero_retention", "x", {}, transport="opencode_cli")
