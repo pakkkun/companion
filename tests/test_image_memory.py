@@ -139,6 +139,53 @@ def test_repeated_picture_moves_emotions_less():
     assert again.significance < first.significance
 
 
+def test_erotic_and_porn_fixtures_move_emotions_without_writing_to_db(
+    db: sqlite3.Connection,
+):
+    """Проверка реакции на взрослые описания — без записи в живую базу.
+
+    Настоящие откровенные картинки для этого не нужны: эмоцию двигает
+    описание и теги, а они здесь синтетические. Считаем строки до и после,
+    чтобы убедиться, что проверка ничего не оставила в памяти.
+    """
+    tables = ("attachments", "image_links", "messages", "facts", "activities")
+    before = {
+        table: db.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"]
+        for table in tables
+    }
+
+    def neutral():
+        return SimpleNamespace(
+            deltas=(0.0, 0.0, 0.0),
+            label="спокойно",
+            significance=0.1,
+            reason="",
+            rumination="",
+        )
+
+    for description in ("тестовая эротика", "тестовое порно"):
+        first = images.apply_image_emotion(
+            neutral(),
+            [{"description": description, "tags": [], "seen_count": 1}],
+        )
+        assert first.label == "смущение"
+        assert first.deltas[1] > 0  # возбуждение
+        assert first.rumination
+
+        again = images.apply_image_emotion(
+            neutral(),
+            [{"description": description, "tags": [], "seen_count": 6}],
+        )
+        assert again.significance < first.significance
+        assert again.deltas[1] < first.deltas[1]
+
+    after = {
+        table: db.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"]
+        for table in tables
+    }
+    assert after == before
+
+
 def test_picture_importance_can_be_changed(db: sqlite3.Connection):
     saved = images.remember_pictures(db, [_picture()], source="web")[0]
     row = images.set_image_importance(db, saved["id"], importance=0.85, pinned=True)

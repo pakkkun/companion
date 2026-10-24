@@ -102,6 +102,13 @@ def test_find_window_without_a_needle(monkeypatch):
     assert screen_module.find_window("  ") is None
 
 
+def test_capture_script_switches_dpi_awareness():
+    """PowerShell — отдельный процесс: без DPI-осознанности правый край обрезан."""
+    text = screen_module.CAPTURE_SCRIPT.read_text(encoding="utf-8")
+    assert "SetProcessDpiAwarenessContext" in text
+    assert "SetProcessDPIAware" in text
+
+
 def test_capture_screen_keeps_the_native_size(monkeypatch, tmp_path):
     """Снимок окна идёт без уменьшения, и масштаб остаётся единицным."""
     calls: list[dict[str, object]] = []

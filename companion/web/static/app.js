@@ -577,10 +577,15 @@ async function refreshWatch() {
     const state = await api.get("/api/watch");
     renderWatch(state);
   } catch (err) {
+    // 404 значит, что панель новая, а сервис ещё старый: маршрута /api/watch
+    // там нет. Честно говорим об этом, а не оставляем «проверяю…».
+    const stale = String((err && err.message) || err).includes("404");
     renderWatch({
       ...watchState,
       available: false,
-      reason: "не удалось проверить слежение",
+      reason: stale
+        ? "сервис ещё не перезапущен: слежение появится после рестарта"
+        : "не удалось проверить слежение",
     });
   }
 }
@@ -819,8 +824,8 @@ async function refreshMemory(query) {
       table(rows, cols)
     );
   }).join("");
-  $("#fact-evidence").innerHTML = "";
-  $("#fact-evidence").hidden = true;
+  // Открытые свидетельства не прячем при автообновлении: иначе карточка
+  // исчезает через четыре секунды, и кнопка «?» выглядит нерабочей.
   $("#profile").innerHTML = data.profile && Object.keys(data.profile).length ? kvTable(data.profile) : '<span class="pill">пусто</span>';
   $("#recent").innerHTML = table(data.recent.slice().reverse(), [
     { label: "когда", get: (r) => localTime(r.ts, true) },
@@ -849,31 +854,47 @@ async function refreshMemory(query) {
       { label: "вес", key: "score" },
       { label: "текст", key: "text" },
     ]);
-  }  $$("[data-evidence]").forEach((btn) =>
+  }
+  $$("[data-evidence]").forEach((btn) =>
     btn.addEventListener("click", async () => {
-      const data = await api.get(`/api/facts/${btn.dataset.evidence}/evidence`);
       const box = $("#fact-evidence");
-      if (!data.ok) {
-        box.innerHTML = `<span class="pill">${esc(data.error || "не нашлось")}</span>`;
-        box.hidden = false;
-        return;
-      }
-      const quotes = (data.quotes || [])
-        .map((q) => `<div class="ev-quote">[${esc(localTime(q.ts, true))}] ${esc(q.text)}</div>`)
-        .join("");
-      const obs = (data.observations || [])
-        .map((o) => `<div class="ev-obs">[${esc(localTime(o.ts, true))}] ${esc(o.text)}</div>`)
-        .join("");
-      const hers = (data.her_words || [])
-        .map((h) => `<div class="ev-her">[${esc(localTime(h.ts, true))}] ${esc(h.text)}</div>`)
-        .join("");
-      box.innerHTML =
-        `<h4>${data.grounded ? "Стоит на его словах и наблюдениях" : "Только на её словах"}</h4>` +
-        (quotes ? `<div class="ev-block"><b>Его слова</b>${quotes}</div>` : "") +
-        (obs ? `<div class="ev-block"><b>Наблюдения</b>${obs}</div>` : "") +
-        (hers ? `<div class="ev-block"><b>Её слова (слабое свидетельство)</b>${hers}</div>` : "") +
-        (!quotes && !obs && !hers ? '<span class="pill">свидетельств нет</span>' : "");
+      // Карточка свидетельств живёт ниже длинной таблицы. Без прокрутки
+      // кажется, что кнопка «?» ничего не сделала.
       box.hidden = false;
+      box.innerHTML = '<span class="pill">собираю свидетельства…</span>';
+      // Без smooth: в фоновой вкладке браузер может вообще не прокрутить,
+      // и кнопка снова выглядит нерабочей.
+      box.scrollIntoView({ block: "center" });
+      try {
+        const data = await api.get(`/api/facts/${btn.dataset.evidence}/evidence`);
+        if (!data.ok) {
+          box.innerHTML = `<span class="pill">${esc(data.error || "не нашлось")}</span>`;
+          return;
+        }
+        const quotes = (data.quotes || [])
+          .map((q) => `<div class="ev-quote">[${esc(localTime(q.ts, true))}] ${esc(q.text)}</div>`)
+          .join("");
+        const obs = (data.observations || [])
+          .map((o) => `<div class="ev-obs">[${esc(localTime(o.ts, true))}] ${esc(o.text)}</div>`)
+          .join("");
+        const hers = (data.her_words || [])
+          .map((h) => `<div class="ev-her">[${esc(localTime(h.ts, true))}] ${esc(h.text)}</div>`)
+          .join("");
+        box.innerHTML =
+          `<div class="ev-head"><h4>${data.grounded ? "Стоит на его словах и наблюдениях" : "Только на её словах"}</h4>` +
+          `<button id="evidence-close" title="скрыть свидетельства">✕</button></div>` +
+          (quotes ? `<div class="ev-block"><b>Его слова</b>${quotes}</div>` : "") +
+          (obs ? `<div class="ev-block"><b>Наблюдения</b>${obs}</div>` : "") +
+          (hers ? `<div class="ev-block"><b>Её слова (слабое свидетельство)</b>${hers}</div>` : "") +
+          (!quotes && !obs && !hers ? '<span class="pill">свидетельств нет</span>' : "");
+        $("#evidence-close").addEventListener("click", () => {
+          box.hidden = true;
+          box.innerHTML = "";
+        });
+      } catch (err) {
+        box.innerHTML = `<span class="pill">не удалось собрать свидетельства: ${esc(err.message || err)}</span>`;
+      }
+      box.scrollIntoView({ block: "center" });
     }),
   );
   $$("[data-pin]").forEach((btn) =>

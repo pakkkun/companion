@@ -125,6 +125,13 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 .fact-actions button:hover { border-color: var(--accent); }
 
 /* свидетельства факта: его слова и наблюдения */
+.ev-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ev-head h4 { margin: 0; }
+.ev-head button {
+  background: #232833; border: 1px solid var(--line); color: var(--text);
+  border-radius: 6px; padding: 1px 7px; cursor: pointer; font-size: 12px; line-height: 1.4;
+}
+.ev-head button:hover { border-color: var(--accent); }
 .ev-block { margin: 6px 0; }
 .ev-block b { display: block; color: var(--muted); font-weight: 500; font-size: 11px; margin-bottom: 2px; }
 .ev-quote, .ev-obs, .ev-her { padding: 3px 0; border-bottom: 1px dashed var(--line); }
