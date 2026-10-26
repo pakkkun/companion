@@ -35,6 +35,18 @@ log = logging.getLogger(__name__)
 
 META_KEY = "initiated"
 
+
+def _tool_call_markup(text: str) -> bool:
+    """Сырой вызов инструмента вместо живой реплики.
+
+    Импорт внутри функции: dialogue тянет за собой autonomy.activities, и
+    модульный импорт замкнул бы круг.
+    """
+    from ..dialogue import NATIVE_TOOL_MARKERS, Dialogue
+
+    body = text or ""
+    return bool(Dialogue.parse_tool_call(body) or NATIVE_TOOL_MARKERS.search(body))
+
 # После этих чувств она первая не пишет: молчание — её ответ.
 SILENT_AFTER_HURT = ("обида", "раздражение")
 # А после этих ей хочется ему написать.
@@ -387,6 +399,12 @@ class Initiator:
         self, text: str, reason: str, channel: str = "web", chat_id: str = "local"
     ) -> dict[str, Any]:
         """Записать реплику и обновить счётчики инициативы."""
+        # Модель иногда вместо реплики зовёт инструмент. В диалоге такой вызов
+        # исполняется, а здесь исполнять его некому — и сырой JSON улетел бы
+        # человеку как её слова. Лучше промолчать.
+        if _tool_call_markup(text):
+            log.info("Инициатива: вместо реплики пришёл вызов инструмента — не отправляю")
+            return {"wrote": False, "reason": "вместо реплики вызов инструмента"}
         message_id = save_message(
             self.conn,
             channel=channel,

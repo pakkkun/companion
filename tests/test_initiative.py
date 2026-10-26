@@ -53,6 +53,16 @@ class BrokenRouter:
         raise RuntimeError("квота")
 
 
+class ToolCallRouter:
+    """Вместо реплики модель зовёт инструменты — так однажды улетел сырой JSON."""
+
+    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+        return (
+            '{"tool": "discord.chats", "args": {}}'
+            '{"tool": "discord.write_dm", "args": {"chat_id": "1", "text": "привет"}}'
+        )
+
+
 def set_phase(db: sqlite3.Connection, phase: str, last_user_hours_ago: float | None = None) -> None:
     """Готовим состояние: либо разговор, либо тишина."""
     now = datetime.now().timestamp()
@@ -192,6 +202,17 @@ async def test_personal_request_ignores_his_absence(db, cfg):
     add_activity(db)
     result = await Initiator(cfg, db, FakeRouter()).write(force=True, around=False)
     assert result["wrote"] is True
+
+
+async def test_a_tool_call_json_never_becomes_her_words(db, cfg):
+    """Сырой вызов инструмента — не реплика: он не должен улететь в чат."""
+    set_phase(db, Phase.IDLE.value, last_user_hours_ago=9)
+    add_activity(db)
+
+    result = await Initiator(cfg, db, ToolCallRouter()).write(force=True)
+
+    assert result["wrote"] is False
+    assert db.execute("SELECT COUNT(*) FROM messages WHERE role = 'her'").fetchone()[0] == 0
 
 
 async def test_no_frequency_limits_left(db, cfg):
