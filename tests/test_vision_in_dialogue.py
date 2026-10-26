@@ -69,11 +69,15 @@ def test_dialog_role_can_see():
 
 
 def test_only_models_with_vision_are_asked_to_look():
-    """Модель без зрения картинку проигнорирует — её в каскад не берём."""
+    """Модель без зрения картинку проигнорирует — на кадр её не берём."""
     router = Router(load_config(REPO_ROOT))
     chain = router.chain("dialog", personal=True)
     assert chain, "у роли диалога должен быть каскад"
-    assert all(spec.supports_vision for spec in chain), "все модели диалога должны видеть"
+    assert chain[0].supports_vision, "основная модель диалога должна видеть"
+    # Основная видит, запасная может не видеть: на ходе с картинкой роутер
+    # оставляет только зрячих и не отправляет кадр слепой модели.
+    vision_chain = [spec for spec in chain if spec.supports_vision]
+    assert vision_chain and all(spec.supports_vision for spec in vision_chain)
 
 
 # --- диалог: картинка в ходе ----------------------------------------------------

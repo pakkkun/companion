@@ -25,7 +25,7 @@ def test_roles_have_chain():
     cfg = load_config(REPO_ROOT)
     roles = cfg.role_models()
     assert set(roles) >= {"dialog", "appraisal", "autonomy", "summary"}
-    assert roles["dialog"]["primary"] == "zen-glm"
+    assert roles["dialog"]["primary"] == "llm-minimax"
     assert roles["dialog"]["fallbacks"]
 
 
@@ -38,20 +38,21 @@ def test_every_role_alias_exists_in_models():
             assert model["id"], f"{role}/{alias}: пустой id"
 
 
-def test_privacy_switch_defaults_to_strict():
-    """По умолчанию личные каналы идут только к zero-retention моделям.
+def test_privacy_switch_allows_recorded_trial_models():
+    """Личные каналы пускают free_tier осознанно.
 
-    В цепочках ролей при этом могут стоять Gemini/Groq: их отсекает роутер
-    во время работы, а не конфиг. Так каскад остаётся готовым к включению.
+    NVIDIA записывает вход и выход trial-запросов, и сейчас это единственный
+    живой путь: без allow_non_zero_retention в личных каналах не остаётся ни
+    одной модели. Переключатель всё равно остаётся — им это можно запретить.
     """
     cfg = load_config(REPO_ROOT)
     privacy = cfg.models["privacy"]
-    assert privacy["allow_non_zero_retention"] is False
+    assert privacy["allow_non_zero_retention"] is True
     assert set(privacy["personal_channels"]) >= {"telegram", "discord", "web"}
-    # opencode_cli-транспорт — источник бесплатных zero-retention моделей
+    # Все модели ходят через один шлюз, и у него явно указана приватность.
     providers = cfg.models["providers"]
-    assert providers["opencode_cli"]["transport"] == "opencode_cli"
-    assert providers["opencode_cli"]["privacy"] == "zero_retention"
+    assert providers["llmflare"]["privacy"] == "free_tier"
+    assert providers["llmflare"]["base_url"].startswith("http")
 
 
 def test_filesystem_sandbox_is_only_her_folder():

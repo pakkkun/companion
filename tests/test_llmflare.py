@@ -1,8 +1,8 @@
-"""Путь к бесплатным моделям через локальный zen-proxy.
+"""Путь к бесплатным моделям через шлюз LLMflare.
 
-Он выглядит как обычный HTTP-провайдер, поэтому проверяем ровно то, что
-отличает его от остальных: ключ по умолчанию, отсутствие секретов, приоритет
-параметров и то, что каскад остаётся рабочим, если прокси выключен.
+Шлюз выглядит как обычный HTTP-провайдер, поэтому проверяем ровно то, что
+отличает его от остальных: ключ из окружения, приоритет параметров,
+приватность free_tier и то, что каскад остаётся рабочим, если шлюз выключен.
 """
 
 from __future__ import annotations
@@ -23,41 +23,42 @@ def cfg():
     return load_config(REPO_ROOT)
 
 
-def test_zen_provider_is_local_http(cfg):
-    provider = cfg.models["providers"]["zen_proxy"]
-    assert provider["base_url"] == "http://127.0.0.1:8787/v1"
+def test_gateway_is_plain_http(cfg):
+    provider = cfg.models["providers"]["llmflare"]
+    assert provider["base_url"].endswith("/v1")
     assert provider["transport"] == "http"
+    assert provider["api_key_env"] == "LLMFLARE_API_KEY"
 
 
-def test_zen_models_are_zero_retention(cfg):
-    """Тот же апстрим opencode.ai/inference, что и у CLI-пути: личные каналы допустимы."""
-    aliases = [a for a, m in cfg.models["models"].items() if m.get("provider") == "zen_proxy"]
-    assert aliases, "в models.yaml нет моделей zen-proxy"
+def test_gateway_models_are_declared_free_tier(cfg):
+    """NVIDIA записывает trial-запросы: модели не должны выглядеть zero-retention."""
+    aliases = [a for a, m in cfg.models["models"].items() if m.get("provider") == "llmflare"]
+    assert aliases, "в models.yaml нет моделей шлюза"
     for alias in aliases:
-        assert cfg.model_alias(alias)["privacy"] == "zero_retention"
+        spec = Router(cfg).spec_for(alias)
+        assert spec.privacy == "free_tier"
 
 
-def test_zen_models_lead_the_roles(cfg):
-    """Прокси быстрее CLI, поэтому он идёт первым — иначе квота CLI убьёт диалог."""
+def test_gateway_models_lead_the_roles(cfg):
+    """Шлюз — единственный живой путь, поэтому он первый во всех ролях."""
     roles = cfg.role_models()
-    assert roles["dialog"]["primary"].startswith("zen-")
-    assert roles["appraisal"]["primary"].startswith("zen-")
+    for role in ("dialog", "appraisal", "vision"):
+        assert roles[role]["primary"].startswith("llm-"), role
 
 
-def test_no_secret_needed_for_zen(cfg, monkeypatch):
-    monkeypatch.delenv("ZEN_PROXY_KEY", raising=False)
-    spec = Router(cfg).spec_for("zen-deepseek")
-    assert _api_key(spec) == "public"
+def test_key_comes_from_env(cfg, monkeypatch):
+    monkeypatch.setenv("LLMFLARE_API_KEY", "из-окружения")
+    assert _api_key(Router(cfg).spec_for("llm-minimax")) == "из-окружения"
 
 
-def test_env_key_overrides_default(cfg, monkeypatch):
-    monkeypatch.setenv("ZEN_PROXY_KEY", "из-окружения")
-    assert _api_key(Router(cfg).spec_for("zen-deepseek")) == "из-окружения"
+def test_missing_key_fails_honestly(cfg, monkeypatch):
+    monkeypatch.delenv("LLMFLARE_API_KEY", raising=False)
+    with pytest.raises(LLMAuthError):
+        _api_key(Router(cfg).spec_for("llm-minimax"))
 
 
-def test_missing_key_without_default_still_fails(monkeypatch):
-    """Прокси без ключа работает, но это не повод забыть про остальных провайдеров."""
-    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+def test_missing_provider_is_not_silently_redirected():
+    """Модель без провайдера не должна молча уходить на чужой адрес."""
     spec = ModelSpec("x", "id", "openai_chat", "standard", "https://x", {})
     with pytest.raises(LLMAuthError):
         _api_key(spec)
@@ -65,7 +66,7 @@ def test_missing_key_without_default_still_fails(monkeypatch):
 
 def test_params_precedence_model_then_role_then_call(cfg):
     """Роль может переопределить модель, разовый вызов — всё остальное."""
-    spec = Router(cfg).spec_for("zen-deepseek")
+    spec = Router(cfg).spec_for("llm-minimax")
     role = {"params": {"temperature": 0.2, "reasoning_effort": None}}
     merged = _params(spec, role, {"temperature": 0.9})
     assert merged["temperature"] == 0.9
@@ -75,10 +76,9 @@ def test_params_precedence_model_then_role_then_call(cfg):
 def test_role_timeouts_allow_the_slow_free_lane(cfg):
     """Медленный бесплатный апстрим не должен ронять диалог.
 
-    Полный ответ иногда идёт 35–45 с, и ждать его можно. А первое слово — нет:
-    23.10 glm молчал все 90 с, а ответ за 3 с дал deepseek. Поэтому общий
-    таймаут длинный, а на первый кусок — короткий: ход успевает перейти к живой
-    модели, пока человек ещё смотрит на «печатает…».
+    Ultra отвечает за 5–13 с, и ждать её можно. А первое слово — нет:
+    в диалоге запас нужен на размышления, но не на все 90 с. Поэтому общий
+    таймаут длинный, а на первый кусок — заметно короче.
     """
     for role in ("dialog", "autonomy", "summary"):
         spec = cfg.role_models()[role]
@@ -175,11 +175,9 @@ async def test_heuristic_appraisal_does_not_call_the_model():
 
 
 def test_first_chunk_timeout_is_role_decided(cfg):
-    spec = Router(cfg).spec_for("zen-deepseek")
+    spec = Router(cfg).spec_for("llm-minimax")
     assert _first_chunk_timeout(spec, {"first_chunk_timeout_ms": 25000}) == 25.0
     assert 0 < _first_chunk_timeout(spec, {}) < 30
-    cli = ModelSpec("c", "i", "openai_chat", "zero_retention", "x", {}, transport="opencode_cli")
-    assert _first_chunk_timeout(cli, {}) >= 30  # CLI медленный, это ожидаемо
 
 
 def test_more_tokens_triples_and_is_capped():
@@ -189,31 +187,35 @@ def test_more_tokens_triples_and_is_capped():
     assert _more_tokens({"max_tokens": 90_000}) == 64_000
 
 
-async def test_chain_survives_a_dead_proxy(cfg, monkeypatch):
-    """Прокси выключен — каскад обязан дойти до следующей модели, а не упасть."""
+async def test_chain_survives_one_dead_model(cfg, monkeypatch):
+    """Первая модель не ответила — каскад обязан дойти до следующей, а не упасть."""
     monkeypatch.setattr("companion.llm.router.build_client", lambda spec, key, timeout: _Client(spec))
     text = await Router(cfg).complete("dialog", [{"role": "user", "content": "привет"}])
     assert text == "ответ запасной модели"
 
 
 class _Client:
-    """Прокси лежит (порт 9 — заглушка), остальные модели отвечают как обычно."""
+    """Первый вызов падает, второй отвечает: так виден живой каскад."""
+
+    calls = 0
 
     def __init__(self, spec: ModelSpec) -> None:
         self.spec = spec
 
     async def complete(self, messages, params=None):  # noqa: ANN001
-        if "127.0.0.1:9" in self.spec.base_url:
-            raise OSError("127.0.0.1:9 — соединение отклонено")
+        type(self).calls += 1
+        if type(self).calls == 1:
+            raise OSError("соединение отклонено")
         return "ответ запасной модели"
 
     async def structured(self, messages, schema, params=None, retries=1):  # noqa: ANN001
-        if "127.0.0.1:9" in self.spec.base_url:
-            raise OSError("127.0.0.1:9 — соединение отклонено")
+        type(self).calls += 1
+        if type(self).calls == 1:
+            raise OSError("соединение отклонено")
         return {}
 
 
-async def test_all_zen_models_fail_honestly(cfg, monkeypatch):
+async def test_all_gateway_models_fail_honestly(cfg, monkeypatch):
     """Если не отвечает никто — это честная ошибка, а не выдуманная реплика."""
     monkeypatch.setattr(
         "companion.llm.router.build_client", lambda spec, key, timeout: _DeadClient(spec)
@@ -223,15 +225,16 @@ async def test_all_zen_models_fail_honestly(cfg, monkeypatch):
     assert "не ответила" in str(err.value)
 
 
-async def test_dead_proxy_is_reported_honestly(cfg, monkeypatch):
-    """Вся цепочка через прокси: пользователь должен знать, что дело в прокси."""
+async def test_dead_gateway_is_reported_honestly(cfg, monkeypatch):
+    """Вся цепочка через шлюз: в ошибке должно быть видно, что дело в шлюзе."""
     monkeypatch.setattr(
         "companion.llm.router.build_client",
         lambda spec, key, timeout: _DeadClient(spec),
     )
     with pytest.raises(LLMUnavailable) as err:
         await Router(cfg).complete("dialog", [{"role": "user", "content": "привет"}])
-    assert "zen-proxy" in str(err.value)
+    assert "шлюз" in str(err.value)
+    assert cfg.models["providers"]["llmflare"]["base_url"] in str(err.value)
 
 
 class _DeadClient:

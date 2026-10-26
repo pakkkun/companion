@@ -67,8 +67,7 @@ def test_a_free_usage_limit_is_reported_as_quota():
     """Провайдер пишет "Free usage limit", а не "quota" — это тот же лимит."""
     text = Dialogue._unavailable_text(
         RuntimeError(
-            "deepseek-v4.1-flash-free: provider.free-limit: "
-            "Free usage limit reached. Connect a provider or subscribe to OpenCode Go"
+            "llm-minimax: provider.free-limit: Free usage limit reached"
         )
     )
     assert "лимит" in text

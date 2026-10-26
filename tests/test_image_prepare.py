@@ -48,7 +48,7 @@ def test_a_broken_image_is_not_lost():
 
 
 def test_a_large_image_is_downscaled_before_the_model_sees_it():
-    """8-мегабайтный PNG deepseek не успевает прочитать: уменьшаем заранее."""
+    """8-мегабайтный PNG модель не успевает прочитать: уменьшаем заранее."""
     from PIL import Image
 
     buffer = io.BytesIO()

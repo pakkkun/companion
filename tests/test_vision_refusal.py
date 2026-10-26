@@ -1,7 +1,7 @@
 """Зрение: отказ — это текст, а не удачное описание.
 
 Проверяем то, что нельзя увидеть глазами: ретраи на отказ, эскалацию того же
-кадра из glm в deepseek, отказ от подменённой прокси модели и сохранение
+кадра из vl-fast в minimax, отказ от подменённой прокси модели и сохранение
 общего описания, когда точная модель так и не ответила.
 """
 
@@ -79,14 +79,14 @@ def test_refusal_is_recognised_without_swallowing_unclear():
 
 
 def test_watch_refusal_escalates_the_same_frame(monkeypatch):
-    """glm отказался — тот же кадр уходит в deepseek, без новой съёмки."""
+    """быстрый датчик отказался — тот же кадр уходит в minimax, без новой съёмки."""
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
     calls: list[dict] = []
     clients = {
-        "zen-glm": FakeClient(router.spec_for("zen-glm"), [REFUSAL], calls=calls),
-        "zen-deepseek": FakeClient(
-            router.spec_for("zen-deepseek"),
+        "llm-vl-fast": FakeClient(router.spec_for("llm-vl-fast"), [REFUSAL], calls=calls),
+        "llm-minimax": FakeClient(
+            router.spec_for("llm-minimax"),
             ["ОПИСАНИЕ: двое занимаются сексом. СЦЕНА: они дома."],
             calls=calls,
         ),
@@ -95,12 +95,12 @@ def test_watch_refusal_escalates_the_same_frame(monkeypatch):
 
     result = asyncio.run(router.describe_image_result("vision_watch", PNG, "опиши"))
 
-    assert result.alias == "zen-deepseek"
+    assert result.alias == "llm-minimax"
     assert "секс" in result.text
-    assert [call["alias"] for call in calls] == ["zen-glm", "zen-deepseek"]
+    assert [call["alias"] for call in calls] == ["llm-vl-fast", "llm-minimax"]
     first_image = calls[0]["messages"][0]["content"][1]["image_url"]["url"]
     second_image = calls[1]["messages"][0]["content"][1]["image_url"]["url"]
-    assert first_image == second_image, "в deepseek должен уйти тот же кадр"
+    assert first_image == second_image, "в minimax должен уйти тот же кадр"
 
 
 def test_vision_retries_the_primary_three_times_then_falls_back(monkeypatch):
@@ -109,8 +109,8 @@ def test_vision_retries_the_primary_three_times_then_falls_back(monkeypatch):
     router = Router(cfg)
     calls: list[dict] = []
     clients = {
-        "zen-deepseek": FakeClient(router.spec_for("zen-deepseek"), [REFUSAL], calls=calls),
-        "zen-glm": FakeClient(router.spec_for("zen-glm"), [REFUSAL], calls=calls),
+        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), [REFUSAL], calls=calls),
+        "llm-vl": FakeClient(router.spec_for("llm-vl"), [REFUSAL], calls=calls),
     }
     _wire(monkeypatch, clients)
 
@@ -119,11 +119,11 @@ def test_vision_retries_the_primary_three_times_then_falls_back(monkeypatch):
 
     assert raised.value.adult is True
     assert [call["alias"] for call in calls] == [
-        "zen-deepseek",
-        "zen-deepseek",
-        "zen-deepseek",
-        "zen-deepseek",
-        "zen-glm",
+        "llm-minimax",
+        "llm-minimax",
+        "llm-minimax",
+        "llm-minimax",
+        "llm-vl",
     ]
 
 
@@ -133,52 +133,52 @@ def test_vague_adult_description_is_kept_when_precise_refuses(monkeypatch):
     router = Router(cfg)
     calls: list[dict] = []
     clients = {
-        "zen-glm": FakeClient(
-            router.spec_for("zen-glm"),
+        "llm-vl-fast": FakeClient(
+            router.spec_for("llm-vl-fast"),
             ["В окне двое обнажённых людей в интимной позе."],
             calls=calls,
         ),
-        "zen-deepseek": FakeClient(router.spec_for("zen-deepseek"), [REFUSAL], calls=calls),
+        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), [REFUSAL], calls=calls),
     }
     _wire(monkeypatch, clients)
 
     result = asyncio.run(router.describe_image_result("vision_watch", PNG, "опиши"))
 
-    assert result.alias == "zen-glm"
+    assert result.alias == "llm-vl-fast"
     assert result.vague is True
     assert result.degraded is True
     assert "обнажённых" in result.text
-    # glm один раз, deepseek две попытки (retries: 1).
+    # vl-fast один раз, minimax две попытки (fallback_retries: 1).
     assert [call["alias"] for call in calls] == [
-        "zen-glm",
-        "zen-deepseek",
-        "zen-deepseek",
+        "llm-vl-fast",
+        "llm-minimax",
+        "llm-minimax",
     ]
 
 
 def test_substituted_model_is_not_accepted_as_an_answer(monkeypatch):
-    """Прокси ответил glm вместо deepseek — это провал, а не ответ."""
+    """Прокси ответил чужую модель вместо запрошенной — это провал, а не ответ."""
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
     calls: list[dict] = []
     clients = {
-        "zen-deepseek": FakeClient(
-            router.spec_for("zen-deepseek"),
+        "llm-minimax": FakeClient(
+            router.spec_for("llm-minimax"),
             ["чужой ответ"],
-            served_by="glm-5.3-flash-free",
+            served_by="minimaxai/minimax-m3.1-flash",
             calls=calls,
         ),
-        "zen-glm": FakeClient(
-            router.spec_for("zen-glm"), ["нормальное описание"], calls=calls
+        "llm-vl": FakeClient(
+            router.spec_for("llm-vl"), ["нормальное описание"], calls=calls
         ),
     }
     _wire(monkeypatch, clients)
 
     result = asyncio.run(router.describe_image_result("vision", PNG, "опиши"))
 
-    assert result.alias == "zen-glm"
+    assert result.alias == "llm-vl"
     assert result.text == "нормальное описание"
-    assert [call["alias"] for call in calls] == ["zen-deepseek", "zen-glm"]
+    assert [call["alias"] for call in calls] == ["llm-minimax", "llm-vl"]
 
 
 def test_scene_missing_is_retried_and_best_scene_wins(monkeypatch):
@@ -186,8 +186,8 @@ def test_scene_missing_is_retried_and_best_scene_wins(monkeypatch):
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
     clients = {
-        "zen-deepseek": FakeClient(
-            router.spec_for("zen-deepseek"),
+        "llm-minimax": FakeClient(
+            router.spec_for("llm-minimax"),
             ["ОПИСАНИЕ: стол и чашка.", "ОПИСАНИЕ: стол и чашка.\nСЦЕНА: он пил кофе."],
         ),
     }

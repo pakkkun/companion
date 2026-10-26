@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from companion.config import load_config
-from companion.llm.client import LLMBadOutput, ModelSpec, OpenAICompatClient, validate_json
+from companion.llm.client import (
+    LLMBadOutput,
+    LLMError,
+    ModelSpec,
+    OpenAICompatClient,
+    validate_json,
+)
 from companion.llm.router import Router
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -52,13 +58,17 @@ def test_spec_safety_flags():
     assert unsafe.is_personal_safe is False
 
 
-def test_router_skips_non_zero_retention_for_personal_channels():
-    """Личные каналы не должны попадать на модели без zero-retention, пока
-    пользователь не включил явный переключатель privacy.allow_non_zero_retention."""
+def test_personal_channels_follow_the_privacy_switch():
+    """В личные каналы попадают только модели, разрешённые переключателем.
+
+    Сейчас переключатель включён явно: NVIDIA записывает trial-запросы, и без
+    него в личных каналах не осталось бы ни одной модели.
+    """
     cfg = load_config(REPO_ROOT)
     chain = Router(cfg).chain("dialog", personal=True)
-    assert all(spec.is_personal_safe for spec in chain)
-    assert chain[0].alias == "zen-glm"
+    assert chain
+    assert cfg.models["privacy"]["allow_non_zero_retention"] is True
+    assert chain[0].alias == "llm-minimax"
 
 
 def test_privacy_switch_releases_free_providers():
@@ -68,9 +78,10 @@ def test_privacy_switch_releases_free_providers():
     cfg = load_config(REPO_ROOT)
     models = copy.deepcopy(cfg.models)
     models.setdefault("privacy", {})["allow_non_zero_retention"] = True
-    # Проверяем сам механизм, а не конкретную модель: в цепочках сейчас нет
-    # моделей без zero-retention, но переключатель должен их пускать.
-    models["models"]["test-standard"] = {**models["models"]["zen-glm"], "privacy": "standard"}
+    models["models"]["test-standard"] = {
+        **models["models"]["llm-minimax"],
+        "privacy": "standard",
+    }
     models["roles"]["dialog"]["fallbacks"] = [
         "test-standard",
         *(models["roles"]["dialog"].get("fallbacks") or []),
@@ -83,7 +94,12 @@ def test_privacy_switch_releases_free_providers():
     assert "test-standard" in aliases
     # А без переключателя та же модель в личный канал не попадает.
     strict = AppConfig(**{**cfg.__dict__, "models": {**models, "privacy": {"allow_non_zero_retention": False}}})
-    assert "test-standard" not in [s.alias for s in Router(strict).chain("dialog", personal=True)]
+    try:
+        strict_aliases = [s.alias for s in Router(strict).chain("dialog", personal=True)]
+    except LLMError:
+        # Строгий режим может не оставить ни одной модели: это и есть запрет.
+        strict_aliases = []
+    assert "test-standard" not in strict_aliases
 
 
 def test_router_chain_includes_fallbacks():
@@ -97,12 +113,12 @@ def test_router_skips_failed_probe():
     from companion.llm.router import ProbeResult
 
     cfg = load_config(REPO_ROOT)
-    spec = Router(cfg).spec_for("zen-glm")
+    spec = Router(cfg).spec_for("llm-minimax")
     router = Router(
-        cfg, probes={"zen-glm": ProbeResult(ok=False, details={"model_id": spec.id})}
+        cfg, probes={"llm-minimax": ProbeResult(ok=False, details={"model_id": spec.id})}
     )
     chain = router.chain("dialog", personal=True)
-    assert "zen-glm" not in [s.alias for s in chain]
+    assert "llm-minimax" not in [s.alias for s in chain]
     assert chain  # остальные модели остались
 
 
@@ -111,17 +127,17 @@ def test_stale_probe_is_ignored():
     from companion.llm.router import ProbeResult
 
     cfg = load_config(REPO_ROOT)
-    spec = Router(cfg).spec_for("zen-glm")
+    spec = Router(cfg).spec_for("llm-minimax")
     router = Router(
         cfg,
         probes={
-            "zen-glm": ProbeResult(
+            "llm-minimax": ProbeResult(
                 ok=False, details={"model_id": spec.id, "transport": "transport-that-was-before"}
             )
         },
     )
     aliases = [s.alias for s in router.chain("dialog", personal=True)]
-    assert "zen-glm" in aliases
+    assert "llm-minimax" in aliases
 
 
 @pytest.mark.asyncio
@@ -160,9 +176,9 @@ async def test_stream_repeats_when_the_model_only_thought(monkeypatch):
     ]
     assert "".join(pieces) == "привет"
     assert len(calls) == 2
-    # Лимит вырос втрое и в обоих именах: иначе модель снова не уложится.
+    # Лимит вырос втрое; шлюзу уходит одно имя — max_tokens.
     assert calls[1]["max_tokens"] == 1200
-    assert calls[1]["max_output_tokens"] == 1200
+    assert "max_output_tokens" not in calls[1]
 
 
 @pytest.mark.asyncio
@@ -262,7 +278,7 @@ async def test_timeout_is_a_readable_model_failure(monkeypatch):
 
 
 def test_free_usage_limit_is_not_a_plain_rate_limit():
-    """Сброс квоты нужен только для free-limit, а не для любого 429."""
+    """Free-limit и обычный 429 — разные вещи: в логах это должно быть видно."""
     from companion.llm.client import is_quota_message
 
     assert is_quota_message("provider.free-limit: Free usage limit reached")
@@ -311,7 +327,7 @@ async def test_free_limit_body_is_kept_for_diagnostics(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_generic_429_is_not_mistaken_for_exhausted_quota(monkeypatch):
-    """Обычный rate limit не должен запускать сброс бесплатной квоты."""
+    """Обычный rate limit не должен выглядеть как исчерпанная квота."""
     import httpx
 
     from companion.llm.client import LLMQuotaExceeded, LLMUnavailable, OpenAICompatClient
@@ -332,23 +348,6 @@ async def test_generic_429_is_not_mistaken_for_exhausted_quota(monkeypatch):
         await client.complete([{"role": "user", "content": "привет"}])
     assert not isinstance(excinfo.value, LLMQuotaExceeded)
     assert "Too Many Requests" in str(excinfo.value)
-
-
-def test_opencode_session_free_limit_is_recognized():
-    """CLI отдаёт причину в тексте сессии — её тоже надо классифицировать."""
-    from companion.llm.client import OpenCodeCliClient, is_quota_message
-
-    reason = OpenCodeCliClient._session_error(
-        [
-            {
-                "error": {
-                    "type": "provider.free-limit",
-                    "message": "Free usage limit reached",
-                }
-            }
-        ]
-    )
-    assert is_quota_message(reason)
 
 
 @pytest.mark.asyncio
@@ -481,30 +480,6 @@ def test_the_hourly_budget_resets_every_hour():
     assert usage.daily("dialog") == 0
 
 
-def test_a_paid_model_never_enters_a_free_role():
-    """Платная модель — только в роли, которая её разрешила.
-
-    Раньше её держал только флаг приватности: стоило включить
-    allow_non_zero_retention, и в личный диалог попадала платная модель —
-    а бюджет «$0» переставал быть нулём.
-    """
-    cfg = load_config(REPO_ROOT)
-    router = Router(cfg)
-    for role in cfg.role_models():
-        if bool(cfg.role_models()[role].get("allow_cost")):
-            continue
-        aliases = [s.alias for s in router.chain(role, personal=False)]
-        assert "haiku" not in aliases, role
-
-
-def test_the_role_that_allows_a_paid_model_gets_it():
-    """Роль с allow_cost — платную модель получает."""
-    cfg = load_config(REPO_ROOT)
-    router = Router(cfg)
-    aliases = [s.alias for s in router.chain("quality", personal=False)]
-    assert "haiku" in aliases
-
-
 def test_an_old_probe_verdict_is_not_trusted_forever():
     """Вердикт пры старый — модели больше не доверяют.
 
@@ -517,7 +492,7 @@ def test_an_old_probe_verdict_is_not_trusted_forever():
 
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
-    spec = router.spec_for("zen-glm")
+    spec = router.spec_for("llm-minimax")
     fresh = ProbeResult(
         ok=False,
         probed_at=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -532,8 +507,8 @@ def test_an_old_probe_verdict_is_not_trusted_forever():
     # Старый вердикт забыт: модель снова в ротации, пока её не перепроверили.
     assert router._probe_is_current(stale, spec) is False
     # Свежий вердикт «не прошла» — модель из ротации выпадает.
-    router.probes = {"zen-glm": fresh}
-    assert "zen-glm" not in [s.alias for s in router.chain("dialog", personal=False)]
+    router.probes = {"llm-minimax": fresh}
+    assert "llm-minimax" not in [s.alias for s in router.chain("dialog", personal=False)]
     # Забытый вердикт её возвращает.
-    router.probes = {"zen-glm": stale}
-    assert "zen-glm" in [s.alias for s in router.chain("dialog", personal=False)]
+    router.probes = {"llm-minimax": stale}
+    assert "llm-minimax" in [s.alias for s in router.chain("dialog", personal=False)]

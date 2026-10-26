@@ -138,7 +138,7 @@ def test_poisoned_state_from_failure_loads_neutral(core, db):
 def test_technical_failure_recognises_provider_errors():
     assert is_technical_failure("Ни одна модель роли 'summary' не ответила")
     assert is_technical_failure("Free usage limit reached")
-    assert is_technical_failure("OpenCode CLI не ответил вовремя")
+    assert is_technical_failure("llmflare: timeout")
     assert not is_technical_failure("он не ответил на моё сообщение")
     assert not is_technical_failure("")
 

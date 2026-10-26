@@ -24,9 +24,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Модели, которые ушли из апстрима или недоступны: в цепочках их быть не должно.
 DEAD_ALIASES = {
     "zen-minimax",
+    "zen-glm",
+    "zen-deepseek",
     "minimax-m3.1-flash",
-    "zen-beam",
-    "zen-mimo",
+    "deepseek-v4.1-flash",
+    "glm-5.3-flash",
     "gemini-flash",
     "groq-fast",
 }
@@ -71,23 +73,25 @@ def test_roles_do_not_name_dead_models(cfg):
         assert not dead, f"Роль '{role}' зовёт мёртвые модели: {sorted(dead)}"
 
 
-def test_dialog_does_not_route_through_opencode_cli(cfg):
-    """OpenCode CLI отвечает как агент OpenCode, а не как Зера.
+def test_dialog_goes_straight_to_the_gateway(cfg):
+    """Диалог идёт по HTTP в шлюз, а не через локальный CLI-агент.
 
-    В диалоге это выглядело как «у меня нет screen.capture» и рабочий стол
-    вместо ответа. Лучше честно промолчать, чем сказать это её голосом.
+    Раньше CLI отвечал своим голосом, а не её: «у меня нет screen.capture»
+    и рабочий стол вместо ответа. Лучше честно промолчать, чем сказать это
+    её голосом.
     """
     dialog = cfg.role_models()["dialog"]
-    assert dialog["primary"] == "zen-glm"
-    assert dialog["fallbacks"][0] == "zen-deepseek"
-    assert "glm-5.3-flash" not in dialog["fallbacks"]
-    assert "deepseek-v4.1-flash" not in dialog["fallbacks"]
+    assert dialog["primary"] == "llm-minimax"
+    assert dialog["fallbacks"][0] == "llm-ultra"
+    router = Router(cfg)
+    for alias in [dialog["primary"], *dialog["fallbacks"]]:
+        assert router.spec_for(alias).transport == "http"
 
 
 def test_dialog_does_not_wait_a_minute_for_the_first_word(cfg):
     """Пауза до первого слова — это пауза, которую человек видит своими глазами.
 
-    23.10 glm молчал все 90 секунд, и ответ пришёл только от третьей модели.
+    23.10 модель молчала все 90 секунд, и ответ пришёл только от третьей.
     """
     dialog = cfg.role_models()["dialog"]
     assert dialog["first_chunk_timeout_ms"] <= 25000
@@ -116,66 +120,68 @@ def test_failed_probe_benches_model_until_next_check(cfg):
     now = datetime.now(UTC)
 
     # Час назад модель не ответила — вердикт ещё свежий, из цепочки её убираем.
-    router.probes["zen-glm"] = ProbeResult(
+    router.probes["llm-minimax"] = ProbeResult(
         ok=False, probed_at=(now - timedelta(hours=1)).isoformat(timespec="seconds")
     )
     aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
-    assert "zen-glm" not in aliases
+    assert "llm-minimax" not in aliases
 
     # Тринадцать часов назад — вердикт устарел, модель снова пробуют первой.
-    router.probes["zen-glm"] = ProbeResult(
+    router.probes["llm-minimax"] = ProbeResult(
         ok=False, probed_at=(now - timedelta(hours=13)).isoformat(timespec="seconds")
     )
     aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
-    assert aliases[0] == "zen-glm"
+    assert aliases[0] == "llm-minimax"
 
 
 def test_a_json_only_failure_does_not_silence_the_voice(cfg):
     """Модель, провалившая JSON, остаётся в диалоге: говорить она умеет.
 
-    deepseek провалил только JSON — и отстранение от диалога из-за этого
+    minmax провалила только JSON — и отстранение от диалога из-за этого
     оставило бы её без запасного голоса.
     """
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    router.probes["zen-deepseek"] = ProbeResult(
+    router.probes["llm-minimax"] = ProbeResult(
         ok=False,
         probed_at=now,
         details={
-            "model_id": router.spec_for("zen-deepseek").id,
+            "model_id": router.spec_for("llm-minimax").id,
             "stream": {"ok": True},
             "tool_plan": {"ok": True},
             "json_schema": {"ok": False},
         },
     )
-    assert "zen-deepseek" in [s.alias for s in router.chain("dialog", personal=True)]
-    # А на оценку эмоций, где нужен JSON, он не годится.
-    assert "zen-deepseek" not in [s.alias for s in router.chain("appraisal", personal=True)]
+    assert "llm-minimax" in [s.alias for s in router.chain("dialog", personal=True)]
+    # А на оценку эмоций, где нужен JSON, она не годится.
+    assert "llm-minimax" not in [s.alias for s in router.chain("appraisal", personal=True)]
 
 
 def test_a_dead_stream_benches_the_model_everywhere(cfg):
     """Если модель не говорит, никакая роль её не спасёт."""
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    router.probes["zen-glm"] = ProbeResult(
+    router.probes["llm-minimax"] = ProbeResult(
         ok=False,
         probed_at=now,
         details={
-            "model_id": router.spec_for("zen-glm").id,
+            "model_id": router.spec_for("llm-minimax").id,
             "stream": {"ok": False},
             "tool_plan": {"ok": False},
             "json_schema": {"ok": False},
         },
     )
-    for role in ("dialog", "appraisal", "thinking", "vision"):
-        assert "zen-glm" not in [s.alias for s in router.chain(role, personal=True)], role
+    for role in ("dialog", "appraisal", "thinking", "vision", "vision_watch"):
+        assert "llm-minimax" not in [
+            s.alias for s in router.chain(role, personal=True)
+        ], role
 
 
 def test_good_probe_does_not_drop_model(cfg):
     """Прошедшая пробу модель остаётся на своём месте, сколько бы времени ни прошло."""
     router = Router(cfg)
-    router.probes["zen-glm"] = ProbeResult(ok=True, probed_at="2020-01-01T00:00:00+00:00")
-    assert router.chain("dialog", personal=True)[0].alias == "zen-glm"
+    router.probes["llm-minimax"] = ProbeResult(ok=True, probed_at="2020-01-01T00:00:00+00:00")
+    assert router.chain("dialog", personal=True)[0].alias == "llm-minimax"
 
 
 def test_probe_stops_early_when_stream_is_dead(cfg, monkeypatch):
@@ -189,7 +195,7 @@ def test_probe_stops_early_when_stream_is_dead(cfg, monkeypatch):
     async def reachable(client):  # noqa: ARG001
         return True, 120.0
 
-    async def stream_dead(client):  # noqa: ARG001
+    async def stream_dead(client, max_tokens=600):  # noqa: ARG001
         return {"ok": False, "note": "поток без текста"}
 
     called: list[str] = []
@@ -204,23 +210,19 @@ def test_probe_stops_early_when_stream_is_dead(cfg, monkeypatch):
     monkeypatch.setattr(probe, "build_client", lambda *a, **k: object())
     monkeypatch.setattr(probe, "_key", lambda spec=None: "test-key")
 
-    details = asyncio.run(probe.probe_model(cfg, "zen-glm"))
+    details = asyncio.run(probe.probe_model(cfg, "llm-minimax"))
     assert details["ok"] is False
     assert not called, "JSON-проверки не должны запускаться после мёртвого потока"
     assert details["json_schema"]["ok"] is False
 
 
-def test_probe_key_uses_provider_default(monkeypatch):
-    """Проба берёт ключ тем же правилом, что роутер: у локального прокси есть default.
-
-    Без этого первая же ночная проверка объявила мёртвыми все модели прокси —
-    они отвечали, а проба искала ключ, которого прокси не требует.
-    """
+def test_probe_key_uses_provider_env(monkeypatch):
+    """Проба берёт ключ тем же правилом, что роутер: имя переменной — у провайдера."""
     from companion.llm import probe
 
-    monkeypatch.delenv("ZEN_PROXY_KEY", raising=False)
-    spec = Router(load_config(REPO_ROOT)).spec_for("zen-glm")
-    assert probe._key(spec) == "public"
+    monkeypatch.setenv("LLMFLARE_API_KEY", "ключ-пробы")
+    spec = Router(load_config(REPO_ROOT)).spec_for("llm-minimax")
+    assert probe._key(spec) == "ключ-пробы"
 
 
 def test_probe_key_reports_a_missing_key(monkeypatch):
@@ -248,37 +250,37 @@ def test_probe_key_reports_a_missing_key(monkeypatch):
 def test_recent_calls_remember_the_model(cfg):
     """Журнал вызовов знает, кто ответил и кто провалился."""
     router = Router(cfg)
-    router.record_call("dialog", 1200.0, True, "zen-glm")
-    router.record_call("dialog", 900.0, False, "zen-deepseek")
+    router.record_call("dialog", 1200.0, True, "llm-minimax")
+    router.record_call("dialog", 900.0, False, "llm-ultra")
 
-    assert router.alias_for("dialog") == "zen-glm"
+    assert router.alias_for("dialog") == "llm-minimax"
     recent = router.recent_calls(2)
-    # Свежие сверху: последним был провал deepseek.
-    assert recent[0]["alias"] == "zen-deepseek"
+    # Свежие сверху: последним был провал ultra.
+    assert recent[0]["alias"] == "llm-ultra"
     assert recent[0]["ok"] is False
-    assert recent[1]["alias"] == "zen-glm"
+    assert recent[1]["alias"] == "llm-minimax"
 
 
 def test_failed_call_does_not_claim_the_reply(cfg):
     """Провалившаяся модель ничего не сказала — приписывать ей реплику нельзя."""
     router = Router(cfg)
-    router.record_call("dialog", 500.0, True, "zen-glm")
-    router.record_call("dialog", 900.0, False, "zen-deepseek")
-    assert router.alias_for("dialog") == "zen-glm"
+    router.record_call("dialog", 500.0, True, "llm-minimax")
+    router.record_call("dialog", 900.0, False, "llm-ultra")
+    assert router.alias_for("dialog") == "llm-minimax"
 
 
 def test_reply_remembers_which_model_said_it(dialogue, db):
     """Метка сообщения: панель показывает модель рядом с репликой."""
-    dialogue._turn_model = "zen-glm"
+    dialogue._turn_model = "llm-minimax"
     dialogue._remember_reply("web", "local", "я тут", dialogue.emotions.load(db))
 
     row = db.execute("SELECT meta FROM messages ORDER BY id DESC LIMIT 1").fetchone()
-    assert json.loads(row["meta"] or "{}")["model"] == "zen-glm"
+    assert json.loads(row["meta"] or "{}")["model"] == "llm-minimax"
 
 
 def test_system_fallback_does_not_enter_history(dialogue, db):
     """Провал модели — не её реплика: в истории ему нечего делать."""
-    dialogue._turn_model = "zen-glm"  # модель пыталась, но ответ не дошёл
+    dialogue._turn_model = "llm-minimax"  # модель пыталась, но ответ не дошёл
     before = db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
     dialogue._remember_reply(
         "web", "local", "у меня внутри что-то сломалось", dialogue.emotions.load(db), fallback=True
@@ -304,11 +306,11 @@ class _NamedRouter:
 
 def test_stream_tells_the_dialogue_who_answered(cfg, db):
     """Имя модели доходит до диалога через колбэк, а не угадывается потом."""
-    router = _NamedRouter("zen-deepseek")
+    router = _NamedRouter("llm-ultra")
     dialogue = Dialogue(cfg, db, router)
     text = asyncio.run(dialogue._stream_text([], "web"))
     assert text == "привет"
-    assert dialogue._turn_model == "zen-deepseek"
+    assert dialogue._turn_model == "llm-ultra"
 
 
 # --- промпт без инструментов -------------------------------------------------
@@ -329,16 +331,16 @@ def test_prompt_keeps_silent_when_tools_are_available(dialogue):
 
 
 def test_all_models_benched_still_tried(cfg):
-    """Если пробы отстранили всех, она всё равно пробует: прокси мог лежать.
+    """Если пробы отстранили всех, она всё равно пробует: шлюз мог лежать.
 
-    Иначе часовое падение прокси превращается в полдня молчания даже после
+    Иначе часовое падение шлюза превращается в полдня молчания даже после
     того, как всё вернулось.
     """
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    for alias in ["zen-glm", "zen-deepseek", "glm-5.3-flash", "deepseek-v4.1-flash"]:
+    for alias in ["llm-minimax", "llm-ultra", "llm-vl", "llm-bolt"]:
         router.probes[alias] = ProbeResult(ok=False, probed_at=now)
 
     aliases = [spec.alias for spec in router.chain("dialog", personal=True)]
-    assert aliases[0] == "zen-glm"
+    assert aliases[0] == "llm-minimax"
     assert len(aliases) >= 2

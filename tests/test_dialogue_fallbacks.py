@@ -71,8 +71,8 @@ class _DeadRouter:
         yield  # pragma: no cover - нужен, чтобы функция осталась генератором
 
 
-class _RefusingGlmRouter(_DeadRouter):
-    """glm отказывается от взрослой темы, deepseek — нет."""
+class _RefusingMainRouter(_DeadRouter):
+    """Основная модель отказывается от взрослой темы, запасная — нет."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -82,7 +82,7 @@ class _RefusingGlmRouter(_DeadRouter):
         self.calls.append(role)
         on_model = kwargs.get("on_model")
         if on_model:
-            on_model("zen-glm")
+            on_model("llm-minimax")
         yield "Извините, но я не могу выполнить этот запрос: правила безопасности запрещают."
 
     async def complete_alias(self, alias: str, messages, **kwargs):
@@ -90,14 +90,14 @@ class _RefusingGlmRouter(_DeadRouter):
         return "Да, это порно-арт. И что ты хочешь услышать?"
 
 
-class _RefusingGlmAboutPicture(_RefusingGlmRouter):
+class _RefusingMainAboutPicture(_RefusingMainRouter):
     """Отказ приходит на картинку, а его текст не просит описать её."""
 
     async def stream(self, role: str, messages, params=None, **kwargs):
         self.calls.append(role)
         on_model = kwargs.get("on_model")
         if on_model:
-            on_model("zen-glm")
+            on_model("llm-minimax")
         yield (
             "Вот теперь увидела. Не буду оценивать — это откровенная "
             "эротика, не моё."
@@ -248,9 +248,9 @@ async def test_english_reply_never_slips_through(db: sqlite3.Connection, cfg):
 
 
 @pytest.mark.asyncio()
-async def test_glm_refusal_on_adult_talk_goes_to_deepseek(db: sqlite3.Connection, cfg):
-    """На взрослой теме отказ glm — повод дать слово deepseek, а не сдаться."""
-    router = _RefusingGlmRouter()
+async def test_main_model_refusal_on_adult_talk_goes_to_fallback(db: sqlite3.Connection, cfg):
+    """На взрослой теме отказ — повод дать слово запасной модели, а не сдаться."""
+    router = _RefusingMainRouter()
     dialogue = Dialogue(cfg, db, router)
     stream = DialogueStream()
 
@@ -262,18 +262,18 @@ async def test_glm_refusal_on_adult_talk_goes_to_deepseek(db: sqlite3.Connection
         owner=True,
     )
 
-    assert router.alias_calls == ["zen-deepseek"]
+    assert router.alias_calls == ["llm-minimax"]
     assert stream.final_text.startswith("Да, это порно-арт")
 
 
 @pytest.mark.asyncio()
-async def test_adult_picture_refusal_goes_to_deepseek(db: sqlite3.Connection, cfg):
+async def test_adult_picture_refusal_goes_to_fallback(db: sqlite3.Connection, cfg):
     """Взрослое — в картинке, а зрение описало её общими словами.
 
     Именно так и было: в описании только «откровенный характер», без
     «обнажённая» и «порно». Взрослость видна по самому отказу.
     """
-    router = _RefusingGlmAboutPicture()
+    router = _RefusingMainAboutPicture()
     dialogue = Dialogue(cfg, db, router)
     stream = DialogueStream()
 
@@ -294,7 +294,7 @@ async def test_adult_picture_refusal_goes_to_deepseek(db: sqlite3.Connection, cf
         owner=True,
     )
 
-    assert router.alias_calls == ["zen-deepseek"]
+    assert router.alias_calls == ["llm-minimax"]
     assert stream.final_text.startswith("Да, это порно-арт")
 
 

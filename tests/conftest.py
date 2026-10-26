@@ -18,3 +18,9 @@ def he_is_around(monkeypatch):
         "companion.autonomy.loop.presence",
         lambda config, **kwargs: {"around": True, "idle_seconds": 0.0},
     )
+
+
+@pytest.fixture(autouse=True)
+def llmflare_key(monkeypatch):
+    """Тестам не нужен настоящий ключ: важно, что он есть в окружении."""
+    monkeypatch.setenv("LLMFLARE_API_KEY", "test-key")
