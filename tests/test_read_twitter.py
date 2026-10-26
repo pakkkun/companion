@@ -66,9 +66,13 @@ async def test_without_an_account_one_is_picked(tool):
     assert reader.url.startswith("https://x.com/")
 
 
-async def test_the_posts_keep_their_images(tool, monkeypatch):
+async def test_the_posts_keep_their_images(tool, monkeypatch, tmp_path):
     """Картинки постов доезжают до неё: она их видит."""
     import companion.channels.attachments as attachments
+
+    # Картинки из теста не должны оседать в настоящей папке вложений:
+    # иначе каждый прогон оставляет там мусорный x-abc.jpg.
+    monkeypatch.setattr(attachments, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
 
     async def fake_fetch(url, **kwargs):
         return b"\x89PNG\r\n\x1a\n" + b"0" * 32, "image/png"

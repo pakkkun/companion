@@ -210,7 +210,13 @@ async def fetch_image(
                     return None
             if not data:
                 return None
-            return bytes(data), kind or "image/png"
+            # Заголовку Content-Type верить нельзя: под image/png приходит и
+            # HTML, и огрызок файла. Тип берём из самих байтов.
+            detected = sniff_image_kind(bytes(data))
+            if not detected:
+                log.info("Вложение не похоже на картинку: %s", url[:120])
+                return None
+            return bytes(data), detected
     except Exception as exc:  # noqa: BLE001 - сеть отвалилась, это не повод падать
         log.info("Вложение не скачалось: %s (%s)", exc, url[:120])
         return None

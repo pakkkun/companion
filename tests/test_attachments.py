@@ -176,6 +176,18 @@ async def test_non_image_is_not_passed_to_the_model():
 
 
 @pytest.mark.asyncio
+async def test_lying_content_type_is_not_trusted():
+    """Заголовок может врать: под image/png приходит HTML — модели не показываем."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>", headers={"content-type": "image/png"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        fetched = await att.fetch_image("https://example.com/fake.png", client=client)
+    assert fetched is None
+
+
+@pytest.mark.asyncio
 async def test_failed_download_is_not_a_crash():
     """Сеть отвалилась — это не повод ронять разговор."""
 
