@@ -1192,7 +1192,27 @@ async function refreshKnowledge(query) {
     { label: "запись", key: "text" },
     { label: "откуда", key: "source" },
     { label: "когда", get: (r) => localTime(r.ts, true) },
+    {
+      label: "",
+      raw: true,
+      get: (r) =>
+        `<button data-knowledge-del="${r.id}" title="удалить запись из базы знаний насовсем">🗑</button>`,
+    },
   ]);
+  // Удаление по кнопке: запись уходит из базы, значит и из мыслей — она эту
+  // заметку больше не прочитает.
+  $$("[data-knowledge-del]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm("Удалить эту запись из знаний насовсем? Она больше не всплывёт.")) return;
+      btn.disabled = true;
+      try {
+        await api.del(`/api/knowledge/${btn.dataset.knowledgeDel}`);
+      } finally {
+        btn.disabled = false;
+      }
+      refreshKnowledge($("#knowledge-query").value.trim());
+    }),
+  );
 }
 $("#knowledge-search").addEventListener("click", () =>
   refreshKnowledge($("#knowledge-query").value.trim()),

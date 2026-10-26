@@ -62,3 +62,21 @@ async def test_an_empty_write_is_still_refused(db):
 def test_the_organize_tool_is_registered():
     """Разбор базы — тоже её инструмент."""
     assert _tool("knowledge.organize") is not None
+
+
+def test_the_panel_button_deletes_through_the_same_door(db):
+    """Кнопка в панели убирает знание насовсем, а не прячет его.
+
+    Факты можно «перекрыть» — они остаются в базе как след. Знание так нельзя:
+    если заметки нет, она не всплывёт ни в размышлениях, ни в ответе.
+    """
+    from companion.memory.knowledge import delete_record, write_record
+
+    result = write_record(
+        db, title="проверка кнопки", text="лишняя заметка", source="своё"
+    )
+    assert result["ok"] is True
+    assert delete_record(db, int(result["id"])) is True
+    assert db.execute("SELECT COUNT(*) AS c FROM knowledge").fetchone()["c"] == 0
+    # Второй раз удалять нечего — панель должна честно сказать «нет такой записи».
+    assert delete_record(db, int(result["id"])) is False

@@ -901,6 +901,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "records": records,
         }
 
+    @app.delete("/api/knowledge/{record_id}")
+    async def api_delete_knowledge(record_id: int) -> dict[str, Any]:
+        """Убрать знание из базы: владелец видит, что запись неверна или лишняя.
+
+        Удаление настоящее, а не «перекрытие», как у фактов: знание — это её
+        заметка, и если её нет в базе, она не всплывёт ни в размышлениях, ни
+        в ответе.
+        """
+        from ..memory.knowledge import delete_record
+
+        conn: sqlite3.Connection = state["conn"]
+        if not delete_record(conn, record_id):
+            return {"ok": False, "error": "нет такой записи"}
+        return {"ok": True, "deleted": record_id}
+
     @app.post("/api/facts")
     async def api_add_fact(request: FactRequest) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
