@@ -219,7 +219,13 @@ class ScreenWatcher:
         log.info("Апстрим отказал: взгляд замедляю до %s с", self.backoff_seconds)
 
     def _ask(self, *, precise: bool) -> str:
-        """Вопрос к модели: коротко и без домыслов."""
+        """Вопрос к модели: коротко и без домыслов.
+
+        Короткий вопрос — не лень. Пока он был длинным (правила, запреты,
+        список имён), minimax уходила в размышления на шесть тысяч токенов,
+        упиралась в лимит и не говорила ни слова: в логе это выглядело как
+        «модель не ответила за 35 с», а на деле ответа не было вовсе.
+        """
         words = int(self._setting("max_words", 40) or 40)
         if precise:
             return (
@@ -230,29 +236,20 @@ class ScreenWatcher:
                 "разговор: участников по окну не узнать. "
                 + READ_SCREEN_RULES
             )
-        return (
-            f"Отвечай по-русски, одним-двумя предложениями. Опиши это окно в {words} "
-            "словах или меньше: что человек в нём делает. Без пересказа мелкого "
-            "текста и без догадок. "
-            "Не пересказывай разговор: по окну переписки не видно, о чём там спор и кто "
-            "с кем говорит, — скажи только, что окно открыто и какие отдельные слова "
-            "различимы. "
-            "Имена переписывай дословно, но не делай из них людей: ник в игре или "
-            "позывной в чате — это строка на экране, а не человек рядом с ним. "
-            + READ_SCREEN_RULES
-        )
+        return f"Отвечай по-русски. Опиши коротко, не больше {words} слов, что на экране."
 
     def _ask_with_truth(self, *, precise: bool, window: str, known: list[str]) -> str:
-        """Тот же вопрос, но с настоящими именами.
+        """Тот же вопрос, но с настоящим названием окна.
 
         Модель зрения на мелком тексте путает слова: окно «ELDEN RING™» она
-        называла «Dark Souls». Когда рядом лежит настоящее название, путаться
-        труднее.
+        называла «Dark Souls». Настоящее название рядом — и путаться труднее.
+        Список всех имён добавляем только к точному чтению: на коротком
+        вопросе он снова разгонял размышления до пустого ответа.
         """
         ask = self._ask(precise=precise)
         if window:
-            ask += f"\n\nЭто снимок окна «{window}» — так оно называется на самом деле."
-        if known:
+            ask += f" Это окно «{window}»."
+        if precise and known:
             listed = "; ".join(known[:12])
             ask += (
                 f"\n\nНастоящие названия, которые есть на самом деле: {listed}. "
@@ -260,6 +257,17 @@ class ScreenWatcher:
                 "так и напиши «не уверена, что это»."
             )
         return ask
+
+    @staticmethod
+    def _with_ocr(ask: str, ocr_text: str) -> str:
+        """Буквы с экрана — данными, без инструкций.
+
+        Текст от OCR точный, но инструкции вокруг него («опирайся», «не
+        додумывай») reasoning-модель переваривает дольше, чем сам кадр.
+        """
+        if not ocr_text:
+            return ask
+        return ask + f"\n\nТекст с экрана: {ocr_text[:600]}"
 
     def _correction(self, suspects: list[str]) -> str:
         """Подсказка модели: этих названий нет."""
@@ -301,15 +309,9 @@ class ScreenWatcher:
         # достаёт одинаково. Модель на мелком тексте додумывает, и потом говорит
         # это как правду.
         ocr_text = self._ocr_text(shots_dir, region)
-        ask = self._ask_with_truth(precise=False, window=title, known=known)
-        if ocr_text:
-            ask += (
-                "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
-                f"экрана буквально):\n{ocr_text[:900]}\n"
-                "Слова отсюда написаны точно как на экране — на них опирайся. "
-                "Движок мог пропустить мелкое: видишь слово, которого в списке "
-                "нет, — напиши, но скажи, что не уверена."
-            )
+        ask = self._with_ocr(
+            self._ask_with_truth(precise=False, window=title, known=known), ocr_text
+        )
         result = await self._describe_result(shot, role=ROLE_LOOK, precise=False, ask=ask)
         if result is None or not result.text:
             self._forget_old(shots_dir, keep=shot)
@@ -406,15 +408,9 @@ class ScreenWatcher:
             return {"ok": False, "reason": "экран не изменился"}
         known = await self.known_names()
         ocr_text = self._ocr_text(shots_dir, region)
-        ask = self._ask_with_truth(precise=False, window=title, known=known)
-        if ocr_text:
-            ask += (
-                "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
-                f"экрана буквально):\n{ocr_text[:900]}\n"
-                "Слова отсюда написаны точно как на экране — на них опирайся. "
-                "Движок мог пропустить мелкое: видишь слово, которого в списке "
-                "нет, — напиши, но скажи, что не уверена."
-            )
+        ask = self._with_ocr(
+            self._ask_with_truth(precise=False, window=title, known=known), ocr_text
+        )
         result = await self._describe_result(shot, role=ROLE_WATCH, precise=False, ask=ask)
         if result is None or not result.text:
             self._forget_old(shots_dir, keep=shot)

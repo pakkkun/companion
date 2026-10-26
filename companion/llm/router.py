@@ -15,6 +15,7 @@ import sqlite3
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -32,6 +33,16 @@ from .images import data_uri as image_data_uri
 log = logging.getLogger(__name__)
 
 FIRST_CHUNK_TIMEOUT_S = 8.0
+
+
+@dataclass
+class ChunkCounter:
+    """Счётчик чанков потока: по нему видно, что модель жива, а не молчит."""
+
+    count: int = 0
+
+    def bump(self) -> None:
+        self.count += 1
 
 
 @dataclass
@@ -556,12 +567,31 @@ class Router:
             first_timeout = _first_chunk_timeout(spec, role_spec)
             if first_chunk_timeout_ms:
                 first_timeout = max(0.1, int(first_chunk_timeout_ms) / 1000)
+            # Пока модель думает, поводок другой: размышления в потоке — это
+            # жизнь, а не тишина. Если роль не задала своё число, ведём себя
+            # как раньше — один поводок на всё.
+            thinking_timeout = _thinking_chunk_timeout(role_spec)
+            if first_chunk_timeout_ms and thinking_timeout <= first_timeout:
+                thinking_timeout = first_timeout
+            ticks = ChunkCounter()
+
+            agen = client.stream_chat(
+                messages, _params(spec, role_spec, params), on_chunk=ticks.bump
+            )
             try:
-                agen = client.stream_chat(messages, _params(spec, role_spec, params))
-                first = await asyncio.wait_for(anext(agen), timeout=first_timeout)
+                first = await _await_first_text(
+                    agen,
+                    silent_s=first_timeout,
+                    thinking_s=thinking_timeout or first_timeout,
+                    ticks=ticks,
+                )
                 if not first:
                     raise LLMError("Модель вернула пустой первый чанк")
             except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
+                # Поток не отдал текст — закрываем его, иначе соединение с
+                # моделью висит до сборщика мусора.
+                with suppress(Exception):
+                    await agen.aclose()
                 last_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
@@ -1021,6 +1051,50 @@ def _first_chunk_timeout(spec: ModelSpec, role_spec: dict[str, Any]) -> float:
     if override:
         return int(override) / 1000
     return FIRST_CHUNK_TIMEOUT_S
+
+
+def _thinking_chunk_timeout(role_spec: dict[str, Any]) -> float:
+    """Сколько ждём первого текста, пока модель заметно думает.
+
+    Молчание в потоке — верный признак, что модель или сеть не в порядке.
+    А вот идущие размышления — не признак: на откровенной реплике minimax
+    думает минуту с лишним и только потом говорит. Ноль значит «не ждать
+    дольше обычного».
+    """
+    override = int(role_spec.get("first_chunk_thinking_ms", 0) or 0)
+    return override / 1000 if override > 0 else 0.0
+
+
+async def _await_first_text(
+    agen: AsyncIterator[str],
+    *,
+    silent_s: float,
+    thinking_s: float,
+    ticks: ChunkCounter,
+) -> str:
+    """Первый кусок текста, но с разной меркой для тишины и для размышлений.
+
+    ticks считает все чанки, пришедшие от модели (размышления тоже). Если
+    счёт растёт — модель жива, и поводок продлевается до thinking_s; если
+    поток молчит — рубим на silent_s, как раньше.
+    """
+    deadline = time.monotonic() + silent_s
+    task: asyncio.Task[str] = asyncio.ensure_future(anext(agen))
+    try:
+        while True:
+            seen = ticks.count
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if done:
+                return task.result()
+            if ticks.count != seen and thinking_s > silent_s:
+                deadline = time.monotonic() + thinking_s
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        raise
 
 
 def _api_key(spec: ModelSpec) -> str:

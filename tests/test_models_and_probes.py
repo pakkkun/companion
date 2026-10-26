@@ -79,6 +79,17 @@ def test_roles_do_not_name_dead_models(cfg):
         assert not dead, f"Роль '{role}' зовёт мёртвые модели: {sorted(dead)}"
 
 
+def test_the_probe_leash_fits_a_thinking_model(cfg):
+    """Проба не должна рубить живую модель на коротком поводке.
+
+    На 20 с reasoning-модель не успевала вернуть JSON и попадала в
+    «отстранённые»: в логах каждый ход начинался с «все модели отстранены
+    пробами», хотя модель отвечала.
+    """
+    probe = cfg.models.get("probe") or {}
+    assert int(probe.get("timeout_ms", 0)) >= 30000
+
+
 def test_dialog_goes_straight_to_the_gateway(cfg):
     """Диалог идёт по HTTP в шлюз, а не через локальный CLI-агент.
 
@@ -104,6 +115,21 @@ def test_dialog_does_not_wait_a_minute_for_the_first_word(cfg):
     dialog = cfg.role_models()["dialog"]
     assert dialog["first_chunk_timeout_ms"] <= 25000
     assert dialog["first_chunk_timeout_ms"] < dialog["timeout_ms"]
+
+
+def test_dialog_wait_for_a_thinking_model_is_longer_but_bounded(cfg):
+    """Размышления в потоке — не молчание, но и ждать их вечно нельзя.
+
+    На откровенной реплике minimax отдаёт первый текст через 68–74 с. На
+    поводке в 25 с такой ход уходил к запасной модели: ответ слабее и
+    приходит позже. Размышления считаются жизнью, значит поводок для них
+    свой — и он короче общего таймаута хода.
+    """
+    dialog = cfg.role_models()["dialog"]
+    thinking = int(dialog["first_chunk_thinking_ms"])
+    assert thinking >= 60000
+    assert thinking < int(dialog["timeout_ms"])
+    assert thinking > int(dialog["first_chunk_timeout_ms"])
 
 
 def test_free_roles_do_not_use_paid_models(cfg):

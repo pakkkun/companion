@@ -7,13 +7,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import replace
 
 import pytest
 
 from companion.config import load_config
 from companion.llm.client import LLMAuthError, LLMUnavailable, ModelSpec, _more_tokens
-from companion.llm.router import Router, _api_key, _first_chunk_timeout, _params
+from companion.llm.router import (
+    ChunkCounter,
+    Router,
+    _api_key,
+    _await_first_text,
+    _first_chunk_timeout,
+    _params,
+    _thinking_chunk_timeout,
+)
 
 REPO_ROOT = load_config().root
 
@@ -178,6 +188,43 @@ def test_first_chunk_timeout_is_role_decided(cfg):
     spec = Router(cfg).spec_for("llm-minimax")
     assert _first_chunk_timeout(spec, {"first_chunk_timeout_ms": 25000}) == 25.0
     assert 0 < _first_chunk_timeout(spec, {}) < 30
+
+
+def test_thinking_leash_is_off_unless_the_role_asks(cfg):
+    """Без явного числа роль ведёт себя как раньше: один поводок на всё."""
+    assert _thinking_chunk_timeout({}) == 0.0
+    assert _thinking_chunk_timeout({"first_chunk_thinking_ms": 75000}) == 75.0
+
+
+async def test_thinking_stream_is_not_mistaken_for_silence():
+    """Размышления в потоке продлевают поводок: модель жива, просто думает."""
+    ticks = ChunkCounter()
+
+    async def agen():
+        for _ in range(8):
+            await asyncio.sleep(0.05)
+            ticks.bump()
+        yield "наконец-то текст"
+
+    text = await _await_first_text(
+        agen(), silent_s=0.1, thinking_s=2.0, ticks=ticks
+    )
+    assert text == "наконец-то текст"
+
+
+async def test_silent_stream_is_cut_on_the_short_leash():
+    """Тишина без чанков — по-прежнему повод переключиться на запасную модель."""
+
+    async def agen():
+        await asyncio.sleep(10)
+        yield "никогда"
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await _await_first_text(
+            agen(), silent_s=0.05, thinking_s=5.0, ticks=ChunkCounter()
+        )
+    assert time.monotonic() - started < 1
 
 
 def test_more_tokens_triples_and_is_capped():

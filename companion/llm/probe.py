@@ -37,8 +37,11 @@ _PROBE_PROMPT = "Пользователь написал: «ты сегодня 
 async def _check_reachable(client) -> tuple[bool, float]:
     start = time.perf_counter()
     try:
+        # 64 токена, а не 16: у reasoning-моделей весь маленький лимит уходит
+        # в размышления, и «ответь одним словом» возвращается пустым — модель
+        # выглядит недоступной, хотя отвечает.
         await client.complete(
-            [{"role": "user", "content": "Ответь одним словом: ок"}], {"max_tokens": 16}
+            [{"role": "user", "content": "Ответь одним словом: ок"}], {"max_tokens": 64}
         )
         return True, (time.perf_counter() - start) * 1000
     except Exception as exc:  # noqa: BLE001 — проба не должна падать на одной модели
@@ -47,25 +50,37 @@ async def _check_reachable(client) -> tuple[bool, float]:
 
 
 async def _check_stream(client, max_tokens: int = 600) -> dict[str, Any]:
-    try:
-        chunks: list[str] = []
-        start = time.perf_counter()
-        async for piece in client.stream_chat(
-            [{"role": "user", "content": "Напиши три короткие фразы про погоду."}],
-            # У reasoning-моделей при малом лимите весь ответ уходит в
-            # размышления, и проба решает, что модель молчит. Лимит — из
-            # models.yaml, потому что у разных моделей он разный.
-            {"max_tokens": int(max_tokens)},
-        ):
-            chunks.append(piece)
-        return {
-            "ok": len(chunks) >= 2,
-            "chunks": len(chunks),
-            "first_token_ms": (time.perf_counter() - start) * 1000,
-        }
-    except Exception as exc:  # noqa: BLE001
-        log.debug("stream: %s", exc)
-        return {"ok": False, "error": type(exc).__name__}
+    """Идёт ли поток. Две попытки: шлюз иногда отвечает пустым — это не приговор.
+
+    Один сбой сети или пустой ответ не должен отстранять модель на половину
+    суток: в цепочке может не остаться никого, и роль будет каждый ход
+    начинать с «все модели отстранены».
+    """
+    last: dict[str, Any] = {}
+    for attempt in range(1, 3):
+        try:
+            chunks: list[str] = []
+            start = time.perf_counter()
+            async for piece in client.stream_chat(
+                [{"role": "user", "content": "Напиши три короткие фразы про погоду."}],
+                # У reasoning-моделей при малом лимите весь ответ уходит в
+                # размышления, и проба решает, что модель молчит. Лимит — из
+                # models.yaml, потому что у разных моделей он разный.
+                {"max_tokens": int(max_tokens)},
+            ):
+                chunks.append(piece)
+            last = {
+                "ok": len(chunks) >= 2,
+                "chunks": len(chunks),
+                "attempts": attempt,
+                "first_token_ms": (time.perf_counter() - start) * 1000,
+            }
+            if last["ok"]:
+                return last
+        except Exception as exc:  # noqa: BLE001
+            log.debug("stream (%s/%s): %s", attempt, 2, exc)
+            last = {"ok": False, "error": type(exc).__name__, "attempts": attempt}
+    return last
 
 
 async def _check_json_schema(
@@ -227,7 +242,10 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
     router = Router(config)
     spec = router.spec_for(alias)
     probe_cfg = config.models.get("probe") or {}
-    timeout_ms = 20000
+    # Поводок пробы — из моделей, а не «двадцать секунд на всё»: reasoning-модель
+    # отвечает на JSON за 14–27 с, и на коротком поводке она выглядела мёртвой,
+    # хотя в диалоге отвечала. Отсюда и «все модели отстранены пробами» в логах.
+    timeout_ms = int(probe_cfg.get("timeout_ms", 45000))
     client = build_client(spec, _key(spec), timeout_ms)
 
     details: dict[str, Any] = {

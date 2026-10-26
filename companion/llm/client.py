@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -232,9 +232,16 @@ class OpenAICompatClient(BaseClient):
         return payload
 
     async def stream_chat(
-        self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        *,
+        on_chunk: Callable[[], None] | None = None,
     ) -> AsyncIterator[str]:
         """Поток чанков. Роутер переключится на следующую модель, если поток не пошёл.
+
+        on_chunk зовётся на каждый чанк, в том числе на размышления: по нему
+        видно, что модель жива, даже когда текста ещё нет.
 
         Рассуждения модели иногда съедают весь ответ: текста не приходит вовсе,
         и каскад считает модель сломанной. Тогда повторяем запрос с большим
@@ -243,7 +250,7 @@ class OpenAICompatClient(BaseClient):
         params = params or {}
         for attempt in range(2):
             state = _StreamState()
-            async for piece in self._stream_once(messages, params, state):
+            async for piece in self._stream_once(messages, params, state, on_chunk):
                 yield piece
             if state.pieces or not state.thinking or attempt == 1:
                 return
@@ -258,6 +265,7 @@ class OpenAICompatClient(BaseClient):
         messages: list[dict[str, Any]],
         params: dict[str, Any],
         state: _StreamState,
+        on_chunk: Callable[[], None] | None = None,
     ) -> AsyncIterator[str]:
         """Один проход потока. Что пришло — пишем в state."""
         url = f"{self.spec.base_url}/chat/completions"
@@ -278,6 +286,8 @@ class OpenAICompatClient(BaseClient):
                         except json.JSONDecodeError:
                             continue
                         state.chunks += 1
+                        if on_chunk is not None:
+                            on_chunk()
                         if chunk.get("usage"):
                             state.usage = str(chunk.get("usage"))
                         for key in chunk:
