@@ -1265,7 +1265,14 @@ class Dialogue:
         data = picture.get("data") or b""
         image = ""
         if data and self.router.supports_vision("dialog"):
-            image = image_data_uri(bytes(data))
+            spec = self.config.role_models().get("dialog") or {}
+            # Полноразмерный кадр — это 10+ МБ base64: модель не успевает
+            # выдать первый кусок, и ход заканчивается молчанием.
+            image = image_data_uri(
+                bytes(data),
+                max_side=int(spec.get("image_max_side", 0) or 0),
+                quality=int(spec.get("image_quality", 85) or 85),
+            )
         return (mark if image else note), note, image
 
     async def _turn(
@@ -1703,12 +1710,19 @@ class Dialogue:
         # Каждый поток начинается с чистого листа: если он не дойдёт до модели,
         # реплика не должна получить чужое имя.
         self._turn_model = ""
+        # Кадр модель обдумывает дольше текста, и общий поводок в 25 с рубил
+        # такой ход молчанием. Для хода с картинкой он свой.
+        wait_first = None
+        if require_vision:
+            role = self.config.role_models().get("dialog") or {}
+            wait_first = int(role.get("picture_first_chunk_timeout_ms", 0) or 0) or None
         async for piece in self.router.stream(
             "dialog",
             messages,
             params,
             require_vision=require_vision,
             on_model=self._note_model,
+            first_chunk_timeout_ms=wait_first,
         ):
             chunks.append(piece)
             if stream is not None and piece:

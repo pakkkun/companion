@@ -59,8 +59,9 @@ models:
     provider: llmflare
     caps: { context: 200000, output: 32768, vision: true, video: true, tools: true }
 
-  # 550B MoE: лучший голос из быстрых, но 5–13 с на ответ. Поэтому запасная
-  # в диалоге и мыслях, а не основная.
+  # 550B MoE: лучший голос из быстрых, но 5–13 с на ответ. Пока выключена на
+  # шлюзе (400 model_not_enabled), поэтому в ролях не используется: запасом
+  # стоит llm-vl. Вернётся в цепочки, когда владелец шлюза её включит.
   llm-ultra:
     id: NVIDIA/nvidia/nemotron-3-ultra-550b-a55b
     provider: llmflare
@@ -73,15 +74,14 @@ models:
     caps: { context: 200000, output: 32768, vision: true, tools: true }
 
   # 11B со зрением: отвечает за 1.3 с и не тратит лимит на размышления.
-  # Быстрый датчик для слежения за экраном; на откровенном кадре может
-  # отказаться — тогда кадр уходит в llm-minimax.
+  # На шлюзе пока выключена, поэтому слежение за экраном смотрит llm-vl.
   llm-vl-fast:
     id: NVIDIA/meta/llama-3.2-11b-vision-instruct
     provider: llmflare
     caps: { context: 131072, output: 8192, vision: true, tools: true }
 
   # Самая быстрая на JSON (0.5 с) и самая сухая на голос: только для ролей,
-  # где нужен разбор, а не реплика.
+  # где нужен разбор, а не реплика. На шлюзе пока выключена.
   llm-bolt:
     id: NVIDIA/nvidia/nemotron-3.5-bolt-e4b
     provider: llmflare
@@ -90,28 +90,40 @@ models:
 roles:
   dialog:
     primary: llm-minimax
-    # Ultra отвечает медленно, но это лучше, чем промолчать, если minimax
-    # упёрлась в 429 или 500.
-    fallbacks: [llm-ultra]
+    # Запас — та же VL-модель, что и у зрения: она включена на шлюзе и умеет
+    # и текст, и инструменты. Запасной llm-ultra на шлюзе выключен, и с ним
+    # любой сбой minimax заканчивался фразой «модель недоступна».
+    fallbacks: [llm-vl]
     # Кого переспросить, если основная модель отказалась от взрослой темы.
     # Раньше это был deepseek; теперь откровенные темы держит minimax.
     adult_fallback: llm-minimax
     requires: [stream, tool_call]
     # Лимит ответа 1500, а не 400: reasoning-модель часть лимита съедает
-    # размышлениями, и до текста не доходит.
-    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 1500 }
-    timeout_ms: 90000
+    # размышлениями, и до текста не доходит. На кадре размышлений бывает
+    # под 1500 токенов, поэтому запас больше: иначе ход кончается без текста
+    # и повторяется целиком.
+    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 4000 }
+    timeout_ms: 120000
+    # Картинку в разговор отдаём уменьшенной: полноразмерный PNG — это 10+ МБ
+    # base64 в запросе, и первый кусок не успевает за отведённое время.
+    # Отдельная роль зрения сжимает сильнее, здесь нужен компромисс с деталью.
+    image_max_side: 1600
+    image_quality: 88
     # Первый текст у minimax приходит через 2.5–3 с; запас нужен на длинный
-    # контекст, где размышления занимают больше времени.
+    # контекст, где размышления занимают больше времени. Ждать минуту за
+    # первым словом нельзя — человек решит, что она молчит.
     first_chunk_timeout_ms: 25000
+    # А кадр она обдумывает дольше: здесь поводок свой, иначе ход с картинкой
+    # заканчивался молчанием, не дождавшись первого куска.
+    picture_first_chunk_timeout_ms: 90000
     retries: 1
 
   appraisal:
     # Оценка эмоции идёт перед ответом, поэтому короткий поводок: лучше
     # эвристика за полсекунды, чем минута ожидания ради нюанса.
     primary: llm-minimax
-    # bolt отвечает JSON за 0.5 с — идеальный запас, если minimax думает.
-    fallbacks: [llm-bolt]
+    # bolt на шлюзе выключен: запас — VL, она отвечает JSON по схеме.
+    fallbacks: [llm-vl]
     requires: [structured]
     params: { temperature: 0.2 }
     timeout_ms: 12000
@@ -119,7 +131,7 @@ roles:
 
   autonomy:
     primary: llm-minimax
-    fallbacks: [llm-ultra]
+    fallbacks: [llm-vl]
     requires: [structured]
     params: { temperature: 0.6 }
     timeout_ms: 90000
@@ -127,7 +139,7 @@ roles:
 
   summary:
     primary: llm-minimax
-    fallbacks: [llm-ultra]
+    fallbacks: [llm-vl]
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
     timeout_ms: 90000
@@ -153,6 +165,9 @@ roles:
     # VL сначала думает (на простой картинке — сотни токенов рассуждений),
     # поэтому первый текст приходит позже, чем у обычной модели.
     first_chunk_timeout_ms: 30000
+    # Больше 1200 px VL не тянет и висит до таймаута: запасной модели
+    # короткий поводок, чтобы её сбой не съедал минуту.
+    timeouts_ms: { llm-vl: 25000 }
     retries: 3
 
   vision_precise:
@@ -167,15 +182,18 @@ roles:
     image_quality: 92
     timeout_ms: 90000
     first_chunk_timeout_ms: 30000
+    # VL на большом кадре висит до таймаута — ей короткий поводок.
+    timeouts_ms: { llm-vl: 25000 }
     retries: 3
 
   vision_watch:
     # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
     # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
-    # Быстрый датчик — vl-fast: 1.3 с и без размышлений. Его отказ на
-    # откровенном кадре сразу отправляет тот же кадр в minimax.
-    primary: llm-vl-fast
-    fallbacks: [llm-minimax]
+    # Быстрый датчик vl-fast на шлюзе выключен. Смотрит minimax: на кадре она
+    # отвечает быстрее, чем VL, а VL остаётся запасом с коротким поводком —
+    # больше 1200 px она не тянет и висит до таймаута.
+    primary: llm-minimax
+    fallbacks: [llm-vl]
     requires: [vision]
     params: { temperature: 0, max_tokens: 600 }
     # Слежение смотрит на окно, а не на фотографию: 1600 px достаточно.
@@ -189,13 +207,14 @@ roles:
     escalate_on_refusal: true
     escalate_on_vague: true
     # minimax думает дольше датчика: на одном кадре ей нужен свой запас.
-    timeouts_ms: { llm-minimax: 30000 }
+    # VL на большом кадре висит, поэтому её поводок короткий.
+    timeouts_ms: { llm-minimax: 30000, llm-vl: 20000 }
 
   thinking:
     # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
     # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
     primary: llm-minimax
-    fallbacks: [llm-ultra]
+    fallbacks: [llm-vl]
     requires: [structured]
     params: { temperature: 0.7 }
     timeout_ms: 60000

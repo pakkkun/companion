@@ -513,6 +513,7 @@ class Router:
         personal: bool = True,
         require_vision: bool = False,
         on_model: Callable[[str], None] | None = None,
+        first_chunk_timeout_ms: int | None = None,
     ) -> AsyncIterator[str]:
         """Поток текста с каскадом: если первая модель не пошла — берём следующую.
 
@@ -521,6 +522,9 @@ class Router:
 
         on_model зовётся с псевдонимом модели, которая взялась отвечать: по
         нему вызывающий код помнит, чьим голосом сказана реплика.
+
+        first_chunk_timeout_ms — свой поводок на первый кусок: кадр модель
+        обдумывает дольше текста, и общий таймаут молча рубит такой ход.
         """
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
@@ -550,6 +554,8 @@ class Router:
                 )
                 continue
             first_timeout = _first_chunk_timeout(spec, role_spec)
+            if first_chunk_timeout_ms:
+                first_timeout = max(0.1, int(first_chunk_timeout_ms) / 1000)
             try:
                 agen = client.stream_chat(messages, _params(spec, role_spec, params))
                 first = await asyncio.wait_for(anext(agen), timeout=first_timeout)

@@ -45,10 +45,10 @@ describe_image(bytes, prompt)   -> текст описания кадра
 | Алиас | Модель | Роль | Замер | Комментарий |
 |---|---|---|---|---|
 | `llm-minimax` | `NVIDIA/minimaxai/minimax-m3.1-flash` | основная на всё, включая зрение и видео | 1.1–2.9 с, JSON 2.0 с | лучший русский из быстрых, читает картинки и видео, держит JSON |
-| `llm-ultra` | `NVIDIA/nvidia/nemotron-3-ultra-550b-a55b` | запасной голос и мысли | 5–13 с | 550B MoE: качество выше, но медленная |
-| `llm-vl` | `NVIDIA/nvidia/nemotron-3.5-super-vl-120b-a12b` | запас зрения | 1.3 с + размышления | точнее на мелком тексте, сначала долго думает |
-| `llm-vl-fast` | `NVIDIA/meta/llama-3.2-11b-vision-instruct` | быстрый датчик слежения | 1.3 с | не тратит лимит на размышления, может отказаться от откровенного кадра |
-| `llm-bolt` | `NVIDIA/nvidia/nemotron-3.5-bolt-e4b` | запас JSON | 0.4–0.6 с | сухой голос, но идеальный разбор |
+| `llm-vl` | `NVIDIA/nvidia/nemotron-3.5-super-vl-120b-a12b` | запас всех ролей и зрение | текст 2.7 с; кадр 800 px — 12 с, 1200 px — 17 с | точнее на мелком тексте; кадр больше ~1200 px не тянет и висит до таймаута |
+| `llm-ultra` | `NVIDIA/nvidia/nemotron-3-ultra-550b-a55b` | **выключена на шлюзе** | — | 550B MoE; 400 `model_not_enabled`, в цепочках не участвует |
+| `llm-vl-fast` | `NVIDIA/meta/llama-3.2-11b-vision-instruct` | **выключена на шлюзе** | — | быстрый датчик слежения; 400 `model_not_enabled` |
+| `llm-bolt` | `NVIDIA/nvidia/nemotron-3.5-bolt-e4b` | **выключена на шлюзе** | — | быстрый JSON; 400 `model_not_enabled` |
 
 Порядок — по качеству. Мёртвые и откровенно слабые модели из каталога убраны:
 gpt-oss-20b, deepseek-v4.1-flash, glm-5.3-flash, gemma-4-31b, llama-3.2-90b,
@@ -76,35 +76,42 @@ trial-запросов и использует их для улучшения м
 roles:
   dialog:
     primary: llm-minimax
-    fallbacks: [llm-ultra]
+    fallbacks: [llm-vl]
     adult_fallback: llm-minimax   # кого переспросить на взрослой теме
 
   appraisal:
     primary: llm-minimax
-    fallbacks: [llm-bolt]         # JSON за 0.5 с
+    fallbacks: [llm-vl]
 
-  autonomy:  { primary: llm-minimax, fallbacks: [llm-ultra] }
-  summary:   { primary: llm-minimax, fallbacks: [llm-ultra] }
-  thinking:  { primary: llm-minimax, fallbacks: [llm-ultra] }
+  autonomy:  { primary: llm-minimax, fallbacks: [llm-vl] }
+  summary:   { primary: llm-minimax, fallbacks: [llm-vl] }
+  thinking:  { primary: llm-minimax, fallbacks: [llm-vl] }
 
   vision:
     primary: llm-minimax          # раньше откровенные кадры держала deepseek
-    fallbacks: [llm-vl]
+    fallbacks: [llm-vl]           # поводок 25 с: на большом кадре VL висит
     retries: 3
 
   vision_precise:
     primary: llm-minimax
     fallbacks: [llm-vl]
+    timeouts_ms: { llm-vl: 25000 }
 
   vision_watch:
-    primary: llm-vl-fast          # 1.3 с, без размышлений
-    fallbacks: [llm-minimax]      # отказ датчика — эскалация того же кадра
+    primary: llm-minimax          # отвечает на кадре быстрее VL
+    fallbacks: [llm-vl]           # отказ — эскалация того же кадра, поводок 20 с
     escalate_on_refusal: true
     escalate_on_vague: true
 ```
 
-Таймауты: у диалога `first_chunk_timeout_ms: 25000` (minimax думает 2.5–3 с, длинный
-контекст — дольше), у зрения и слежения — свои значения, иначе VL рубятся на размышлениях.
+Запасные модели — только те, что шлюз реально отдаёт. `llm-ultra`, `llm-bolt` и
+`llm-vl-fast` остались в каталоге с пометкой «выключена»: когда владелец шлюза их
+включит, их можно вернуть в цепочки, где они выигрывали.
+
+Таймауты: у диалога `first_chunk_timeout_ms: 25000` (minimax думает 2.5–3 с на текст),
+но у хода с картинкой свой поводок `picture_first_chunk_timeout_ms: 90000`: кадр
+обдумывается дольше, и общий порог заканчивался молчанием. У зрения и слежения — свои
+значения, иначе VL рубятся на размышлениях.
 
 ---
 

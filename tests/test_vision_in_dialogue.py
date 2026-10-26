@@ -89,6 +89,7 @@ class _VisionRouter:
     def __init__(self) -> None:
         self.messages: list[list[dict]] = []
         self.require_vision: list[bool] = []
+        self.first_chunk_waits: list[int | None] = []
 
     def last_call(self, role: str) -> tuple[float, bool] | None:
         return None
@@ -105,6 +106,7 @@ class _VisionRouter:
     async def stream(self, role, messages, params=None, **kwargs):
         self.messages.append(messages)
         self.require_vision.append(bool(kwargs.get("require_vision")))
+        self.first_chunk_waits.append(kwargs.get("first_chunk_timeout_ms"))
         yield "Вижу"
 
     async def structured(self, role: str, *args, **kwargs):
@@ -153,6 +155,49 @@ async def test_picture_reaches_the_model_itself(db: sqlite3.Connection):
     kinds = {part["type"] for part in last["content"]}
     assert kinds == {"text", "image_url"}
     assert router.require_vision[-1] is True, "модель без зрения тут не годится"
+
+
+async def test_picture_turn_waits_longer_for_the_first_word(db: sqlite3.Connection):
+    """Кадр модель обдумывает дольше текста: общий поводок рубил такой ход."""
+    config = load_config(REPO_ROOT)
+    picture_wait = int(config.role_models()["dialog"]["picture_first_chunk_timeout_ms"])
+    assert picture_wait > int(config.role_models()["dialog"]["first_chunk_timeout_ms"])
+
+    router = _VisionRouter()
+    dialogue = Dialogue(config, db, router)
+    await dialogue.handle(
+        "web",
+        "local",
+        "посмотри",
+        picture={"note": "[картинка image.png]", "mark": "[картинка image.png]", "data": PNG},
+    )
+    assert router.first_chunk_waits[-1] == picture_wait
+
+    router = _VisionRouter()
+    dialogue = Dialogue(config, db, router)
+    await dialogue.handle("web", "local", "привет")
+    assert router.first_chunk_waits[-1] is None, "обычный ход ждёт по общему поводку"
+
+
+def test_picture_is_downscaled_before_it_goes_out(db: sqlite3.Connection):
+    """Полноразмерный кадр — это 10+ МБ base64: модель не успевает ответить."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    source = io.BytesIO()
+    Image.new("RGB", (3200, 2400), (120, 40, 200)).save(source, format="PNG")
+    data = source.getvalue()
+
+    dialogue = Dialogue(load_config(REPO_ROOT), db, _VisionRouter())
+    _, _, image = dialogue._picture_parts({"data": data, "note": "x", "mark": "y"})
+
+    assert image.startswith("data:image/")
+    payload = base64.b64decode(image.split(",", 1)[1])
+    assert len(payload) < len(data)
+    with Image.open(io.BytesIO(payload)) as shrunk:
+        assert max(shrunk.size) <= 1600
 
 
 async def test_picture_description_stays_in_the_history(db: sqlite3.Connection):

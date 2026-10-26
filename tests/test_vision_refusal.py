@@ -1,8 +1,8 @@
 """Зрение: отказ — это текст, а не удачное описание.
 
 Проверяем то, что нельзя увидеть глазами: ретраи на отказ, эскалацию того же
-кадра из vl-fast в minimax, отказ от подменённой прокси модели и сохранение
-общего описания, когда точная модель так и не ответила.
+кадра из основной модели в запасную, отказ от подменённой прокси модели и
+сохранение общего описания, когда точная модель так и не ответила.
 """
 
 from __future__ import annotations
@@ -79,14 +79,14 @@ def test_refusal_is_recognised_without_swallowing_unclear():
 
 
 def test_watch_refusal_escalates_the_same_frame(monkeypatch):
-    """быстрый датчик отказался — тот же кадр уходит в minimax, без новой съёмки."""
+    """Основная отказалась — тот же кадр уходит запасной, без новой съёмки."""
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
     calls: list[dict] = []
     clients = {
-        "llm-vl-fast": FakeClient(router.spec_for("llm-vl-fast"), [REFUSAL], calls=calls),
-        "llm-minimax": FakeClient(
-            router.spec_for("llm-minimax"),
+        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), [REFUSAL], calls=calls),
+        "llm-vl": FakeClient(
+            router.spec_for("llm-vl"),
             ["ОПИСАНИЕ: двое занимаются сексом. СЦЕНА: они дома."],
             calls=calls,
         ),
@@ -95,9 +95,9 @@ def test_watch_refusal_escalates_the_same_frame(monkeypatch):
 
     result = asyncio.run(router.describe_image_result("vision_watch", PNG, "опиши"))
 
-    assert result.alias == "llm-minimax"
+    assert result.alias == "llm-vl"
     assert "секс" in result.text
-    assert [call["alias"] for call in calls] == ["llm-vl-fast", "llm-minimax"]
+    assert [call["alias"] for call in calls] == ["llm-minimax", "llm-vl"]
     first_image = calls[0]["messages"][0]["content"][1]["image_url"]["url"]
     second_image = calls[1]["messages"][0]["content"][1]["image_url"]["url"]
     assert first_image == second_image, "в minimax должен уйти тот же кадр"
@@ -133,26 +133,27 @@ def test_vague_adult_description_is_kept_when_precise_refuses(monkeypatch):
     router = Router(cfg)
     calls: list[dict] = []
     clients = {
-        "llm-vl-fast": FakeClient(
-            router.spec_for("llm-vl-fast"),
+        "llm-minimax": FakeClient(
+            router.spec_for("llm-minimax"),
             ["В окне двое обнажённых людей в интимной позе."],
             calls=calls,
         ),
-        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), [REFUSAL], calls=calls),
+        "llm-vl": FakeClient(router.spec_for("llm-vl"), [REFUSAL], calls=calls),
     }
     _wire(monkeypatch, clients)
 
     result = asyncio.run(router.describe_image_result("vision_watch", PNG, "опиши"))
 
-    assert result.alias == "llm-vl-fast"
+    assert result.alias == "llm-minimax"
     assert result.vague is True
     assert result.degraded is True
     assert "обнажённых" in result.text
-    # vl-fast один раз, minimax две попытки (fallback_retries: 1).
+    # minimax один раз (слабое описание — сразу эскалация), VL две попытки
+    # (fallback_retries: 1).
     assert [call["alias"] for call in calls] == [
-        "llm-vl-fast",
         "llm-minimax",
-        "llm-minimax",
+        "llm-vl",
+        "llm-vl",
     ]
 
 

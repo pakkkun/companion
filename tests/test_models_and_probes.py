@@ -22,6 +22,9 @@ from companion.llm.router import ProbeResult, Router
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Модели, которые ушли из апстрима или недоступны: в цепочках их быть не должно.
+# Последние три описаны в models.yaml, но на шлюзе выключены (400
+# model_not_enabled): роль, которая на них рассчитывает, кончается фразой
+# «модель недоступна». Когда владелец шлюза их включит, их убирают отсюда.
 DEAD_ALIASES = {
     "zen-minimax",
     "zen-glm",
@@ -31,6 +34,9 @@ DEAD_ALIASES = {
     "glm-5.3-flash",
     "gemini-flash",
     "groq-fast",
+    "llm-ultra",
+    "llm-bolt",
+    "llm-vl-fast",
 }
 
 
@@ -82,7 +88,9 @@ def test_dialog_goes_straight_to_the_gateway(cfg):
     """
     dialog = cfg.role_models()["dialog"]
     assert dialog["primary"] == "llm-minimax"
-    assert dialog["fallbacks"][0] == "llm-ultra"
+    # Запас — модель, которую шлюз реально отдаёт: выключенный llm-ultra
+    # превращал любой сбой minimax в «модель недоступна».
+    assert dialog["fallbacks"][0] == "llm-vl"
     router = Router(cfg)
     for alias in [dialog["primary"], *dialog["fallbacks"]]:
         assert router.spec_for(alias).transport == "http"
@@ -298,7 +306,7 @@ class _NamedRouter:
         self.seen: list[str] = []
 
     async def stream(self, role, messages, params=None, *, personal=True, require_vision=False,
-                     on_model=None):  # noqa: ARG002
+                     on_model=None, first_chunk_timeout_ms=None):  # noqa: ARG002
         if on_model is not None:
             on_model(self.alias)
         yield "привет"
