@@ -45,9 +45,9 @@ def _serve(args: argparse.Namespace) -> int:
         prune_screenshots(cfg.paths.screenshots_dir, keep=cfg.paths.screenshots_keep)
     except Exception as exc:  # noqa: BLE001 - уборка не должна мешать старту
         print(f"Старые снимки не убраны: {exc}")
-    # Сверить роли с каталогом прокси до первого запроса: неизвестный id
-    # прокси молча подменяет default-моделью, и зрение «на deepseek» может
-    # на деле оказаться glm.
+    # Сверить роли с каталогом шлюза до первого запроса: неизвестный id
+    # шлюз отвергает с 400, и зрение «на minimax» может на деле не работать
+    # вовсе, пока ошибку не видно в логе.
     try:
         from .llm.probe import check_catalog
 

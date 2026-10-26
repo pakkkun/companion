@@ -242,8 +242,8 @@ solo:
   # Сколько её последних мыслей подмешивать в промпт: без этого она
   # повторяет одно и то же, не помня, что об этом уже думала.
   thoughts_in_prompt: 3
-  # Может ли она снимать экран и смотреть на него. Снимок уходит только
-  # zero-retention модели, а сам файл лежит в data/screenshots (вне git).
+  # Может ли она снимать экран и смотреть на него. Снимок уходит модели
+  # зрения через шлюз, а сам файл лежит в data/screenshots (вне git).
   look_at_screen: true
   # Как часто она думает сама с собой, минут. Пауза между мыслями — единственный
   # предел: больше не значит лучше, а реже — скучно. Часового лимита на мысли
@@ -354,33 +354,14 @@ latency:
 
 llm:
   models_file: models.yaml
+  # Строгий режим включён, но конкретные провайдеры разрешает models.yaml:
+  # privacy.allow_non_zero_retention. Сейчас там true — NVIDIA пишет trial-запросы.
   privacy_require_zero_retention: true
   request_timeout_ms: 25000
   # Сколько кругов инструментов ей разрешено за один ход. Пять, а не три:
   # цепочка «переключить окно -> снять кадр -> найти кнопку -> нажать»
   # занимает четыре хода, и на трёх клик просто не помещался.
   max_tool_iterations: 5
-  # Сброс бесплатной квоты внешним инструментом. Запускается только когда
-  # провайдер явно сказал «free usage limit», а не после любого таймаута.
-  # После смены IP обязательно синхронизируем модели в zen-proxy: иначе он
-  # держит старый список и новые бесплатные модели не подхватываются.
-  quota_reset:
-    enabled: true
-    executable: tools/oplire/oplire-v2.6.0.exe
-    args: ["reset"]
-    sha256: "1135C52AFF844846EF788E9254C9F5AC63C32B1F6FA9A30A7051E8CCDDE4783B"
-    timeout_seconds: 90
-    cooldown_seconds: 300
-    max_runs_per_hour: 3
-    # oplire возвращает 0 даже при ошибке; по этой метке видно, что сброс не вышел.
-    failure_markers: ["[ERROR]", "WARP is not installed"]
-    # Установщик WARP не добавил свой каталог в PATH, а oplire ищет warp-cli.
-    extra_path: 'C:\Program Files\Cloudflare\Cloudflare WARP'
-    sync_url: "http://127.0.0.1:8787/api/sync"
-    sync_timeout_seconds: 60
-    # Первый sync сразу после смены IP может не успеть: туннель ещё поднимается.
-    sync_attempts: 3
-    sync_retry_seconds: 5
 
 tools:
   policy_file: tools_policy.yaml

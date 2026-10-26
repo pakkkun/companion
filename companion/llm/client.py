@@ -1,6 +1,6 @@
 """Клиенты моделей.
 
-Пять протоколов из Console сводятся к двум клиентам: OpenAI-совместимый и SystemOne (Jev).
+Протоколы провайдеров сводятся к двум клиентам: OpenAI-совместимый и SystemOne (Jev).
 Модель — сменяемая деталь: роутер знает только про эти интерфейсы.
 """
 
@@ -8,11 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,19 +35,19 @@ class LLMUnavailable(LLMError):
 class LLMQuotaExceeded(LLMUnavailable):
     """Бесплатная квота провайдера исчерпана, а не временный rate limit.
 
-    Отдельный тип нужен, чтобы автоматика не путала исчерпанную квоту с
-    обычным 429: сброс внешнего лимита помогает только в первом случае.
+    Отдельный тип нужен, чтобы в логе и в тексте ошибки было видно, что
+    модель упёрлась в квоту, а не в обычный 429.
     """
 
 
 # Фразы, по которым провайдер прямо говорит, что бесплатный лимит кончился.
 # Обычные "429 Too Many Requests" и "rate limit" сюда не входят: это может
-# быть временное ограничение, и внешний сброс для него не нужен.
+# быть временное ограничение, и путать его с квотой нельзя.
 _QUOTA_MARKERS = (
     "free limit",
     "free-limit",
     "free usage",
-    # zen-proxy отдаёт тип ошибки с подчёркиваниями:
+    # Провайдеры иногда отдают тип ошибки с подчёркиваниями:
     # free_usage_limit_error, а не «Free usage limit».
     "free_usage",
     "usage limit reached",
@@ -141,9 +139,9 @@ class BaseClient:
         self.spec = spec
         self.api_key = api_key
         self.timeout = httpx.Timeout(timeout_ms / 1000, connect=10.0)
-        # Прокси может тихо отдать другую модель и назвать её запрошенным
+        # Шлюз может тихо отдать другую модель и назвать её запрошенным
         # именем. Настоящее имя приходит только в zen_served_by; роутер
-        # сверяет его и не принимает чужой отказ за ответ deepseek.
+        # сверяет его и не принимает чужой отказ за ответ запрошенной модели.
         self.last_served_by = ""
 
     def _headers(self) -> dict[str, str]:
@@ -224,7 +222,13 @@ class OpenAICompatClient(BaseClient):
             "stream": stream,
         }
         # conversation — наш служебный ключ для CLI-сессий, провайдеру он не нужен
-        payload.update({k: v for k, v in params.items() if v is not None and k != "conversation"})
+        extra = {k: v for k, v in params.items() if v is not None and k != "conversation"}
+        # OpenAI-совместимые шлюзы знают только max_tokens. max_output_tokens —
+        # имя из других протоколов, и на незнакомый параметр приходит 400
+        # «Unsupported parameter(s)» ещё до того, как модель начнёт отвечать.
+        if "max_output_tokens" in extra:
+            extra.setdefault("max_tokens", extra.pop("max_output_tokens"))
+        payload.update(extra)
         return payload
 
     async def stream_chat(
@@ -346,7 +350,9 @@ class OpenAICompatClient(BaseClient):
                 raise LLMBadOutput(f"Модель вернула не JSON: {exc}") from exc
             if not isinstance(data, dict):
                 raise LLMBadOutput("Модель вернула не объект")
-            self.last_served_by = str(data.get("zen_served_by") or "")
+            # Шлюз может прислать, кого он реально обслужил. Поле не
+            # стандартное, поэтому читаем оба имени и не падаем без него.
+            self.last_served_by = str(data.get("served_by") or data.get("zen_served_by") or "")
             choices = data.get("choices") or []
             if not choices:
                 raise LLMBadOutput("Пустой ответ модели")
@@ -457,169 +463,8 @@ def validate_json(raw: str, schema: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-class OpenCodeCliClient(BaseClient):
-    """Транспорт через локальный сервер OpenCode (CLI).
-
-    Нужен потому, что бесплатный пул Console напрямую по API недоступен:
-    провайдер отвечает 403 "free tier can only be used from within OpenCode".
-    Через сам OpenCode те же модели работают бесплатно, поэтому это запасной путь,
-    когда лимиты прямых провайдеров исчерпаны.
-
-    Особенность: запрос уходит агенту OpenCode, поэтому история диалога живёт в его сессии.
-    Долговременная память при этом остаётся у нас — она подаётся в текст запроса.
-    """
-
-    def __init__(self, spec: ModelSpec, api_key: str = "", timeout_ms: int = 120000) -> None:
-        super().__init__(spec, api_key, timeout_ms)
-        self._cli = _find_opencode_cli()
-        self._sessions: dict[str, str] = {}
-        self._model_set: dict[str, str] = {}
-
-    # --- работа с CLI ---------------------------------------------------------
-
-    def _api(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
-        import json
-        import subprocess
-
-        cmd = [str(self._cli), "api", method, path]
-        if body is not None:
-            cmd += ["--data", json.dumps(body, ensure_ascii=False)]
-        try:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
-            )
-        except subprocess.TimeoutExpired as exc:
-            # Зависший CLI — это отказ модели: иначе он обрывал всю цепочку.
-            raise LLMUnavailable(f"{self.spec.id}: OpenCode CLI не ответил вовремя") from exc
-        except OSError as exc:
-            raise LLMUnavailable(f"{self.spec.id}: не запустился OpenCode CLI: {exc}") from exc
-        out = (proc.stdout or "") + (proc.stderr or "")
-        if proc.returncode != 0:
-            if is_quota_message(out):
-                raise LLMQuotaExceeded(f"{self.spec.id}: {out[:200]}")
-            if "quota" in out.lower() or "429" in out:
-                raise LLMUnavailable(f"{self.spec.id}: {out[:200]}")
-            raise LLMError(f"OpenCode CLI вернул ошибку: {out[:200]}")
-        out = out.strip()
-        if not out:
-            # Некоторые эндпоинты (например, смена модели) отвечают пустым телом
-            return None
-        try:
-            payload = json.loads(out)
-        except json.JSONDecodeError as exc:
-            raise LLMError(f"Не разобрал ответ OpenCode: {out[:200]}") from exc
-        if not isinstance(payload, dict):
-            raise LLMError("OpenCode CLI вернул не объект")
-        return payload.get("data", payload)
-
-    def _session_for(self, conversation: str) -> str:
-        if conversation not in self._sessions:
-            data = self._api("post", "/api/session", {"title": f"companion:{conversation}"})
-            session_id = (data or {}).get("id")
-            if not session_id:
-                raise LLMError("OpenCode CLI вернул сессию без id")
-            self._sessions[conversation] = str(session_id)
-        sid = self._sessions[conversation]
-        if self._model_set.get(sid) != self.spec.id:
-            self._api(
-                "post",
-                f"/api/session/{sid}/model",
-                {"model": {"providerID": "opencode", "id": self.spec.id}},
-            )
-            self._model_set[sid] = self.spec.id
-        return sid
-
-    @staticmethod
-    def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
-        for message in reversed(messages):
-            if message.get("type") == "assistant":
-                parts = message.get("content") or []
-                text = "".join(p.get("text", "") for p in parts if p.get("type") == "text")
-                if text.strip():
-                    return text
-        return ""
-
-    @staticmethod
-    def _session_error(context: list[dict[str, Any]]) -> str:
-        """Причина, по которой ассистент не ответил.
-
-        Без неё провайдерская ошибка (квота, 429, отказ) выглядит как «пустой ответ»,
-        и по логам невозможно понять, что вообще произошло.
-        """
-        for message in reversed(context):
-            error = message.get("error") or {}
-            text = str(error.get("message") or "").strip()
-            if text:
-                return f"{error.get('type', 'error')}: {text}"
-            if message.get("outcome") == "failed" and message.get("finish") != "error":
-                return "сессия прервалась без ответа"
-        return "OpenCode вернул сессию без ответа ассистента"
-
-    # --- интерфейс клиента ----------------------------------------------------
-
-    async def complete(
-        self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
-    ) -> str:
-        import asyncio
-
-        conversation = (params or {}).get("conversation", "default")
-        prompt = messages[-1]["content"] if messages else ""
-
-        def run() -> str:
-            sid = self._session_for(conversation)
-            self._api("post", f"/api/session/{sid}/prompt", {"text": prompt})
-            self._api("post", f"/api/experimental/session/{sid}/wait", {})
-            context = self._api("get", f"/api/session/{sid}/context")
-            text = self._last_assistant_text(context or [])
-            if not text:
-                reason = self._session_error(context or [])
-                if is_quota_message(reason):
-                    raise LLMQuotaExceeded(f"{self.spec.id}: {reason}")
-                if "quota" in reason or "429" in reason:
-                    raise LLMUnavailable(f"{self.spec.id}: {reason}")
-                raise LLMError(f"{self.spec.id}: {reason}")
-            return text
-
-        return await asyncio.to_thread(run)
-
-    async def stream_chat(
-        self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None
-    ) -> AsyncIterator[str]:
-        """Поток собирается опросом сессии: OpenCode отдаёт сообщение целиком."""
-        import asyncio
-
-        text = await self.complete(messages, params)
-        # Режем на куски, чтобы канал получал текст постепенно, а не одним блоком
-        step = 24
-        for index in range(0, len(text), step):
-            yield text[index : index + step]
-            await asyncio.sleep(0.04)
-
-
-def _find_opencode_cli() -> Path:
-    """Ищем CLI: сперва переменная окружения, потом комплект десктоп-приложения, потом PATH."""
-    import shutil
-
-    env_path = os.environ.get("COMPANION_OPENCODE_CLI")
-    if env_path and Path(env_path).exists():
-        return Path(env_path)
-
-    appdata = Path(os.environ.get("APPDATA", "")) / "ai.opencode.desktop" / "cli"
-    if appdata.exists():
-        candidates = sorted(appdata.glob("*/opencode-cli.exe"), reverse=True)
-        if candidates:
-            return candidates[0]
-
-    found = shutil.which("opencode")
-    if found:
-        return Path(found)
-    raise LLMError("Не найден opencode CLI (COMPANION_OPENCODE_CLI не задан)")
-
-
 def build_client(spec: ModelSpec, api_key: str, timeout_ms: int = 25000) -> BaseClient:
     """Фабрика по транспорту — единственное место, где живёт знание о разных путях к модели."""
-    if spec.transport == "opencode_cli":
-        return OpenCodeCliClient(spec, timeout_ms=timeout_ms)
     if spec.protocol == "systemone":
         return SystemOneClient(spec, api_key, timeout_ms)
     return OpenAICompatClient(spec, api_key, timeout_ms)

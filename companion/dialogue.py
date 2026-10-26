@@ -29,7 +29,6 @@ from .core.persona import Persona, load_persona, persona_stamps
 from .core.prompt_builder import (
     ContextBundle,
     build_messages,
-    build_prompt_text,
     build_system_prompt,
     describe_absence,
 )
@@ -831,7 +830,7 @@ class Dialogue:
     ) -> str:
         """Не отдавать человеку английский план модели вместо её голоса.
 
-        glm иногда уходит в английский и пишет «Need to look at screen…» —
+        Модель иногда уходит в английский и пишет «Need to look at screen…» —
         это не реплика, а её внутренняя кухня. Просим ответить по-русски
         один раз; если снова английский — честно говорим об этом по-русски.
         """
@@ -1463,25 +1462,14 @@ class Dialogue:
                 await stream.finish(text="")
                 return stream
 
-        use_opencode = self._prefers_opencode()
         system_prompt = self._system_prompt_now()
-        if use_opencode:
-            # Транспорт OpenCode отдаёт одно сообщение: картинку в него не
-            # положить, поэтому модель читает описание.
-            prompt = build_prompt_text(system_prompt, context, history_text)
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt},
-            ]
-            image = ""
-        else:
-            messages = build_messages(
-                system_prompt,
-                context,
-                model_text,
-                self.config.persona.history_window,
-                image=image,
-            )
+        messages = build_messages(
+            system_prompt,
+            context,
+            model_text,
+            self.config.persona.history_window,
+            image=image,
+        )
 
         # 3. модель (текст -> инструмент -> текст, но не бесконечно)
         tool_notes: list[str] = []
@@ -1629,25 +1617,30 @@ class Dialogue:
                 # Служебный мусор не показываем: вместо него — честная фраза.
                 log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
                 text = self._no_words_text()
-        # glm иногда отказывается говорить на взрослую тему, хотя deepseek
-        # её держит. Переключаемся только на таком содержании и только если
-        # пришёл настоящий отказ, а не обычная реплика.
+        # Основная модель диалога иногда отказывается говорить на взрослую
+        # тему, хотя запасная её держит. Переключаемся только на таком
+        # содержании и только если пришёл настоящий отказ, а не обычная реплика.
         # Взрослое содержание может быть не в его словах, а в картинке:
         # «Попробуй ещё раз» + откровенный кадр. Поэтому смотрим и на
         # описание, которое осталось в истории хода. Если зрение само
         # отказалось описывать детали, маркеров в описании может не быть —
         # тогда взрослость видна по самому отказу («это эротика»).
         adult_turn = is_adult_content(history_text or user_text) or is_adult_content(text)
-        if text and is_refusal(text) and adult_turn:
-            log.info("Диалог: glm отказался от взрослой темы — переспрашиваю deepseek")
+        adult_alias = self._adult_fallback_alias()
+        if text and adult_alias and is_refusal(text) and adult_turn:
+            log.info(
+                "Диалог: основная модель отказалась от взрослой темы — "
+                "переспрашиваю %s",
+                adult_alias,
+            )
             try:
-                alternate = await self.router.complete_alias("zen-deepseek", messages)
+                alternate = await self.router.complete_alias(adult_alias, messages)
             except LLMError as exc:
-                log.warning("Диалог: deepseek тоже не ответил: %s", exc)
+                log.warning("Диалог: запасная модель тоже не ответила: %s", exc)
             else:
                 if alternate and not is_refusal(alternate) and not self.parse_tool_call(alternate):
                     text = alternate
-                    self._turn_model = "zen-deepseek"
+                    self._turn_model = adult_alias
         # Проверка имён перед отправкой: выдуманный сервер или канал уходит
         # в чат только один раз — и возвращается потом как правда.
         text = await self._fix_false_names(text, messages, conversation)
@@ -1684,13 +1677,14 @@ class Dialogue:
             await stream.emit("facts", facts=facts)
         return stream
 
-    def _prefers_opencode(self) -> bool:
-        """Транспорт OpenCode отдаёт одно сообщение, поэтому промпт склеивается в текст."""
-        try:
-            chain = self.router.chain("dialog", personal=True)
-        except Exception:  # noqa: BLE001
-            return False
-        return bool(chain) and chain[0].transport == "opencode_cli"
+    def _adult_fallback_alias(self) -> str:
+        """Модель, которой переспрашивают взрослую тему после отказа.
+
+        Алиас берётся из роли: раньше он был зашит в код, и смена модели в
+        models.yaml не меняла того, кто отвечает на такой ход.
+        """
+        role = self.config.role_models().get("dialog") or {}
+        return str(role.get("adult_fallback") or "")
 
     def _note_model(self, alias: str) -> None:
         """Запомнить, чья модель отвечает в этом ходу (для метки сообщения)."""

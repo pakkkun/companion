@@ -419,7 +419,7 @@ class ScreenWatcher:
         if result is None or not result.text:
             self._forget_old(shots_dir, keep=shot)
             if self.last_refused_adult:
-                # Отказ — это уже «заметила». Детали deepseek не дал, но
+                # Отказ — это уже «заметила». Деталей основная модель не дала, но
                 # факт откровенного кадра честнее сохранить с пометкой, чем
                 # делать вид, что ничего не было.
                 self._last_digest = digest
@@ -509,7 +509,7 @@ class ScreenWatcher:
     ) -> VisionResult | None:
         """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
         # Наружный предел ожидания — не меньше, чем самый долгий таймаут
-        # модели в роли: deepseek в слежении думает дольше glm.
+        # модели в роли: minimax в слежении думает дольше быстрого датчика.
         self.last_refused_adult = False
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
         try:

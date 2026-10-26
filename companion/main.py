@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 
 from .config import AppConfig, load_config, load_env
 from .db.db import connect, fetch_all, init_db
+from .llm.router import Router
 from .version import __version__
 
 DESCRIPTION = (
@@ -115,6 +116,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 }
 
         roles: dict[str, dict] = {}
+        router = Router(cfg)
         for role, spec in cfg.role_models().items():
             aliases = [spec.get("primary")] + list(spec.get("fallbacks") or [])
             resolved = []
@@ -123,6 +125,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                     continue
                 try:
                     model = cfg.model_alias(alias)
+                    model_spec = router.spec_for(alias)
                 except KeyError:
                     resolved.append({"alias": alias, "error": "нет в models.yaml"})
                     continue
@@ -130,7 +133,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                     {
                         "alias": alias,
                         "id": model.get("id"),
-                        "privacy": model.get("privacy"),
+                        "privacy": model_spec.privacy,
                         "probe": probes.get(alias, "не пробирована"),
                     }
                 )

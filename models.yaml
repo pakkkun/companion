@@ -3,41 +3,32 @@ version: 1
 # ---------------------------------------------------------------------------
 # Провайдеры
 # ---------------------------------------------------------------------------
-# Важно про бесплатные модели OpenCode: напрямую по API они недоступны
-# (403 FreeTierError: "free tier can only be used from within OpenCode").
-# Поэтому к бесплатному пулу три разных пути:
-#   opencode_console — прямой API, но там только платные модели;
-#   opencode_cli     — через локальный сервер OpenCode, где бесплатный пул работает;
-#   zen_proxy        — прямой HTTP к локальному zen-proxy (127.0.0.1:8787),
-#                      который сам ходит на opencode.ai/inference. Быстрее CLI,
-#                      потому что не нужно ждать сессию OpenCode.
-# Квота у этих путей общая с upstream: если она исчерпана, страдают все три.
+# Бесплатные модели NVIDIA NIM доступны только через шлюз LLMflare на VPS.
+# Прямой https://integrate.api.nvidia.com с домашней машины отдаёт 451
+# (геоблок), а шлюз держит пул ключей (6 аккаунтов × 40 RPM) и сам разбирает
+# 429: для наших бюджетов это практически бесконечный источник.
 providers:
-  zen_proxy:
+  llmflare:
     transport: http
     protocol: openai_chat
-    base_url: http://127.0.0.1:8787/v1
-    api_key_env: ZEN_PROXY_KEY
-    api_key_default: public       # локальный прокси ключа не требует
-    privacy: zero_retention       # тот же апстрим opencode.ai/inference, что и у CLI-пути
-  opencode_console:
-    transport: http
-    protocol: openai_chat
-    base_url: https://opencode.ai/inference/openai/v1
-    api_key_env: OPENCODE_API_KEY
-    privacy: standard
+    base_url: http://94.141.98.63:8080/v1
+    api_key_env: LLMFLARE_API_KEY
+    # NVIDIA записывает вход и выход trial-запросов и использует их для
+    # улучшения своих моделей (дисклеймер build.nvidia.com). Это не
+    # zero_retention, а free_tier: в личные каналы такие модели пускает только
+    # явный allow_non_zero_retention ниже.
+    privacy: free_tier
 
-  opencode_cli:
-    transport: opencode_cli
-    protocol: openai_chat
-    privacy: zero_retention
-
+  # --- Запасные прямые провайдеры -------------------------------------------
+  # Ключей сейчас нет, поэтому моделей на них нет: пустая модель в ролях
+  # выглядела бы живой, а на деле молча выпадала бы из каскада. Появится
+  # ключ — добавь модель в models и в роли, как это сделано для llmflare.
   gemini:
     transport: http
     protocol: openai_chat
     base_url: https://generativelanguage.googleapis.com/v1beta/openai/
     api_key_env: GEMINI_API_KEY
-    privacy: free_tier          # на free tier данные могут улучшать продукты Google
+    privacy: free_tier
 
   groq:
     transport: http
@@ -54,195 +45,159 @@ providers:
     privacy: free_tier
 
 models:
-  # --- Бесплатные через локальный zen-proxy (zero-retention) -----------------
-  # Порядок неслучаен: glm отвечает быстрее всех (3 с) и держит JSON и зрение,
-  # deepseek точнее в JSON и на откровенных кадрах, но думает дольше.
-  zen-deepseek:
-    id: deepseek-v4.1-flash-free
-    provider: zen_proxy
-    privacy: zero_retention
-    params: { reasoning_effort: minimal }
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
-  # Зрение, которое отвечает быстро: на кадр уходит 3–10 с — для живого
-  # режима это разница между «смотрю» и «отстала».
-  zen-nemotron:
-    id: nemotron-3.5-super-vl-free
-    provider: zen_proxy
-    privacy: zero_retention
-    params: { reasoning_effort: minimal }
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
-  # Самая быстрая на кадр (2–3 с) и достаточно точная: читает, что видно,
-  # и не выдумывает содержание разговора.
-  zen-glm:
-    id: glm-5.3-flash-free
-    provider: zen_proxy
-    privacy: zero_retention
-    params: { reasoning_effort: minimal }
+  # --- NVIDIA NIM через шлюз LLMflare ---------------------------------------
+  # Порядок — по качеству: minimax, ultra, vl, vl-fast, bolt.
+  # id — в той форме, в которой модель отдаёт /v1/models шлюза: сверка
+  # каталога сравнивает строки буквально.
+  #
+  # Основная на всё: быстрая (1–3 с), живой русский, держит JSON и инструменты,
+  # и, что важно для зрения, читает картинки. Откровенные кадры — на ней.
+  llm-minimax:
+    id: NVIDIA/minimaxai/minimax-m3.1-flash
+    provider: llmflare
+    caps: { context: 200000, output: 32768, vision: true, tools: true }
+
+  # 550B MoE: лучший голос из быстрых, но 5–13 с на ответ. Поэтому запасная
+  # в диалоге и мыслях, а не основная.
+  llm-ultra:
+    id: NVIDIA/nvidia/nemotron-3-ultra-550b-a55b
+    provider: llmflare
+    caps: { context: 200000, output: 32768, vision: false, tools: true }
+
+  # 120B со зрением: точнее на мелком тексте, но сначала долго думает.
+  llm-vl:
+    id: NVIDIA/nvidia/nemotron-3.5-super-vl-120b-a12b
+    provider: llmflare
+    caps: { context: 200000, output: 32768, vision: true, tools: true }
+
+  # 11B со зрением: отвечает за 1.3 с и не тратит лимит на размышления.
+  # Быстрый датчик для слежения за экраном; на откровенном кадре может
+  # отказаться — тогда кадр уходит в llm-minimax.
+  llm-vl-fast:
+    id: NVIDIA/meta/llama-3.2-11b-vision-instruct
+    provider: llmflare
     caps: { context: 131072, output: 8192, vision: true, tools: true }
 
-  # --- Бесплатные через OpenCode CLI (zero-retention) ------------------------
-  glm-5.3-flash:
-    id: glm-5.3-flash-free
-    provider: opencode_cli
-    privacy: zero_retention
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
-  deepseek-v4.1-flash:
-    id: deepseek-v4.1-flash-free
-    provider: opencode_cli
-    privacy: zero_retention
-    caps: { context: 200000, output: 32000, vision: true, tools: true }
-  longcat-2.5:
-    id: longcat-2.5-preview-free
-    provider: opencode_cli
-    privacy: zero_retention
-    caps: { context: 1000000, output: 131072, vision: true, tools: true }
-
-  # --- Прямые бесплатные провайдеры -----------------------------------------
-  # Имена моделей у бесплатных тарифов меняются: проба сама отсеет нерабочие.
-  gemini-flash:
-    id: gemini-2.5-flash
-    provider: gemini
-    caps: { context: 1000000, output: 8192, vision: true, tools: true }
-  groq-fast:
-    id: llama-3.3-70b-versatile
-    provider: groq
-    caps: { context: 131072, output: 32768, vision: false, tools: true }
-  openrouter-free:
-    id: deepseek/deepseek-chat-v3-0324:free
-    provider: openrouter
-    caps: { context: 163840, output: 8192, vision: false, tools: true }
-
-  # --- Платное (по желанию) ---------------------------------------------------
-  haiku:
-    id: claude-haiku-5-5
-    provider: opencode_console
-    protocol: anthropic_messages
-    privacy: standard
-    cost_hint: { in: 0.10, out: 0.50 }
+  # Самая быстрая на JSON (0.5 с) и самая сухая на голос: только для ролей,
+  # где нужен разбор, а не реплика.
+  llm-bolt:
+    id: NVIDIA/nvidia/nemotron-3.5-bolt-e4b
+    provider: llmflare
+    caps: { context: 131072, output: 8192, vision: false, tools: true }
 
 roles:
   dialog:
-    # Замер по пять ответов на модель: glm 3.2 с и самый живой голос,
-    # deepseek 3.9 с. Поэтому glm первым, deepseek запасным.
-    primary: zen-glm
-    # Через OpenCode CLI сюда нельзя: он отвечает как агент OpenCode, а не
-    # как Зера, и в диалоге это выглядело как «у меня нет screen.capture».
-    # Лучше честно промолчать, чем сказать это её голосом.
-    fallbacks: [zen-deepseek]
+    primary: llm-minimax
+    # Ultra отвечает медленно, но это лучше, чем промолчать, если minimax
+    # упёрлась в 429 или 500.
+    fallbacks: [llm-ultra]
+    # Кого переспросить, если основная модель отказалась от взрослой темы.
+    # Раньше это был deepseek; теперь откровенные темы держит minimax.
+    adult_fallback: llm-minimax
     requires: [stream, tool_call]
-    # Лимит ответа — 1000, а не 400: модель на длинном промпте часть лимита
-    # съедает размышлениями, и до текста не доходит (в логах было видно
-    # «поток без текста»). Запас стоит нескольких лишних каскадов.
-    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 1000 }
-    # Бесплатный апстрим иногда уходит в медную полосу: 35–45 с на ответ.
-    # Таймауты держим с запасом, иначе каскад свалится на следующую модель.
+    # Лимит ответа 1500, а не 400: reasoning-модель часть лимита съедает
+    # размышлениями, и до текста не доходит.
+    params: { temperature: 0.9, top_p: 0.95, max_output_tokens: 1500 }
     timeout_ms: 90000
-    # Но ждать первое слово 90 секунд нельзя: 23.10 glm молчал все 90, и
-    # человек полторы минуты смотрел на «думает», хотя deepseek ответил бы
-    # за три. Двадцать секунд — с запасом к обычным 1.5–4 с, и достаточно,
-    # чтобы не рубить модель на каждом медленном слове.
-    first_chunk_timeout_ms: 20000
+    # Первый текст у minimax приходит через 2.5–3 с; запас нужен на длинный
+    # контекст, где размышления занимают больше времени.
+    first_chunk_timeout_ms: 25000
     retries: 1
 
   appraisal:
-    # Оценка эмоции идёт перед ответом, поэтому у неё короткий поводок:
-    # лучше эвристика за полсекунды, чем минута ожидания ради нюанса.
-    # Цепочки нет: если модель не ответила — эвристика, и ход не встаёт.
-    primary: zen-glm
-    # deepseek держит JSON, но медленно (10.5 с) — потому лимит не 7 с, а 12.
-    fallbacks: [zen-deepseek]
+    # Оценка эмоции идёт перед ответом, поэтому короткий поводок: лучше
+    # эвристика за полсекунды, чем минута ожидания ради нюанса.
+    primary: llm-minimax
+    # bolt отвечает JSON за 0.5 с — идеальный запас, если minimax думает.
+    fallbacks: [llm-bolt]
     requires: [structured]
     params: { temperature: 0.2 }
     timeout_ms: 12000
     retries: 0
 
   autonomy:
-    primary: zen-glm
-    fallbacks: [zen-deepseek]
+    primary: llm-minimax
+    fallbacks: [llm-ultra]
     requires: [structured]
     params: { temperature: 0.6 }
     timeout_ms: 90000
     retries: 1
 
   summary:
-    primary: zen-glm
-    fallbacks: [zen-deepseek]
+    primary: llm-minimax
+    fallbacks: [llm-ultra]
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
     timeout_ms: 90000
-    first_chunk_timeout_ms: 90000
+    first_chunk_timeout_ms: 30000
     retries: 1
 
   vision:
-    # Экран — это личное: только zero-retention модели со зрением.
-    # Откровенные кадры glm часто отказывается читать, deepseek читает
-    # точнее — поэтому здесь он первый, а glm остаётся запасным на случай
-    # ошибки сети. Три ретрая: отказ бесплатной модели стохастичен.
-    primary: zen-deepseek
-    fallbacks: [zen-glm]
+    # Экран — это личное: раньше здесь был deepseek, который не отказывался
+    # от откровенных кадров. Теперь эту роль держит minimax, а VL — запас на
+    # случай, если она не ответила или ошиблась сеть.
+    # Три ретрая: отказ модели стохастичен.
+    primary: llm-minimax
+    fallbacks: [llm-vl]
     requires: [vision]
     # Температура 0: один и тот же кадр должен читаться одинаково.
-    # 1500 токенов: deepseek часть лимита съедает размышлениями; если текст
-    # всё равно пуст, клиент повторит с тройным лимитом.
-    params: { temperature: 0, max_tokens: 1500 }
-    # 8-мегабайтный PNG deepseek не успевает прочитать за 45 с: кадр
-    # уменьшается до 2000 px, чего хватает для описания и крупного текста.
+    # 2500 токенов: часть лимита уходит на размышления, иначе текст пустой.
+    params: { temperature: 0, max_tokens: 2500 }
+    # 8-мегабайтный PNG модель не успевает прочитать: кадр уменьшается до
+    # 2000 px, чего хватает для описания и крупного текста.
     image_max_side: 2000
     image_quality: 90
-    timeout_ms: 45000
+    timeout_ms: 60000
+    # VL сначала думает (на простой картинке — сотни токенов рассуждений),
+    # поэтому первый текст приходит позже, чем у обычной модели.
+    first_chunk_timeout_ms: 30000
     retries: 3
 
   vision_precise:
     # Подробное чтение кадра: описание и (по запросу) сцена. Дольше, поэтому
     # таймаут и лимит ответа больше.
-    primary: zen-deepseek
-    fallbacks: [zen-glm]
+    primary: llm-minimax
+    fallbacks: [llm-vl]
     requires: [vision]
     params: { temperature: 0, max_tokens: 4000 }
     # Точный взгляд: больше пикселей, чтобы не потерять мелкий текст.
     image_max_side: 2600
     image_quality: 92
     timeout_ms: 90000
+    first_chunk_timeout_ms: 30000
     retries: 3
 
   vision_watch:
     # Режим слежения: снимок каждые несколько секунд. Своя роль и своя квота,
     # чтобы не съедать лимит зрения на разовые «посмотри, что на экране».
-    # glm — быстрый датчик; его отказ на откровенном кадре сразу отправляет
-    # тот же кадр в deepseek. Две попытки у deepseek: дольше ждать нельзя,
-    # экран уже уедет.
-    primary: zen-glm
-    fallbacks: [zen-deepseek]
+    # Быстрый датчик — vl-fast: 1.3 с и без размышлений. Его отказ на
+    # откровенном кадре сразу отправляет тот же кадр в minimax.
+    primary: llm-vl-fast
+    fallbacks: [llm-minimax]
     requires: [vision]
-    params: { temperature: 0, max_tokens: 400 }
+    params: { temperature: 0, max_tokens: 600 }
     # Слежение смотрит на окно, а не на фотографию: 1600 px достаточно.
     image_max_side: 1600
     image_quality: 85
-    timeout_ms: 15000
+    timeout_ms: 20000
+    first_chunk_timeout_ms: 12000
     retries: 1
-    # У deepseek две попытки: одна — эскалация, вторая — запас на отказ.
+    # У minimax две попытки: одна — эскалация, вторая — запас на отказ.
     fallback_retries: 1
     escalate_on_refusal: true
     escalate_on_vague: true
-    # deepseek думает дольше glm: на одном кадре ему нужен свой запас.
-    timeouts_ms: { zen-deepseek: 30000 }
+    # minimax думает дольше датчика: на одном кадре ей нужен свой запас.
+    timeouts_ms: { llm-minimax: 30000 }
 
   thinking:
     # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
     # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
-    primary: zen-glm
-    fallbacks: [zen-deepseek]
+    primary: llm-minimax
+    fallbacks: [llm-ultra]
     requires: [structured]
     params: { temperature: 0.7 }
     timeout_ms: 60000
     retries: 1
-
-  quality:
-    # Запасная роль «подороже и поумнее»: в коде пока не вызывается, но
-    # пусть будет живой.
-    primary: haiku
-    fallbacks: [zen-glm]
-    allow_cost: true
 
 budgets:
   per_hour:
@@ -268,10 +223,12 @@ budgets:
 privacy:
   personal_channels: [telegram, discord, web]
   # Главный переключатель приватности.
-  # false  = в личных каналах работают только zero-retention модели (OpenCode free).
-  # true   = разрешаем Gemini/Groq/OpenRouter в личных каналах; их free tier
-  #          может использовать диалог для улучшения моделей.
-  allow_non_zero_retention: false
+  # false = в личных каналах работают только zero-retention модели.
+  # true  = разрешаем free_tier провайдеров в личных каналах.
+  # Сейчас true осознанно: NVIDIA записывает вход и выход trial-запросов
+  # (см. providers.llmflare). Без этого в личных каналах не остаётся ни
+  # одной живой модели.
+  allow_non_zero_retention: true
 
 # Пороги проб (результаты пишутся в БД, здесь — ожидания)
 probe:
@@ -288,3 +245,10 @@ probe:
   # Пауза после старта сервиса: человек только что открыл панель, и занимать
   # апстрим проверками в эту секунду невежливо.
   first_delay_seconds: 180
+  # Сколько токенов даём пробе потока. У reasoning-моделей при маленьком
+  # лимите весь ответ уходит в размышления, и модель выглядит молчащей.
+  stream_max_tokens: 600
+  # Чьи каталоги сверять с /v1/models при старте. Пусто — все http-провайдеры
+  # из ролей. Явный список нужен, чтобы проверка не зависела от того,
+  # локальный адрес у провайдера или нет.
+  catalog_providers: [llmflare]

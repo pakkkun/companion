@@ -23,7 +23,7 @@ class Session:
     persona_id: str = DEFAULT_PERSONA
     last_user_ts: str = ""
     turns: int = 0
-    conversation: str = ""  # ключ диалога для транспорта OpenCode
+    conversation: str = ""  # ключ диалога для истории и памяти
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

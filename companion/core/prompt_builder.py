@@ -232,16 +232,6 @@ def build_messages(
     return messages
 
 
-def build_prompt_text(system_prompt: str, context: ContextBundle, user_text: str) -> str:
-    """Одно сообщение для транспорта OpenCode: там агент держит историю сам."""
-    return (
-        f"{system_prompt}\n\n"
-        f"---\n{context.as_text()}\n\n"
-        f"Он пишет: {user_text}\n\n"
-        "Ответь ей сейчас, одним сообщением."
-    )
-
-
 def describe_absence(seconds: float | None) -> str:
     """Человеческое описание того, как давно он молчал."""
     if not seconds:

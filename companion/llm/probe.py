@@ -46,13 +46,16 @@ async def _check_reachable(client) -> tuple[bool, float]:
         return False, (time.perf_counter() - start) * 1000
 
 
-async def _check_stream(client) -> dict[str, Any]:
+async def _check_stream(client, max_tokens: int = 600) -> dict[str, Any]:
     try:
         chunks: list[str] = []
         start = time.perf_counter()
         async for piece in client.stream_chat(
             [{"role": "user", "content": "Напиши три короткие фразы про погоду."}],
-            {"max_tokens": 80},
+            # У reasoning-моделей при малом лимите весь ответ уходит в
+            # размышления, и проба решает, что модель молчит. Лимит — из
+            # models.yaml, потому что у разных моделей он разный.
+            {"max_tokens": int(max_tokens)},
         ):
             chunks.append(piece)
         return {
@@ -136,15 +139,24 @@ async def _check_systemone(client) -> dict[str, Any]:
         return {"ok": False, "error": type(exc).__name__}
 
 
-async def check_catalog(config: AppConfig, timeout_s: float = 2.0) -> dict[str, Any]:
-    """Сверить модели из ролей с тем, что реально отдаёт локальный прокси.
+async def check_catalog(config: AppConfig, timeout_s: float = 5.0) -> dict[str, Any]:
+    """Сверить модели из ролей с тем, что реально отдаёт провайдер.
 
     Каталог — единственный честный список: если модели нет в /v1/models,
-    прокси молча подменит её default-моделью. Проверка best-effort: прокси
-    может быть ещё не запущен, и это не повод не стартовать.
+    шлюз ответит 400 на каждый запрос, и роль будет падать в каскад на каждой
+    реплике. Проверка best-effort: шлюз может быть ещё недоступен, и это не
+    повод не стартовать.
+
+    Чьи провайдеры сверять — задаёт probe.catalog_providers. Пусто — все
+    http-провайдеры, чьи модели стоят в ролях.
     """
     router = Router(config)
+    probe_cfg = config.models.get("probe") or {}
+    only = {str(name) for name in (probe_cfg.get("catalog_providers") or [])}
+
     expected: dict[str, str] = {}
+    by_base: dict[str, list[tuple[str, str]]] = {}
+    targets: dict[str, ModelSpec] = {}
     for role_spec in config.role_models().values():
         for alias in [role_spec.get("primary"), *(role_spec.get("fallbacks") or [])]:
             if not alias:
@@ -153,48 +165,60 @@ async def check_catalog(config: AppConfig, timeout_s: float = 2.0) -> dict[str, 
                 spec = router.spec_for(alias)
             except KeyError:
                 continue
-            if spec.transport != "http" or not spec.base_url.startswith(
-                ("http://127.0.0.1", "http://localhost")
-            ):
+            if spec.transport != "http":
                 continue
+            if only:
+                model = config.model_alias(alias)
+                if str(model.get("provider") or "") not in only:
+                    continue
             expected[alias] = spec.id
+            # Каждый провайдер сверяется по своему адресу и своему ключу.
+            by_base.setdefault(spec.base_url, []).append((alias, spec.id))
+            targets[spec.base_url] = spec
+
     if not expected:
         return {"ok": True, "checked": 0, "missing": []}
 
-    # Все ожидаемые модели приходят с одного локального прокси.
-    first = router.spec_for(next(iter(expected)))
-    url = first.base_url.rstrip("/") + "/models"
-    headers = {"Authorization": f"Bearer {_key(first)}"}
-    try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
-            resp = await client.get(url, headers=headers)
-            resp.raise_for_status()
-            payload = resp.json()
-    except Exception as exc:  # noqa: BLE001 - проверка не должна мешать старту
-        log.info("Каталог моделей не проверен: %s", exc)
-        return {"ok": False, "checked": len(expected), "error": str(exc), "missing": []}
+    missing: set[str] = set()
+    available: set[str] = set()
+    errors: dict[str, str] = {}
+    for base_url, wanted in by_base.items():
+        spec = targets[base_url]
+        url = base_url.rstrip("/") + "/models"
+        headers = {"Authorization": f"Bearer {_key(spec)}"}
+        try:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                resp = await client.get(url, headers=headers)
+                resp.raise_for_status()
+                payload = resp.json()
+        except Exception as exc:  # noqa: BLE001 - проверка не должна мешать старту
+            log.info("Каталог %s не проверен: %s", base_url, exc)
+            errors[base_url] = str(exc)
+            continue
 
-    data = payload.get("data") if isinstance(payload, dict) else payload
-    available = {
-        str(item.get("id") or "")
-        for item in (data or [])
-        if isinstance(item, dict) and item.get("id")
-    }
-    missing = sorted(
-        f"{alias}={model_id}" for alias, model_id in expected.items() if model_id not in available
-    )
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        served = {
+            str(item.get("id") or "")
+            for item in (data or [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        available |= served
+        missing |= {f"{alias}={model_id}" for alias, model_id in wanted if model_id not in served}
+
     if missing:
         log.warning(
-            "В каталоге прокси нет моделей из ролей: %s. Прокси подменит их default-моделью.",
-            ", ".join(missing),
+            "В каталоге провайдера нет моделей из ролей: %s. Шлюз ответит 400, "
+            "и роль будет каждый раз падать в каскад.",
+            ", ".join(sorted(missing)),
         )
-    else:
+    elif not errors:
         log.info("Каталог моделей сверен: все %s моделей на месте", len(expected))
     return {
-        "ok": not missing,
+        "ok": not missing and not errors,
         "checked": len(expected),
-        "missing": missing,
+        "missing": sorted(missing),
         "available": sorted(available),
+        "errors": errors,
     }
 
 
@@ -204,9 +228,7 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
     spec = router.spec_for(alias)
     probe_cfg = config.models.get("probe") or {}
     timeout_ms = 20000
-    # У транспорта opencode_cli своего ключа нет: запрос идёт через локальный сервер OpenCode
-    key = "" if spec.transport == "opencode_cli" else _key(spec)
-    client = build_client(spec, key, timeout_ms)
+    client = build_client(spec, _key(spec), timeout_ms)
 
     details: dict[str, Any] = {
         "model_id": spec.id,
@@ -228,7 +250,9 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
         details["ok"] = False
         return details
 
-    details["stream"] = await _check_stream(client)
+    details["stream"] = await _check_stream(
+        client, int(probe_cfg.get("stream_max_tokens", 600))
+    )
     if not details["stream"]["ok"]:
         # Модель, которая не умеет говорить, уже непригодна: вердикт тот же,
         # но без трёх JSON- и трёх инструментных запросов по таймауту каждый.
@@ -261,18 +285,17 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
 def _key(spec: ModelSpec | None = None) -> str:
     """Ключ модели — тем же правилом, что у роутера.
 
-    У локального прокси ключ не нужен: в models.yaml у провайдера есть значение
-    по умолчанию (`public`). Проба раньше об этом не знала и в первую же ночь
-    объявила мёртвыми все модели прокси — хотя они отвечали и продолжали
-    отвечать. Поэтому правило должно жить в одном месте, а не в двух похожих.
+    Проба раньше знала про ключи по-своему и в первую же ночь объявила
+    мёртвыми все модели, хотя они отвечали. Поэтому правило должно жить в
+    одном месте, а не в двух похожих.
     """
     import os
 
-    if spec is not None and spec.transport == "opencode_cli":
-        return ""
-    env_name = (spec.api_key_env if spec else None) or "OPENCODE_API_KEY"
+    env_name = (spec.api_key_env if spec else None) or ""
     default = (spec.api_key_default if spec else None) or ""
-    key = os.environ.get(env_name, "") or default
+    if not env_name and not default:
+        raise LLMAuthError("У модели не задан api_key_env: ключ взять неоткуда")
+    key = (os.environ.get(env_name, "") if env_name else "") or default
     if not key:
         raise LLMAuthError(f"{env_name} не задан: скопируй .env.example в .env")
     return key
@@ -306,7 +329,8 @@ async def run_probes(
 
 
 def aliases_to_probe(config: AppConfig, roles: list[str] | None = None) -> list[str]:
-    """По умолчанию — все модели из персональных ролей (без платных и nemotron)."""
+    """По умолчанию — все модели из ролей, кроме платных и записывающих провайдеров."""
+    router = Router(config)
     out: list[str] = []
     for role, spec in config.role_models().items():
         if roles and role not in roles:
@@ -314,11 +338,11 @@ def aliases_to_probe(config: AppConfig, roles: list[str] | None = None) -> list[
         for alias in [spec.get("primary"), *(spec.get("fallbacks") or [])]:
             if alias and alias not in out:
                 try:
-                    model = config.model_alias(alias)
+                    model_spec = router.spec_for(alias)
                 except KeyError:
                     continue
                 # платные и trial-провайдеры не трогаем без явного запроса
-                if model.get("privacy") in {"standard", "trial_no_personal_data"}:
+                if model_spec.privacy in {"standard", "trial_no_personal_data"}:
                     continue
                 out.append(alias)
     return out

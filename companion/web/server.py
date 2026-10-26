@@ -43,7 +43,6 @@ from ..core.session import SessionRegistry
 from ..db.db import connect, init_db, set_kv
 from ..dialogue import Dialogue
 from ..llm.probe import aliases_to_probe, run_probes
-from ..llm.quota_reset import QuotaResetService
 from ..llm.router import Router
 from ..machine import sensors
 from ..memory import store
@@ -58,18 +57,6 @@ from ..version import __version__
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
-
-# Что делает кнопка сброса. Это видит и человек в панели, и Зера в настройках:
-# важно не обещать «сброс квоты» вообще, а объяснить, что именно запускается.
-QUOTA_RESET_EXPLAIN = (
-    "«oplire reset» — локальная утилита на этой машине. Она поднимает "
-    "WARP-туннель и меняет выходной IP, после чего сервис просит zen-proxy "
-    "перечитать список моделей (POST /api/sync). Запускается только "
-    "закреплённая команда из config.yaml, с проверкой SHA256, паузой между "
-    "запусками и лимитом в час. Утилита возвращает 0 даже при ошибке, поэтому "
-    "сервис отдельно проверяет метки [ERROR] и «WARP is not installed». "
-    "Кнопка делает то же самое вручную и не обходит эти ограничения."
-)
 
 # Панель после обновления не должна остаться на старой версии из кэша браузера.
 _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
@@ -458,8 +445,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn = connect(cfg.paths.db_file)
         init_db(conn)
 
-        quota_reset = QuotaResetService(cfg.llm.quota_reset, cfg.root)
-        router = Router(cfg, quota_reset=quota_reset)
+        router = Router(cfg)
         router.load_probes(conn)
 
         registry = register_all(Registry())
@@ -489,7 +475,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             autonomy=autonomy,
             dreamer=dreamer,
             initiator=initiator,
-            quota_reset=quota_reset,
             # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы
             # сборщик мусора не убил реплику на середине.
             background=set(),
@@ -1253,29 +1238,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     # --- настройки и логи ----------------------------------------------------
 
-    @app.get("/api/quota")
-    async def api_quota() -> dict[str, Any]:
-        """Состояние ручного сброса квоты: что именно делает кнопка."""
-        service: QuotaResetService | None = state.get("quota_reset")
-        if service is None:
-            return {"ok": False, "status": {"enabled": False}, "explain": ""}
-        return {
-            "ok": True,
-            "status": service.status(),
-            "explain": QUOTA_RESET_EXPLAIN,
-        }
-
-    @app.post("/api/quota/reset")
-    async def api_quota_reset() -> dict[str, Any]:
-        """Ручной сброс — только закреплённую команду и с теми же лимитами."""
-        service: QuotaResetService | None = state.get("quota_reset")
-        if service is None:
-            return {"ok": False, "reason": "сброс квоты не настроен"}
-        return await service.reset_manual()
-
     @app.get("/api/settings")
     async def api_settings() -> dict[str, Any]:
-        service: QuotaResetService | None = state.get("quota_reset")
         return {
             "service": {
                 "host": cfg.service.host,
@@ -1298,8 +1262,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "budgets": cfg.models.get("budgets"),
             "budget_spent": _budget_spent(state["router"], cfg),
             "models": _models_view(cfg, state["router"]),
-            "quota": service.status() if service is not None else {"enabled": False},
-            "quota_explain": QUOTA_RESET_EXPLAIN,
         }
 
     @app.get("/api/facts/{fact_id}/evidence")

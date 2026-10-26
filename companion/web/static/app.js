@@ -1052,29 +1052,8 @@ async function refreshTools() {
   ]);
 }
 
-function renderQuota(status, explain) {
-  const state = status || {};
-  const button = $("#quota-reset");
-  const label = $("#quota-status");
-  if (explain) $("#quota-explain").textContent = explain;
-  const remaining = Number(state.cooldown_remaining || 0);
-  const runs = Number(state.runs_last_hour || 0);
-  const maxRuns = Number(state.max_runs_per_hour || 0);
-  const exhausted = maxRuns > 0 && runs >= maxRuns;
-  let text = "готово";
-  if (!state.enabled) text = "выключено в config.yaml";
-  else if (remaining > 0) text = `пауза ещё ${Math.ceil(remaining)} с`;
-  else if (exhausted) text = `лимит ${maxRuns} в час`;
-  else if (state.last_error) text = `ошибка: ${state.last_error}`;
-  label.textContent = text;
-  label.className = `pill ${state.enabled && !remaining && !exhausted && !state.last_error ? "" : "warn"}`;
-  button.disabled = !state.enabled || remaining > 0 || exhausted;
-  button.textContent = "сбросить квоту";
-}
-
 async function refreshSettings() {
   const data = await api.get("/api/settings");
-  renderQuota(data.quota, data.quota_explain);
   $("#settings-service").innerHTML = kvTable({ ...data.service, ...data.latency });
   $("#settings-memory").innerHTML = kvTable({ ...data.memory, ...data.autonomy, ...data.sleep });
   $("#settings-privacy").innerHTML = kvTable({ privacy: data.privacy, budgets: data.budgets });
@@ -1272,28 +1251,6 @@ $("#life-write").addEventListener("click", async () => {
     btn.disabled = false;
     btn.textContent = "написать первой сейчас";
     refreshLife();
-  }
-});
-
-$("#quota-reset").addEventListener("click", async () => {
-  const button = $("#quota-reset");
-  const label = $("#quota-status");
-  button.disabled = true;
-  label.textContent = "сбрасываю…";
-  try {
-    const result = await api.post("/api/quota/reset");
-    if (result.status) renderQuota(result.status, "");
-    if (result.ok) {
-      label.textContent = result.already ? "уже сбрасывали только что" : "сброс прошёл";
-    } else {
-      label.textContent = result.reason || "сброс не прошёл";
-      label.className = "pill warn";
-      button.disabled = false;
-    }
-  } catch (err) {
-    label.textContent = "сброс не прошёл";
-    label.className = "pill warn";
-    button.disabled = false;
   }
 });
 

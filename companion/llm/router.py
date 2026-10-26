@@ -23,20 +23,15 @@ from ..config import AppConfig
 from .client import (
     LLMAuthError,
     LLMError,
-    LLMQuotaExceeded,
     LLMUnavailable,
     ModelSpec,
     build_client,
 )
 from .images import data_uri as image_data_uri
-from .quota_reset import QuotaResetService
 
 log = logging.getLogger(__name__)
 
 FIRST_CHUNK_TIMEOUT_S = 8.0
-# Через CLI каждый вызов — это отдельный процесс и ожидание сессии OpenCode,
-# поэтому первый чанк приходит заметно позже, чем у прямого HTTP-вызова.
-CLI_FIRST_CHUNK_TIMEOUT_S = 30.0
 
 
 @dataclass
@@ -107,7 +102,7 @@ class VisionRefused(LLMError):
     def __init__(self, message: str, *, adult: bool = False) -> None:
         super().__init__(message)
         # Отказ именно на взрослый контент — это ещё и сигнал «там что-то
-        # откровенное». Его можно показать сразу, пока deepseek читает детали.
+        # откровенное». Его можно показать сразу, пока основная модель читает детали.
         self.adult = adult
 
 
@@ -262,11 +257,9 @@ class Router:
         self,
         config: AppConfig,
         probes: dict[str, ProbeResult] | None = None,
-        quota_reset: QuotaResetService | None = None,
     ) -> None:
         self.config = config
         self.probes = probes or {}
-        self.quota_reset = quota_reset
         self.usage = Usage()
         # Замеряем, сколько ждал первый кусок текста по каждой роли.
         # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
@@ -337,14 +330,19 @@ class Router:
         """Модель вместе со своим провайдером: адрес, ключ, транспорт, приватность."""
         model = self.config.model_alias(alias)
         providers = self.config.models.get("providers") or {}
-        provider_name = str(model.get("provider", "opencode_console"))
-        provider = providers.get(provider_name) or {}
+        provider_name = str(model.get("provider") or "")
+        if not provider_name:
+            # Молчаливое умолчание когда-то уводило модель на чужой адрес:
+            # лучше упасть здесь, чем искать, почему она отвечает не тем голосом.
+            raise KeyError(f"У модели '{alias}' не указан provider")
+        provider = providers.get(provider_name)
+        if provider is None:
+            raise KeyError(f"Провайдер '{provider_name}' модели '{alias}' не описан в models.yaml")
 
-        base_url = str(
-            model.get("base_url")
-            or provider.get("base_url")
-            or "https://opencode.ai/inference/openai/v1"
-        )
+        base_url = str(model.get("base_url") or provider.get("base_url") or "")
+        if not base_url:
+            raise KeyError(f"У провайдера '{provider_name}' не указан base_url")
+
         return ModelSpec(
             alias=alias,
             id=str(model["id"]),
@@ -462,7 +460,7 @@ class Router:
             return out
         if allowed:
             # Все модели отстранены пробами. Это не повод молчать: проба могла
-            # совпасть с падением прокси, и тогда «мёртвыми» выглядят все сразу.
+            # совпасть с падением шлюза, и тогда «мёртвыми» выглядят все сразу.
             # Пробуем хоть кого-то — пусть каскад упрётся в настоящую ошибку,
             # вместо того чтобы она замолчала на полдня.
             log.warning("Роль %s: все модели отстранены пробами — пробую их всё равно", role)
@@ -504,16 +502,6 @@ class Router:
         if daily is not None and self.usage.daily(role) >= int(daily):
             raise BudgetExceeded(f"Дневной лимит роли '{role}' исчерпан")
 
-    async def _try_reset_quota(self, reason: str) -> bool:
-        """Сбросить внешний free-limit, если он настроен и разрешён.
-
-        Вызывается только после явного LLMQuotaExceeded, не после любого
-        таймаута: иначе внешний инструмент дёргался бы на каждом сбое.
-        """
-        if self.quota_reset is None:
-            return False
-        return await self.quota_reset.reset(reason)
-
     # --- Вызовы ---------------------------------------------------------------
 
     async def stream(
@@ -525,7 +513,6 @@ class Router:
         personal: bool = True,
         require_vision: bool = False,
         on_model: Callable[[str], None] | None = None,
-        allow_reset: bool = True,
     ) -> AsyncIterator[str]:
         """Поток текста с каскадом: если первая модель не пошла — берём следующую.
 
@@ -542,7 +529,6 @@ class Router:
             if not chain:
                 raise LLMError(f"Для роли '{role}' нет модели со зрением")
         last_error: Exception | None = None
-        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
 
@@ -571,8 +557,6 @@ class Router:
                     raise LLMError("Модель вернула пустой первый чанк")
             except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
                 last_error = exc
-                if isinstance(exc, LLMQuotaExceeded):
-                    quota_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.warning(
@@ -597,24 +581,9 @@ class Router:
                 await agen.aclose()
             return
 
-        error = LLMUnavailable(
+        raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
         )
-        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
-            # После сброса бесплатные модели должны снова ответить. Повтор
-            # ровно один: allow_reset=False не даёт зациклиться.
-            async for chunk in self.stream(
-                role,
-                messages,
-                params,
-                personal=personal,
-                require_vision=require_vision,
-                on_model=on_model,
-                allow_reset=False,
-            ):
-                yield chunk
-            return
-        raise error
 
     async def complete(
         self,
@@ -624,7 +593,6 @@ class Router:
         *,
         personal: bool = True,
         require_vision: bool = False,
-        allow_reset: bool = True,
     ) -> str:
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
@@ -636,7 +604,6 @@ class Router:
         timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
 
         last_error: Exception | None = None
-        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
@@ -652,8 +619,6 @@ class Router:
                 text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:
                 last_error = exc
-                if isinstance(exc, LLMQuotaExceeded):
-                    quota_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
@@ -661,19 +626,9 @@ class Router:
             self.usage.bump(role)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return text
-        error = LLMUnavailable(
+        raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
         )
-        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
-            return await self.complete(
-                role,
-                messages,
-                params,
-                personal=personal,
-                require_vision=require_vision,
-                allow_reset=False,
-            )
-        raise error
 
     async def structured(
         self,
@@ -683,7 +638,6 @@ class Router:
         params: dict[str, Any] | None = None,
         *,
         personal: bool = True,
-        allow_reset: bool = True,
     ) -> dict[str, Any]:
         self._check_budget(role)
         chain = self.chain(role, personal=personal)
@@ -692,7 +646,6 @@ class Router:
         retries = int(role_spec.get("retries", 1))
 
         last_error: Exception | None = None
-        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
@@ -713,8 +666,6 @@ class Router:
                 )
             except (LLMError, OSError) as exc:
                 last_error = exc
-                if isinstance(exc, LLMQuotaExceeded):
-                    quota_error = exc
                 failed.append(spec)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
@@ -722,20 +673,10 @@ class Router:
             self.usage.bump(role)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return data
-        error = LLMUnavailable(
+        raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не вернула валидный JSON: "
             f"{last_error}{_failure_hint(failed)}"
         )
-        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
-            return await self.structured(
-                role,
-                messages,
-                schema,
-                params,
-                personal=personal,
-                allow_reset=False,
-            )
-        raise error
 
     async def complete_alias(
         self,
@@ -748,7 +689,7 @@ class Router:
         """Позвать конкретную модель, минуя цепочку роли.
 
         Нужно для узкого случая: основная модель диалога отказалась от
-        взрослой темы, и мы хотим дать слово deepseek, не меняя остальные
+        взрослой темы, и мы хотим дать слово другой модели, не меняя остальные
         ходы. Возвращает текст; ошибки пусть ловит вызывающий.
         """
         spec = self.spec_for(alias)
@@ -759,15 +700,7 @@ class Router:
             int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms)),
         )
         client = build_client(spec, _api_key(spec), timeout_ms)
-        try:
-            return await client.complete(messages, _params(spec, role_spec, params))
-        except LLMQuotaExceeded as exc:
-            # Этот путь идёт мимо каскада (например, отказ glm на взрослой
-            # картинке). Free-limit здесь так же требует сброса и повтора.
-            if not await self._try_reset_quota(str(exc)):
-                raise
-            client = build_client(spec, _api_key(spec), timeout_ms)
-            return await client.complete(messages, _params(spec, role_spec, params))
+        return await client.complete(messages, _params(spec, role_spec, params))
 
     async def describe_image_result(
         self,
@@ -778,18 +711,18 @@ class Router:
         *,
         require_scene: bool = False,
         max_attempts: int | None = None,
-        allow_reset: bool = True,
     ) -> VisionResult:
         """Описать картинку и вернуть не только текст, но и качество ответа.
 
         Модель без зрения молча проигнорировала бы картинку и выдумала
         описание — поэтому в цепочку берутся только те, кто зрение имеет.
-        Роль vision: по умолчанию это zero-retention модель, потому что на
-        картинке может быть личное.
+        Роль vision: картинка может быть личной, поэтому провайдер должен быть
+        тем, которому мы это доверяем (см. privacy в models.yaml).
 
         Ретраи — не «ещё раз для длины», а запас на отказ и пустоту. Отказ
         распознаётся как текст: иначе каскад считает его удачным ответом.
-        Для слежения отказ glm сразу отправляет тот же кадр в deepseek.
+        Для слежения отказ быстрого датчика сразу отправляет тот же кадр
+        в основную модель.
         """
         self._check_budget(role)
         chain = [spec for spec in self.chain(role, personal=True) if spec.supports_vision]
@@ -816,14 +749,13 @@ class Router:
         candidates: list[VisionResult] = []
         refusals: list[str] = []
         last_error: Exception | None = None
-        quota_error: LLMQuotaExceeded | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
 
         for index, spec in enumerate(chain):
             last_spec = index == len(chain) - 1
             # У запасной модели по умолчанию одна попытка: если основная
-            # отказалась, повторять детерминированный отказ glm бессмысленно.
+            # отказалась, повторять детерминированный отказ бессмысленно.
             if max_attempts is not None:
                 limit = max(1, int(max_attempts))
             elif index == 0:
@@ -845,8 +777,6 @@ class Router:
                     text = await client.complete(messages, _params(spec, role_spec, params))
                 except (LLMError, OSError) as exc:
                     last_error = exc
-                    if isinstance(exc, LLMQuotaExceeded):
-                        quota_error = exc
                     failed.append(spec)
                     attempts.append(
                         {
@@ -869,11 +799,11 @@ class Router:
 
                 served_by = str(getattr(client, "last_served_by", "") or "")
                 if _is_substituted(served_by, spec):
-                    # Прокси умеет тихо отдать другую модель и назвать её
+                    # Шлюз умеет тихо отдать другую модель и назвать её
                     # запрошенным именем. Для зрения это важнее, чем для
-                    # диалога: отказ glm иначе запишется как отказ deepseek.
+                    # диалога: чужой отказ иначе запишется как отказ основной модели.
                     last_error = LLMUnavailable(
-                        f"{spec.id}: прокси подменил модель на {served_by}"
+                        f"{spec.id}: шлюз подменил модель на {served_by}"
                     )
                     failed.append(spec)
                     attempts.append(
@@ -886,10 +816,10 @@ class Router:
                         }
                     )
                     log.warning(
-                        "Роль %s: просили %s, прокси ответил %s", role, spec.id, served_by
+                        "Роль %s: просили %s, шлюз ответил %s", role, spec.id, served_by
                     )
                     # Подмена обычно означает, что модели нет в каталоге и
-                    # прокси подставит её же снова — сразу идём к запасной.
+                    # шлюз подставит её же снова — сразу идём к запасной.
                     if not last_spec:
                         break
                     continue
@@ -926,8 +856,8 @@ class Router:
                         attempt_no,
                         limit,
                     )
-                    # Отказ glm на откровенном кадре детерминирован: не
-                    # тратим попытки, сразу отдаём тот же кадр deepseek.
+                    # Отказ на откровенном кадре детерминирован: не тратим
+                    # попытки, сразу отдаём тот же кадр следующей модели.
                     if role_spec.get("escalate_on_refusal") and not last_spec:
                         break
                     continue
@@ -983,21 +913,10 @@ class Router:
                 adult=any(is_adult_refusal(text) for text in refusals),
             )
 
-        error = LLMUnavailable(
+        raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не разглядела картинку: "
             f"{last_error}{_failure_hint(failed)}"
         )
-        if quota_error is not None and allow_reset and await self._try_reset_quota(str(quota_error)):
-            return await self.describe_image_result(
-                role,
-                image,
-                prompt,
-                params,
-                require_scene=require_scene,
-                max_attempts=max_attempts,
-                allow_reset=False,
-            )
-        raise error
 
     async def describe_image(
         self,
@@ -1049,11 +968,13 @@ class Router:
 def _failure_hint(failed: list[ModelSpec]) -> str:
     """Подсказка по неудачным попыткам.
 
-    Молчащий локальный прокси — самая частая поломка: без подсказки в логе
-    остаётся «All connection attempts failed», и кажется, что сломано всё сразу.
+    Когда все модели роли ходят через один шлюз, молчание всех сразу — это
+    почти всегда сам шлюз, а не модели: без подсказки в логе остаётся
+    «All connection attempts failed», и кажется, что сломано всё.
     """
-    if any(spec.base_url.startswith(("http://127.0.0.1", "http://localhost")) for spec in failed):
-        return " Локальный прокси не отвечает — проверь, запущен ли zen-proxy."
+    hosts = {spec.base_url.rstrip("/") for spec in failed}
+    if len(hosts) == 1:
+        return f" Проверь шлюз {next(iter(hosts))}: он один на все модели роли."
     return ""
 
 
@@ -1070,7 +991,7 @@ def _best_candidate(candidates: list[VisionResult]) -> VisionResult:
 
 
 def _model_timeout(spec: ModelSpec, role_spec: dict[str, Any], default_ms: int) -> int:
-    """Таймаут конкретной модели: у deepseek в слежении свой запас."""
+    """Таймаут конкретной модели: у медленной модели в слежении свой запас."""
     per_model = role_spec.get("timeouts_ms") or {}
     return int(per_model.get(spec.alias, role_spec.get("timeout_ms", default_ms)))
 
@@ -1087,34 +1008,29 @@ def _params(spec: ModelSpec, role_spec: dict[str, Any], params: dict[str, Any] |
 def _first_chunk_timeout(spec: ModelSpec, role_spec: dict[str, Any]) -> float:
     """Сколько ждём первого куска текста.
 
-    Через CLI это отдельный процесс и сессия OpenCode, через прокси — модель,
-    которая сначала думает. Роль может задать своё число.
+    Модель сначала думает, и у reasoning-моделей это заметная пауза. Роль
+    может задать своё число; иначе — общий запас.
     """
     override = role_spec.get("first_chunk_timeout_ms")
     if override:
         return int(override) / 1000
-    return CLI_FIRST_CHUNK_TIMEOUT_S if spec.transport == "opencode_cli" else FIRST_CHUNK_TIMEOUT_S
+    return FIRST_CHUNK_TIMEOUT_S
 
 
 def _api_key(spec: ModelSpec) -> str:
-    """Ключ берётся у провайдера модели. У транспорта opencode_cli ключа нет:
-    запрос уходит через локальный сервер OpenCode, где сессия уже авторизована.
-    У локального zen-proxy ключ тоже не нужен — у него есть значение по умолчанию."""
+    """Ключ берётся у провайдера модели: имя переменной — в models.yaml."""
     import os
 
-    if spec.transport == "opencode_cli":
-        return ""
-    env_name = spec.api_key_env or "OPENCODE_API_KEY"
-    key = os.environ.get(env_name, "") or spec.api_key_default or ""
+    env_name = spec.api_key_env or ""
+    if not env_name and not spec.api_key_default:
+        raise LLMAuthError(
+            f"У модели '{spec.alias}' не задан api_key_env: ключ взять неоткуда."
+        )
+    key = os.environ.get(env_name, "") if env_name else ""
+    key = key or spec.api_key_default or ""
     if not key:
         raise LLMAuthError(f"{env_name} не задан. Скопируй .env.example в .env и впиши ключ.")
     return key
-
-
-def probe_key() -> str | None:
-    import os
-
-    return os.environ.get("OPENCODE_API_KEY") or None
 
 
 __all__ = [
@@ -1124,5 +1040,4 @@ __all__ = [
     "LLMAuthError",
     "LLMError",
     "LLMUnavailable",
-    "probe_key",
 ]

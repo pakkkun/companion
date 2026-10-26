@@ -18,8 +18,6 @@ FAILURE_MARKERS = (
     "не разглядела картинку",
     "free usage limit",
     "freeusagelimit",
-    "open code cli",
-    "opencode cli",
     "too many requests",
     "rate limit",
     "429",
