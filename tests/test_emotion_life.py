@@ -6,17 +6,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from companion.autonomy.loop import (
-    LIFE_SILENCE_COOLDOWN,
-    LIFE_SILENCE_HOURS,
-    AutonomyLoop,
-)
+from companion.autonomy.absence import AbsenceContext
+from companion.autonomy.loop import AutonomyLoop
 from companion.autonomy.sleep import Phase, SleepController
 from companion.config import load_config
 from companion.core.clock import db_ts
@@ -281,35 +279,60 @@ def test_the_streak_is_counted_per_conversation(db):
 # --- в автономии --------------------------------------------------------------
 
 
-def test_the_silence_event_has_a_cooldown(db, cfg):
-    """Тревога из-за тишины не должна накапливаться каждый тик."""
+def test_the_silence_event_has_a_cooldown(db, cfg, monkeypatch):
+    """Один шаг тишины — одно новое чувство, а не тревога каждый тик."""
     loop = _loop(db, cfg)
-    loop.lifecycle.state.last_user_ts = time.time() - (LIFE_SILENCE_HOURS + 1) * 3600
-    loop._feel_silence()
+    ctx = AbsenceContext(
+        hours=4.0,
+        since=time.time() - 4 * 3600,
+        local_time="15:00",
+        hour=15,
+        night=False,
+        usual_messages=5,
+        plans=(),
+        last_words="",
+    )
+    monkeypatch.setattr("companion.autonomy.loop.read_absence", lambda *a, **k: ctx)
+
+    asyncio.run(loop._feel_silence())
     first = loop.emotions.load(db)
     assert first.label == "тревога"
-    # Второй тик подряд — тишина та же, а состояние уже не растёт.
-    loop._feel_silence()
+    thoughts = db.execute(
+        "SELECT COUNT(*) FROM solo_thoughts WHERE source = 'absence'"
+    ).fetchone()[0]
+    assert thoughts == 1
+
+    # Второй тик подряд — та же тишина, тот же шаг: состояние не растёт и
+    # второй мысли нет.
+    asyncio.run(loop._feel_silence())
     second = loop.emotions.load(db)
     assert second.intensity <= first.intensity + 0.001
+    assert (
+        db.execute("SELECT COUNT(*) FROM solo_thoughts WHERE source = 'absence'").fetchone()[0]
+        == 1
+    )
 
 
-def test_no_anxiety_while_she_sleeps(db, cfg):
+def test_no_anxiety_while_she_sleeps(db, cfg, monkeypatch):
     """Сон — не тревога."""
     loop = _loop(db, cfg)
     loop.lifecycle.state.phase = Phase.ASLEEP.value
-    loop.lifecycle.state.last_user_ts = time.time() - 10 * 3600
-    loop._feel_silence()
+    monkeypatch.setattr(
+        "companion.autonomy.loop.read_absence",
+        lambda *a, **k: pytest.fail("во сне она не считает часы его тишины"),
+    )
+    asyncio.run(loop._feel_silence())
     assert loop.emotions.load(db).label != "тревога"
 
 
 def test_short_silence_is_not_anxiety(db, cfg):
-    loop = _loop(db, cfg)
-    loop.lifecycle.state.last_user_ts = time.time() - 60
-    loop._feel_silence()
-    assert loop.emotions.load(db).label != "тревога"
+    asyncio.run(_loop(db, cfg)._feel_silence())
+    assert _loop(db, cfg).emotions.load(db).label != "тревога"
 
 
-def test_the_cooldown_constant_is_sane():
-    """Пауза между тревогой по тишине — не меньше, чем час."""
-    assert LIFE_SILENCE_COOLDOWN >= 60
+def test_the_absence_thresholds_are_sane():
+    """Порог и шаг тишины — не мельче часа, иначе тревога дробится в шум."""
+    config = load_config(REPO_ROOT).autonomy
+    assert config.absence_first_hours >= 1
+    assert config.absence_step_hours >= 1
+    assert config.absence_max_steps >= 1

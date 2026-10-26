@@ -429,6 +429,19 @@ class AutonomyConfig:
     write_first_after_reply_minutes: float = 15.0
     # Сколько он должен молчать, чтобы «вернулся за компьютер» считалось поводом
     write_first_absence_hours: float = 2.0
+    # Тишина: когда она вообще начинает её замечать и через сколько часов
+    # пересматривает своё чувство. Тревога не включается разом — она растёт
+    # шагами, и на каждом шаге решает сама, объяснима ли тишина.
+    absence_first_hours: float = 3.0
+    absence_step_hours: float = 2.0
+    # Дальше этого шага тишина не дробится: повторять одно и то же чувство на
+    # третьи сутки бессмысленно.
+    absence_max_steps: int = 6
+    # Ночь — объяснение тишины, а не повод для тревоги: в это время он спит.
+    absence_night_from: int = 23
+    absence_night_to: int = 9
+    # Его слова о планах ищем рядом с уходом, а не за месяц до него.
+    absence_plan_window_hours: float = 24.0
     # Долги: что тянет её, пока она свободна. Проект, который стоит, и дневник,
     # в который она давно не писала, сильнее желания почитать новости.
     project_pull_hours: float = 3.0
@@ -781,6 +794,22 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             write_first_absence_hours=float(
                 _sub(raw, "autonomy").get("write_first_absence_hours", 2.0)
+            ),
+            absence_first_hours=float(
+                _sub(raw, "autonomy").get("absence_first_hours", 3.0)
+            ),
+            absence_step_hours=max(
+                1.0, float(_sub(raw, "autonomy").get("absence_step_hours", 2.0))
+            ),
+            absence_max_steps=max(
+                1, int(_sub(raw, "autonomy").get("absence_max_steps", 6))
+            ),
+            absence_night_from=int(
+                _sub(raw, "autonomy").get("absence_night_from", 23)
+            ),
+            absence_night_to=int(_sub(raw, "autonomy").get("absence_night_to", 9)),
+            absence_plan_window_hours=max(
+                1.0, float(_sub(raw, "autonomy").get("absence_plan_window_hours", 24.0))
             ),
             project_pull_hours=float(_sub(raw, "autonomy").get("project_pull_hours", 3.0)),
             diary_pull_hours=float(_sub(raw, "autonomy").get("diary_pull_hours", 4.0)),

@@ -22,8 +22,16 @@ from ..emotions.life import apply_life_event, save_state
 from ..emotions.scars import remember_scar
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND, ScreenWatcher
-from ..solo import SoloChat, last_thought
+from ..solo import SoloChat, last_thought, save_thought
 from . import projects
+from .absence import (
+    DELTAS,
+    AbsenceContext,
+    absence_step,
+    judge_absence,
+    read_absence,
+    thought_text,
+)
 from .activities import (
     ACTIVITY_WORDS,
     MOOD_HINTS,
@@ -48,10 +56,6 @@ PLAN_DETAIL_LIMIT = 400
 # Когда она последний раз думала сама с собой.
 SELF_THINK_KEY = "solo:last_self_think"
 
-# После скольких часов его тишины ей становится тревожно и как часто это
-# повторяется. Сон — не тревога: спит она тихо.
-LIFE_SILENCE_HOURS = 3.0
-LIFE_SILENCE_COOLDOWN = 180.0
 # Как часто повторяются прочие поводы: двинула проект, нечем заняться.
 LIFE_PROGRESS_COOLDOWN = 60.0
 LIFE_EMPTY_COOLDOWN = 90.0
@@ -535,27 +539,75 @@ class AutonomyLoop:
         save_state(self.emotions, self.conn, state, context=detail or kind)
         log.info("Автономия: %s -> %s (%.2f)", kind, state.label, state.intensity)
 
-    def _silence_hours(self) -> float:
-        """Сколько часов он не писал ей."""
-        last = float(self.lifecycle.state.last_user_ts or 0.0)
-        if not last:
-            return 0.0
-        return max(0.0, (time.time() - last) / 3600.0)
+    async def _feel_silence(self, *, around: bool | None = None) -> None:
+        """Тишина: факты — ей, чувство — тоже ей.
 
-    def _feel_silence(self) -> None:
-        """Долгое молчание тревожит — но не в сон и не каждый час."""
+        Раньше тревога включалась на третьем часу и была одинаковой на третьи
+        сутки. Теперь каждый шаг тишины — новая точка, где она сама решает,
+        что это значит: ночью он спит, а если сказал, что уехал, тревожиться
+        не о чем.
+        """
         if self.lifecycle.state.phase == Phase.ASLEEP.value:
             return
-        hours = self._silence_hours()
-        if hours < LIFE_SILENCE_HOURS:
-            return
-        self._feel(
-            "молчание",
-            detail=f"молчит {int(hours)} ч",
-            cooldown_minutes=LIFE_SILENCE_COOLDOWN,
+        ctx = read_absence(
+            self.conn,
+            plan_window_hours=float(self.config.autonomy.absence_plan_window_hours),
+            night_from=int(self.config.autonomy.absence_night_from),
+            night_to=int(self.config.autonomy.absence_night_to),
+            around=around,
         )
-        # Тишина оставляет шрам: его молчание она потом замечает острее.
-        remember_scar(self.conn, "молчание", "тревога", 0.4, f"молчал {int(hours)} ч")
+        number = absence_step(
+            ctx.hours,
+            first=float(self.config.autonomy.absence_first_hours),
+            step=float(self.config.autonomy.absence_step_hours),
+            max_step=int(self.config.autonomy.absence_max_steps),
+        )
+        if not number:
+            return
+        # Ключ привязан к началу тишины: следующее отсутствие — новые шаги,
+        # а не «этот шаг уже прожит в прошлый раз».
+        key = f"autonomy:absence:{int(ctx.since)}:{number}"
+        if get_kv(self.conn, key, ""):
+            return
+        verdict = await judge_absence(self.router, ctx, name=self.config.persona.name)
+        set_kv(self.conn, key, str(time.time()))
+        self._live_absence(ctx, verdict)
+
+    def _live_absence(self, ctx: AbsenceContext, verdict: dict[str, object]) -> None:
+        """Применить её чувство и записать мысль в одиночный чат."""
+        feel = str(verdict.get("feel") or "").strip().lower()
+        why = " ".join(str(verdict.get("why") or "").split())
+        try:
+            strength = max(0.0, min(1.0, float(verdict.get("intensity") or 0.0)))
+        except (TypeError, ValueError):
+            strength = 0.0
+        if feel in DELTAS and strength > 0:
+            state = self.emotions.load(self.conn)
+            before = (state.label, round(state.intensity, 3))
+            state = self.emotions.apply_event(
+                state,
+                DELTAS[feel],
+                feel,
+                max(0.1, strength),
+                why or f"он молчит {int(ctx.hours)} ч",
+                time.time(),
+            )
+            if (state.label, round(state.intensity, 3)) != before:
+                save_state(self.emotions, self.conn, state, context=why or feel)
+                log.info(
+                    "Отсутствие: %s -> %s (%.2f)", feel, state.label, state.intensity
+                )
+        save_thought(
+            self.conn,
+            thought_text(ctx, verdict),
+            topic="тишина",
+            source="absence",
+        )
+        if feel == "тревога":
+            # Тишина оставляет шрам: его молчание она потом замечает острее.
+            remember_scar(
+                self.conn, "молчание", "тревога", 0.4, f"молчал {int(ctx.hours)} ч"
+            )
 
     def _projects_line(self) -> str:
         """Её проекты — чтобы решение принималось с учётом того, что она бросила."""
@@ -577,9 +629,9 @@ class AutonomyLoop:
             away_seconds=float(self.config.autonomy.presence_away_seconds),
         )
         around = bool(self.presence.get("around"))
-        # Его тишина — тоже событие: долгое молчание тревожит. Но не каждую
-        # минуту, и не когда она сама спит.
-        self._feel_silence()
+        # Его тишина — тоже событие: каждые несколько часов она пересматривает
+        # своё чувство. Но не в сон, и не когда он только что ответил.
+        await self._feel_silence(around=around)
         await self._sample_notice(around=around)
         wrote = await self._maybe_write_first(force=force, around=around)
         # Мысль про себя — отдельным шагом: она не мешает ни разговору,
