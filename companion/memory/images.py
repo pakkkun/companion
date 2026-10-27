@@ -232,6 +232,129 @@ def link_image(
     )
 
 
+def record_images(
+    conn: sqlite3.Connection, record_ids: list[int], *, limit: int = 4
+) -> dict[int, list[dict[str, Any]]]:
+    """Картинки, привязанные к записям знаний: для панели и для промпта.
+
+    Одна запись может держать несколько картинок (кадр экрана и присланный
+    файл), но в списке они не должны занимать весь экран — поэтому лимит.
+    """
+    ids = [int(item) for item in record_ids if item]
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        "SELECT l.target_id AS record_id, a.id, a.path, a.filename, a.description, "
+        "a.importance, a.tags, a.pinned "
+        f"FROM image_links l JOIN attachments a ON a.id = l.image_id "
+        f"WHERE l.kind = 'knowledge' AND l.target_id IN ({marks}) "
+        "ORDER BY a.pinned DESC, a.importance DESC, a.id DESC",
+        ids,
+    ).fetchall()
+    out: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        record_id = int(row["record_id"])
+        bucket = out.setdefault(record_id, [])
+        if len(bucket) >= int(limit):
+            continue
+        bucket.append(
+            {
+                "id": int(row["id"]),
+                "path": str(row["path"] or ""),
+                "filename": str(row["filename"] or ""),
+                "description": str(row["description"] or ""),
+                "importance": float(row["importance"] or 0.0),
+                "tags": parse_tags(row["tags"]),
+                "pinned": bool(row["pinned"]),
+            }
+        )
+    return out
+
+
+def remember_record_frame(
+    conn: sqlite3.Connection,
+    record_id: int,
+    *,
+    data: bytes,
+    description: str = "",
+    source: str = "watch",
+) -> dict[str, Any] | None:
+    """Кадр к записи знаний: один файл на запись, свежий заменяет старый.
+
+    Слежение идёт каждые пол-минуты, и складывать каждый кадр отдельной
+    картинкой — значит забить память снимками одного и того же окна. Поэтому
+    файл у записи один: он перезаписывается, а карточка остаётся та же.
+    """
+    if not data or not int(record_id or 0):
+        return None
+    from ..channels.attachments import _SUFFIX_BY_KIND, sniff_image_kind
+
+    kind = sniff_image_kind(data)
+    if not kind:
+        return None
+    suffix = _SUFFIX_BY_KIND.get(kind, ".png")
+    folder = Path(ATTACHMENT_DIR)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"watch-{int(record_id)}{suffix}"
+        # Кадр мог сохраниться в другом формате — старый файл иначе останется
+        # сиротой и будет занимать место вечно.
+        for old in folder.glob(f"watch-{int(record_id)}.*"):
+            if old.suffix.lower() != suffix:
+                old.unlink(missing_ok=True)
+        path.write_bytes(data)
+    except OSError as exc:
+        log.info("Кадр к записи #%s не сохранился: %s", record_id, exc)
+        return None
+
+    digest = hashlib.sha256(data).hexdigest()
+    text = str(description or "").strip()
+    tags = tags_from_description(f"{text} {path.name}")
+    row = conn.execute(
+        "SELECT a.id FROM image_links l JOIN attachments a ON a.id = l.image_id "
+        "WHERE l.kind = 'knowledge' AND l.target_id = ? ORDER BY a.id DESC LIMIT 1",
+        (int(record_id),),
+    ).fetchone()
+    if row is not None:
+        image_id = int(row["id"])
+        conn.execute(
+            "UPDATE attachments SET path = ?, filename = ?, mime = ?, sha256 = ?, "
+            "size = ?, description = ?, tags = ?, last_seen_ts = datetime('now'), "
+            "seen_count = seen_count + 1 WHERE id = ?",
+            (
+                str(path),
+                path.name,
+                kind,
+                digest,
+                len(data),
+                text,
+                json.dumps(tags, ensure_ascii=False),
+                image_id,
+            ),
+        )
+    else:
+        cur = conn.execute(
+            "INSERT INTO attachments(ts, path, filename, mime, sha256, size, description, "
+            "tags, source, importance, last_seen_ts) "
+            "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+            (
+                str(path),
+                path.name,
+                kind,
+                digest,
+                len(data),
+                text,
+                json.dumps(tags, ensure_ascii=False),
+                str(source or "watch"),
+                DEFAULT_IMPORTANCE,
+            ),
+        )
+        image_id = int(cur.lastrowid or 0)
+        link_image(conn, image_id, "knowledge", int(record_id), note=text[:200])
+    return {"id": image_id, "path": str(path), "description": text}
+
+
 def remember_pictures(
     conn: sqlite3.Connection,
     pictures: list[dict[str, Any]],
@@ -645,7 +768,9 @@ __all__ = [
     "link_recent_images_to_facts",
     "list_images",
     "parse_tags",
+    "record_images",
     "remember_pictures",
+    "remember_record_frame",
     "search_images",
     "set_image_importance",
     "tags_from_description",

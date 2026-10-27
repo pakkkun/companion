@@ -1187,6 +1187,22 @@ async function refreshKnowledge(query) {
     ? tabs.join("")
     : '<span class="pill">вкладок пока нет</span>';
   $("#knowledge-records").innerHTML = table(data.records || [], [
+    {
+      label: "кадр",
+      raw: true,
+      get: (r) => {
+        const shots = r.images || [];
+        if (!shots.length) return "";
+        return shots
+          .slice(0, 2)
+          .map((img) =>
+            img.path
+              ? `<a href="/api/attachment?path=${encodeURIComponent(img.path)}" target="_blank" rel="noopener"><img class="knowledge-thumb" src="/api/attachment?path=${encodeURIComponent(img.path)}" alt="${esc(img.description || "кадр")}" loading="lazy" /></a>`
+              : "",
+          )
+          .join("");
+      },
+    },
     { label: "вкладка", get: (r) => r.category_path || "—" },
     { label: "заголовок", key: "title" },
     { label: "запись", key: "text" },

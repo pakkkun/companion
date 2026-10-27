@@ -121,7 +121,7 @@ CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
 CREATE TABLE IF NOT EXISTS image_links (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     image_id  INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
-    kind      TEXT    NOT NULL,                -- message | fact | project | manual
+    kind      TEXT    NOT NULL,                -- message | fact | project | knowledge | manual
     target_id INTEGER,
     note      TEXT    NOT NULL DEFAULT '',
     ts        TEXT    NOT NULL DEFAULT (datetime('now'))

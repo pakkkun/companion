@@ -334,7 +334,7 @@ class AutonomyLoop:
         try:
             category = ensure_category(self.conn, "На его экране")
             existing = find_by_title(self.conn, window or "что было на экране")
-            write_record(
+            saved = write_record(
                 self.conn,
                 title=window or "что было на экране",
                 text=text,
@@ -343,8 +343,30 @@ class AutonomyLoop:
                 confidence=0.3 if vague else 0.5,
                 record_id=int(existing["id"]) if existing else None,
             )
+            if saved.get("ok") and saved.get("id"):
+                self._keep_look_frame(int(saved["id"]), look, text)
         except Exception as exc:  # noqa: BLE001 - база знаний не должна ломать слежение
             log.debug("Не записала увиденное в базу знаний: %s", exc)
+
+    def _keep_look_frame(self, record_id: int, look: dict[str, Any], text: str) -> None:
+        """Положить кадр рядом с записью: образ помнится не только словами.
+
+        Файл у записи один, поэтому пол-минутное слежение не превращается в
+        сотню снимков одного окна: новый кадр заменяет старый.
+        """
+        vision = getattr(getattr(self, "config", None), "vision", None)
+        if vision is not None and not bool(getattr(vision, "live_keep_frame", True)):
+            return
+        frame = str(look.get("image") or "").strip()
+        if not frame:
+            return
+        from ..channels.attachments import read_saved_image
+        from ..memory.images import remember_record_frame
+
+        snapshot = read_saved_image(frame)
+        if snapshot is None:
+            return
+        remember_record_frame(self.conn, int(record_id), data=snapshot[0], description=text)
 
     async def _react_to_look(self) -> None:
         """Отреагировать на увиденное сразу, а не на ближайшем тике.

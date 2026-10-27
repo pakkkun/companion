@@ -258,6 +258,8 @@ def _register_memory(registry: Registry) -> None:
         "Записать то, что ты подметила сама: своя база знаний, не факты о нём. "
         "Вкладка (category) — путь, вложенность через «/»: «Игры / Elden Ring». "
         "Если такая запись уже есть — она обновится, а не задвоится. "
+        "Если запись про картинку — передай image_id из image.recall: картинка "
+        "останется при записи, и её можно будет открыть, а не только вспомнить словами. "
         "Снять запись (она больше не нужна или оказалась мусором) — передай "
         "record_id и updated=0, title и text тогда не нужны.",
         {
@@ -272,6 +274,10 @@ def _register_memory(registry: Registry) -> None:
                 "source": {
                     "type": "string",
                     "description": "откуда узнала: экран, разговор, игра",
+                },
+                "image_id": {
+                    "type": "integer",
+                    "description": "id картинки из image.recall: привязать её к записи",
                 },
                 "record_id": {
                     "type": "integer",
@@ -291,6 +297,7 @@ def _register_memory(registry: Registry) -> None:
         text: str = "",
         category: str = "",
         source: str = "",
+        image_id: int = 0,
         record_id: int = 0,
         updated: int = 1,
         conn: Any = None,
@@ -298,6 +305,7 @@ def _register_memory(registry: Registry) -> None:
         **_: Any,
     ) -> dict[str, Any]:
         from ...memory import knowledge
+        from ...memory.images import link_image
 
         title = str(title or "").strip()[:120]
         text = str(text or "").strip()[:600]
@@ -321,20 +329,27 @@ def _register_memory(registry: Registry) -> None:
                 source=source or str(existing.get("source") or ""),
                 record_id=int(existing["id"]),
             )
-            return {**result, "replaced": int(existing["id"])}
-        result = knowledge.write_record(
-            conn,
-            title=title,
-            text=text,
-            category_id=int(category_row["id"]) if category_row else None,
-            source=source,
-            record_id=int(record_id) if record_id else None,
-        )
+            result = {**result, "replaced": int(existing["id"])}
+        else:
+            result = knowledge.write_record(
+                conn,
+                title=title,
+                text=text,
+                category_id=int(category_row["id"]) if category_row else None,
+                source=source,
+                record_id=int(record_id) if record_id else None,
+            )
+        # Картинка держится за записью: иначе она вспомнит «что было на экране»,
+        # но не сможет посмотреть кадр ещё раз.
+        if image_id and result.get("ok") and result.get("id"):
+            link_image(conn, int(image_id), "knowledge", int(result["id"]), note=title)
+            result["image_id"] = int(image_id)
         return result
 
     @registry.tool(
         "knowledge.recall",
-        "Найти в своей базе знаний: записи и вкладки.",
+        "Найти в своей базе знаний: записи и вкладки. Запись приходит вместе с "
+        "картинками, которые к ней привязаны (id, путь и описание).",
         {
             "type": "object",
             "properties": {
@@ -480,7 +495,8 @@ def _register_images(registry: Registry) -> None:
     @registry.tool(
         "image.recall",
         "Найти картинку в памяти: по описанию, тегу или имени файла. "
-        "Возвращает id, описание, важность и путь к файлу.",
+        "Возвращает id, описание, важность и путь к файлу. Чтобы картинка "
+        "держалась за записью в базе знаний — передай её id в knowledge.remember.",
         {
             "type": "object",
             "properties": {

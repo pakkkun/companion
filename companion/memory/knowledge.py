@@ -17,6 +17,8 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from .images import record_images
+
 log = logging.getLogger(__name__)
 
 # Сколько записей и вкладок может быть, чтобы база не разрослась.
@@ -163,10 +165,14 @@ def list_records(
             (int(category_id), int(limit)),
         ).fetchall()
     paths = {item["id"]: item["path"] for item in list_categories(conn)}
+    # Картинки — одним запросом на весь список: у записи о кадре экрана должен
+    # быть сам кадр, иначе «что он играл» остаётся словами без образа.
+    images = record_images(conn, [int(row["id"]) for row in rows])
     out: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
         item["category_path"] = paths.get(int(item.get("category_id") or 0), "")
+        item["images"] = images.get(int(item["id"]), [])
         out.append(item)
     return out
 
@@ -308,7 +314,16 @@ def write_record(
 
 
 def delete_record(conn: sqlite3.Connection, record_id: int) -> bool:
-    """Убрать знание: оно больше не верно."""
+    """Убрать знание: оно больше не верно.
+
+    Связь с картинкой уходит вместе с записью, иначе в памяти остаётся кадр,
+    который ни к чему не относится. Сам файл не трогаем: он может быть
+    привязан к другому знанию или к сообщению.
+    """
+    conn.execute(
+        "DELETE FROM image_links WHERE kind = 'knowledge' AND target_id = ?",
+        (int(record_id),),
+    )
     cur = conn.execute("DELETE FROM knowledge WHERE id = ?", (int(record_id),))
     return bool(cur.rowcount)
 
@@ -337,9 +352,12 @@ def digest(conn: sqlite3.Connection, limit: int = 60) -> str:
         # сама, — разные вещи, и без этой пометки разбор не может их отличить.
         source = str(item.get("source") or "")
         mark = "слежение" if source == "слежение" else "своё"
+        # Наличие кадра видно: запись про картинку без пометки выглядит как
+        # пустая заметка, и разбор её зря сносит.
+        shot = " 📷" if item.get("images") else ""
         lines.append(
             f"  #{item['id']} [{mark}] [{item.get('category_path') or '—'}] "
-            f"{item['title']} — {item['text']}"
+            f"{item['title']}{shot} — {item['text']}"
         )
     return "\n".join(lines)
 
