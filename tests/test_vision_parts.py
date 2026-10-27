@@ -1,0 +1,271 @@
+"""Кадр по частям: как модель раскладывает кадр и что из этого получается.
+
+Модель зрения в тестах — фейковая: проверяются правила разбора, вырезания и
+памяти, а не зрение.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from companion.db.db import connect, init_db
+from companion.machine.parts import (
+    Part,
+    analyze_parts,
+    crop_part,
+    normalize_box,
+    parse_parts,
+)
+from companion.memory.parts import remember_parts, remember_source
+
+
+def _png(width: int = 400, height: int = 300) -> bytes:
+    """Настоящий PNG: вырезать часть кадра иначе не из чего.
+
+    Картинка двухцветная: два куска из неё различаются, иначе память
+    сочла бы их одним и тем же файлом.
+    """
+    from PIL import Image
+
+    image = Image.new("RGB", (width, height), (180, 60, 60))
+    for x in range(width // 2, width):
+        for y in range(height):
+            image.putpixel((x, y), (60, 60, 180))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.fixture()
+def db(tmp_path):
+    conn = connect(tmp_path / "parts.db")
+    init_db(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def picture_dir(tmp_path, monkeypatch) -> Path:
+    """Папка с картинками — во временную, чтобы тест не трогал настоящую память."""
+    folder = tmp_path / "attachments"
+    folder.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("companion.channels.attachments.ATTACHMENT_DIR", str(folder))
+    return folder
+
+
+class FakeRouter:
+    """Модель зрения: отвечает заранее заданным JSON."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.roles: list[str] = []
+        self.prompts: list[str] = []
+
+    async def describe_image_result(
+        self, role: str, image: bytes, prompt: str, params: Any = None, **_: Any
+    ):
+        self.roles.append(role)
+        self.prompts.append(prompt)
+        return type("Result", (), {"text": self.answer})()
+
+
+def test_parts_are_read_from_clean_json():
+    answer = json.dumps(
+        {
+            "summary": "нарисованная девочка с мечом",
+            "parts": [
+                {
+                    "kind": "person",
+                    "name": "2B",
+                    "description": "девочка в чёрном платье",
+                    "box": [0.1, 0.1, 0.6, 0.9],
+                },
+                {
+                    "kind": "style",
+                    "name": "",
+                    "description": "красные глаза",
+                    "box": [0.5, 0.5, 0.8, 0.8],
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+    analysis = parse_parts(answer)
+    assert analysis.summary == "нарисованная девочка с мечом"
+    assert [part.kind for part in analysis.parts] == ["person", "style"]
+    assert analysis.parts[0].name == "2B"
+    assert analysis.parts[0].box == (0.1, 0.1, 0.6, 0.9)
+
+
+def test_parts_survive_a_fence_and_words_around():
+    """Модель отвечает как удобно: JSON в огороде кода и с фразой вокруг."""
+    answer = (
+        "Смотри, что я нашла:\n```json\n"
+        + json.dumps(
+            {
+                "summary": "окно программы",
+                "parts": [
+                    {
+                        "kind": "интерфейс",
+                        "description": "панель кистей",
+                        "box": [0, 0, 0.2, 1],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        + "\n```\nВот так."
+    )
+    analysis = parse_parts(answer)
+    assert analysis.parts
+    # Кириллица в названии вида тоже понимается.
+    assert analysis.parts[0].kind == "interface"
+
+
+def test_a_wrong_answer_is_not_a_part_list():
+    assert parse_parts("я не разглядела").parts == []
+
+
+def test_box_in_thousands_becomes_fractions():
+    """Модель пишет координаты в тысячных — их надо привести к долям."""
+    assert normalize_box([100, 200, 500, 800]) == (0.1, 0.2, 0.5, 0.8)
+
+
+def test_box_from_left_top_width_height():
+    box = normalize_box({"left": 0.1, "top": 0.2, "width": 0.3, "height": 0.4})
+    assert box is not None
+    assert box == pytest.approx((0.1, 0.2, 0.4, 0.6))
+
+
+def test_a_point_is_not_a_part():
+    assert normalize_box([0.5, 0.5, 0.5, 0.5]) is None
+
+
+def test_crop_cuts_the_given_region():
+    cropped = crop_part(_png(400, 300), (0.0, 0.0, 0.5, 0.5), min_side=10)
+    assert cropped
+    from PIL import Image
+
+    with Image.open(io.BytesIO(cropped)) as image:
+        assert image.size == (200, 150)
+
+
+def test_a_tiny_crop_is_skipped():
+    """Мелкий кусок бесполезен как опора образа: на нём не видно лица."""
+    assert crop_part(_png(400, 300), (0.0, 0.0, 0.05, 0.05), min_side=128) is None
+
+
+async def test_analyze_parts_asks_the_vision_role():
+    answer = json.dumps(
+        {
+            "summary": "кадр",
+            "parts": [
+                {"kind": "person", "description": "девочка", "box": [0, 0, 0.5, 0.5]}
+            ],
+        }
+    )
+    router = FakeRouter(answer)
+    analysis = await analyze_parts(router, _png(), max_parts=4)
+    assert analysis.ok
+    assert router.roles == ["vision_parts"]
+    assert len(analysis.parts) == 1
+
+
+def test_parts_are_saved_as_separate_images(db, picture_dir):
+    """Каждая часть — отдельная картинка, связанная с исходным кадром."""
+    data = _png()
+    source_id = remember_source(db, data=data, source="test")
+    result = remember_parts(
+        db,
+        data=data,
+        parts=[
+            Part(
+                kind="person",
+                name="2B",
+                description="девочка в чёрном",
+                box=(0.0, 0.0, 0.5, 0.5),
+            )
+        ],
+        source="test",
+        source_image_id=source_id,
+    )
+    assert len(result["saved"]) == 1
+    saved = result["saved"][0]
+    assert saved["image_id"] != source_id
+    assert saved["kind"] == "person"
+    link = db.execute(
+        "SELECT kind, target_id FROM image_links WHERE image_id = ?",
+        (saved["image_id"],),
+    ).fetchone()
+    assert link["kind"] == "part"
+    assert link["target_id"] == source_id
+
+
+def test_a_part_without_borders_is_skipped(db, picture_dir):
+    """Без границ вырезать нечего, а выдумывать рамку вместо модели нельзя."""
+    result = remember_parts(
+        db,
+        data=_png(),
+        parts=[Part(kind="person", description="кто-то")],
+        source="test",
+    )
+    assert result["saved"] == []
+    assert result["skipped"][0]["reason"] == "модель не указала границы"
+
+
+def test_the_same_frame_is_not_duplicated(db, picture_dir):
+    """Повторный разбор того же кадра не плодит копии."""
+    data = _png()
+    first = remember_source(db, data=data, source="test")
+    second = remember_source(db, data=data, source="test")
+    assert first == second
+
+
+async def test_the_tool_splits_a_picture_and_remembers_the_parts(db, picture_dir):
+    """Инструмент image.parts: кадр разложен, части лежат в памяти."""
+    from companion.tools.builtin import register_all
+    from companion.tools.registry import Registry
+
+    answer = json.dumps(
+        {
+            "summary": "нарисованная девочка",
+            "parts": [
+                {
+                    "kind": "person",
+                    "name": "2B",
+                    "description": "девочка в чёрном платье",
+                    "box": [0.0, 0.0, 0.5, 0.5],
+                },
+                {
+                    "kind": "place",
+                    "description": "городская улица",
+                    "box": [0.5, 0.5, 1.0, 1.0],
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+    router = FakeRouter(answer)
+    picture = picture_dir / "art.png"
+    picture.write_bytes(_png())
+    tool = register_all(Registry()).get("image.parts")
+    result = await tool.handler(
+        url=str(picture),
+        conn=db,
+        ctx={
+            "router": router,
+            "policy": {"machine_observation": {"allowed": ["screenshot"]}},
+        },
+    )
+    assert result["ok"] is True
+    assert len(result["parts"]) == 2
+    assert [part["kind"] for part in result["parts"]] == ["person", "place"]
+    assert router.roles == ["vision_parts"]
+    stored = db.execute("SELECT count(*) AS c FROM attachments").fetchone()["c"]
+    # Исходный кадр и две части.
+    assert stored == 3

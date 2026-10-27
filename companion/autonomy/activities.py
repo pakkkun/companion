@@ -30,6 +30,7 @@ SELF_ACTIVITY = (
     "machine.observe",
     "screen.watch",
     "image.look",
+    "image.parts",
     "canvas.look",
     "canvas.draw",
     "canvas.save",
@@ -60,6 +61,9 @@ WEIGHTS = {
     "screen.watch": 1,
     # Картинки: посмотреть, нарисовать, сохранить.
     "image.look": 1,
+    # Разбор кадра на части: дороже обычного взгляда (ещё один вызов
+    # зрения), поэтому и выбирается реже.
+    "image.parts": 1,
     "canvas.look": 1,
     "canvas.draw": 1,
     "canvas.save": 1,

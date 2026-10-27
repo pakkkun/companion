@@ -114,6 +114,55 @@ def activity_result_limit() -> int:
     return load_limits().activity_result
 
 
+async def _split_into_parts(
+    router: Any,
+    conn: Any,
+    data: bytes,
+    *,
+    ask: str = "",
+    source: str = "",
+    source_path: str = "",
+) -> dict[str, Any]:
+    """Разложить кадр на части и запомнить каждую отдельной картинкой.
+
+    Ошибка тут не должна ломать взгляд: если модель не дала границ или кадр
+    нечем резать, вызывающий возвращает обычное описание, как раньше.
+    """
+    from ...config import load_config
+    from ...machine.parts import analyze_parts
+    from ...memory.parts import remember_parts, remember_source
+
+    if conn is None:
+        return {"reason": "нечем сохранять части"}
+    vision = load_config().vision
+    if not bool(getattr(vision, "parts_enabled", True)):
+        return {}
+    analysis = await analyze_parts(
+        router,
+        data,
+        max_parts=int(getattr(vision, "parts_max", 6) or 6),
+        ask=ask,
+    )
+    if not analysis.parts:
+        return {"reason": analysis.reason}
+    source_image_id = remember_source(
+        conn, data=data, path=source_path, source=source
+    )
+    result = remember_parts(
+        conn,
+        data=data,
+        parts=analysis.parts,
+        source=source,
+        source_image_id=source_image_id or None,
+        min_side=int(getattr(vision, "parts_min_side", 128) or 128),
+    )
+    return {
+        "summary": analysis.summary,
+        "parts": result["saved"],
+        "skipped": result["skipped"],
+    }
+
+
 def register_all(registry: Registry) -> Registry:
     _register_clock(registry)
     _register_memory(registry)
@@ -3141,7 +3190,7 @@ def _register_screen(registry: Registry) -> None:
             if fixed:
                 text = str(fixed).strip()
                 suspects = suspect_names(text, known)
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "image": str(path),
             "description": text,
@@ -3157,6 +3206,21 @@ def _register_screen(registry: Registry) -> None:
             # на вопрос «что у тебя открыто», не додумывая по мелкой картинке.
             "windows": [str(item.get("title") or "") for item in list_windows(limit=12)],
         }
+        # Кадр разбирается на части: в игре или программе может быть сразу
+        # персонаж, место и стиль, и каждому нужен свой образ.
+        parts = await _split_into_parts(
+            router,
+            conn,
+            path.read_bytes(),
+            ask=question,
+            source="screen.look",
+            source_path=str(path),
+        )
+        if parts.get("parts"):
+            result["parts"] = parts["parts"]
+            if parts.get("summary"):
+                result["parts_summary"] = parts["summary"]
+        return result
 
     @registry.tool(
         "screen.scene",
@@ -3343,6 +3407,71 @@ def _register_screen(registry: Registry) -> None:
         return result
 
     @registry.tool(
+        "image.parts",
+        "Разложить картинку на части: персонаж, место, стиль, предмет, "
+        "интерфейс. Каждая часть сохраняется отдельной картинкой и может "
+        "стать опорой своего образа — так одна картинка даёт несколько "
+        "образов сразу. url — адрес картинки или путь к файлу.",
+        {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "адрес картинки (http/https) или путь к сохранённому файлу",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "что именно её интересует на картинке",
+                },
+            },
+            "required": ["url"],
+        },
+        policy=READ,
+        cooldown_s=10.0,
+    )
+    async def image_parts(
+        url: str = "", question: str = "", conn: Any = None, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...channels.attachments import fetch_image, read_saved_image
+        from ...solo import screenshot_allowed_in
+
+        context = ctx or {}
+        if not screenshot_allowed_in(context.get("policy")):
+            return {"ok": False, "reason": "смотреть запрещено политикой"}
+        address = (url or "").strip()
+        if not address:
+            return {"ok": False, "reason": "нужен адрес картинки или путь к файлу"}
+        if address.startswith(("http://", "https://")):
+            fetched = await fetch_image(address)
+            if fetched is None:
+                return {"ok": False, "reason": "не скачалось или это не картинка"}
+            data = fetched[0]
+        else:
+            saved = read_saved_image(address)
+            if saved is None:
+                return {"ok": False, "reason": "не нашла такой картинки"}
+            data = saved[0]
+        router = context.get("router")
+        parts = await _split_into_parts(
+            router,
+            conn,
+            data,
+            ask=question,
+            source="image.parts",
+        )
+        if not parts.get("parts"):
+            return {
+                "ok": False,
+                "reason": str(parts.get("reason") or "разобрать кадр не вышло"),
+            }
+        return {
+            "ok": True,
+            "summary": str(parts.get("summary") or ""),
+            "parts": parts.get("parts") or [],
+            "skipped": parts.get("skipped") or [],
+        }
+
+    @registry.tool(
         "image.look",
         "Посмотреть на картинку и сказать, что на ней: по адресу или по пути к файлу",
         {
@@ -3399,7 +3528,22 @@ def _register_screen(registry: Registry) -> None:
         if not path:
             name = address.split("?")[0].rsplit("/", 1)[-1] or "image.png"
             path = save_image(data, name)
-        return {"ok": True, "description": description, "image": path}
+        result: dict[str, Any] = {"ok": True, "description": description, "image": path}
+        # Кадр разбирается на части: в одной картинке может быть сразу
+        # персонаж, место и стиль, и каждому нужен свой образ.
+        parts = await _split_into_parts(
+            router,
+            conn,
+            data,
+            ask=question,
+            source="image.look",
+            source_path=path,
+        )
+        if parts.get("parts"):
+            result["parts"] = parts["parts"]
+            if parts.get("summary"):
+                result["parts_summary"] = parts["summary"]
+        return result
 
     @registry.tool(
         "apps.windows",
