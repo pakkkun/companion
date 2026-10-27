@@ -385,7 +385,7 @@ def get_profile(conn: sqlite3.Connection, profile_id: int) -> dict[str, Any] | N
 def profile_references(conn: sqlite3.Connection, profile_id: int) -> list[dict[str, Any]]:
     """Опорные картинки образа."""
     rows = conn.execute(
-        "SELECT r.image_id, r.ts, a.description, a.path, a.importance, "
+        "SELECT r.image_id, r.ts, a.description, a.path, a.importance, a.sha256, "
         "(v.image_id IS NOT NULL) AS has_vector, "
         "(p.image_id IS NOT NULL) AS has_palette "
         "FROM character_profile_images r "
@@ -400,6 +400,9 @@ def profile_references(conn: sqlite3.Connection, profile_id: int) -> list[dict[s
             "image_id": int(row["image_id"]),
             "description": str(row["description"] or ""),
             "path": str(row["path"] or ""),
+            # Отпечаток файла: по нему панель узнаёт, что файл перезаписан, и
+            # перерисовывает превью — иначе в панели остаётся старый кадр.
+            "sha256": str(row["sha256"] or ""),
             "importance": float(row["importance"] or 0.0),
             "has_vector": bool(row["has_vector"]),
             "has_palette": bool(row["has_palette"]),

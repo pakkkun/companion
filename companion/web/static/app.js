@@ -4,6 +4,15 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// Адрес картинки с версией файла: кадр у записи один и перезаписывается
+// свежим, а адрес остаётся прежним. Без версии браузер отдаёт из кэша старый
+// кадр — и в панели видно не то, что лежит на диске.
+function attachmentSrc(path, version) {
+  if (!path) return "";
+  const v = version ? `&v=${encodeURIComponent(version)}` : "";
+  return `/api/attachment?path=${encodeURIComponent(path)}${v}`;
+}
+
 // Внутренние имена слоёв памяти — на панели они должны быть человеческими.
 const KIND_WORDS = { message: "реплика", fact: "факт", image: "картинка", activity: "её дела" };
 const SELF_WORDS = {
@@ -859,7 +868,7 @@ function imageMemoryCard(images) {
     '<div class="image-grid">' +
     images
       .map((img) => {
-        const src = img.path ? `/api/attachment?path=${encodeURIComponent(img.path)}` : "";
+        const src = attachmentSrc(img.path, img.sha256 || img.last_seen_ts);
         const tags = (img.tags || []).slice(0, 8).map((tag) => `<span>${esc(tag)}</span>`).join("");
         return `<div class="image-card">
           ${src ? `<a href="${src}" target="_blank" rel="noopener"><img class="image-thumb" src="${src}" alt="${esc(img.description || "картинка")}" loading="lazy" /></a>` : '<div class="image-missing">нет файла</div>'}
@@ -1117,7 +1126,7 @@ async function refreshImages(query) {
 }
 
 function renderImageCard(img) {
-  const src = img.path ? `/api/attachment?path=${encodeURIComponent(img.path)}` : "";
+  const src = attachmentSrc(img.path, img.sha256 || img.last_seen_ts);
   const tags = (img.tags || []).slice(0, 8).map((tag) => `<span>${esc(tag)}</span>`).join("");
   const links = img.links || [];
   const knowledgeLink = links.find((l) => l.kind === "knowledge");
@@ -1231,7 +1240,7 @@ function renderProfileCard(profile) {
   const refs = profile.references || [];
   const thumbs = refs
     .map((ref) => {
-      const src = ref.path ? `/api/attachment?path=${encodeURIComponent(ref.path)}` : "";
+      const src = attachmentSrc(ref.path, ref.sha256);
       return (
         `<span class="profile-ref" title="${esc(ref.description || "опорная картинка")}">` +
         (src
@@ -1653,11 +1662,12 @@ async function refreshKnowledge(query) {
         if (!shots.length) return "";
         return shots
           .slice(0, 2)
-          .map((img) =>
-            img.path
-              ? `<a href="/api/attachment?path=${encodeURIComponent(img.path)}" target="_blank" rel="noopener"><img class="knowledge-thumb" src="/api/attachment?path=${encodeURIComponent(img.path)}" alt="${esc(img.description || "кадр")}" loading="lazy" /></a>`
-              : "",
-          )
+          .map((img) => {
+            const src = attachmentSrc(img.path, img.sha256 || img.last_seen_ts);
+            return src
+              ? `<a href="${src}" target="_blank" rel="noopener"><img class="knowledge-thumb" src="${src}" alt="${esc(img.description || "кадр")}" loading="lazy" /></a>`
+              : "";
+          })
           .join("");
       },
     },
@@ -1746,7 +1756,7 @@ async function openKnowledgeRecord(recordId) {
   const grid = $("#knowledge-modal-images");
   if (images.length) {
     grid.innerHTML = images.map(img => {
-      const src = img.path ? `/api/attachment?path=${encodeURIComponent(img.path)}` : "";
+      const src = attachmentSrc(img.path, img.sha256 || img.last_seen_ts);
       return src
         ? `<div class="knowledge-modal-image"><a href="${src}" target="_blank" rel="noopener"><img class="image-thumb" src="${src}" alt="${esc(img.description || "картинка")}" loading="lazy" /></a><div class="image-copy">${esc(img.description || "без описания")}</div></div>`
         : `<div class="image-missing">нет файла</div>`;

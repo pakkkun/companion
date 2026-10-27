@@ -248,7 +248,7 @@ def record_images(
     marks = ",".join("?" * len(ids))
     rows = conn.execute(
         "SELECT l.target_id AS record_id, a.id, a.path, a.filename, a.description, "
-        "a.importance, a.tags, a.pinned "
+        "a.importance, a.tags, a.pinned, a.sha256, a.last_seen_ts "
         f"FROM image_links l JOIN attachments a ON a.id = l.image_id "
         f"WHERE l.kind = 'knowledge' AND l.target_id IN ({marks}) "
         "ORDER BY a.pinned DESC, a.importance DESC, a.id DESC",
@@ -269,6 +269,10 @@ def record_images(
                 "importance": float(row["importance"] or 0.0),
                 "tags": parse_tags(row["tags"]),
                 "pinned": bool(row["pinned"]),
+                # Отпечаток файла: кадр у записи перезаписывается, и без
+                # версии панель показывала бы старый кадр из кэша браузера.
+                "sha256": str(row["sha256"] or ""),
+                "last_seen_ts": str(row["last_seen_ts"] or ""),
             }
         )
     return out
