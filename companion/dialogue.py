@@ -545,6 +545,7 @@ class Dialogue:
             x_accounts=self._x_accounts(),
             nicknames=self._nicknames(),
             knowledge=self._knowledge_lines(),
+            projects=self._projects_text(),
             thoughts=thought_texts(
                 self.conn, limit=self.config.solo.thoughts_in_prompt
             ),
@@ -567,6 +568,34 @@ class Dialogue:
         if not names:
             return ""
         return ", ".join(names)
+
+    def _projects_text(self) -> str:
+        """Её проекты в разговоре: что это, где остановилась и что дальше.
+
+        Раньше проектов в контексте чата не было вовсе: на вопрос «как
+        проекты?» она опиралась только на дневник и начинала каждый раз
+        с чистого листа.
+        """
+        from .autonomy.projects import journal_tail, list_projects
+
+        try:
+            items = list_projects(self.conn, only_active=True)
+        except Exception as exc:  # noqa: BLE001 - проекты не должны ломать диалог
+            log.debug("диалог: не прочитал свои проекты: %s", exc)
+            return ""
+        if not items:
+            return ""
+        limit = max(0, int(self.config.autonomy.project_journal_lines))
+        lines = ["Твои проекты (твой журнал, прочитанное):"]
+        for item in items:
+            lines.append(f"- «{item.get('title')}»: {item.get('goal')}")
+            step = str(item.get("next_step") or "").strip()
+            if step:
+                lines.append(f"  следующий шаг: {step}")
+            tail = journal_tail(item, limit)
+            if tail:
+                lines.append("  последнее сделанное: " + " / ".join(tail))
+        return "\n".join(lines)
 
     def _knowledge_lines(self) -> list[str]:
         """Её собственные заметки: несколько последних, чтобы помнила.

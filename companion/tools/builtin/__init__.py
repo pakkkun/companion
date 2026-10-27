@@ -1866,8 +1866,10 @@ def _register_notes(registry: Registry) -> None:
 
     @registry.tool(
         "projects.progress",
-        "Отметить, что сделала по своему проекту. next_step — что собираешься "
-        "делать дальше; это план, а не сделанное.",
+        "Отметить, что сделала по своему проекту: только сделанное, в прошедшем "
+        "времени. Намерение («начну», «записать») не считается делом — оно "
+        "запишется как следующий шаг, а проект останется стоять. "
+        "next_step — что собираешься делать дальше; это план, а не сделанное.",
         {
             "type": "object",
             "properties": {
@@ -1896,7 +1898,19 @@ def _register_notes(registry: Registry) -> None:
         if not target:
             return {"ok": False, "reason": "нет проектов"}
         row = _add_progress(conn, target, note, next_step=next_step or None)
-        return {"ok": True, "project": row}
+        if not row:
+            return {"ok": False, "reason": "нет такого проекта"}
+        if row.get("plan_only"):
+            # Намерение — не дело: оно стало следующим шагом, а журнал и долг
+            # остались как были. Так она перестаёт «начинать» каждый раз заново.
+            return {
+                "ok": False,
+                "plan_only": True,
+                "reason": "это план, а не сделанное: записала его в следующий шаг",
+                "project": row,
+            }
+        saved = _remember_project_note(conn, row, note)
+        return {"ok": True, "project": row, **({"knowledge": saved} if saved else {})}
 
     @registry.tool(
         "projects.plan",
@@ -2039,6 +2053,16 @@ def _add_progress(
     from ...autonomy.projects import add_progress
 
     return add_progress(conn, project_id, note, next_step=next_step)
+
+
+def _remember_project_note(conn: Any, project: dict[str, Any], note: str) -> dict[str, Any] | None:
+    """Сделанное по проекту — ещё и в базу знаний: там его видят в разговоре."""
+    from ...autonomy.projects import remember_in_knowledge
+
+    try:
+        return remember_in_knowledge(conn, project, note)
+    except Exception:  # noqa: BLE001 - база знаний не должна отменять прогресс
+        return None
 
 
 # --- её файлы ----------------------------------------------------------------

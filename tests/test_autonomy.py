@@ -275,7 +275,121 @@ def test_project_has_a_next_step_that_is_not_a_report(db):
     assert "перечитать черновик" not in (planned["notes"] or "")
 
 
-# --- выбор занятия -------------------------------------------------------------
+def test_a_plan_is_not_progress(db):
+    """«Начну разбирать» — план, а не дело: журнал и долг стоят на месте.
+
+    Именно из-за этого она неделю повторяла «надо начать»: намерение
+    записывалось как прогресс и закрывало долг.
+    """
+    projects.create_project(db, "разбор его игр")
+    project_id = int(projects.rotate(db)["id"])
+    stand = _age_hours_ago(5)
+    db.execute(
+        "UPDATE projects SET last_progress_ts = ? WHERE id = ?", (stand, project_id)
+    )
+    updated = projects.add_progress(
+        db, project_id, "начну разбирать механики Elden Ring"
+    )
+    assert updated["plan_only"] is True
+    assert not (updated["notes"] or "")
+    assert updated["next_step"] == "начну разбирать механики Elden Ring"
+    assert updated["last_progress_ts"] == stand
+
+
+def test_a_done_note_moves_the_project(db):
+    """Отчёт о сделанном — двигает: «записала» это уже не намерение."""
+    projects.create_project(db, "разбор его игр")
+    project_id = int(projects.rotate(db)["id"])
+    updated = projects.add_progress(
+        db, project_id, "записала в базу знаний разбор Elden Ring"
+    )
+    assert not updated.get("plan_only")
+    assert "записала в базу знаний" in (updated["notes"] or "")
+    assert updated["last_progress_ts"] is not None
+
+
+def test_journal_tail_is_readable_and_short(db):
+    """Журнал читается последними записями: с них она продолжает, а не с нуля."""
+    projects.create_project(db, "своя страница")
+    project_id = int(projects.rotate(db)["id"])
+    for text in ("поговорила о сне", "записала первый абзац", "свела заметки в план"):
+        projects.add_progress(db, project_id, text)
+    # Старые записи писались намерениями: читать их как сделанное нельзя.
+    current = db.execute(
+        "SELECT notes FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()["notes"]
+    db.execute(
+        "UPDATE projects SET notes = ? WHERE id = ?",
+        ("- [20.10 10:00] начну разбирать сны\n" + (current or ""), project_id),
+    )
+    project = dict(db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+    tail = projects.journal_tail(project, 2)
+    assert len(tail) == 2
+    assert tail[-1].endswith("свела заметки в план")
+    assert not any(item.startswith("- ") for item in tail)
+    assert not any("начну" in item for item in projects.journal_tail(project, 5))
+    # Весь журнал целиком по-прежнему доступен.
+    assert any("начну" in item for item in projects.journal_tail(project, 5, deeds_only=False))
+
+
+def test_cooldown_keeps_her_off_the_same_project(db):
+    """К одному проекту она не возвращается каждые три минуты."""
+    first = int(projects.create_project(db, "первый")["project"]["id"])
+    second = int(projects.create_project(db, "второй")["project"]["id"])
+    projects.mark_worked(db, first)
+    picked = projects.choose_project(db, cooldown_minutes=45)
+    assert int(picked["id"]) == second
+    projects.mark_worked(db, second)
+    assert projects.choose_project(db, cooldown_minutes=45) is None
+    # Кулдаун истёк — проект снова в работе.
+    projects.mark_worked(db, first, when=0.0)
+    projects.mark_worked(db, second, when=0.0)
+    assert projects.choose_project(db, cooldown_minutes=45) is not None
+
+
+def test_a_substantial_result_lands_in_knowledge(db):
+    """Сделанное по проекту — в базу знаний, а не только в журнал проекта."""
+    projects.create_project(db, "разбор его игр")
+    project = dict(projects.rotate(db))
+    note = (
+        "записала в базу знаний разбор Elden Ring: как читаются ставки в бою "
+        "и почему билд важнее урона"
+    )
+    saved = projects.remember_in_knowledge(db, project, note, min_chars=40)
+    assert saved is not None and saved["ok"] is True
+    row = db.execute("SELECT * FROM knowledge ORDER BY id DESC LIMIT 1").fetchone()
+    assert "Elden Ring" in row["text"]
+    assert row["source"] == "свой проект"
+    category = db.execute(
+        "SELECT name FROM knowledge_categories WHERE id = ?", (row["category_id"],)
+    ).fetchone()
+    assert category["name"] == "разбор его игр"
+
+
+def test_a_short_marker_does_not_pollute_knowledge(db):
+    """«Вернулась к…» — отметка о присутствии, а не знание."""
+    projects.create_project(db, "разбор его игр")
+    project = dict(projects.rotate(db))
+    assert projects.remember_in_knowledge(db, project, "вернулась к проекту", min_chars=40) is None
+    assert db.execute("SELECT COUNT(*) AS c FROM knowledge").fetchone()["c"] == 0
+
+
+async def test_the_tool_turns_an_intention_into_a_plan(db):
+    """Инструмент не двигает проект намерением: оно стало следующим шагом."""
+    projects.create_project(db, "разбор его игр")
+    project_id = int(projects.rotate(db)["id"])
+    tool = register_all(Registry()).get("projects.progress")
+    result = await tool.handler(
+        conn=db, project_id=project_id, note="начну разбирать механики Elden Ring"
+    )
+    assert result["ok"] is False
+    assert result["plan_only"] is True
+    row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    assert row["last_progress_ts"] is None
+    assert "начну разбирать" in (row["next_step"] or "")
+    assert not (row["notes"] or "")
+
+
 
 
 def test_weighted_choice_only_returns_known_activity(db):

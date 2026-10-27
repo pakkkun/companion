@@ -446,6 +446,16 @@ class AutonomyConfig:
     # в который она давно не писала, сильнее желания почитать новости.
     project_pull_hours: float = 3.0
     diary_pull_hours: float = 4.0
+    # Сколько минут после подступа к проекту она не возвращается к нему сама.
+    # Без этого один проект тянет её каждые три минуты, и «работа» превращается
+    # в круг из одинаковых записей.
+    project_work_cooldown_minutes: float = 45.0
+    # Сколько строк журнала проекта показывать в промпте: она должна видеть,
+    # где остановилась, а не начинать заново.
+    project_journal_lines: int = 3
+    # Начиная с этой длины запись о сделанном попадает и в базу знаний, а не
+    # только в журнал проекта. Короткие «вернулась к…» туда не идут.
+    project_knowledge_min_chars: int = 80
     # Проекты, которые заводятся при первом запуске (если своих ещё нет).
     # Заготовок в коде нет: темы придумывает она сама. Но если человек описал
     # проект здесь — это его слово, и оно выполняется.
@@ -813,6 +823,15 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             project_pull_hours=float(_sub(raw, "autonomy").get("project_pull_hours", 3.0)),
             diary_pull_hours=float(_sub(raw, "autonomy").get("diary_pull_hours", 4.0)),
+            project_work_cooldown_minutes=max(
+                0.0, float(_sub(raw, "autonomy").get("project_work_cooldown_minutes", 45.0))
+            ),
+            project_journal_lines=max(
+                0, int(_sub(raw, "autonomy").get("project_journal_lines", 3))
+            ),
+            project_knowledge_min_chars=max(
+                0, int(_sub(raw, "autonomy").get("project_knowledge_min_chars", 80))
+            ),
             seed_projects=tuple(
                 dict(item) for item in (_sub(raw, "autonomy").get("seed_projects") or [])
             ),

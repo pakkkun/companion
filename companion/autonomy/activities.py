@@ -44,7 +44,9 @@ WEIGHTS = {
     "notes.write": 1,
     "machine.observe": 1,
     "screen.watch": 1,
-    "projects.progress": 2,
+    # Проект — не «любимое занятие на каждый тик», а работа: раньше вес был
+    # вдвое выше остальных, и она выбирала его почти всегда.
+    "projects.progress": 1,
     "self.reflect": 1,
     "discord.servers": 1,
     "discord.read_channel": 2,
@@ -64,10 +66,10 @@ MOOD_WEIGHTS: dict[str, dict[str, float]] = {
     "скука": {"web.read_news": 3.0, "web.find_books": 3.0, "web.read_twitter": 2.0},
     "тревога": {"screen.watch": 3.0, "machine.observe": 2.5, "discord.read_channel": 1.5},
     "обида": {"self.reflect": 2.5, "screen.watch": 1.5},
-    "интерес": {"projects.progress": 3.0, "web.read_news": 1.5},
-    "радость": {"projects.progress": 2.0, "web.read_twitter": 1.5},
-    "тепло": {"projects.progress": 1.5, "self.reflect": 1.5},
-    "раздражение": {"projects.progress": 2.0, "web.read_news": 1.5},
+    "интерес": {"projects.progress": 2.2, "web.read_news": 1.5},
+    "радость": {"projects.progress": 1.6, "web.read_twitter": 1.5},
+    "тепло": {"projects.progress": 1.3, "self.reflect": 1.5},
+    "раздражение": {"projects.progress": 1.6, "web.read_news": 1.5},
     "грусть": {"self.reflect": 2.0, "notes.write": 2.0},
 }
 

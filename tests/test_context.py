@@ -130,3 +130,30 @@ def test_mention_comes_into_the_context(dialogue):
     assert "Тебя позвали в беседе." in text
     assert "ты тут?" in text
     assert bundle.to_dict()["mention"].startswith("Тебя позвали")
+
+
+def test_her_projects_are_in_the_conversation(dialogue):
+    """На вопрос «как проекты?» у неё есть журнал и план, а не пустота.
+
+    Раньше проектов в контексте чата не было вовсе: она опиралась только на
+    дневник и каждый раз начинала с чистого листа.
+    """
+    from companion.autonomy import projects
+
+    created = projects.create_project(
+        dialogue.conn, "разбор его игр", "записать в базу знаний, что поняла"
+    )
+    project_id = int(created["project"]["id"])
+    projects.add_progress(
+        dialogue.conn,
+        project_id,
+        "записала разбор Elden Ring в базу знаний",
+        next_step="разобрать билды",
+    )
+    bundle = _context(dialogue)
+    text = bundle.as_text()
+    assert "Твои проекты" in text
+    assert "разбор его игр" in text
+    assert "записала разбор Elden Ring" in text
+    assert "следующий шаг: разобрать билды" in text
+    assert "разбор его игр" in bundle.to_dict()["projects"]

@@ -75,7 +75,10 @@ DECISION_SCHEMA: dict[str, Any] = {
                 "серверы | друзья | чат | чаты"
             ),
         },
-        "detail": {"type": "string", "description": "что именно, по-русски"},
+        "detail": {
+            "type": "string",
+            "description": "что именно, по-русски: если работала — что сделала",
+        },
         "mood": {"type": "string", "description": "как она сейчас, одной меткой"},
         "next_step": {
             "type": "string",
@@ -404,8 +407,11 @@ class AutonomyLoop:
         if projects_line:
             prompt += f"\nТвои проекты:\n{projects_line}"
             prompt += (
-                "\nЕсли выбираешь «работать» — в next_step напиши, что сделаешь "
-                "в следующий раз. Это твой собственный план, а не отчёт."
+                "\nЭто не список того, что надо начать: в журнале видно, где ты "
+                "остановилась. Если берёшься за проект — продолжай с последней "
+                "записи или следующего шага. В detail напиши, что именно сделала "
+                "(прошедшее время), а в next_step — что делать дальше. Намерение "
+                "делом не считается и проект не двигает."
             )
         duty = self.duty()
         if duty:
@@ -439,7 +445,12 @@ class AutonomyLoop:
         options: list[dict[str, Any]] = []
 
         pull = max(0.1, float(self.config.autonomy.project_pull_hours))
-        target = projects.rotate(self.conn)
+        # Проекты, к которым она только что подступалась, долгом не считаются:
+        # иначе один и тот же проект тянет её каждый тик.
+        target = projects.choose_project(
+            self.conn,
+            cooldown_minutes=float(self.config.autonomy.project_work_cooldown_minutes),
+        )
         if target:
             idle = _hours_since_utc(target.get("last_progress_ts"))
             # Проект, которого ни разу не касались, тоже стоит — и стоит вечно.
@@ -447,16 +458,20 @@ class AutonomyLoop:
                 idle = 999.0
             if idle >= pull:
                 title = str(target.get("title") or "свой проект")
+                step = str(target.get("next_step") or "").strip()
+                detail = (
+                    f"вернулась к «{title}» — он стоял {int(idle)} ч"
+                    if idle < 999
+                    else f"вернулась к «{title}» — он ещё не тронут"
+                )
+                if step:
+                    detail += f"; следующий шаг: {step}"
                 options.append(
                     {
                         "action": "работать",
                         "tool": "projects.progress",
                         "project_id": int(target.get("id") or 0),
-                        "detail": (
-                            f"вернулась к «{title}» — он стоял {int(idle)} ч"
-                            if idle < 999
-                            else f"вернулась к «{title}» — он ещё не тронут"
-                        ),
+                        "detail": detail,
                         "why": (
                             f"проект «{title}» стоит уже {int(idle)} ч"
                             if idle < 999
@@ -610,12 +625,24 @@ class AutonomyLoop:
             )
 
     def _projects_line(self) -> str:
-        """Её проекты — чтобы решение принималось с учётом того, что она бросила."""
+        """Её проекты — чтобы решение принималось с учётом того, что она бросила.
+
+        Показываем не только название и цель, но и последние строки журнала и
+        следующий шаг: без них она каждый раз начинает с чистого листа и
+        говорит «надо начать» о том, что уже давно идёт.
+        """
+        tail_limit = max(0, int(self.config.autonomy.project_journal_lines))
         lines: list[str] = []
         for project in list_projects(self.conn, only_active=True):
             idle = _hours_since_utc(project.get("last_progress_ts"))
             when = f"не трогали {int(idle)} ч" if idle is not None else "ещё не трогала"
             lines.append(f"- «{project.get('title')}»: {project.get('goal')} ({when})")
+            step = str(project.get("next_step") or "").strip()
+            if step:
+                lines.append(f"  следующий шаг: {step}")
+            tail = projects.journal_tail(project, tail_limit)
+            if tail:
+                lines.append("  последнее сделанное: " + " / ".join(tail))
         return "\n".join(lines)
 
     async def tick(self, *, force: bool = False) -> dict[str, Any]:
@@ -724,6 +751,17 @@ class AutonomyLoop:
             else 0,
             next_step=next_step,
         )
+        if tool == "projects.progress" and not int(args.get("project_id") or 0):
+            log.info("Автономия: по проектам пауза — не берусь")
+            result.update(
+                {
+                    **lifecycle,
+                    "acted": False,
+                    "reason": "по проектам пауза: только что трогала",
+                    "plan": plan,
+                }
+            )
+            return result
         tool_result = await do_activity(
             tool,
                 self.gateway,
@@ -731,6 +769,13 @@ class AutonomyLoop:
                 args=args,
                 ctx=self._tool_ctx(),
         )
+        if tool == "projects.progress":
+            # Подступилась — значит, какое-то время к этому проекту не
+            # возвращается. Кулдаун считается и по неудачной попытке: иначе
+            # запись-намерение повторялась бы каждый тик.
+            worked_id = int(args.get("project_id") or 0)
+            if worked_id:
+                projects.mark_worked(self.conn, worked_id)
         result.update(
             {
                 **lifecycle,
@@ -1134,7 +1179,8 @@ class AutonomyLoop:
             # её собственное желание посмотреть, чем он занят.
             state = "выключить" if "выкл" in detail.lower() or "стоп" in detail.lower() else "включить"
             return {"state": state}
-        if tool == "projects.progress":            # Если долг назвал конкретный проект, работаем именно с ним:
+        if tool == "projects.progress":
+            # Если долг назвал конкретный проект, работаем именно с ним:
             # иначе заметка расскажет об одном, а шаг будет сделан в другом.
             target = None
             if project_id:
@@ -1147,7 +1193,18 @@ class AutonomyLoop:
                     None,
                 )
             if target is None:
-                target = projects.rotate(self.conn)
+                # Без долга она выбирает сама — но не тот проект, к которому
+                # только что подступалась: иначе получается круг.
+                target = projects.choose_project(
+                    self.conn,
+                    cooldown_minutes=float(
+                        self.config.autonomy.project_work_cooldown_minutes
+                    ),
+                )
+            if target is None:
+                # Все проекты недавно тронуты: это не работа, а отметка о
+                # присутствии. Пусть займётся чем-то другим.
+                return {}
             note = detail.strip() or f"поработала над «{(target or {}).get('title', 'своим')}»"
             return {
                 "project_id": (target or {}).get("id", 0),

@@ -55,6 +55,9 @@ class ContextBundle:
     nicknames: str = ""
     # Её собственные заметки: то, что она подметила сама.
     knowledge: list[str] = field(default_factory=list)
+    # Её дела: над чем работает, где остановилась и что дальше. В разговоре
+    # этого блока не было, и на вопрос «как проекты?» она импровизировала.
+    projects: str = ""
     # Чем она думала недавно — чтобы не повторяться и не забывать.
     thoughts: list[str] = field(default_factory=list)
 
@@ -96,6 +99,13 @@ class ContextBundle:
             lines.append(f"Что ты видела на экране недавно (прочитанное): {self.seen}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+        if self.projects:
+            # Не «список задач», а её журнал: видно, где остановилась.
+            lines.append(self.projects)
+            lines.append(
+                "Это уже идущие дела, а не то, что надо начать: продолжай с "
+                "последней записи или следующего шага."
+            )
         if self.knowledge:
             # Её собственная база знаний: то, что она подметила сама. Без неё
             # она повторяет то, что уже делала, — потому что не помнит.
@@ -171,6 +181,7 @@ class ContextBundle:
             "x_accounts": self.x_accounts,
             "nicknames": self.nicknames,
             "knowledge": list(self.knowledge),
+            "projects": self.projects,
             "thoughts": self.thoughts,
             "text": self.as_text(),
         }
