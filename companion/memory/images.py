@@ -369,10 +369,11 @@ def remember_record_frame(
 
 
 CLIP_THRESHOLD_KV = "clip:similar_threshold"
+CLIP_CHARACTER_KV = "clip:character_threshold"
 
 
 def get_similar_threshold(conn: sqlite3.Connection) -> float:
-    """Порог похожести картинок: runtime-значение из kv, иначе из конфига.
+    """Порог «тот же кадр»: runtime-значение из kv, иначе из конфига.
 
     Можно менять из панели настроек без перезапуска сервиса.
     """
@@ -388,14 +389,49 @@ def get_similar_threshold(conn: sqlite3.Connection) -> float:
 
 
 def set_similar_threshold(conn: sqlite3.Connection, value: float) -> None:
-    """Сохранить порог похожести картинок в kv (держатся между перезапусками)."""
+    """Сохранить порог «тот же кадр» в kv (держатся между перезапусками)."""
     set_kv(
         conn, CLIP_THRESHOLD_KV, str(max(0.0, min(1.0, float(value))))
     )
 
 
+def get_character_threshold(conn: sqlite3.Connection) -> float:
+    """Порог «тот же образ»: когда разные арты считаются одним персонажем.
+
+    Строгий порог «тот же кадр» для этого не годится: два арта одного
+    персонажа дают по CLIP 0.60–0.81, а тот же кадр после сжатия — 0.96+.
+    """
+    val = get_kv(conn, CLIP_CHARACTER_KV)
+    if val is not None:
+        try:
+            return max(0.0, min(1.0, float(val)))
+        except ValueError:
+            pass
+    from ..config import load_memory
+
+    return float(getattr(load_memory(), "image_character_threshold", 0.62))
+
+
+def set_character_threshold(conn: sqlite3.Connection, value: float) -> None:
+    """Сохранить порог «тот же образ» в kv."""
+    set_kv(conn, CLIP_CHARACTER_KV, str(max(0.0, min(1.0, float(value)))))
+
+
 def _similar_threshold(conn: sqlite3.Connection) -> float:
     return get_similar_threshold(conn)
+
+
+def _character_threshold(conn: sqlite3.Connection) -> float:
+    return get_character_threshold(conn)
+
+
+def _relation(score: float, frame_threshold: float) -> str:
+    """Что это за совпадение: тот же кадр или тот же образ.
+
+    Разница видна невооружённым глазом: у одного кадра меняется только
+    сжатие, у образа — поза, ракурс и художник.
+    """
+    return "тот же кадр" if score >= frame_threshold else "тот же образ"
 
 
 # --- pHash / dHash: быстрая предфильтрация перед CLIP ----------------------
@@ -496,16 +532,22 @@ def _link_similar(conn: sqlite3.Connection, image_id: int, vector: list[float]) 
     Связь идёт от новой картинки к старой: так видно, что образ повторился, а
     старая запись не обрастает десятком обратных ссылок.
     """
+    frame_threshold = _similar_threshold(conn)
     matches = vectors.nearest(
-        conn, vector, limit=2, exclude=int(image_id), min_score=_similar_threshold(conn)
+        conn,
+        vector,
+        limit=2,
+        exclude=int(image_id),
+        min_score=_character_threshold(conn),
     )
     for match in matches:
+        relation = _relation(float(match["score"]), frame_threshold)
         link_image(
             conn,
             int(image_id),
             "similar",
             int(match["id"]),
-            note=f"похоже на #{match['id']} ({match['score']:.2f})",
+            note=f"{relation}: #{match['id']} ({match['score']:.2f})",
         )
 
 
@@ -516,17 +558,26 @@ def similar_images(
     limit: int = 3,
     min_score: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """На что похожа эта картинка: ближайшие по смыслу, а не по словам."""
+    """На что похожа эта картинка: ближайшие по смыслу, а не по словам.
+
+    По умолчанию ищется «тот же образ» — разные арты одного персонажа.
+    В каждой находке про relation: «тот же кадр» (то же фото, сжатое или
+    обрезанное) или «тот же образ» (персонаж тот же, картинка другая).
+    """
     vector = vectors.get(conn, int(image_id))
     if not vector:
         return []
-    return vectors.nearest(
+    frame_threshold = _similar_threshold(conn)
+    matches = vectors.nearest(
         conn,
         vector,
         limit=int(limit),
         exclude=int(image_id),
-        min_score=float(min_score) if min_score else _similar_threshold(conn),
+        min_score=float(min_score) if min_score else _character_threshold(conn),
     )
+    for match in matches:
+        match["relation"] = _relation(float(match["score"]), frame_threshold)
+    return matches
 
 
 def embed_missing_images(conn: sqlite3.Connection, *, limit: int = 10) -> int:
@@ -968,6 +1019,8 @@ __all__ = [
     "description_from_note",
     "embed_missing_images",
     "forget_image",
+    "get_character_threshold",
+    "get_similar_threshold",
     "image_fragment",
     "link_image",
     "link_recent_images_to_facts",
@@ -977,7 +1030,9 @@ __all__ = [
     "remember_pictures",
     "remember_record_frame",
     "search_images",
+    "set_character_threshold",
     "set_image_importance",
+    "set_similar_threshold",
     "similar_images",
     "tags_from_description",
 ]

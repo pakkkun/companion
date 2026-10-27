@@ -68,6 +68,8 @@ class VisionWorker:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                # Работник живёт в фоне: окно консоли PowerShell ему не нужно.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
             log.info("Работник OCR не поднялся: %s", exc)

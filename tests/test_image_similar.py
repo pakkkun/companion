@@ -64,6 +64,7 @@ def test_a_similar_picture_is_linked_to_the_known_one(db: sqlite3.Connection, fa
     found = images.similar_images(db, int(second["id"]))
     assert [item["id"] for item in found] == [first["id"]]
     assert found[0]["score"] > 0.9
+    assert found[0]["relation"] == "тот же кадр"
 
     links = db.execute(
         "SELECT kind, target_id FROM image_links WHERE image_id = ?", (second["id"],)
@@ -124,3 +125,63 @@ async def test_she_can_ask_what_a_picture_looks_like(db: sqlite3.Connection, fak
     result = await tool.handler(image_id=int(second["id"]), conn=db)
     assert result["ok"] is True
     assert [item["id"] for item in result["items"]] == [first["id"]]
+
+
+# Тот же персонаж, но другая картинка: по CLIP 0.6-0.81, а не 0.9+.
+SAME_CHARACTER = {
+    b"pose-a": _unit([1.0, 1.0, 0.0, 0.0]),
+    b"pose-b": _unit([1.0, 0.0, 0.0, 0.0]),
+}
+
+
+@pytest.fixture()
+def fake_character_clip(monkeypatch):
+    """CLIP, который узнаёт персонажа, но не кадр."""
+    monkeypatch.setattr(clip, "model_key", lambda: "fake/model")
+    monkeypatch.setattr(clip, "available", lambda: True)
+    monkeypatch.setattr(
+        clip, "embed_image", lambda data: SAME_CHARACTER.get(bytes(data))
+    )
+
+
+def test_same_character_is_found_even_when_the_picture_is_different(
+    db: sqlite3.Connection, fake_character_clip
+):
+    """Другой арт того же персонажа — тоже находка: это и есть «знает образ»."""
+    first = images.remember_pictures(db, [_picture(b"pose-a", "2B, вид спереди")], source="web")[0]
+    second = images.remember_pictures(db, [_picture(b"pose-b", "2B, вид сзади")], source="web")[0]
+
+    found = images.similar_images(db, int(second["id"]))
+    assert [item["id"] for item in found] == [first["id"]]
+    assert found[0]["relation"] == "тот же образ"
+    assert 0.6 < found[0]["score"] < 0.8
+
+
+def test_the_strict_frame_threshold_does_not_hide_the_character(
+    db: sqlite3.Connection, fake_character_clip
+):
+    """Строгий порог «тот же кадр» не должен закрывать собой порог образа."""
+    images.set_similar_threshold(db, 0.9)
+    assert images.get_similar_threshold(db) == 0.9
+    assert images.get_character_threshold(db) == pytest.approx(0.62)
+
+    images.remember_pictures(db, [_picture(b"pose-a", "2B, вид спереди")], source="web")
+    second = images.remember_pictures(db, [_picture(b"pose-b", "2B, вид сзади")], source="web")[0]
+    assert images.similar_images(db, int(second["id"]))
+
+
+def test_the_character_threshold_is_saved_in_the_database(db: sqlite3.Connection):
+    """Порог образа меняется из панели и переживает перезапуск."""
+    images.set_character_threshold(db, 0.55)
+    assert images.get_character_threshold(db) == pytest.approx(0.55)
+    assert images.get_similar_threshold(db) == pytest.approx(0.9)
+
+
+def test_a_character_threshold_can_also_hide_the_character(
+    db: sqlite3.Connection, fake_character_clip
+):
+    """Подняли порог выше похожести — и находки больше нет."""
+    images.set_character_threshold(db, 0.95)
+    images.remember_pictures(db, [_picture(b"pose-a", "2B, вид спереди")], source="web")
+    second = images.remember_pictures(db, [_picture(b"pose-b", "2B, вид сзади")], source="web")[0]
+    assert images.similar_images(db, int(second["id"])) == []

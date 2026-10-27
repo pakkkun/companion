@@ -1263,35 +1263,69 @@ async function refreshSettings() {
   const logs = await api.get("/api/logs?lines=40");
   $("#logs").innerHTML = `<pre>${esc(logs.lines.join("\n"))}</pre>`;
 
-  // CLIP: порог похожести картинок — можно менять без перезапуска.
+  // CLIP: два порога похожести — можно менять без перезапуска.
   try {
     const clip = await api.get("/api/settings/clip");
-    const val = Number(clip.similar_threshold || 0.9).toFixed(2);
+    const frame = Number(clip.similar_threshold || 0.9).toFixed(2);
+    const character = Number(clip.character_threshold || 0.62).toFixed(2);
+    const state = clip.loaded
+      ? `<span class="pill">в памяти</span> <span class="meta-line">простой ${Math.round((clip.idle_seconds || 0) / 60)} мин, выгрузится через ${clip.idle_unload_minutes || 10} мин</span>`
+      : '<span class="pill">выгружена — RAM свободен</span>';
     $("#settings-clip").innerHTML = `
-      <label>Порог «это уже было» (CLIP, 0–1):</label>
-      <input type="range" id="clip-threshold" min="0" max="1" step="0.05" value="${val}" />
-      <span id="clip-threshold-val">${val}</span>
+      <label>Порог «тот же кадр» (CLIP, 0–1):</label>
+      <input type="range" id="clip-threshold" min="0" max="1" step="0.05" value="${frame}" />
+      <span id="clip-threshold-val">${frame}</span>
+      <div class="meta-line">Тот же кадр после сжатия ≈ 0.96–0.99, обрезка ≈ 0.91. Ниже — уже другая картинка.</div>
+      <label>Порог «тот же образ» (CLIP, 0–1):</label>
+      <input type="range" id="clip-character" min="0" max="1" step="0.02" value="${character}" />
+      <span id="clip-character-val">${character}</span>
+      <div class="meta-line">Разные арты одного персонажа ≈ 0.60–0.81, похожие другие ≈ 0.58–0.72.</div>
       <button id="clip-threshold-save">Сохранить</button>
-      <div class="meta-line">Тот же кадр после сжатия ≈ 0.96–0.99, обрезка ≈ 0.91, разные картинки ≤ 0.89.</div>
+      <button id="clip-unload" title="Закончить работника CLIP и вернуть память системе">Освободить память сейчас</button>
+      <div class="meta-line">Модель CLIP: ${state}</div>
     `;
     const range = $("#clip-threshold");
     const valEl = $("#clip-threshold-val");
     range.addEventListener("input", () => {
       valEl.textContent = range.value;
     });
+    const charRange = $("#clip-character");
+    const charVal = $("#clip-character-val");
+    charRange.addEventListener("input", () => {
+      charVal.textContent = charRange.value;
+    });
     $("#clip-threshold-save").addEventListener("click", async () => {
       const btn = $("#clip-threshold-save");
       const value = parseFloat(range.value);
+      const charValue = parseFloat(charRange.value);
       btn.disabled = true;
       btn.textContent = "сохраняю…";
       try {
-        await api.post("/api/settings/clip", { similar_threshold: value });
-        setStatus(`порог CLIP сохранён: ${value.toFixed(2)}`);
+        await api.post("/api/settings/clip", {
+          similar_threshold: value,
+          character_threshold: charValue,
+        });
+        setStatus(`пороги CLIP сохранены: кадр ${value.toFixed(2)}, образ ${charValue.toFixed(2)}`);
       } catch (err) {
-        setStatus("не удалось сохранить порог CLIP", true);
+        setStatus("не удалось сохранить пороги CLIP", true);
       } finally {
         btn.disabled = false;
         btn.textContent = "Сохранить";
+      }
+    });
+    $("#clip-unload").addEventListener("click", async () => {
+      const btn = $("#clip-unload");
+      btn.disabled = true;
+      btn.textContent = "освобождаю…";
+      try {
+        await api.post("/api/settings/clip", { unload: true });
+        setStatus("CLIP выгружен: память возвращена системе");
+        await refreshSettings();
+      } catch (err) {
+        setStatus("не удалось выгрузить CLIP", true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Освободить память сейчас";
       }
     });
   } catch (err) {

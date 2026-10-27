@@ -5,120 +5,255 @@
 кадра: по нему видно, что две картинки про одно и то же — тот же персонаж, та
 же локация, тот же кадр, только сжатый или обрезанный.
 
-Модель большая: около 600 МБ весов и до 1,5 ГБ памяти на пике. Поэтому она
-грузится лениво, один раз, и молча выключается, если пакетов нет или если её
-выключили переменной окружения ``COMPANION_CLIP=off``: память о картинках
-должна работать и без неё, просто на словах.
+Модель живёт в отдельном процессе (``clip_worker.py``), и это главное:
+Torch и веса занимают около гигабайта, а картинки приходят редко. Когда
+картинок нет, работник заканчивается, и память уходит системе целиком.
+Внутри того же процесса выгрузка не помогает: Windows держит освобождённую
+кучу у себя и отдаёт её только новыми запросами.
 
-Замер на этой машине (CPU, ViT-B/32): загрузка 1,6 с, один кадр 60–240 мс
-(медленнее — большие PNG, там время уходит на распаковку), память на пике
-около 1,5 ГБ. Вектор — 512 чисел.
+Если пакетов нет или её выключили переменной окружения
+``COMPANION_CLIP=off``, память о картинках работает и без неё — просто на
+словах.
+
+Замер на этой машине (CPU, ViT-B-32): холодный старт работника ~9 с (из них
+5 с — импорт Torch), один кадр 60–240 мс (медленнее — большие PNG, там
+время уходит на распаковку), память работника около 1,4 ГБ. Вектор — 512
+чисел.
 """
 
 from __future__ import annotations
 
-import importlib.util
+import json
 import logging
 import os
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
+from . import clip_model
+
 log = logging.getLogger(__name__)
 
-MODEL_NAME = "ViT-B-32"
-PRETRAINED = "laion2b_s34b_b79k"
-# Сколько чисел в отпечатке: по нему же проверяется, что база и модель друг другу подходят.
-DIM = 512
+MODEL_NAME = clip_model.MODEL_NAME
+PRETRAINED = clip_model.PRETRAINED
+DIM = clip_model.DIM
 
-_lock = threading.Lock()
-_model: Any = None
-_preprocess: Any = None
-# Одна неудача — и больше не пытаемся: иначе каждая картинка будет ждать
-# две секунды на импорт, который всё равно не сработает.
-_failed = False
+# Сколько ждём ответа работника: холодный старт (импорт Torch и веса) —
+# около десяти секунд, сам кадр считается доли секунды.
+WORKER_TIMEOUT = 90.0
+# Сколько ждём, пока работник поднимется, до того как признаем его мёртвым.
+START_TIMEOUT = 120.0
+
+_lock = threading.RLock()
+_worker: subprocess.Popen[bytes] | None = None
+# Когда последний раз брали картинку: по этому считаем простой.
+_last_used_at = 0.0
+_killer: threading.Thread | None = None
 
 
 def model_key() -> str:
     """Имя модели вместе с весами: отпечатки разных моделей несравнимы."""
-    return f"{MODEL_NAME}/{PRETRAINED}"
+    return clip_model.model_key()
 
 
 def enabled() -> bool:
     """Не выключили ли её руками."""
-    return os.environ.get("COMPANION_CLIP", "").strip().lower() not in {"0", "off", "false", "no"}
+    return clip_model.enabled()
 
 
 def available() -> bool:
     """Есть ли чем считать отпечатки: пакеты на месте и модель не отключена."""
-    if _failed or not enabled():
-        return False
-    return (
-        importlib.util.find_spec("torch") is not None
-        and importlib.util.find_spec("open_clip") is not None
-    )
+    return clip_model.available()
 
 
-def _cache_dir() -> Path:
-    """Куда класть веса: рядом с остальными её данными, а не в профиль пользователя."""
-    return Path(os.environ.get("COMPANION_CLIP_CACHE") or "data/models/hf")
+def _repo_root() -> Path:
+    """Корень проекта: от него работник запускается со своим пакетом."""
+    return Path(__file__).resolve().parents[2]
 
 
-def _load() -> tuple[Any, Any] | tuple[None, None]:
-    global _model, _preprocess, _failed
-    with _lock:
-        if _model is not None:
-            return _model, _preprocess
-        if _failed:
-            return None, None
+def _worker_command() -> list[str]:
+    """Как запускать работника.
+
+    Отдельная функция — чтобы протокол можно было проверить без тяжёлой
+    модели: в тестах вместо работника подставляется маленький скрипт.
+
+    Предпочитаем pythonw: он не создаёт консоль, поэтому окно не мигает
+    даже на обычном python.exe.
+    """
+    executable = Path(sys.executable)
+    silent = executable.with_name("pythonw.exe")
+    if silent.exists():
+        executable = silent
+    return [str(executable), "-m", "companion.memory.clip_worker"]
+
+
+def _worker_alive() -> bool:
+    return _worker is not None and _worker.poll() is None
+
+
+def loaded() -> bool:
+    """Жив ли сейчас работник (то есть держит ли он память)."""
+    return _worker_alive()
+
+
+def idle_seconds() -> float:
+    """Сколько секунд прошло с последней картинки (0 — картинок ещё не было)."""
+    if not _last_used_at:
+        return 0.0
+    return max(0.0, time.monotonic() - _last_used_at)
+
+
+def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+    """Убить работника вместе с потомками.
+
+    В виртуальном окружении ``python.exe`` — это запускалка: настоящий
+    интерпретатор с моделью живёт её дочерним процессом. Убить только
+    запускалку — значит оставить гигабайт памяти в живом процессе.
+    """
+    if os.name != "nt":
         try:
-            # Веса — в data/: там они не мешают и не попадают в git. Ставим
-            # переменные до импорта: huggingface_hub читает их при загрузке.
-            cache = _cache_dir()
-            cache.mkdir(parents=True, exist_ok=True)
-            os.environ.setdefault("HF_HOME", str(cache.resolve()))
-            os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-            os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+            process.kill()
+        except OSError:
+            pass
+        return
+    try:
+        subprocess.run(  # noqa: S603 - свой дочерний процесс, по pid
+            ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+            check=False,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        try:
+            process.kill()
+        except OSError:
+            pass
 
-            import open_clip
-            import torch
 
-            torch.set_grad_enabled(False)
-            model, _, preprocess = open_clip.create_model_and_transforms(
-                MODEL_NAME, pretrained=PRETRAINED, device="cpu"
-            )
-            model.eval()
-            _model, _preprocess = model, preprocess
-            log.info("CLIP готов: %s, отпечаток %d чисел", model_key(), DIM)
-        except Exception as exc:  # noqa: BLE001 - без CLIP память работает на словах
-            _failed = True
-            log.info("CLIP не поднялся, картинки останутся без отпечатка: %s", exc)
-            return None, None
-        return _model, _preprocess
+def _stop_worker() -> None:
+    """Закончить работника: процесс уходит, память уходит с ним."""
+    global _worker
+    process, _worker = _worker, None
+    if process is None:
+        return
+    try:
+        if process.stdin:
+            process.stdin.close()
+    except (OSError, ValueError):
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _kill_tree(process)
+    except OSError:
+        pass
+    log.info("Работник CLIP остановлен: память возвращена системе")
+
+
+def unload() -> bool:
+    """Отпустить модель и вернуть память системе.
+
+    True — работник был и остановлен.
+    """
+    global _worker
+    with _lock:
+        if _worker is None:
+            return False
+        _stop_worker()
+        return True
+
+
+def _start_worker() -> bool:
+    """Поднять работника, если он ещё не работает."""
+    global _worker
+    if _worker_alive():
+        return True
+    root = _repo_root()
+    env = dict(os.environ)
+    # Работник запускается как модуль пакета: путь к проекту должен быть виден.
+    python_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{root}{os.pathsep}{python_path}" if python_path else str(root)
+    try:
+        _worker = subprocess.Popen(  # noqa: S603 - свой модуль, путь под контролем
+            _worker_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=str(root),
+            env=env,
+            # Сервис живёт без окна консоли: работник не должен открывать своё.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        log.info("Работник CLIP не поднялся: %s", exc)
+        _worker = None
+        return False
+    log.info("Работник CLIP поднят: pid %s", _worker.pid)
+    _start_killer()
+    return True
+
+
+def _ask(payload: bytes, timeout: float) -> dict[str, Any] | None:
+    """Передать кадр работнику и получить ответ."""
+    process = _worker
+    if process is None or process.stdin is None or process.stdout is None:
+        return None
+    try:
+        process.stdin.write(len(payload).to_bytes(4, "little"))
+        process.stdin.write(payload)
+        process.stdin.flush()
+    except (OSError, ValueError):
+        return None
+
+    answer: list[dict[str, Any] | None] = []
+
+    def _read() -> None:
+        try:
+            header = process.stdout.read(4)
+            if not header or len(header) < 4:
+                answer.append(None)
+                return
+            size = int.from_bytes(header, "little")
+            body = b""
+            while len(body) < size:
+                chunk = process.stdout.read(size - len(body))
+                if not chunk:
+                    break
+                body += chunk
+            answer.append(json.loads(body.decode("utf-8")) if body else None)
+        except (OSError, ValueError, json.JSONDecodeError):
+            answer.append(None)
+
+    reader = threading.Thread(target=_read, name="clip-reader", daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if not answer:
+        return None
+    return answer[0]
 
 
 def embed_image(data: bytes) -> list[float] | None:
     """Отпечаток картинки: 512 чисел, длина единица. None — не вышло."""
+    global _last_used_at
     if not data or not available():
         return None
-    model, preprocess = _load()
-    if model is None:
+    with _lock:
+        if not _start_worker():
+            return None
+        reply = _ask(data, WORKER_TIMEOUT)
+        if reply is None:
+            # Работник завис или умер: следующий кадр получит свежего.
+            log.info("Работник CLIP не ответил, поднимаю нового")
+            _stop_worker()
+            return None
+    vector = reply.get("vector")
+    if not isinstance(vector, list) or not vector:
         return None
-    try:
-        import io
-
-        import torch
-        from PIL import Image
-
-        with Image.open(io.BytesIO(data)) as picture:
-            tensor = preprocess(picture.convert("RGB")).unsqueeze(0)
-        with torch.inference_mode():
-            vector = model.encode_image(tensor)
-        vector = vector / vector.norm(dim=-1, keepdim=True)
-        return [float(value) for value in vector[0]]
-    except Exception as exc:  # noqa: BLE001 - битый файл не должен ронять память
-        log.info("Отпечаток картинки не вышел: %s", exc)
-        return None
+    _last_used_at = time.monotonic()
+    return [float(value) for value in vector]
 
 
 def similarity(left: list[float], right: list[float]) -> float:
@@ -126,9 +261,65 @@ def similarity(left: list[float], right: list[float]) -> float:
 
     Отпечатки уже нормированы, поэтому это просто сумма произведений.
     """
-    if not left or not right or len(left) != len(right):
+    return clip_model.similarity(left, right)
+
+
+# --- выгрузка по простою ----------------------------------------------------
+
+
+def _idle_limit_seconds() -> float:
+    """Сколько секунд простоя считается простоями (0 — не выгружать)."""
+    try:
+        from ..config import load_clip
+
+        return max(0.0, float(load_clip().idle_unload_minutes)) * 60.0
+    except Exception as exc:  # noqa: BLE001 - без конфига не выгружаем
+        log.info("Правило выгрузки CLIP недоступно: %s", exc)
         return 0.0
-    return float(sum(a * b for a, b in zip(left, right, strict=True)))
+
+
+def _check_interval_seconds() -> float:
+    try:
+        from ..config import load_clip
+
+        return max(5.0, float(load_clip().idle_check_seconds))
+    except Exception:  # noqa: BLE001
+        return 60.0
+
+
+def _maybe_unload() -> bool:
+    """Остановить работника, если картинок давно не было.
+
+    Отдельная функция — чтобы правило можно было проверить, не заводя поток.
+    """
+    if not loaded():
+        return False
+    limit = _idle_limit_seconds()
+    if limit <= 0:
+        return False
+    if idle_seconds() < limit:
+        return False
+    with _lock:
+        return unload()
+
+
+def _start_killer() -> None:
+    """Поднять фоновый поток, который закончит работника после простоя."""
+    global _killer
+    if _killer is not None:
+        return
+    thread = threading.Thread(target=_killer_loop, name="clip-killer", daemon=True)
+    _killer = thread
+    thread.start()
+
+
+def _killer_loop() -> None:
+    while True:
+        time.sleep(_check_interval_seconds())
+        try:
+            _maybe_unload()
+        except Exception as exc:  # noqa: BLE001 - фоновый поток не должен падать
+            log.info("Выгрузка CLIP не получилась: %s", exc)
 
 
 __all__ = [
@@ -138,6 +329,9 @@ __all__ = [
     "available",
     "embed_image",
     "enabled",
+    "idle_seconds",
+    "loaded",
     "model_key",
     "similarity",
+    "unload",
 ]

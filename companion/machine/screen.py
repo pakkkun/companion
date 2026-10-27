@@ -243,6 +243,9 @@ def capture_screen(
             capture_output=True,
             timeout=30,
             check=False,
+            # Снимок экрана берут каждые несколько секунд: окно консоли
+            # от PowerShell мигало бы на каждый кадр.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("Снимок экрана не сделан: %s", exc)

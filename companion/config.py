@@ -321,8 +321,13 @@ class MemoryConfig:
     image_trash_dir: str = "data/trash/attachments"
     # Насколько похожими должны быть две картинки, чтобы она сказала «это уже
     # было». Замер на CLIP ViT-B/32: тот же кадр после сжатия — 0.96–0.99,
-    # обрезка на 70% — 0.91, совсем разные картинки — до 0.89.
+    # обрезка на 70% — 0.91. Это порог «тот же кадр»: строгий, для дедупа.
     image_similar_threshold: float = 0.9
+    # Порог «тот же образ»: разные арты одного персонажа дают 0.60–0.81,
+    # а похожие, но другие персонажи — 0.58–0.72. Замер на выборке 2B:
+    # 0.62 отделял верно в 10 случаях из 11, а 0.9 не находил другой арт
+    # того же персонажа вовсе.
+    image_character_threshold: float = 0.62
 
     def tiers(self) -> MemoryTiers:
         return MemoryTiers(
@@ -551,6 +556,22 @@ class SteamConfig:
 
 
 @dataclass(frozen=True)
+class ClipConfig:
+    """CLIP — смысл картинок: локально, на CPU.
+
+    Модель весит около гигабайта в памяти и нужна редко: картинки приходят
+    тогда, когда их присылают или когда меняется экран. Поэтому после
+    простоя модель отпускается, а память возвращается системе.
+    """
+
+    # Через сколько минут без картинок отпустить модель.
+    idle_unload_minutes: float = 10.0
+    # Как часто проверять простой: минута — достаточная точность, а поток
+    # почти ничего не стоит.
+    idle_check_seconds: float = 60.0
+
+
+@dataclass(frozen=True)
 class AppConfig:
     root: Path
     service: ServiceConfig
@@ -561,6 +582,7 @@ class AppConfig:
     browser_pages: BrowserPagesConfig
     limits: LimitsConfig
     memory: MemoryConfig
+    clip: ClipConfig
     emotions: EmotionsConfig
     latency: LatencyConfig
     llm: LLMConfig
@@ -628,6 +650,16 @@ def load_memory() -> MemoryConfig:
     промпте, и в уборке, и в извлечении фактов.
     """
     return load_config().memory
+
+
+@lru_cache(maxsize=1)
+def load_clip() -> ClipConfig:
+    """Настройки CLIP: когда отпускать модель, чтобы не держать гигабайт RAM.
+
+    Кэшируются, как и остальные пороги: выгрузка должна считаться по
+    одному и тому же правилу, а не перечитывать конфиг на каждый кадр.
+    """
+    return load_config().clip
 
 
 def load_env(root: Path = REPO_ROOT) -> None:
@@ -768,6 +800,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
         browser_pages=browser_pages,
         limits=limits,
         memory=MemoryConfig(**_known(MemoryConfig, _sub(raw, "memory"))),
+        clip=ClipConfig(**_known(ClipConfig, _sub(raw, "clip"))),
         emotions=EmotionsConfig(
             baseline={
                 **_sub(emo_raw, "baseline"),

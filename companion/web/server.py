@@ -1407,6 +1407,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "similar_threshold": float(
                     getattr(cfg.memory, "image_similar_threshold", 0.9)
                 ),
+                "character_threshold": float(
+                    getattr(cfg.memory, "image_character_threshold", 0.62)
+                ),
             },
             "autonomy": {
                 "enabled": cfg.autonomy.enabled,
@@ -1422,24 +1425,58 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/settings/clip")
     async def api_settings_clip() -> dict[str, Any]:
-        """Текущий порог похожести картинок CLIP (0..1)."""
-        from ..memory.images import get_similar_threshold
+        """Пороги CLIP и состояние модели: держит ли она память прямо сейчас."""
+        from ..memory import clip
+        from ..memory.images import get_character_threshold, get_similar_threshold
 
         conn: sqlite3.Connection = state["conn"]
         return {
             "similar_threshold": get_similar_threshold(conn),
+            "character_threshold": get_character_threshold(conn),
+            "loaded": clip.loaded(),
+            "idle_seconds": round(clip.idle_seconds()),
+            "idle_unload_minutes": float(cfg.clip.idle_unload_minutes),
+            "available": clip.available(),
         }
 
     @app.post("/api/settings/clip")
     async def api_settings_clip_set(request: Request) -> dict[str, Any]:
-        """Сохранить порог похожести картинок CLIP (0..1) в базе."""
-        from ..memory.images import set_similar_threshold
+        """Сохранить пороги CLIP (0..1) в базе или выгрузить модель.
+
+        Принимает один порог или оба: similar_threshold — «тот же кадр»,
+        character_threshold — «тот же образ». С unload — освободить память
+        прямо сейчас, не дожидаясь простоя.
+        """
+        from ..memory import clip
+        from ..memory.images import (
+            get_character_threshold,
+            get_similar_threshold,
+            set_character_threshold,
+            set_similar_threshold,
+        )
 
         conn: sqlite3.Connection = state["conn"]
-        body = await request.json()
-        value = float(body.get("similar_threshold", 0.9))
-        set_similar_threshold(conn, value)
-        return {"ok": True, "similar_threshold": value}
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            # Пустое или не-JSON тело — не повод ронять настройки.
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if "similar_threshold" in body:
+            set_similar_threshold(conn, float(body["similar_threshold"]))
+        if "character_threshold" in body:
+            set_character_threshold(conn, float(body["character_threshold"]))
+        unloaded = False
+        if bool(body.get("unload")):
+            unloaded = clip.unload()
+        return {
+            "ok": True,
+            "similar_threshold": get_similar_threshold(conn),
+            "character_threshold": get_character_threshold(conn),
+            "unloaded": unloaded,
+            "loaded": clip.loaded(),
+        }
 
     @app.get("/api/facts/{fact_id}/evidence")
     async def api_fact_evidence(fact_id: int) -> dict[str, Any]:
