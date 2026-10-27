@@ -515,6 +515,30 @@ def _register_images(registry: Registry) -> None:
         return list_images(conn, query, limit=max(1, min(20, int(limit))))
 
     @registry.tool(
+        "image.similar",
+        "Найти картинки, похожие на эту: тот же персонаж, та же сцена, тот же "
+        "кадр. Сравнение по смыслу картинки, а не по словам описания.",
+        {
+            "type": "object",
+            "properties": {
+                "image_id": {"type": "integer", "description": "id картинки из image.recall"},
+                "limit": {"type": "integer", "description": "сколько похожих, по умолчанию 3"},
+            },
+            "required": ["image_id"],
+        },
+        policy=READ,
+    )
+    async def image_similar(
+        image_id: int, limit: int = 3, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.images import similar_images
+
+        found = similar_images(conn, int(image_id), limit=max(1, min(10, int(limit))))
+        if not found:
+            return {"ok": True, "items": [], "reason": "ничего похожего не нашлось"}
+        return {"ok": True, "items": found}
+
+    @registry.tool(
         "image.importance",
         "Изменить важность картинки или закрепить её. importance: 0..1; "
         "pinned=true — картинка всегда перед глазами. image_id — из image.recall.",

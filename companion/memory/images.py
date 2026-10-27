@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..channels.attachments import ATTACHMENT_DIR
+from . import vectors
 from .store import MemoryFragment
 
 log = logging.getLogger(__name__)
@@ -352,7 +353,90 @@ def remember_record_frame(
         )
         image_id = int(cur.lastrowid or 0)
         link_image(conn, image_id, "knowledge", int(record_id), note=text[:200])
+        # Отпечаток нужен только у первого кадра записи: окно и сцена те же,
+        # а каждый новый кадр считается заново только ради смены сцены.
+        vector = _remember_vector(conn, image_id, data)
+        if vector:
+            _link_similar(conn, image_id, vector)
     return {"id": image_id, "path": str(path), "description": text}
+
+
+def _similar_threshold() -> float:
+    from ..config import load_memory
+
+    return float(getattr(load_memory(), "image_similar_threshold", 0.9))
+
+
+def _payload(data: bytes, path: str) -> bytes:
+    return bytes(data) if data else _read_bytes(path)
+
+
+def _remember_vector(
+    conn: sqlite3.Connection, image_id: int, payload: bytes
+) -> list[float] | None:
+    """Отпечаток картинки — если CLIP есть; если нет, память живёт на словах."""
+    if not payload or not image_id:
+        return None
+    try:
+        return vectors.embed_file(conn, int(image_id), payload)
+    except Exception as exc:  # noqa: BLE001 - отпечаток не важнее самой картинки
+        log.info("Отпечаток для картинки #%s не посчитался: %s", image_id, exc)
+        return None
+
+
+def _link_similar(conn: sqlite3.Connection, image_id: int, vector: list[float]) -> None:
+    """Отметить, на что это похоже: «я такое уже видела».
+
+    Связь идёт от новой картинки к старой: так видно, что образ повторился, а
+    старая запись не обрастает десятком обратных ссылок.
+    """
+    matches = vectors.nearest(
+        conn, vector, limit=2, exclude=int(image_id), min_score=_similar_threshold()
+    )
+    for match in matches:
+        link_image(
+            conn,
+            int(image_id),
+            "similar",
+            int(match["id"]),
+            note=f"похоже на #{match['id']} ({match['score']:.2f})",
+        )
+
+
+def similar_images(
+    conn: sqlite3.Connection,
+    image_id: int,
+    *,
+    limit: int = 3,
+    min_score: float = 0.0,
+) -> list[dict[str, Any]]:
+    """На что похожа эта картинка: ближайшие по смыслу, а не по словам."""
+    vector = vectors.get(conn, int(image_id))
+    if not vector:
+        return []
+    return vectors.nearest(
+        conn,
+        vector,
+        limit=int(limit),
+        exclude=int(image_id),
+        min_score=float(min_score) if min_score else _similar_threshold(),
+    )
+
+
+def embed_missing_images(conn: sqlite3.Connection, *, limit: int = 10) -> int:
+    """Досчитать отпечатки у старых картинок: они появились до CLIP.
+
+    Возвращает, сколько получилось. Медленно и понемногу — это фоновая работа,
+    а не то, ради чего стоит задерживать ответ.
+    """
+    done = 0
+    for row in vectors.missing(conn, limit=int(limit)):
+        payload = _read_bytes(str(row.get("path") or ""))
+        if not payload:
+            continue
+        if _remember_vector(conn, int(row["id"]), payload):
+            done += 1
+    return done
 
 
 def remember_pictures(
@@ -471,6 +555,12 @@ def remember_pictures(
             }
         if message_id is not None:
             link_image(conn, image_id, "message", int(message_id))
+        # Отпечаток — только у новой картинки: у повтора он уже есть, а
+        # считать его снова значит платить временем за то же самое.
+        if result["id"] and existing is None:
+            vector = _remember_vector(conn, int(result["id"]), _payload(bytes(data), path))
+            if vector:
+                _link_similar(conn, int(result["id"]), vector)
         if result["id"]:
             out.append(result)
     return out
@@ -762,6 +852,7 @@ __all__ = [
     "apply_image_emotion",
     "decay_images",
     "description_from_note",
+    "embed_missing_images",
     "forget_image",
     "image_fragment",
     "link_image",
@@ -773,5 +864,6 @@ __all__ = [
     "remember_record_frame",
     "search_images",
     "set_image_importance",
+    "similar_images",
     "tags_from_description",
 ]

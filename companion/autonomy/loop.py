@@ -846,6 +846,13 @@ class AutonomyLoop:
             if time.time() - last < float(self.config.knowledge.tidy_every_minutes) * 60:
                 return
             set_kv(self.conn, "knowledge:last_tidy", str(time.time()))
+            # Картинки, которые появились до CLIP, остаются без отпечатка.
+            # Досчитываем понемногу здесь: это фоновая работа, а не ответ.
+            from ..memory.images import embed_missing_images
+
+            embedded = embed_missing_images(self.conn, limit=10)
+            if embedded:
+                log.info("Отпечатки старых картинок досчитаны: %d", embedded)
             report = await organize(self.conn, self.router)
             if report.get("ok") and any(
                 report.get(key) for key in ("updated", "moved", "deleted")

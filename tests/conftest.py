@@ -24,3 +24,14 @@ def he_is_around(monkeypatch):
 def llmflare_key(monkeypatch):
     """Тестам не нужен настоящий ключ: важно, что он есть в окружении."""
     monkeypatch.setenv("LLMFLARE_API_KEY", "test-key")
+
+
+@pytest.fixture(autouse=True)
+def no_clip(monkeypatch):
+    """Тесты не поднимают CLIP.
+
+    Веса весят сотни мегабайт, а загрузка занимает секунды: набор не должен
+    зависеть от того, стоит ли на машине torch. Тесты про отпечатки
+    подставляют свою модель сами.
+    """
+    monkeypatch.setenv("COMPANION_CLIP", "off")

@@ -130,6 +130,16 @@ CREATE TABLE IF NOT EXISTS image_links (
 CREATE INDEX IF NOT EXISTS idx_image_links_image ON image_links(image_id, kind);
 CREATE INDEX IF NOT EXISTS idx_image_links_target ON image_links(kind, target_id);
 
+-- Отпечатки картинок: CLIP-вектор, по которому видно, что два кадра — про одно
+-- и то же. Считается локально на процессоре, формат — float32 в BLOB.
+CREATE TABLE IF NOT EXISTS image_vectors (
+    image_id INTEGER PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+    model    TEXT    NOT NULL DEFAULT '',
+    dim      INTEGER NOT NULL DEFAULT 0,
+    vector   BLOB    NOT NULL,
+    ts       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Профиль — короткие пары ключ/значение (имя, обращение, часовой пояс...)
 CREATE TABLE IF NOT EXISTS profile (
     key        TEXT PRIMARY KEY,

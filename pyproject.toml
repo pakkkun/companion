@@ -29,6 +29,11 @@ memory = [
 tools = [
     "playwright>=1.48",
 ]
+# Отпечатки картинок (CLIP): сам torch ставится отдельно с CPU-индексом,
+# см. README — на видеокарту он не нужен.
+vision = [
+    "open_clip_torch>=3.0",
+]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",

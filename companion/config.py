@@ -319,6 +319,10 @@ class MemoryConfig:
     # Насколько слабее действует повторная картинка: 1 / (1 + k*(n-1)).
     image_repeat_attenuation: float = 0.55
     image_trash_dir: str = "data/trash/attachments"
+    # Насколько похожими должны быть две картинки, чтобы она сказала «это уже
+    # было». Замер на CLIP ViT-B/32: тот же кадр после сжатия — 0.96–0.99,
+    # обрезка на 70% — 0.91, совсем разные картинки — до 0.89.
+    image_similar_threshold: float = 0.9
 
     def tiers(self) -> MemoryTiers:
         return MemoryTiers(
