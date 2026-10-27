@@ -1274,7 +1274,11 @@ async function refreshKnowledge(query) {
       },
     },
     { label: "вкладка", get: (r) => r.category_path || "—" },
-    { label: "заголовок", key: "title" },
+    { label: "заголовок", raw: true, get: (r) => {
+        const imgs = r.images || [];
+        const hasImg = imgs.length ? " 📷" : "";
+        return `<span data-knowledge-open="${esc(r.id)}" style="cursor:pointer;color:var(--accent);text-decoration:underline;">${esc(r.title)}${hasImg}</span>`;
+      } },
     { label: "запись", key: "text" },
     { label: "откуда", key: "source" },
     { label: "когда", get: (r) => localTime(r.ts, true) },
@@ -1300,10 +1304,109 @@ async function refreshKnowledge(query) {
     }),
   );
 }
+
+async function openKnowledgeRecord(recordId) {
+  const data = await api.get(`/api/knowledge/${recordId}`);
+  if (!data.ok) {
+    setStatus(data.error || "не удалось открыть запись", true);
+    return;
+  }
+  const r = data.record;
+  const modal = $("#knowledge-modal");
+  $("#knowledge-modal-title").textContent = r.title || "Без названия";
+  $("#knowledge-modal-category").textContent = r.category_path || "—";
+  $("#knowledge-modal-source").textContent = r.source || "—";
+  $("#knowledge-modal-time").textContent = localTime(r.ts, true);
+  $("#knowledge-modal-text").textContent = r.text || "";
+
+  const images = r.images || [];
+  const grid = $("#knowledge-modal-images");
+  if (images.length) {
+    grid.innerHTML = images.map(img => {
+      const src = img.path ? `/api/attachment?path=${encodeURIComponent(img.path)}` : "";
+      return src
+        ? `<div class="knowledge-modal-image"><a href="${src}" target="_blank" rel="noopener"><img class="image-thumb" src="${src}" alt="${esc(img.description || "картинка")}" loading="lazy" /></a><div class="image-copy">${esc(img.description || "без описания")}</div></div>`
+        : `<div class="image-missing">нет файла</div>`;
+    }).join("");
+  } else {
+    grid.innerHTML = '<span class="pill">у этой записи нет картинок</span>';
+  }
+
+  const showBtn = $("#knowledge-modal-show-her");
+  const delBtn = $("#knowledge-modal-delete");
+  const newShow = showBtn.cloneNode(true);
+  showBtn.parentNode.replaceChild(newShow, showBtn);
+  const newDel = delBtn.cloneNode(true);
+  delBtn.parentNode.replaceChild(newDel, newDel);
+
+  newShow.addEventListener("click", async () => {
+    const img = images.find(i => i.path);
+    if (!img) {
+      setStatus("у этой записи нет картинки для показа", true);
+      return;
+    }
+    modal.close();
+    await switchToTab("chat");
+    await showImageToHer(img.path, img.filename, img.description || "", r.title);
+  });
+
+  newDel.addEventListener("click", async () => {
+    if (!confirm("Удалить эту запись из знаний насовсем? Она больше не всплывёт.")) return;
+    try {
+      await api.del(`/api/knowledge/${recordId}`);
+    } finally {
+      modal.close();
+    }
+    refreshKnowledge($("#knowledge-query").value.trim());
+  });
+
+  modal.showModal();
+}
+
+function switchToTab(tabName) {
+  const btn = $$(".tab").find(b => b.dataset.tab === tabName);
+  if (!btn) return;
+  $$(".tab").forEach(b => b.classList.remove("active"));
+  $$(".panel").forEach(p => p.classList.remove("active"));
+  btn.classList.add("active");
+  $(`#tab-${tabName}`).classList.add("active");
+  refreshTab(tabName);
+}
+
+async function showImageToHer(path, filename, description, recordTitle) {
+  const text = recordTitle ? `Посмотри на это: ${recordTitle}` : "Посмотри на это.";
+  await api.post("/api/chat", {
+    text,
+    channel: "web",
+    chat_id: "local",
+    pictures: [{
+      path,
+      filename: filename || "",
+      note: description ? `[картинка ${filename}: ${description}]` : `[картинка ${filename}]`,
+      mark: `[картинка ${filename}]`,
+      description: description || "",
+    }],
+  });
+  refreshTab("chat");
+}
+
 $("#knowledge-search").addEventListener("click", () =>
   refreshKnowledge($("#knowledge-query").value.trim()),
 );
 $("#knowledge-all").addEventListener("click", () => refreshKnowledge());
+
+// Открытие записи знаний по клику на заголовок.
+$$("[data-knowledge-open]").forEach((btn) =>
+  btn.addEventListener("click", () => openKnowledgeRecord(btn.dataset.knowledgeOpen)),
+);
+
+// Модалка записи знаний.
+$("#knowledge-modal-close").addEventListener("click", () => {
+  $("#knowledge-modal").close();
+});
+$("#knowledge-modal").addEventListener("click", (event) => {
+  if (event.target === $("#knowledge-modal")) $("#knowledge-modal").close();
+});
 
 $("#image-search").addEventListener("click", () =>
   refreshImages($("#image-query").value.trim()),

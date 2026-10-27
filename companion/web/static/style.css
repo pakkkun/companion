@@ -272,5 +272,44 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
   }
 }
 
+/* Модалка записи знаний. */
+knowledge-modal { /* fallback for browsers without <dialog> support */ display: block; }
+.knowledge-modal {
+  padding: 0; border: none; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,.5);
+}
+.knowledge-modal::backdrop { background: rgba(0,0,0,.6); backdrop-filter: blur(4px); }
+.knowledge-modal-content {
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 16px 18px; max-width: 640px; max-height: 85vh; overflow-y: auto;
+  position: relative;
+}
+.knowledge-modal button#knowledge-modal-close {
+  position: absolute; top: 10px; right: 12px;
+  background: none; border: none; color: var(--muted); font-size: 20px;
+  cursor: pointer; line-height: 1;
+}
+.knowledge-modal button#knowledge-modal-close:hover { color: var(--text); }
+.knowledge-modal h3 { margin: 0 0 8px; font-size: 16px; }
+.knowledge-modal-meta { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.knowledge-modal-text {
+  white-space: pre-wrap; line-height: 1.5; margin-bottom: 12px;
+  color: var(--text); font-size: 14px;
+}
+.knowledge-modal-images {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px; margin-bottom: 14px;
+}
+.knowledge-modal-images .image-thumb { height: 140px; }
+.knowledge-modal-actions {
+  display: flex; gap: 8px; margin-top: 10px;
+}
+.knowledge-modal-actions button {
+  flex: 1; background: var(--accent); color: #0b0d12; border: none;
+  border-radius: 8px; padding: 8px 12px; font-size: 14px; cursor: pointer;
+}
+.knowledge-modal-actions button:nth-child(2) { background: #232833; color: var(--text); border: 1px solid var(--line); }
+.knowledge-modal-actions button:hover:first-child { background: var(--accent-dim); }
+.knowledge-modal-actions button:nth-child(2):hover { border-color: var(--accent); }
+
 /* Знания: столбец с кадром не ломает таблицу в узком окне. */
 .knowledge-thumb { width: 44px; height: 44px; }

@@ -188,6 +188,27 @@
     </div>
   </section>
 
+  <!-- Модалка записи знаний: полный текст, все картинки, показать Зере -->
+  <dialog id="knowledge-modal" class="knowledge-modal">
+    <div class="knowledge-modal-content">
+      <button id="knowledge-modal-close" title="Закрыть">✕</button>
+      <h3 id="knowledge-modal-title"></h3>
+      <div class="knowledge-modal-meta">
+        <span id="knowledge-modal-category" class="pill"></span>
+        <span id="knowledge-modal-source" class="pill"></span>
+        <span id="knowledge-modal-time"></span>
+      </div>
+      <div id="knowledge-modal-text" class="knowledge-modal-text"></div>
+      <div id="knowledge-modal-images" class="knowledge-modal-images"></div>
+      <div class="knowledge-modal-actions">
+        <button id="knowledge-modal-show-her" title="Показать картинку Зере в чате">
+          👁 Показать Зере
+        </button>
+        <button id="knowledge-modal-delete" title="Удалить запись из знаний насовсем">🗑</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- ИЗОБРАЖЕНИЯ -->
   <section id="tab-images" class="panel">
     <div class="row">

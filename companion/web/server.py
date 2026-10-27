@@ -910,6 +910,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "records": records,
         }
 
+    @app.get("/api/knowledge/{record_id}")
+    async def api_knowledge_record(record_id: int) -> dict[str, Any]:
+        """Одна запись знаний со всеми прикреплёнными изображениями.
+
+        Для детального просмотра: полный текст, вкладка, все картинки записи.
+        """
+        from ..memory.knowledge import list_records
+
+        conn: sqlite3.Connection = state["conn"]
+        records = list_records(conn, limit=200)
+        record = next((r for r in records if int(r["id"]) == int(record_id)), None)
+        if record is None:
+            return {"ok": False, "error": "нет такой записи"}
+        return {"ok": True, "record": record}
+
     @app.delete("/api/knowledge/{record_id}")
     async def api_delete_knowledge(record_id: int) -> dict[str, Any]:
         """Убрать знание из базы: владелец видит, что запись неверна или лишняя.
