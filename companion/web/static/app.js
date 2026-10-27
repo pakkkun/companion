@@ -70,14 +70,18 @@ $$(".tab").forEach((btn) =>
 );
 
 // Восстановить выбранную вкладку из localStorage при загрузке страницы.
-try {
-  const savedTab = localStorage.getItem("companion:activeTab");
-  if (savedTab) {
-    const savedBtn = $$(".tab").find((b) => b.dataset.tab === savedTab);
-    if (savedBtn) savedBtn.click();
+// Сам вызов — в конце файла: к тому моменту REFRESHERS уже объявлен,
+// иначе refreshTab упал бы на неинициализированной константе.
+function restoreSavedTab() {
+  try {
+    const savedTab = localStorage.getItem("companion:activeTab");
+    if (savedTab) {
+      const savedBtn = $$(".tab").find((b) => b.dataset.tab === savedTab);
+      if (savedBtn) savedBtn.click();
+    }
+  } catch {
+    // localStorage недоступен — открываем первую вкладку (чат).
   }
-} catch {
-  // localStorage недоступен — открываем первую вкладку (чат).
 }
 
 // Восстановить позицию скролла и фильтры после перезагрузки страницы.
@@ -1884,3 +1888,7 @@ refreshTab = async function (name) {
   makeGridResizeable();
 };
 makeGridResizeable();
+
+// Вкладка восстанавливается последней: к этому моменту все обработчики
+// и REFRESHERS готовы, поэтому данные вкладки сразу подгрузятся.
+restoreSavedTab();
