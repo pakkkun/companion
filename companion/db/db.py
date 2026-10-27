@@ -40,12 +40,13 @@ CREATE TABLE IF NOT EXISTS knowledge (
 CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge(category_id);
 """
 
-# Образы персонажа: та же схема, что и в schema.sql, но отдельной строкой —
-# ею пользуется миграция для старых баз, где их ещё нет.
+# Образы: та же схема, что и в schema.sql, но отдельной строкой — ею
+# пользуется миграция для старых баз, где их ещё нет.
 _PROFILE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS character_profiles (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    name       TEXT NOT NULL UNIQUE,
+    name       TEXT UNIQUE,
+    kind       TEXT NOT NULL DEFAULT 'person',
     note       TEXT NOT NULL DEFAULT '',
     ts         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -58,6 +59,17 @@ CREATE TABLE IF NOT EXISTS character_profile_images (
 );
 CREATE INDEX IF NOT EXISTS idx_profile_images_profile
     ON character_profile_images(profile_id);
+"""
+
+# Палитры картинок: цветовая гамма, второй признак образа.
+_PALETTE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS image_palettes (
+    image_id INTEGER PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+    model    TEXT    NOT NULL DEFAULT '',
+    dim      INTEGER NOT NULL DEFAULT 0,
+    palette  BLOB    NOT NULL,
+    ts       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -131,9 +143,55 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE projects ADD COLUMN next_step_ts TEXT")
         log.info("База обновлена: в projects добавлена колонка next_step_ts")
     if "character_profiles" not in tables:
-        # Образы персонажа появились позже: у старой базы их просто нет.
+        # Образы появились позже: у старой базы их просто нет.
         conn.executescript(_PROFILE_SCHEMA)
-        log.info("База обновлена: добавлены образы персонажа")
+        log.info("База обновлена: добавлены образы")
+    else:
+        _migrate_profiles(conn)
+    if "image_palettes" not in tables:
+        # Палитра — второй признак образа (локация, стиль, предмет).
+        conn.executescript(_PALETTE_SCHEMA)
+        log.info("База обновлена: добавлены палитры картинок")
+
+
+def _migrate_profiles(conn: sqlite3.Connection) -> None:
+    """Добавить образу вид и разрешить имя быть пустым.
+
+    Таблицу приходится пересоздавать: у SQLite нельзя поменять
+    «NOT NULL UNIQUE» на пустое имя и нельзя добавить колонку с ограничением.
+    Пересоздание идёт при выключенных внешних ключах, иначе удаление старой
+    таблицы стёрло бы связи с картинками.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(character_profiles)")}
+    if "kind" in columns:
+        return
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    # legacy_alter_table: не трогать ссылки на таблицу в других таблицах —
+    # после переименования имя и так станет прежним.
+    conn.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE character_profiles_new (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                name       TEXT UNIQUE,
+                kind       TEXT NOT NULL DEFAULT 'person',
+                note       TEXT NOT NULL DEFAULT '',
+                ts         TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO character_profiles_new(id, name, kind, note, ts, updated_at)
+                SELECT id, NULLIF(name, ''), 'person', note, ts, updated_at
+                FROM character_profiles;
+            DROP TABLE character_profiles;
+            ALTER TABLE character_profiles_new RENAME TO character_profiles;
+            """
+        )
+    finally:
+        conn.execute("PRAGMA legacy_alter_table = OFF")
+        conn.execute("PRAGMA foreign_keys = ON")
+    log.info("База обновлена: у образов появился вид, имя может быть пустым")
 
 
 @contextmanager

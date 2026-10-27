@@ -140,12 +140,18 @@ CREATE TABLE IF NOT EXISTS image_vectors (
     ts       TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
--- Образ персонажа: набор опорных картинок, по которым она узнаёт его снова.
--- CLIP не отвечает «кто это», но отвечает «тот же ли это персонаж» — для этого
--- и нужен набор опор, а не одна похожая картинка.
+-- Образ: набор опорных картинок, по которым она узнаёт этот вид снова.
+-- Образ — не только персонаж: ещё локация, постройка, стиль, предмет.
+-- Вид (kind) решает, по каким признакам она узнаёт образ:
+--   person — смысл кадра (CLIP): тот же персонаж;
+--   place  — смысл кадра + цветовая гамма: тот же дом, та же улица;
+--   style  — смысл кадра + гамма: та же манера рисунка;
+--   thing  — смысл кадра + гамма: тот же предмет или вид вещей.
+-- Имя необязательно: бывает, что образ замечен раньше, чем назван.
 CREATE TABLE IF NOT EXISTS character_profiles (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    name       TEXT NOT NULL UNIQUE,       -- как она называет этот образ
+    name       TEXT UNIQUE,                 -- NULL — образ безымянный, имя дадут позже
+    kind       TEXT NOT NULL DEFAULT 'person',
     note       TEXT NOT NULL DEFAULT '',
     ts         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -160,6 +166,17 @@ CREATE TABLE IF NOT EXISTS character_profile_images (
 
 CREATE INDEX IF NOT EXISTS idx_profile_images_profile
     ON character_profile_images(profile_id);
+
+-- Цветовая гамма картинки: второй признак образа. У персонажа она меняется
+-- (позы, костюмы, свет), а у локации и постройки — устойчива, поэтому палитра
+-- обязательна для вида place/style/thing и не учитывается для person.
+CREATE TABLE IF NOT EXISTS image_palettes (
+    image_id INTEGER PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+    model    TEXT    NOT NULL DEFAULT '',
+    dim      INTEGER NOT NULL DEFAULT 0,
+    palette  BLOB    NOT NULL,
+    ts       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
 
 -- Профиль — короткие пары ключ/значение (имя, обращение, часовой пояс...)
 CREATE TABLE IF NOT EXISTS profile (

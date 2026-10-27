@@ -20,7 +20,7 @@ from typing import Any
 
 from ..channels.attachments import ATTACHMENT_DIR
 from ..db.db import get_kv, set_kv
-from . import vectors
+from . import palette, profiles, vectors
 from .store import MemoryFragment
 
 log = logging.getLogger(__name__)
@@ -526,6 +526,31 @@ def _remember_vector(
         return None
 
 
+def _remember_palette(
+    conn: sqlite3.Connection, image_id: int, payload: bytes
+) -> list[float] | None:
+    """Цветовая гамма картинки.
+
+    Считается всегда, даже когда CLIP выключен: палитра — второй признак
+    образа, и для локаций и стилей она обязательна.
+    """
+    if not payload or not image_id:
+        return None
+    try:
+        values = palette.histogram(payload)
+    except Exception as exc:  # noqa: BLE001 - палитра не важнее самой картинки
+        log.info("Палитра для картинки #%s не посчиталась: %s", image_id, exc)
+        return None
+    if not values:
+        return None
+    try:
+        palette.save(conn, int(image_id), values)
+    except Exception as exc:  # noqa: BLE001 - без палитры память живёт и дальше
+        log.info("Палитра для картинки #%s не сохранилась: %s", image_id, exc)
+        return None
+    return values
+
+
 def _link_similar(conn: sqlite3.Connection, image_id: int, vector: list[float]) -> None:
     """Отметить, на что это похоже: «я такое уже видела».
 
@@ -592,6 +617,21 @@ def embed_missing_images(conn: sqlite3.Connection, *, limit: int = 10) -> int:
         if not payload:
             continue
         if _remember_vector(conn, int(row["id"]), payload):
+            done += 1
+    return done
+
+
+def remember_missing_palettes(conn: sqlite3.Connection, *, limit: int = 10) -> int:
+    """Досчитать палитры у старых картинок: они появились до палитры.
+
+    Возвращает, сколько получилось. Как и отпечатки, это фоновая работа.
+    """
+    done = 0
+    for row in palette.missing(conn, limit=int(limit)):
+        payload = _read_bytes(str(row.get("path") or ""))
+        if not payload:
+            continue
+        if _remember_palette(conn, int(row["id"]), payload):
             done += 1
     return done
 
@@ -723,9 +763,29 @@ def remember_pictures(
         # Отпечаток — только у новой картинки: у повтора он уже есть, а
         # считать его снова значит платить временем за то же самое.
         if result["id"] and existing is None:
-            vector = _remember_vector(conn, int(result["id"]), _payload(bytes(data), path))
+            payload = _payload(bytes(data), path)
+            vector = _remember_vector(conn, int(result["id"]), payload)
+            values = _remember_palette(conn, int(result["id"]), payload)
             if vector:
                 _link_similar(conn, int(result["id"]), vector)
+                # Картинка может быть частью образа сама: узнать её и положить
+                # в опоры дешевле, чем просить об этом модель.
+                profiles.auto_assign(
+                    conn, int(result["id"]), vector, palette_values=values
+                )
+        elif result["id"]:
+            # Повтор: отпечаток уже есть, но образ мог появиться позже —
+            # тогда картинка сама в него вернётся.
+            vector = vectors.get(conn, int(result["id"]))
+            if vector:
+                values = palette.get(conn, int(result["id"]))
+                if values is None:
+                    values = _remember_palette(
+                        conn, int(result["id"]), _payload(bytes(data), path)
+                    )
+                profiles.auto_assign(
+                    conn, int(result["id"]), vector, palette_values=values
+                )
         if result["id"]:
             out.append(result)
     return out
@@ -1018,6 +1078,7 @@ __all__ = [
     "decay_images",
     "description_from_note",
     "embed_missing_images",
+    "remember_missing_palettes",
     "forget_image",
     "get_character_threshold",
     "get_similar_threshold",

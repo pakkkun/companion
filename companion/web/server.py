@@ -289,10 +289,25 @@ class ProfileRequest(BaseModel):
 
 
 class CharacterProfileRequest(BaseModel):
-    """Создать образ персонажа: имя и заметка."""
+    """Создать образ: имя (можно пустым), вид и заметка."""
 
-    name: str
+    name: str = ""
+    kind: str = "person"
     note: str = ""
+
+
+class ProfileUpdateRequest(BaseModel):
+    """Изменить образ: имя, вид или заметка. Пустое имя — безымянный."""
+
+    name: str | None = None
+    kind: str | None = None
+    note: str | None = None
+
+
+class ProfileReferencesRequest(BaseModel):
+    """Задать набор опор образа целиком."""
+
+    image_ids: list[int] = []
 
 
 class ProfileReferenceRequest(BaseModel):
@@ -302,7 +317,7 @@ class ProfileReferenceRequest(BaseModel):
 
 
 class ProfileCheckRequest(BaseModel):
-    """Проверить картинку: чей это персонаж."""
+    """Проверить картинку: чей это образ."""
 
     image_id: int
     profile: str = ""
@@ -1148,15 +1163,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         store.set_profile(conn, request.key, request.value)
         return {"ok": True}
 
-    # --- образы персонажей ---------------------------------------------------
+    # --- образы ---------------------------------------------------------------
 
     @app.get("/api/profiles")
     async def api_profiles() -> dict[str, Any]:
-        """Образы персонажей с их опорными картинками.
+        """Образы с их опорными картинками.
 
-        Образ — это набор картинок, по которым она узнаёт персонажа снова.
+        Образ — это узнаваемый вид: персонаж, локация, стиль, предмет.
         CLIP отвечает «тот же ли это персонаж», но не «кто это»: имя образа
-        задаёт человек.
+        задаёт человек — или приходит позже, если образ пока безымянный.
         """
         from ..memory.profiles import list_profiles
 
@@ -1166,14 +1181,46 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.post("/api/profiles")
     async def api_create_profile(request: CharacterProfileRequest) -> dict[str, Any]:
-        """Создать образ персонажа."""
+        """Создать образ. Имя можно не указывать — образ будет безымянным."""
         from ..memory.profiles import create_profile
 
         conn: sqlite3.Connection = state["conn"]
-        result = create_profile(conn, request.name, request.note)
+        result = create_profile(conn, request.name, request.note, request.kind)
         if not result.get("ok"):
             return {"ok": False, "error": result.get("reason", "не получилось")}
-        return {"ok": True, "id": result["id"], "name": result["name"]}
+        return {"ok": True, **result}
+
+    @app.patch("/api/profiles/{profile_id}")
+    async def api_update_profile(
+        profile_id: int, request: ProfileUpdateRequest
+    ) -> dict[str, Any]:
+        """Переименовать образ или сменить его вид."""
+        from ..memory.profiles import update_profile
+
+        conn: sqlite3.Connection = state["conn"]
+        result = update_profile(
+            conn,
+            profile_id,
+            name=request.name,
+            kind=request.kind,
+            note=request.note,
+        )
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("reason", "не получилось")}
+        return {"ok": True, **result}
+
+    @app.put("/api/profiles/{profile_id}/references")
+    async def api_set_profile_references(
+        profile_id: int, request: ProfileReferencesRequest
+    ) -> dict[str, Any]:
+        """Задать набор опор образа целиком: «переложить картинки»."""
+        from ..memory.profiles import set_references
+
+        conn: sqlite3.Connection = state["conn"]
+        result = set_references(conn, profile_id, list(request.image_ids or []))
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("reason", "не получилось")}
+        return {"ok": True, **result}
 
     @app.delete("/api/profiles/{profile_id}")
     async def api_delete_profile(profile_id: int) -> dict[str, Any]:
@@ -1217,7 +1264,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.post("/api/profiles/check")
     async def api_check_profile(request: ProfileCheckRequest) -> dict[str, Any]:
-        """Проверить картинку: чей это персонаж?
+        """Проверить картинку: чей это образ?
 
         Если образ не указан, проверяются все и отвечает ближайший.
         """

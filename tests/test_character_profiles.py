@@ -64,9 +64,19 @@ def test_a_profile_is_created_with_a_name(db: sqlite3.Connection):
     assert listed[0]["references"] == []
 
 
-def test_a_profile_without_a_name_is_refused(db: sqlite3.Connection):
-    """Без имени неясно, чей это образ."""
-    assert profiles.create_profile(db, "  ")["ok"] is False
+def test_a_profile_can_be_created_without_a_name(db: sqlite3.Connection):
+    """Образ бывает важным раньше, чем названным.
+
+    Увидела аниме-персонажа, имя узнала через месяц — значит, образ живёт
+    безымянным, и это не ошибка.
+    """
+    created = profiles.create_profile(db, "  ")
+    assert created["ok"] is True
+    assert created["name"] == ""
+    assert "Безымянный" in created["display_name"]
+    listed = profiles.list_profiles(db)
+    assert listed[0]["name"] == ""
+    assert listed[0]["display_name"].endswith(f"#{listed[0]['id']}")
 
 
 def test_two_profiles_cannot_share_a_name(db: sqlite3.Connection):
@@ -331,3 +341,255 @@ async def test_an_unknown_profile_is_reported_honestly(db: sqlite3.Connection, f
     )
     assert added["ok"] is False
     assert "не существует" in added["error"] or "нет" in added["error"]
+
+
+# --- вид образа, цветовая гамма, автодобавление -------------------------------
+
+# Две гаммы: красная и зелёная. Обе — из 108 корзин, как настоящие.
+RED = [1.0] + [0.0] * 107
+GREEN = [0.0] * 54 + [1.0] + [0.0] * 53
+
+
+@pytest.fixture()
+def fake_palette(monkeypatch):
+    """Палитра по байтам картинки: «a» и «b» красные, «c» и «d» зелёные."""
+    from companion.memory import palette
+
+    data = {b"a": RED, b"b": RED, b"c": GREEN, b"d": GREEN}
+    monkeypatch.setattr(
+        palette,
+        "histogram",
+        lambda payload: list(data.get(bytes(payload), [])) or None,
+    )
+
+
+def test_the_kind_of_a_profile_is_stored_and_shown(db: sqlite3.Connection):
+    """Вид образа — часть его сути: персонаж, локация, стиль или предмет."""
+    created = profiles.create_profile(db, "Наш дом", kind="place")
+    assert created["ok"] is True
+    assert created["kind"] == "place"
+    listed = profiles.list_profiles(db)
+    assert listed[0]["kind"] == "place"
+    assert listed[0]["kind_name"] == "локация"
+
+
+def test_the_kind_can_be_spelled_in_russian(db: sqlite3.Connection):
+    """Модель говорит по-русски: «локация» должна пониматься."""
+    created = profiles.create_profile(db, "Двор", kind="локация")
+    assert created["kind"] == "place"
+
+
+def test_an_unknown_kind_is_refused(db: sqlite3.Connection):
+    """Вид должен быть из известных, иначе правило узнавания неизвестно."""
+    created = profiles.create_profile(db, "Что-то", kind="абстракция")
+    assert created["ok"] is False
+    assert "вид" in created["reason"]
+
+
+def test_a_profile_can_be_named_later(db: sqlite3.Connection):
+    """Имя приходит позже — образ от этого не меняется."""
+    created = profiles.create_profile(db, "", kind="person")
+    renamed = profiles.rename_profile(db, int(created["id"]), "2B")
+    assert renamed["ok"] is True
+    assert renamed["name"] == "2B"
+    profile = profiles.get_profile(db, int(created["id"]))
+    assert profile["name"] == "2B"
+    assert profile["display_name"] == "2B"
+
+
+def test_two_unnamed_profiles_can_coexist(db: sqlite3.Connection):
+    """Два важных, но безымянных образа — не причина путаться."""
+    first = profiles.create_profile(db, "")
+    second = profiles.create_profile(db, "")
+    assert first["ok"] is True
+    assert second["ok"] is True
+    assert first["id"] != second["id"]
+    assert len(profiles.list_profiles(db)) == 2
+
+
+def test_the_palette_is_remembered_even_without_clip(db: sqlite3.Connection, fake_palette):
+    """Гамма считается всегда: CLIP ей не нужен."""
+    image_id = _remember(db, b"a", "красный кадр")
+    from companion.memory import palette
+
+    values = palette.get(db, image_id)
+    assert values is not None
+    assert len(values) == len(RED)
+
+
+def test_a_person_profile_ignores_the_palette(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """У персонажа гамма бесполезна: замер показал полное перекрытие.
+
+    Поэтому у образа-персонажа палитра не участвует в решении.
+    """
+    reference = _remember(db, b"a", "2B, вид спереди")
+    new = _remember(db, b"b", "2B, вид сбоку")
+    created = profiles.create_profile(db, "2B", kind="person")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    result = profiles.check_image(db, new, int(created["id"]))
+    assert result["matched"] is True
+    assert "palette_score" not in result
+
+
+def test_a_place_profile_needs_both_meaning_and_palette(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """Локация узнаётся и по смыслу, и по гамме."""
+    reference = _remember(db, b"a", "наш дом, днём")
+    new = _remember(db, b"b", "наш дом, вечером")
+    created = profiles.create_profile(db, "Наш дом", kind="place")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    result = profiles.check_image(db, new, int(created["id"]))
+    assert result["matched"] is True
+    assert result["palette_score"] == pytest.approx(1.0, abs=0.01)
+
+
+def test_a_place_profile_rejects_a_picture_with_another_palette(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """Похожий смысл, но чужая гамма — это чужая локация."""
+    reference = _remember(db, b"a", "наш дом, днём")
+    new = _remember(db, b"b", "наш дом, вечером")
+    created = profiles.create_profile(db, "Наш дом", kind="place")
+    profiles.add_reference(db, int(created["id"]), reference)
+    # Гамму новой картинки делаем зелёной: смысл тот же, гамма чужая.
+    from companion.memory import palette
+
+    palette.save(db, new, GREEN)
+
+    result = profiles.check_image(db, new, int(created["id"]))
+    assert result["matched"] is False
+    assert result["palette_score"] == pytest.approx(0.0, abs=0.01)
+
+
+def test_a_place_profile_rejects_a_picture_with_another_meaning(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """Та же гамма, но другой смысл — тоже не наш дом."""
+    reference = _remember(db, b"a", "наш дом, днём")
+    new = _remember(db, b"d", "наш дом, вечером")
+    created = profiles.create_profile(db, "Наш дом", kind="place")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    result = profiles.check_image(db, new, int(created["id"]))
+    assert result["matched"] is False
+
+
+def test_a_recognised_picture_joins_the_profile_by_itself(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """Узнанная картинка попадает в образ сама: опоры растут сами."""
+    reference = _remember(db, b"a", "2B, вид спереди")
+    created = profiles.create_profile(db, "2B")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    new = _remember(db, b"b", "2B, вид сбоку")
+    profile = profiles.get_profile(db, int(created["id"]))
+    assert new in [item["image_id"] for item in profile["references"]]
+
+
+def test_a_foreign_picture_does_not_join_the_profile(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """Чужая картинка в опоры не попадает: цена ошибки несимметрична."""
+    reference = _remember(db, b"a", "2B, вид спереди")
+    created = profiles.create_profile(db, "2B")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    foreign = _remember(db, b"d", "кот на подоконнике")
+    profile = profiles.get_profile(db, int(created["id"]))
+    assert foreign not in [item["image_id"] for item in profile["references"]]
+
+
+def test_a_recognised_place_joins_the_profile_by_itself(
+    db: sqlite3.Connection, fake_clip, fake_palette
+):
+    """Локация тоже пополняется сама: тот же дом, та же гамма."""
+    reference = _remember(db, b"a", "наш дом, днём")
+    created = profiles.create_profile(db, "Наш дом", kind="place")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    new = _remember(db, b"b", "наш дом, вечером")
+    profile = profiles.get_profile(db, int(created["id"]))
+    assert new in [item["image_id"] for item in profile["references"]]
+
+
+def test_removing_a_reference_removes_its_link(db: sqlite3.Connection, fake_clip):
+    """Связь картинки с образом не должна остаться после удаления опоры."""
+    reference = _remember(db, b"a", "2B, вид спереди")
+    created = profiles.create_profile(db, "2B")
+    profiles.add_reference(db, int(created["id"]), reference)
+    linked = db.execute(
+        "SELECT COUNT(*) AS c FROM image_links WHERE kind = 'profile' AND target_id = ?",
+        (int(created["id"]),),
+    ).fetchone()["c"]
+    assert linked == 1
+
+    assert profiles.remove_reference(db, int(created["id"]), reference) is True
+    left = db.execute(
+        "SELECT COUNT(*) AS c FROM image_links WHERE kind = 'profile' AND target_id = ?",
+        (int(created["id"]),),
+    ).fetchone()["c"]
+    assert left == 0
+
+
+def test_the_whole_set_of_references_can_be_replaced(db: sqlite3.Connection, fake_clip):
+    """Опоры можно переложить: старые уходят, новые встают на их место."""
+    first = _remember(db, b"a", "2B, вид спереди")
+    second = _remember(db, b"b", "2B, вид сбоку")
+    third = _remember(db, b"c", "другая девочка")
+    created = profiles.create_profile(db, "2B")
+    profiles.add_reference(db, int(created["id"]), first)
+    profiles.add_reference(db, int(created["id"]), second)
+
+    result = profiles.set_references(db, int(created["id"]), [third])
+    assert result["ok"] is True
+    profile = profiles.get_profile(db, int(created["id"]))
+    assert [item["image_id"] for item in profile["references"]] == [third]
+
+
+async def test_she_can_rename_a_profile_and_change_its_kind(
+    db: sqlite3.Connection, fake_clip
+):
+    """Инструменты: дать имя позже и понять, что это локация."""
+    tools = _tools()
+    created = await tools.get("image.profile_create").handler(name="", kind="person", conn=db)
+
+    renamed = await tools.get("image.profile_rename").handler(
+        profile=str(created["id"]), name="Наш дом", kind="place", conn=db
+    )
+    assert renamed["ok"] is True
+    listed = await tools.get("image.profile_list").handler(conn=db)
+    assert listed["items"][0]["name"] == "Наш дом"
+    assert listed["items"][0]["kind"] == "place"
+
+
+async def test_she_can_clean_a_profile(db: sqlite3.Connection, fake_clip):
+    """Инструменты: убрать лишнюю опору и задать набор целиком."""
+    first = _remember(db, b"a", "2B, вид спереди")
+    second = _remember(db, b"b", "2B, вид сбоку")
+    third = _remember(db, b"c", "другая девочка")
+    tools = _tools()
+    await tools.get("image.profile_create").handler(name="2B", conn=db)
+    await tools.get("image.profile_add").handler(
+        profile="2B", image_id=first, conn=db
+    )
+    await tools.get("image.profile_add").handler(
+        profile="2B", image_id=second, conn=db
+    )
+
+    removed = await tools.get("image.profile_remove").handler(
+        profile="2B", image_id=second, conn=db
+    )
+    assert removed["ok"] is True
+
+    replaced = await tools.get("image.profile_set").handler(
+        profile="2B", image_ids=[third], conn=db
+    )
+    assert replaced["ok"] is True
+    listed = await tools.get("image.profile_list").handler(conn=db)
+    assert [item["image_id"] for item in listed["items"][0]["references"]] == [third]

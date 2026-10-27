@@ -1,4 +1,8 @@
-"""Образ персонажа: набор опорных картинок, по которым она узнаёт его снова.
+"""Образ: набор опорных картинок, по которым она узнаёт этот вид снова.
+
+Образ — не только персонаж. Это может быть локация, постройка, стиль, предмет,
+и даже безымянный образ: увидела аниме-девушку, решила, что это важно, и
+запомнила; имя узнала через месяц. Признаки образа зависят от его вида.
 
 Правило одно: **картинка принадлежит образу, если она ближе к образу, чем к
 любой другой картинке, которую она знает**. Не «похожа», а именно ближе.
@@ -33,6 +37,23 @@ leave-one-out, «остальное» = чужие плюс те арты 2B, ч
 обучения: узнанную картинку стоит добавить в образ, и тогда следующая будет
 узнана лучше.
 
+**Локация, стиль, предмет** (``place``, ``style``, ``thing``) — смысл кадра
+плюс цветовая гамма. CLIP для таких видов один не работает: две фотографии
+одной улицы с разных ракурсов он считает разными, а две разные улицы в одном
+городе — похожими. Палитра ведёт себя наоборот: у персонажа она меняется
+(позы, костюмы, свет), а у места — устойчива.
+
+Замер палитры (гистограмма HSV 12x3x3, сравнение — пересечение гистограмм):
+персонаж (13 артов против 12 чужих) — свои пары 0.07–0.90, пересечение с
+чужими до 0.92, перекрытие полное, палитра бесполезна; сцены (лес, пустыня,
+ночной город, закат, снег) — свои 0.95–1.00, чужие 0.001.
+
+Замер совместного правила на шести синтетических местах (24 своих и 120 чужих
+кадров): CLIP >= 0.92 и палитра >= 0.40 — свои 24/24, чужие 0/120; на 25
+настоящих фотографиях (каждая — отдельное «место») чужих принято 0/600.
+Настоящих локаций в выборке не было, пороги взяты с синтетики, поэтому они
+строгие: лучше промолчать, чем приписать чужую улицу.
+
 Чего CLIP не умеет: отвечать на вопрос «кто это». Он отвечает на вопрос
 «тот же ли это персонаж». Имя, внешность и характер она узнаёт сама — по
 описанию картинки, по подписи, по тому, что ей сказали. Поэтому образ — это
@@ -49,9 +70,53 @@ import logging
 import sqlite3
 from typing import Any
 
-from . import vectors
+from . import palette, vectors
 
 log = logging.getLogger(__name__)
+
+# Виды образа. Вид решает, по каким признакам образ узнаётся:
+#   person — смысл кадра (CLIP): тот же персонаж;
+#   place  — смысл кадра и цветовая гамма: тот же дом, та же улица;
+#   style  — смысл кадра и гамма: та же манера рисунка;
+#   thing  — смысл кадра и гамма: тот же предмет или вид вещей.
+KINDS = ("person", "place", "style", "thing")
+KIND_NAMES = {
+    "person": "персонаж",
+    "place": "локация",
+    "style": "стиль",
+    "thing": "предмет",
+}
+# Виды, где цветовая гамма обязательна: у персонажа она бесполезна
+# (замер: перекрытие с чужими картинками полное).
+PALETTE_KINDS = {"place", "style", "thing"}
+# Слова, которыми образ называют вслух: модель может сказать «локация»
+# или «персонаж», а в базе лежит английский вид.
+KIND_ALIASES = {
+    "person": "person",
+    "персонаж": "person",
+    "персонажи": "person",
+    "character": "person",
+    "люди": "person",
+    "persona": "person",
+    "place": "place",
+    "локация": "place",
+    "локации": "place",
+    "место": "place",
+    "места": "place",
+    "location": "place",
+    "постройка": "place",
+    "building": "place",
+    "style": "style",
+    "стиль": "style",
+    "стилистика": "style",
+    "манера": "style",
+    "thing": "thing",
+    "предмет": "thing",
+    "предметы": "thing",
+    "вещь": "thing",
+    "вещи": "thing",
+    "object": "thing",
+}
 
 
 # --- настройки ---------------------------------------------------------------
@@ -72,31 +137,191 @@ def _thresholds() -> tuple[float, float]:
     return float(cfg.image_profile_min_score), float(cfg.image_profile_margin)
 
 
+def _auto_thresholds() -> tuple[bool, float, float]:
+    """(добавлять ли сама, минимальная близость, минимальный запас).
+
+    Автодобавление строже проверки: картинка должна не просто быть похожей,
+    но и явно ближе к образу, чем ко всему остальному. Замер в живом протоколе
+    (300+ проверок): score >= 0.80 и gap >= 0 дали 0 ложных добавлений.
+    """
+    from ..config import load_memory
+
+    cfg = load_memory()
+    return (
+        bool(cfg.image_profile_auto_add),
+        float(cfg.image_profile_auto_add_min_score),
+        float(cfg.image_profile_auto_add_margin),
+    )
+
+
+def _place_thresholds() -> tuple[float, float, float]:
+    """(порог CLIP, порог палитры, запас) для видов, где нужна цветовая гамма.
+
+    Замер на шести синтетических местах (24 своих и 120 чужих кадров):
+    CLIP >= 0.92 и палитра >= 0.40 — свои 24/24, чужие 0/120.
+    """
+    from ..config import load_memory
+
+    cfg = load_memory()
+    return (
+        float(cfg.image_profile_place_clip_min),
+        float(cfg.image_profile_place_palette_min),
+        float(cfg.image_profile_place_margin),
+    )
+
+
+def _normalize_kind(kind: str) -> str:
+    """Вид образа по-русски или по-английски. Пусто — персонаж."""
+    text = str(kind or "").strip().lower()
+    if not text:
+        return "person"
+    return KIND_ALIASES.get(text, "")
+
+
+def display_name(name: str | None, profile_id: int) -> str:
+    """Как показывать образ: имя, а у безымянного — номер."""
+    clean = str(name or "").strip()
+    return clean or f"Безымянный образ #{int(profile_id)}"
+
+
 # --- профили -----------------------------------------------------------------
 
 
-def create_profile(conn: sqlite3.Connection, name: str, note: str = "") -> dict[str, Any]:
-    """Создать образ. Имя — как она его называет: «2B», «девочка с PureRef»."""
+def create_profile(
+    conn: sqlite3.Connection,
+    name: str,
+    note: str = "",
+    kind: str = "person",
+) -> dict[str, Any]:
+    """Создать образ.
+
+    Имя необязательно: бывает, что образ замечен раньше, чем назван (увидела
+    аниме-девушку, имя узнала через месяц). Безымянных образов может быть
+    сколько угодно — имя приходит позже.
+
+    Вид (``kind``) решает, по каким признакам образ узнаётся: персонаж — по
+    смыслу кадра, локация, стиль и предмет — по смыслу и по цветовой гамме.
+    """
     clean = str(name or "").strip()[:80]
-    if not clean:
-        return {"ok": False, "reason": "образу нужно имя"}
-    existing = conn.execute(
-        "SELECT id FROM character_profiles WHERE name = ?", (clean,)
-    ).fetchone()
-    if existing is not None:
+    kind_key = _normalize_kind(kind)
+    if not kind_key:
         return {
             "ok": False,
-            "reason": "образ с таким именем уже есть",
-            "id": int(existing["id"]),
+            "reason": f"неизвестный вид образа: {kind}. Виды: {', '.join(KINDS)}",
         }
+    if clean:
+        existing = conn.execute(
+            "SELECT id FROM character_profiles WHERE name = ?", (clean,)
+        ).fetchone()
+        if existing is not None:
+            return {
+                "ok": False,
+                "reason": "образ с таким именем уже есть",
+                "id": int(existing["id"]),
+            }
     cur = conn.execute(
-        "INSERT INTO character_profiles(name, note, ts, updated_at) "
-        "VALUES (?, ?, datetime('now'), datetime('now'))",
-        (clean, str(note or "").strip()[:400]),
+        "INSERT INTO character_profiles(name, kind, note, ts, updated_at) "
+        "VALUES (?, ?, ?, datetime('now'), datetime('now'))",
+        (clean or None, kind_key, str(note or "").strip()[:400]),
     )
     profile_id = int(cur.lastrowid or 0)
-    log.info("Создан образ персонажа «%s» (#%s)", clean, profile_id)
-    return {"ok": True, "id": profile_id, "name": clean}
+    log.info(
+        "Создан образ «%s» (#%s, вид: %s)",
+        display_name(clean, profile_id),
+        profile_id,
+        kind_key,
+    )
+    return {
+        "ok": True,
+        "id": profile_id,
+        "name": clean,
+        "display_name": display_name(clean, profile_id),
+        "kind": kind_key,
+    }
+
+
+def rename_profile(conn: sqlite3.Connection, profile_id: int, name: str) -> dict[str, Any]:
+    """Дать образу имя — или имя пришло позже, или переименовали.
+
+    Пустое имя снова делает образ безымянным: имя может и отмениться.
+    """
+    profile = get_profile(conn, profile_id)
+    if profile is None:
+        return {"ok": False, "reason": "образа с таким id нет"}
+    clean = str(name or "").strip()[:80]
+    if clean:
+        existing = conn.execute(
+            "SELECT id FROM character_profiles WHERE name = ? AND id != ?",
+            (clean, int(profile_id)),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "ok": False,
+                "reason": "образ с таким именем уже есть",
+                "id": int(existing["id"]),
+            }
+    conn.execute(
+        "UPDATE character_profiles SET name = ?, updated_at = datetime('now') WHERE id = ?",
+        (clean or None, int(profile_id)),
+    )
+    log.info(
+        "Образ #%s теперь «%s»", int(profile_id), display_name(clean, int(profile_id))
+    )
+    return {
+        "ok": True,
+        "id": int(profile_id),
+        "name": clean,
+        "display_name": display_name(clean, int(profile_id)),
+    }
+
+
+def set_kind(conn: sqlite3.Connection, profile_id: int, kind: str) -> dict[str, Any]:
+    """Сменить вид образа: например, оказалось, что это локация, а не персонаж."""
+    if get_profile(conn, profile_id) is None:
+        return {"ok": False, "reason": "образа с таким id нет"}
+    kind_key = _normalize_kind(kind)
+    if not kind_key:
+        return {
+            "ok": False,
+            "reason": f"неизвестный вид образа: {kind}. Виды: {', '.join(KINDS)}",
+        }
+    conn.execute(
+        "UPDATE character_profiles SET kind = ?, updated_at = datetime('now') WHERE id = ?",
+        (kind_key, int(profile_id)),
+    )
+    log.info("У образа #%s теперь вид: %s", int(profile_id), kind_key)
+    return {"ok": True, "id": int(profile_id), "kind": kind_key}
+
+
+def update_profile(
+    conn: sqlite3.Connection,
+    profile_id: int,
+    *,
+    name: str | None = None,
+    kind: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Изменить образ: имя, вид, заметка. None — не трогать.
+
+    Пустая строка в имени означает «сделать безымянным», а не «не менять».
+    """
+    if get_profile(conn, profile_id) is None:
+        return {"ok": False, "reason": "образа с таким id нет"}
+    if name is not None:
+        result = rename_profile(conn, profile_id, name)
+        if not result.get("ok"):
+            return result
+    if kind is not None:
+        result = set_kind(conn, profile_id, kind)
+        if not result.get("ok"):
+            return result
+    if note is not None:
+        conn.execute(
+            "UPDATE character_profiles SET note = ?, updated_at = datetime('now') WHERE id = ?",
+            (str(note or "").strip()[:400], int(profile_id)),
+        )
+    profile = get_profile(conn, profile_id) or {}
+    return {"ok": True, "id": int(profile_id), "profile": profile}
 
 
 def delete_profile(conn: sqlite3.Connection, profile_id: int) -> bool:
@@ -110,41 +335,40 @@ def delete_profile(conn: sqlite3.Connection, profile_id: int) -> bool:
 def list_profiles(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Все образы с их опорами."""
     rows = conn.execute(
-        "SELECT id, name, note, ts, updated_at FROM character_profiles ORDER BY name"
+        "SELECT id, name, kind, note, ts, updated_at FROM character_profiles "
+        "ORDER BY name IS NULL, name, id"
     ).fetchall()
-    result = []
-    for row in rows:
-        profile_id = int(row["id"])
-        result.append(
-            {
-                "id": profile_id,
-                "name": str(row["name"] or ""),
-                "note": str(row["note"] or ""),
-                "ts": str(row["ts"] or ""),
-                "updated_at": str(row["updated_at"] or ""),
-                "references": profile_references(conn, profile_id),
-            }
-        )
-    return result
+    return [_profile_view(conn, row) for row in rows]
+
+
+def _profile_view(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
+    """Карточка образа: имя, вид, заметка, опоры и цветовая гамма."""
+    profile_id = int(row["id"])
+    name = str(row["name"] or "")
+    kind = str(row["kind"] or "person")
+    return {
+        "id": profile_id,
+        "name": name,
+        "display_name": display_name(name, profile_id),
+        "kind": kind,
+        "kind_name": KIND_NAMES.get(kind, kind),
+        "note": str(row["note"] or ""),
+        "ts": str(row["ts"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+        "references": profile_references(conn, profile_id),
+        "palette": profile_palette_description(conn, profile_id),
+    }
 
 
 def get_profile(conn: sqlite3.Connection, profile_id: int) -> dict[str, Any] | None:
     """Один образ с опорами."""
     row = conn.execute(
-        "SELECT id, name, note, ts, updated_at FROM character_profiles WHERE id = ?",
+        "SELECT id, name, kind, note, ts, updated_at FROM character_profiles WHERE id = ?",
         (int(profile_id),),
     ).fetchone()
     if row is None:
         return None
-    profile_id = int(row["id"])
-    return {
-        "id": profile_id,
-        "name": str(row["name"] or ""),
-        "note": str(row["note"] or ""),
-        "ts": str(row["ts"] or ""),
-        "updated_at": str(row["updated_at"] or ""),
-        "references": profile_references(conn, profile_id),
-    }
+    return _profile_view(conn, row)
 
 
 # --- опорные картинки --------------------------------------------------------
@@ -154,10 +378,12 @@ def profile_references(conn: sqlite3.Connection, profile_id: int) -> list[dict[s
     """Опорные картинки образа."""
     rows = conn.execute(
         "SELECT r.image_id, r.ts, a.description, a.path, a.importance, "
-        "(v.image_id IS NOT NULL) AS has_vector "
+        "(v.image_id IS NOT NULL) AS has_vector, "
+        "(p.image_id IS NOT NULL) AS has_palette "
         "FROM character_profile_images r "
         "JOIN attachments a ON a.id = r.image_id "
         "LEFT JOIN image_vectors v ON v.image_id = r.image_id "
+        "LEFT JOIN image_palettes p ON p.image_id = r.image_id "
         "WHERE r.profile_id = ? ORDER BY r.image_id",
         (int(profile_id),),
     ).fetchall()
@@ -168,10 +394,39 @@ def profile_references(conn: sqlite3.Connection, profile_id: int) -> list[dict[s
             "path": str(row["path"] or ""),
             "importance": float(row["importance"] or 0.0),
             "has_vector": bool(row["has_vector"]),
+            "has_palette": bool(row["has_palette"]),
             "ts": str(row["ts"] or ""),
         }
         for row in rows
     ]
+
+
+def _reference_palettes(
+    conn: sqlite3.Connection, profile_id: int
+) -> list[list[float]]:
+    """Палитры опор образа: цветовая гамма, накопленная опорами."""
+    rows = conn.execute(
+        "SELECT p.palette FROM character_profile_images r "
+        "JOIN image_palettes p ON p.image_id = r.image_id "
+        "WHERE r.profile_id = ?",
+        (int(profile_id),),
+    ).fetchall()
+    out: list[list[float]] = []
+    for row in rows:
+        values = palette.decode(row["palette"])
+        if values:
+            out.append(values)
+    return out
+
+
+def profile_palette(conn: sqlite3.Connection, profile_id: int) -> list[float]:
+    """Центроид палитр образа: «гамма этого вида»."""
+    return palette.centroid(_reference_palettes(conn, profile_id))
+
+
+def profile_palette_description(conn: sqlite3.Connection, profile_id: int) -> str:
+    """Гамма образа словами: «тёмно-зелёный, серый»."""
+    return palette.describe(profile_palette(conn, profile_id))
 
 
 def add_reference(
@@ -181,7 +436,8 @@ def add_reference(
 
     Отпечаток нужен сразу: без него образ ничего не сможет узнавать. Если его
     ещё нет (картинку только что прислали), считаем сейчас — это и есть тот
-    случай, ради которого образ и создаётся.
+    случай, ради которого образ и создаётся. Палитра тоже досчитывается: для
+    локаций и стилей она обязательна.
     """
     profile = get_profile(conn, profile_id)
     if profile is None:
@@ -198,6 +454,8 @@ def add_reference(
                 "ok": False,
                 "reason": "у картинки не получилось посчитать отпечаток (CLIP недоступен?)",
             }
+    if palette.get(conn, image_id) is None:
+        _palette_from_file(conn, image_id, str(row["path"] or ""))
     conn.execute(
         "INSERT OR IGNORE INTO character_profile_images(profile_id, image_id, ts) "
         "VALUES (?, ?, datetime('now'))",
@@ -207,7 +465,8 @@ def add_reference(
         "UPDATE character_profiles SET updated_at = datetime('now') WHERE id = ?",
         (int(profile_id),),
     )
-    log.info("Картинка #%s добавлена в образ «%s»", image_id, profile["name"])
+    _link_profile(conn, image_id, int(profile_id))
+    log.info("Картинка #%s добавлена в образ «%s»", image_id, profile["display_name"])
     return {
         "ok": True,
         "profile_id": int(profile_id),
@@ -227,8 +486,65 @@ def remove_reference(conn: sqlite3.Connection, profile_id: int, image_id: int) -
             "UPDATE character_profiles SET updated_at = datetime('now') WHERE id = ?",
             (int(profile_id),),
         )
+        _unlink_profile(conn, int(image_id), int(profile_id))
         return True
     return False
+
+
+def set_references(
+    conn: sqlite3.Connection, profile_id: int, image_ids: list[int]
+) -> dict[str, Any]:
+    """Задать набор опор образа целиком: «переложить картинки».
+
+    Старые опоры уходят, новые встают на их место. Так она чинит образ,
+    перетасовывая картинки между образами, не оставляя лишних копий.
+    """
+    profile = get_profile(conn, profile_id)
+    if profile is None:
+        return {"ok": False, "reason": "образа с таким id нет"}
+    wanted: list[int] = []
+    for raw in image_ids or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in wanted:
+            wanted.append(value)
+    old = [int(row["image_id"]) for row in profile_references(conn, profile_id)]
+    for image_id in old:
+        if image_id not in wanted:
+            remove_reference(conn, profile_id, image_id)
+    added = 0
+    failed: list[int] = []
+    for image_id in wanted:
+        result = add_reference(conn, profile_id, image_id)
+        if result.get("ok"):
+            added += 1
+        else:
+            failed.append(image_id)
+    return {
+        "ok": not failed,
+        "profile_id": int(profile_id),
+        "added": added,
+        "removed": len([i for i in old if i not in wanted]),
+        "failed": failed,
+        "references": len(profile_references(conn, profile_id)),
+    }
+
+
+def _link_profile(conn: sqlite3.Connection, image_id: int, profile_id: int) -> None:
+    """Пометить связь картинки с образом: «это опора такого-то образа»."""
+    from .images import link_image
+
+    link_image(conn, int(image_id), "profile", int(profile_id))
+
+
+def _unlink_profile(conn: sqlite3.Connection, image_id: int, profile_id: int) -> None:
+    """Убрать связь картинки с образом."""
+    conn.execute(
+        "DELETE FROM image_links WHERE image_id = ? AND kind = 'profile' AND target_id = ?",
+        (int(image_id), int(profile_id)),
+    )
 
 
 def _embed_from_file(conn: sqlite3.Connection, image_id: int, path: str) -> bool:
@@ -244,6 +560,25 @@ def _embed_from_file(conn: sqlite3.Connection, image_id: int, path: str) -> bool
     payload = saved[0]
     vector = vectors.embed_file(conn, image_id, payload)
     return bool(vector)
+
+
+def _palette_from_file(conn: sqlite3.Connection, image_id: int, path: str) -> bool:
+    """Посчитать палитру картинки по сохранённому файлу.
+
+    Палитра не зависит от CLIP: она считается всегда, даже когда CLIP выключен.
+    """
+    if not path:
+        return False
+    from ..channels.attachments import read_saved_image
+
+    saved = read_saved_image(path)
+    if not saved:
+        return False
+    values = palette.histogram(saved[0])
+    if not values:
+        return False
+    palette.save(conn, image_id, values)
+    return True
 
 
 # --- узнавание ---------------------------------------------------------------
@@ -292,14 +627,28 @@ def match_vector(
     vector: list[float],
     *,
     exclude_image: int = 0,
+    palette_values: list[float] | None = None,
+    image_id: int = 0,
 ) -> dict[str, Any]:
     """Отнести отпечаток к образу или нет.
 
-    Правило: картинка принадлежит образу, если она ближе к его опорам, чем к
-    любой другой картинке, которую она знает, — и при этом не слишком далеко
-    от опор в абсолютном смысле.
+    Правило зависит от вида образа:
+
+    * ``person`` — картинка принадлежит образу, если она ближе к его опорам,
+      чем к любой другой картинке, которую она знает, — и не слишком далеко
+      от опор в абсолютном смысле.
+    * ``place`` / ``style`` / ``thing`` — похожа по смыслу (CLIP) **и** по
+      цветовой гамме, и то же самое с запасом относительно остальных.
+
+    Палитра передаётся отдельно (``palette_values``), когда она уже посчитана:
+    при разборе новой картинки это дешевле, чем читать её из базы.
     """
+    profile = get_profile(conn, profile_id)
+    if profile is None:
+        return {"ok": False, "matched": False, "reason": "образа с таким id нет"}
+    kind = str(profile.get("kind") or "person")
     min_score, margin = _thresholds()
+    clip_min, palette_min, place_margin = _place_thresholds()
     refs, ref_ids = _reference_vectors(conn, profile_id)
     if not vector or not refs:
         return {
@@ -331,10 +680,10 @@ def match_vector(
             best_other = score
             best_other_id = image_id
     gap = profile_score - best_other if best_other >= 0 else profile_score
-    matched = profile_score >= min_score and gap > margin
-    return {
+    result: dict[str, Any] = {
         "ok": True,
-        "matched": bool(matched),
+        "matched": False,
+        "kind": kind,
         "score": round(float(profile_score), 3),
         "other_score": round(float(best_other), 3) if best_other >= 0 else None,
         "gap": round(float(gap), 3),
@@ -343,6 +692,34 @@ def match_vector(
         "min_score": min_score,
         "margin": margin,
     }
+    if kind in PALETTE_KINDS:
+        values = palette_values
+        if values is None and image_id:
+            values = palette.get(conn, image_id)
+        center_palette = profile_palette(conn, profile_id)
+        if not values or not center_palette:
+            return {
+                **result,
+                "ok": False,
+                "matched": False,
+                "reason": "у картинки или образа нет палитры",
+            }
+        palette_score = palette.similarity(values, center_palette)
+        matched = (
+            profile_score >= clip_min
+            and palette_score >= palette_min
+            and gap >= place_margin
+        )
+        return {
+            **result,
+            "matched": bool(matched),
+            "palette_score": round(float(palette_score), 3),
+            "clip_min": clip_min,
+            "palette_min": palette_min,
+            "place_margin": place_margin,
+        }
+    matched = profile_score >= min_score and gap > margin
+    return {**result, "matched": bool(matched)}
 
 
 def check_image(
@@ -374,27 +751,33 @@ def check_image(
         profile = get_profile(conn, profile_id)
         if profile is None:
             return {"ok": False, "reason": "образа с таким id нет"}
-        result = match_vector(conn, profile_id, vector, exclude_image=image_id)
+        result = match_vector(conn, profile_id, vector, exclude_image=image_id, image_id=image_id)
         return {
             **result,
             "image_id": image_id,
             "profile_id": int(profile_id),
-            "profile_name": profile["name"],
+            "profile_name": profile["display_name"],
+            "profile_kind": profile["kind"],
         }
 
     checks = []
-    for row in conn.execute("SELECT id, name FROM character_profiles ORDER BY name"):
+    for row in conn.execute(
+        "SELECT id, name, kind FROM character_profiles ORDER BY name IS NULL, name, id"
+    ):
         result = match_vector(
-            conn, int(row["id"]), vector, exclude_image=image_id
+            conn, int(row["id"]), vector, exclude_image=image_id, image_id=image_id
         )
         if result.get("ok"):
             checks.append(
                 {
                     "profile_id": int(row["id"]),
-                    "profile_name": str(row["name"] or ""),
+                    "profile_name": display_name(str(row["name"] or ""), int(row["id"])),
+                    "profile_kind": str(row["kind"] or "person"),
                     "matched": bool(result["matched"]),
                     "score": result["score"],
                     "other_score": result["other_score"],
+                    "gap": result["gap"],
+                    "palette_score": result.get("palette_score"),
                 }
             )
     if not checks:
@@ -407,20 +790,117 @@ def check_image(
         "matched": any(item["matched"] for item in checks),
         "profile_id": best["profile_id"],
         "profile_name": best["profile_name"],
+        "profile_kind": best["profile_kind"],
         "score": best["score"],
         "other_score": best["other_score"],
+        "gap": best["gap"],
         "checks": checks,
     }
 
 
+def auto_assign(
+    conn: sqlite3.Connection,
+    image_id: int,
+    vector: list[float],
+    *,
+    palette_values: list[float] | None = None,
+) -> list[dict[str, Any]]:
+    """Положить картинку в образы, которым она явно принадлежит.
+
+    Правило строгое, потому что цена ошибки несимметрична: лишняя чужая
+    картинка в опорах портит образ надолго, а забытая своя попадёт туда при
+    следующем показе.
+
+    Для персонажа: близость к образу не меньше порога **и** запас относительно
+    всех остальных картинок. Замер в живом протоколе (300+ проверок): при
+    score >= 0.80 и gap >= 0 ложных добавлений не было ни одного.
+
+    Для локаций, стилей и предметов: похоже по смыслу и по цветовой гамме
+    (замер: свои 24/24, чужие 0/120).
+    """
+    if not vector:
+        return []
+    enabled, auto_min, auto_margin = _auto_thresholds()
+    if not enabled:
+        return []
+    clip_min, palette_min, place_margin = _place_thresholds()
+    assigned: list[dict[str, Any]] = []
+    for row in conn.execute(
+        "SELECT id, name, kind FROM character_profiles ORDER BY id"
+    ).fetchall():
+        profile_id = int(row["id"])
+        kind = str(row["kind"] or "person")
+        already = conn.execute(
+            "SELECT 1 FROM character_profile_images WHERE profile_id = ? AND image_id = ?",
+            (profile_id, int(image_id)),
+        ).fetchone()
+        if already is not None:
+            continue
+        result = match_vector(
+            conn,
+            profile_id,
+            vector,
+            exclude_image=int(image_id),
+            palette_values=palette_values,
+            image_id=int(image_id),
+        )
+        if not result.get("ok"):
+            continue
+        score = float(result.get("score") or 0.0)
+        gap = float(result.get("gap") or 0.0)
+        if kind in PALETTE_KINDS:
+            palette_score = float(result.get("palette_score") or 0.0)
+            fits = (
+                score >= clip_min
+                and palette_score >= palette_min
+                and gap >= place_margin
+            )
+        else:
+            fits = score >= auto_min and gap >= auto_margin
+        if not fits:
+            continue
+        added = add_reference(conn, profile_id, int(image_id))
+        if not added.get("ok"):
+            continue
+        assigned.append(
+            {
+                "profile_id": profile_id,
+                "profile_name": display_name(str(row["name"] or ""), profile_id),
+                "kind": kind,
+                "score": round(score, 3),
+                "gap": round(gap, 3),
+                "palette_score": result.get("palette_score"),
+            }
+        )
+        log.info(
+            "Картинка #%s сама попала в образ «%s» (вид: %s, близость %.3f)",
+            int(image_id),
+            display_name(str(row["name"] or ""), profile_id),
+            kind,
+            score,
+        )
+    return assigned
+
+
 __all__ = [
+    "KINDS",
+    "KIND_NAMES",
+    "PALETTE_KINDS",
     "add_reference",
+    "auto_assign",
     "check_image",
     "create_profile",
     "delete_profile",
+    "display_name",
     "get_profile",
     "list_profiles",
     "match_vector",
+    "profile_palette",
+    "profile_palette_description",
     "profile_references",
     "remove_reference",
+    "rename_profile",
+    "set_kind",
+    "set_references",
+    "update_profile",
 ]

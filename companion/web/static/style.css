@@ -198,7 +198,7 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 }
 .image-actions button:hover { border-color: var(--accent); }
 
-/* Образы персонажей: карточка образа и его опорные картинки */
+/* Образы: карточка образа и его опорные картинки */
 .profile-card {
   background: #12151a; border: 1px solid var(--line); border-radius: 10px;
   padding: 9px 11px; margin-bottom: 8px;

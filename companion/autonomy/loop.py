@@ -848,11 +848,15 @@ class AutonomyLoop:
             set_kv(self.conn, "knowledge:last_tidy", str(time.time()))
             # Картинки, которые появились до CLIP, остаются без отпечатка.
             # Досчитываем понемногу здесь: это фоновая работа, а не ответ.
-            from ..memory.images import embed_missing_images
+            from ..memory.images import embed_missing_images, remember_missing_palettes
 
             embedded = embed_missing_images(self.conn, limit=10)
             if embedded:
                 log.info("Отпечатки старых картинок досчитаны: %d", embedded)
+            # Палитра — второй признак образа (локация, стиль, предмет).
+            paletted = remember_missing_palettes(self.conn, limit=10)
+            if paletted:
+                log.info("Палитры старых картинок досчитаны: %d", paletted)
             report = await organize(self.conn, self.router)
             if report.get("ok") and any(
                 report.get(key) for key in ("updated", "moved", "deleted")

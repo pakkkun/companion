@@ -49,6 +49,22 @@ const api = {
     const res = await fetch(path, { method: "DELETE" });
     return res.json();
   },
+  async patch(path, body) {
+    const res = await fetch(path, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    });
+    return res.json();
+  },
+  async put(path, body) {
+    const res = await fetch(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    });
+    return res.json();
+  },
 };
 
 /* --- вкладки --- */
@@ -1050,19 +1066,14 @@ async function refreshImages(query) {
       refreshImages($("#image-query").value.trim());
     });
   }
-  // Образы: добавить картинку в выбранный образ и проверить, чей это персонаж.
+  // Образы: добавить картинку в выбранный образ и проверить, чей это образ.
   $$("[data-image-profile-add]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       const card = btn.closest(".image-card");
       const select = card ? card.querySelector("[data-profile-pick]") : null;
-      const name = select ? select.value : "";
-      if (!name) {
-        profileStatus("сначала создай образ — тогда есть, куда добавлять", true);
-        return;
-      }
-      const profileId = profileIdByName(name);
+      const profileId = select ? Number(select.value) : 0;
       if (!profileId) {
-        profileStatus(`образа «${name}» нет`, true);
+        profileStatus("сначала создай образ — тогда есть, куда добавлять", true);
         return;
       }
       btn.disabled = true;
@@ -1074,7 +1085,10 @@ async function refreshImages(query) {
         profileStatus(res.error || "не получилось добавить", true);
         return;
       }
-      profileStatus(`картинка #${btn.dataset.imageProfileAdd} — в образ «${name}»`);
+      const picked = profileItems.find((item) => Number(item.id) === profileId);
+      profileStatus(
+        `картинка #${btn.dataset.imageProfileAdd} — в образ «${picked ? picked.display_name : profileId}»`,
+      );
       await refreshProfiles();
     }),
   );
@@ -1122,12 +1136,12 @@ function renderImageCard(img) {
     `<button data-image-forget="${esc(img.id)}" title="забыть: убрать из памяти, файл — в мусорку">✕</button>` +
     `<select class="profile-pick" data-profile-pick="${esc(img.id)}" title="в какой образ добавить">${profileOptions()}</select>` +
     `<button data-image-profile-add="${esc(img.id)}" title="добавить в выбранный образ">◈</button>` +
-    `<button data-image-profile-check="${esc(img.id)}" title="проверить, чей это персонаж">?</button>` +
+    `<button data-image-profile-check="${esc(img.id)}" title="проверить, чей это образ">?</button>` +
     `</div></div>`
   );
 }
 
-/* --- образы персонажей ---------------------------------------------------- */
+/* --- образы ---------------------------------------------------------------- */
 
 // Образы нужны в двух местах: свой блок наверху и выбор в карточке картинки.
 // Поэтому держим их в одной переменной, а не перезапрашиваем отдельно.
@@ -1136,13 +1150,18 @@ let profileItems = [];
 function profileOptions() {
   if (!profileItems.length) return '<option value="">нет образов</option>';
   return profileItems
-    .map((profile) => `<option value="${esc(profile.name)}">${esc(profile.name)}</option>`)
+    .map(
+      (profile) =>
+        `<option value="${esc(profile.id)}">${esc(profile.display_name || profile.name)}` +
+        ` (${esc(profile.kind_name || profile.kind || "персонаж")})</option>`,
+    )
     .join("");
 }
 
 function profileIdByName(name) {
   const found = profileItems.find(
-    (profile) => String(profile.name).trim().toLowerCase() === String(name).trim().toLowerCase(),
+    (profile) =>
+      String(profile.name || "").trim().toLowerCase() === String(name).trim().toLowerCase(),
   );
   return found ? Number(found.id) : 0;
 }
@@ -1178,6 +1197,34 @@ function renderProfiles() {
       await refreshImages($("#image-query").value.trim());
     }),
   );
+  $$("[data-profile-rename]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const profile = profileItems.find(
+        (item) => Number(item.id) === Number(btn.dataset.profileRename),
+      );
+      if (!profile) return;
+      const name = prompt(
+        "Как называть этот образ? (пусто — пока безымянный)",
+        profile.name || "",
+      );
+      if (name === null) return;
+      const kind = prompt(
+        "Вид образа: person, place, style, thing",
+        profile.kind || "person",
+      );
+      if (kind === null) return;
+      const res = await api.patch(`/api/profiles/${profile.id}`, {
+        name,
+        kind,
+      });
+      if (!res.ok) {
+        profileStatus(res.error || "не получилось переименовать", true);
+        return;
+      }
+      profileStatus(`образ теперь «${res.display_name || name}»`);
+      await refreshProfiles();
+    }),
+  );
 }
 
 function renderProfileCard(profile) {
@@ -1195,10 +1242,16 @@ function renderProfileCard(profile) {
       );
     })
     .join("");
+  const kind = profile.kind || "person";
+  const kindName = profile.kind_name || kind;
+  const palette = profile.palette ? `<span class="pill">гамма: ${esc(profile.palette)}</span>` : "";
   return (
     `<div class="profile-card">` +
-    `<div class="profile-head"><b>${esc(profile.name)}</b>` +
+    `<div class="profile-head"><b>${esc(profile.display_name || profile.name)}</b>` +
+    `<span class="pill">${esc(kindName)}</span>` +
     `<span class="pill">${refs.length} опор</span>` +
+    palette +
+    `<button data-profile-rename="${esc(profile.id)}" title="переименовать или сменить вид">✎</button>` +
     `<button data-profile-delete="${esc(profile.id)}" title="удалить образ">✕</button></div>` +
     (profile.note ? `<div class="meta-line">${esc(profile.note)}</div>` : "") +
     `<div class="profile-refs">${thumbs || '<span class="meta-line">опор пока нет</span>'}</div>` +
@@ -1863,23 +1916,22 @@ $("#image-importance-filter").addEventListener("change", () => {
   refreshImages($("#image-query").value.trim());
 });
 
-// Создание образа персонажа: имя и заметка. Заметку можно оставить пустой —
-// главное имя, по которому она будет его узнавать.
+// Создание образа: имя, вид и заметка. Имя можно оставить пустым — образ будет
+// безымянным, и имя можно дать позже (кнопка «✎» в карточке).
 $("#profile-create").addEventListener("click", async () => {
   const name = $("#profile-name").value.trim();
   const note = $("#profile-note").value.trim();
-  if (!name) {
-    profileStatus("образу нужно имя", true);
-    return;
-  }
-  const res = await api.post("/api/profiles", { name, note });
+  const kind = $("#profile-kind") ? $("#profile-kind").value : "person";
+  const res = await api.post("/api/profiles", { name, note, kind });
   if (!res.ok) {
     profileStatus(res.error || "не получилось создать образ", true);
     return;
   }
   $("#profile-name").value = "";
   $("#profile-note").value = "";
-  profileStatus(`образ «${res.name}» создан — добавь в него картинки-опоры`);
+  profileStatus(
+    `образ «${res.display_name || res.name}» создан — добавь в него картинки-опоры`,
+  );
   await refreshProfiles();
   await refreshImages($("#image-query").value.trim());
 });

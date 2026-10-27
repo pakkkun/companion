@@ -226,14 +226,21 @@
 
   <!-- ИЗОБРАЖЕНИЯ -->
   <section id="tab-images" class="panel">
-    <h3>Образы персонажей</h3>
+    <h3>Образы</h3>
     <p class="hint">
-      Образ — это набор опорных картинок, по которым она узнаёт этого персонажа
-      снова. CLIP отвечает «тот же ли это персонаж», но не «кто это»: имя
-      образа задаёшь ты. Чем больше опор, тем надёжнее узнаёт.
+      Образ — это узнаваемый вид, который она хочет помнить: персонаж, локация,
+      постройка, стиль, предмет. CLIP отвечает «тот же ли это персонаж», но не
+      «кто это»: имя образа задаёшь ты — или оно приходит позже, тогда образ
+      живёт безымянным. Чем больше опор, тем надёжнее узнаёт.
     </p>
     <div class="row">
-      <input id="profile-name" placeholder="имя образа: «2B», «девочка с PureRef»" />
+      <input id="profile-name" placeholder="имя образа: «2B», «наш дом» (можно пусто)" />
+      <select id="profile-kind" title="вид образа">
+        <option value="person">персонаж</option>
+        <option value="place">локация</option>
+        <option value="style">стиль</option>
+        <option value="thing">предмет</option>
+      </select>
       <input id="profile-note" placeholder="заметка: кто это, откуда" />
       <button id="profile-create">Создать образ</button>
     </div>
