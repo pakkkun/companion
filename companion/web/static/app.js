@@ -1419,7 +1419,9 @@ async function refreshKnowledge(query) {
   $("#knowledge-tabs").innerHTML = tabs.length
     ? tabs.join("")
     : '<span class="pill">вкладок пока нет</span>';
-  $("#knowledge-records").innerHTML = table(data.records || [], [
+  const recordsContainer = $("#knowledge-records");
+  const scrollBefore = recordsContainer.scrollTop;
+  recordsContainer.innerHTML = table(data.records || [], [
     {
       label: "кадр",
       raw: true,
@@ -1452,6 +1454,9 @@ async function refreshKnowledge(query) {
         `<button data-knowledge-del="${r.id}" title="удалить запись из базы знаний насовсем">🗑</button>`,
     },
   ]);
+  // Восстановить позицию скролла после перерисовки таблицы, иначе поиск
+  // или пагинация выбрасывают пользователя в начало списка.
+  recordsContainer.scrollTop = scrollBefore;
   // Пагинация: показано X из Y, кнопки назад/вперёд.
   const total = data.total || 0;
   const shown = Math.min(knowledgeLimit, Math.max(0, total - knowledgeOffset));
@@ -1790,3 +1795,58 @@ schedulePoll();
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshAll();
 });
+
+// Сделать панели resizeable: разделители между колонками в .grid.
+function makeGridResizeable() {
+  $$(".grid").forEach((grid) => {
+    if (grid.classList.contains("grid-resizeable-init")) return;
+    grid.classList.add("grid-resizeable-init");
+    grid.classList.add("grid-resizeable");
+    const columns = Array.from(grid.children).filter(
+      (el) => el.classList.contains("card") || el.classList.contains("card small") || el.classList.contains("card scroll")
+    );
+    columns.forEach((col, i) => {
+      const wrapper = document.createElement("div");
+      wrapper.className = "resize-column";
+      col.parentNode.insertBefore(wrapper, col);
+      wrapper.appendChild(col);
+      if (i < columns.length - 1) {
+        const handle = document.createElement("div");
+        handle.className = "resize-handle";
+        wrapper.parentNode.insertBefore(handle, wrapper.nextSibling);
+        let isDragging = false;
+        let startX = 0;
+        let startWidth = 0;
+        handle.addEventListener("mousedown", (e) => {
+          isDragging = true;
+          startX = e.clientX;
+          startWidth = col.offsetWidth;
+          handle.classList.add("is-dragging");
+          document.addEventListener("mousemove", onMouseMove);
+          document.addEventListener("mouseup", onMouseUp);
+          e.preventDefault();
+        });
+        function onMouseMove(e) {
+          if (!isDragging) return;
+          const dx = e.clientX - startX;
+          col.style.flex = `0 0 ${startWidth + dx}px`;
+          col.style.minWidth = "0";
+        }
+        function onMouseUp() {
+          isDragging = false;
+          handle.classList.remove("is-dragging");
+          document.removeEventListener("mousemove", onMouseMove);
+          document.removeEventListener("mouseup", onMouseUp);
+        }
+      }
+    });
+  });
+}
+
+// Применить resizeable к активной вкладке после её отрисовки.
+const _refreshTab = refreshTab;
+refreshTab = async function (name) {
+  await _refreshTab(name);
+  makeGridResizeable();
+};
+makeGridResizeable();
