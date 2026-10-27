@@ -1532,18 +1532,33 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"ok": False, "error": str(exc)}
         # Завершаем текущий процесс gracefully: останавливаем автономию и
         # закрываем БД, чтобы не потерять несохранённое состояние.
-        try:
-            autonomy = state.get("autonomy")
-            if autonomy is not None:
+        await _shutdown_service()
+        os._exit(0)
+
+    async def _shutdown_service() -> None:
+        """Корректная остановка сервиса перед завершением процесса."""
+        autonomy = state.get("autonomy")
+        if autonomy is not None:
+            try:
                 await autonomy.stop()
-        except Exception as exc:  # noqa: BLE001
-            log.info("Автономию не остановили перед перезапуском: %s", exc)
-        try:
-            conn = state.get("conn")
-            if conn is not None:
+            except Exception as exc:  # noqa: BLE001
+                log.info("Автономию не остановили перед остановкой: %s", exc)
+        conn = state.get("conn")
+        if conn is not None:
+            try:
                 conn.close()
-        except Exception as exc:  # noqa: BLE001
-            log.info("БД не закрылась перед перезапуском: %s", exc)
+            except Exception as exc:  # noqa: BLE001
+                log.info("БД не закрылась перед остановкой: %s", exc)
+
+    @app.post("/api/service/stop")
+    async def api_service_stop() -> dict[str, Any]:
+        """Остановить сервер: graceful shutdown и выход из процесса.
+
+        После этого веб-панель недоступна до ручного запуска через
+        start_service.ps1 / start_service.bat / start_service.vbs.
+        """
+        log.info("Остановка сервера по запросу пользователя")
+        await _shutdown_service()
         os._exit(0)
 
     def _human_uptime(seconds: float) -> str:

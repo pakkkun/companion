@@ -235,6 +235,15 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 }
 #service-restart:hover { border-color: var(--accent); }
 #service-restart:active { background: var(--accent-dim); }
+/* Кнопка выключения сервера — красная, чтобы не нажали случайно. */
+#service-stop {
+  background: var(--bad); color: #fff; border: 1px solid var(--bad);
+  border-radius: 8px; padding: 4px 10px; font-size: 13px; cursor: pointer;
+  margin-left: 6px;
+}
+#service-stop:hover { background: #d46a7a; border-color: #d46a7a; }
+#service-stop:active { background: #c45a68; }
+#service-stop:disabled { opacity: .55; cursor: default; }
 
 /* Вкладка «Изображения»: все картинки памяти в одной сетке.
    Карточки крупнее, чем в разделе «Память», и сами подстраиваются под

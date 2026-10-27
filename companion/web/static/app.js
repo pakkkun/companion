@@ -1583,6 +1583,29 @@ $("#service-restart").addEventListener("click", async () => {
   }
 });
 
+// Кнопка выключения сервера: после остановки веб-панель недоступна до ручного
+// запуска через start_service.ps1 / start_service.bat / start_service.vbs.
+$("#service-stop").addEventListener("click", async () => {
+  const btn = $("#service-stop");
+  btn.disabled = true;
+  btn.textContent = "выключаю…";
+  try {
+    const res = await api.post("/api/service/stop", {});
+    if (res.ok) {
+      setStatus("сервер выключен. Включить: запустите start_service.ps1 / .bat / .vbs", true);
+    } else {
+      setStatus("не удалось выключить: " + (res.error || "неизвестная ошибка"), true);
+      btn.disabled = false;
+      btn.textContent = "⏹";
+    }
+    // Не ждём ответа долго: процесс завершится, соединение обрвётся.
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "⏹";
+    setStatus(`не удалось выключить сервер: ${err && err.message ? err.message : err}`, true);
+  }
+});
+
 // Кнопки одиночного чата: «подумать» и «подумать, посмотрев на экран».
 async function soloThink(look) {
   const btn = look ? $("#solo-look") : $("#solo-think");
