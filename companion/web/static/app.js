@@ -919,6 +919,53 @@ async function refreshMemory(query) {
   );
 }
 
+async function refreshImages(query) {
+  const data = await api.get(`/api/images?q=${encodeURIComponent(query || "")}&limit=100`);
+  const images = data.images || [];
+  $("#image-count").textContent = images.length
+    ? images.length + " картинок"
+    : "картинок нет";
+  $("#image-grid").innerHTML = images.length
+    ? images.map(renderImageCard).join("")
+    : '<span class="pill">картинок пока нет</span>';
+  $$("[data-image-pin]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pinned = btn.dataset.pinned !== "1";
+      await api.post(`/api/images/${btn.dataset.imagePin}/importance`, { pinned });
+      refreshImages($("#image-query").value.trim());
+    });
+  });
+  $$("[data-image-forget]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Забыть картинку? Из памяти она уйдёт, файл — в мусорку.")) return;
+      await api.del(`/api/images/${btn.dataset.imageForget}`);
+      refreshImages($("#image-query").value.trim());
+    });
+  });
+}
+
+function renderImageCard(img) {
+  const src = img.path ? `/api/attachment?path=${encodeURIComponent(img.path)}` : "";
+  const tags = (img.tags || []).slice(0, 8).map((tag) => `<span>${esc(tag)}</span>`).join("");
+  const links = img.links || [];
+  const knowledgeLink = links.find((l) => l.kind === "knowledge");
+  const linkText = knowledgeLink ? `в записи #${knowledgeLink.target_id}` : "";
+
+  return (
+    `<div class="image-card">` +
+    (src
+      ? `<a href="${src}" target="_blank" rel="noopener"><img class="image-thumb" src="${src}" alt="${esc(img.description || "картинка")}" loading="lazy" /></a>`
+      : '<div class="image-missing">нет файла</div>') +
+    `<div class="image-copy"><b>#${esc(img.id)}</b> ${esc(img.description || "без описания")}</div>` +
+    `<div class="image-meta">важность ${Math.round((img.importance || 0) * 100)}% · ${esc(img.seen || "")}${img.pinned ? " · 📌" : ""}${links.length ? ` · связей ${links.length}` : ""}${linkText ? ` · ${esc(linkText)}` : ""}</div>` +
+    (tags ? `<div class="image-tags">${tags}</div>` : "") +
+    `<div class="image-actions">` +
+    `<button data-image-pin="${esc(img.id)}" data-pinned="${img.pinned ? 1 : 0}" title="${img.pinned ? "снять закрепление" : "закрепить: всегда перед глазами"}">📌</button>` +
+    `<button data-image-forget="${esc(img.id)}" title="забыть: убрать из памяти, файл — в мусорку">✕</button>` +
+    `</div></div>`
+  );
+}
+
 async function refreshEmotions() {
   const data = await api.get("/api/emotions");
   $("#emotion-now").innerHTML = emotionCard(data.current);
@@ -1108,6 +1155,7 @@ const REFRESHERS = {
   solo: refreshSolo,
   memory: refreshMemory,
   knowledge: refreshKnowledge,
+  images: refreshImages,
   emotions: refreshEmotions,
   activity: refreshActivity,
   machine: refreshMachine,
@@ -1121,6 +1169,7 @@ const TAB_NAMES = {
   solo: "размышления",
   memory: "память",
   knowledge: "знания",
+  images: "изображения",
   emotions: "эмоции",
   activity: "активности",
   machine: "машина",
@@ -1234,6 +1283,11 @@ $("#knowledge-search").addEventListener("click", () =>
   refreshKnowledge($("#knowledge-query").value.trim()),
 );
 $("#knowledge-all").addEventListener("click", () => refreshKnowledge());
+
+$("#image-search").addEventListener("click", () =>
+  refreshImages($("#image-query").value.trim()),
+);
+$("#image-all").addEventListener("click", () => refreshImages());
 
 // Кнопки одиночного чата: «подумать» и «подумать, посмотрев на экран».
 async function soloThink(look) {

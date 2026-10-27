@@ -984,6 +984,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"ok": False, "error": "нет такой картинки"}
         return {"ok": True, "forgotten": image_id}
 
+    @app.get("/api/images")
+    async def api_images(q: str = "", limit: int = 60) -> dict[str, Any]:
+        """Все картинки памяти: для отдельной вкладки «Изображения».
+
+        Каждая картинка приходит с описанием, тегами, важностью, путём к файлу
+        и ссылками — включая «в какую запись знаний она вложена».
+        """
+        from ..memory.images import list_images
+
+        conn: sqlite3.Connection = state["conn"]
+        images = list_images(conn, q, limit=max(1, min(200, int(limit))))
+        return {"query": q, "images": images}
+
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]

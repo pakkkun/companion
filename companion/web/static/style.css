@@ -218,3 +218,42 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 }
 .watch-widget button:hover:not(:disabled) { border-color: var(--accent); }
 .watch-widget button:disabled { opacity: .55; cursor: default; }
+
+/* Вкладка «Изображения»: все картинки памяти в одной сетке.
+   Карточки крупнее, чем в разделе «Память», и сами подстраиваются под
+   ширину окна — в полном экране по несколько в ряд, в половинчатом режиме
+   — по одной-две, но не разваливаются. */
+.image-memory {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+  padding-top: 4px;
+}
+.image-memory .image-thumb {
+  height: 170px; /* крупнее превью в памяти (130px) */
+}
+.image-memory .image-copy { font-size: 13px; }
+.image-memory .image-meta { font-size: 11px; }
+.image-memory .image-actions { gap: 8px; }
+
+/* Узкое окно (половинчатый режим браузера): компактнее, чтобы не横 scrolling. */
+@media (max-width: 700px) {
+  .image-memory {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+  }
+  .image-memory .image-thumb { height: 120px; }
+  .image-memory .image-copy { font-size: 12px; }
+  .image-memory .image-meta { font-size: 10px; }
+  .image-memory .image-actions button { font-size: 11px; padding: 2px 6px; }
+}
+
+/* Уже очень узко: одна картинка в ряд, чтобы ничего не обрезалось. */
+@media (max-width: 460px) {
+  .image-memory {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Знания: столбец с кадром не ломает таблицу в узком окне. */
+.knowledge-thumb { width: 44px; height: 44px; }

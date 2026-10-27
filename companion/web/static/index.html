@@ -26,6 +26,7 @@
   <button class="tab" data-tab="solo">Размышления</button>
   <button class="tab" data-tab="memory">Память</button>
   <button class="tab" data-tab="knowledge">Знания</button>
+  <button class="tab" data-tab="images">Изображения</button>
   <button class="tab" data-tab="emotions">Эмоции</button>
   <button class="tab" data-tab="activity">Активности</button>
   <button class="tab" data-tab="machine">Машина</button>
@@ -183,6 +184,17 @@
         <div id="knowledge-records" class="card scroll"></div>
       </div>
     </div>
+  </section>
+
+  <!-- ИЗОБРАЖЕНИЯ -->
+  <section id="tab-images" class="panel">
+    <div class="row">
+      <input id="image-query" placeholder="поиск по картинкам: описание, тег, имя файла…" />
+      <button id="image-search">Найти</button>
+      <button id="image-all">Показать всё</button>
+      <span class="pill" id="image-count">—</span>
+    </div>
+    <div id="image-grid" class="image-memory"></div>
   </section>
 
   <!-- ЭМОЦИИ -->
