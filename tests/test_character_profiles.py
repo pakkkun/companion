@@ -537,6 +537,24 @@ def test_removing_a_reference_removes_its_link(db: sqlite3.Connection, fake_clip
     assert left == 0
 
 
+def test_deleting_a_profile_removes_its_links(db: sqlite3.Connection, fake_clip):
+    """Удалённый образ не должен оставлять связи на картинках."""
+    reference = _remember(db, b"a", "2B, вид спереди")
+    created = profiles.create_profile(db, "2B")
+    profiles.add_reference(db, int(created["id"]), reference)
+
+    assert profiles.delete_profile(db, int(created["id"])) is True
+    left = db.execute(
+        "SELECT COUNT(*) AS c FROM image_links WHERE kind = 'profile' AND target_id = ?",
+        (int(created["id"]),),
+    ).fetchone()["c"]
+    assert left == 0
+    # Сама картинка остаётся в памяти: удаление образа не стирает её.
+    assert db.execute(
+        "SELECT COUNT(*) AS c FROM attachments WHERE id = ?", (reference,)
+    ).fetchone()["c"] == 1
+
+
 def test_the_whole_set_of_references_can_be_replaced(db: sqlite3.Connection, fake_clip):
     """Опоры можно переложить: старые уходят, новые встают на их место."""
     first = _remember(db, b"a", "2B, вид спереди")

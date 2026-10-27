@@ -137,6 +137,31 @@ def test_missing_palettes_are_listed(db):
     assert [item["id"] for item in missing] == [second]
 
 
+def test_old_pictures_get_their_palette_counted(db, tmp_path, monkeypatch):
+    """Картинки, сохранённые до появления палитры, досчитываются при старте.
+
+    Без этого локация осталась бы без гаммы — и образ-локация не узнал бы её
+    никогда.
+    """
+    from companion.memory import images
+
+    picture = tmp_path / "old.png"
+    picture.write_bytes(_png((20, 120, 40)))
+    conn = db
+    cur = conn.execute(
+        "INSERT INTO attachments(ts, path, filename) VALUES (datetime('now'), ?, 'old.png')",
+        (str(picture),),
+    )
+    image_id = int(cur.lastrowid or 0)
+    assert palette.get(conn, image_id) is None
+
+    done = images.remember_missing_palettes(conn, limit=10)
+    assert done == 1
+    values = palette.get(conn, image_id)
+    assert values is not None
+    assert len(values) == palette.DIM
+
+
 def test_the_colour_is_named_in_russian():
     """Гамма словами: чтобы Зера могла сказать «тёмно-зелёный»."""
     values = palette.histogram(_png((255, 0, 0)))

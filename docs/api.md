@@ -231,7 +231,9 @@ CLIP отвечает на вопрос «тот же ли это персона
 `image_profile_auto_add` вместе с `image_profile_auto_add_min_score` и
 `image_profile_auto_add_margin` для автодобавления,
 `image_profile_place_clip_min`, `image_profile_place_palette_min` и
-`image_profile_place_margin` для видов с цветовой гаммой.
+`image_profile_place_margin` для видов с цветовой гаммой,
+`image_palette_backfill_limit` — сколько палитр досчитывать при старте сервиса
+(картинки, сохранённые до появления палитры; считается быстро и без CLIP).
 
 ### Файлы в Discord: что она может отправить
 

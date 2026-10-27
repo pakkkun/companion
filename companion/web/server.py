@@ -489,6 +489,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn = connect(cfg.paths.db_file)
         init_db(conn)
 
+        # Палитры старых картинок: они сохранены до появления палитры, а гамма
+        # нужна локациям, стилям и предметам. Считается быстро и без CLIP,
+        # поэтому досчёт идёт сразу, а не ждёт фоновой уборки.
+        try:
+            from ..memory.images import remember_missing_palettes
+
+            counted = remember_missing_palettes(
+                conn, limit=cfg.memory.image_palette_backfill_limit
+            )
+            if counted:
+                log.info("Палитры старых картинок досчитаны при старте: %d", counted)
+        except Exception as exc:  # noqa: BLE001 - гамма не должна мешать старту
+            log.info("Палитры при старте не досчитались: %s", exc)
+
         router = Router(cfg)
         router.load_probes(conn)
 

@@ -325,7 +325,15 @@ def update_profile(
 
 
 def delete_profile(conn: sqlite3.Connection, profile_id: int) -> bool:
-    """Убрать образ вместе с его опорными картинками."""
+    """Убрать образ вместе с его опорными картинками.
+
+    Связи картинок с образом уходят тоже: без образа они не значат ничего
+    и только занимают место в памяти.
+    """
+    conn.execute(
+        "DELETE FROM image_links WHERE kind = 'profile' AND target_id = ?",
+        (int(profile_id),),
+    )
     cur = conn.execute(
         "DELETE FROM character_profiles WHERE id = ?", (int(profile_id),)
     )
@@ -794,6 +802,7 @@ def check_image(
         "score": best["score"],
         "other_score": best["other_score"],
         "gap": best["gap"],
+        "palette_score": best.get("palette_score"),
         "checks": checks,
     }
 
