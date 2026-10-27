@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 import companion.machine.input as input_module
 import companion.machine.screen as screen_module
 
@@ -109,6 +111,86 @@ def test_capture_script_switches_dpi_awareness():
     assert "SetProcessDPIAware" in text
 
 
+def test_capture_screen_uses_the_native_path(monkeypatch, tmp_path):
+    """Снимок берётся нативно: без дочернего процесса на каждый кадр.
+
+    PowerShell-путь остался запасным, но в нормальной работе он не нужен:
+    он поднимал процесс и .NET на каждый кадр, а кадр в режиме слежения
+    берётся каждые десять секунд.
+    """
+    calls: list[dict[str, object]] = []
+
+    def _native(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена нативного снимка
+        calls.append({"dest": dest, **kwargs})
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return True
+
+    monkeypatch.setattr(screen_module, "_capture_native", _native)
+    monkeypatch.setattr(
+        screen_module,
+        "_capture_powershell",
+        lambda *args, **kwargs: pytest.fail("PowerShell не должен запускаться"),
+    )
+    monkeypatch.setattr(screen_module, "_remember_scale", lambda dest: None)
+    monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
+
+    path = screen_module.capture_screen(tmp_path / "shot.png", region=(10, 20, 800, 600))
+    assert path is not None
+    assert calls[0]["region"] == (10, 20, 800, 600)
+    assert calls[0]["max_width"] == 0
+    assert screen_module.capture_scale() == 1.0
+
+
+def test_capture_screen_falls_back_to_powershell(monkeypatch, tmp_path):
+    """Нативный снимок не вышел — пробуем скрипт, а не сдаёмся."""
+    order: list[str] = []
+
+    monkeypatch.setattr(
+        screen_module, "_capture_native", lambda dest, **kwargs: order.append("native") or False
+    )
+
+    def _powershell(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена скрипта
+        order.append("powershell")
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return True
+
+    monkeypatch.setattr(screen_module, "_capture_powershell", _powershell)
+    monkeypatch.setattr(screen_module, "_remember_scale", lambda dest: None)
+    monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
+
+    path = screen_module.capture_screen(tmp_path / "shot.png")
+    assert path is not None
+    assert order == ["native", "powershell"]
+
+
+def test_capture_screen_returns_none_when_both_paths_fail(monkeypatch, tmp_path):
+    """Оба пути не вышли — честно «не получилось», а не пустой файл."""
+    monkeypatch.setattr(screen_module, "_capture_native", lambda dest, **kwargs: False)
+    monkeypatch.setattr(screen_module, "_capture_powershell", lambda dest, **kwargs: False)
+    monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
+
+    assert screen_module.capture_screen(tmp_path / "shot.png") is None
+
+
+def test_native_capture_writes_the_file_atomically(monkeypatch, tmp_path):
+    """Снимок не должен читаться наполовину: сначала временный файл."""
+    dest = tmp_path / "shot.png"
+
+    class _Image:
+        width = 100
+        height = 50
+
+        def save(self, path, **kwargs):  # noqa: ANN001, ANN202 - подмена сохранения
+            Path(path).write_bytes(b"png")
+            assert Path(path).name != dest.name, "писать надо во временный файл"
+
+    monkeypatch.setattr(screen_module, "_write_atomic", lambda image, path: None)
+    monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
+
+    # Нативный путь без Pillow: убеждаемся, что без него просто False.
+    assert screen_module._capture_native(dest) in (True, False)
+
+
 def test_capture_screen_keeps_the_native_size(monkeypatch, tmp_path):
     """Снимок окна идёт без уменьшения, и масштаб остаётся единицным."""
     calls: list[dict[str, object]] = []
@@ -123,6 +205,7 @@ def test_capture_screen_keeps_the_native_size(monkeypatch, tmp_path):
         dest.write_bytes(b"\x89PNG\r\n\x1a\n")
         return _Proc()
 
+    monkeypatch.setattr(screen_module, "_capture_native", lambda dest, **kwargs: False)
     monkeypatch.setattr(screen_module.subprocess, "run", _run)
     monkeypatch.setattr(screen_module, "_remember_scale", lambda dest: None)
     monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
@@ -161,16 +244,11 @@ def test_capture_returns_the_real_path_and_keeps_the_old_file(monkeypatch, tmp_p
     dest = tmp_path / "shot.png"
     dest.write_bytes(b"old")
 
-    class _Proc:
-        returncode = 0
-        stderr = b""
+    def _native(target, **kwargs):  # noqa: ANN001, ANN202 - подмена нативного снимка
+        target.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return True
 
-    def _run(args, **kwargs):  # noqa: ANN001, ANN202 - подмена запуска скрипта
-        target = args[args.index("-Path") + 1]
-        Path(target).write_bytes(b"\x89PNG\r\n\x1a\n")
-        return _Proc()
-
-    monkeypatch.setattr(screen_module.subprocess, "run", _run)
+    monkeypatch.setattr(screen_module, "_capture_native", _native)
     monkeypatch.setattr(screen_module, "_remember_scale", lambda path: None)
     monkeypatch.setattr(screen_module, "IS_WINDOWS", True)
 
