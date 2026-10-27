@@ -1,4 +1,4 @@
-"""Чистка накопленной ерунды в журналах проектов и в базе знаний.
+"""Чистка накопленной ерунды в журналах проектов, в базе знаний и в дневнике.
 
 Ситуация, из-за которой скрипт написан: журналы проектов наполнились
 самоотчётами («взяла текст, разобрала, записала»), которых не было, — она
@@ -6,6 +6,12 @@
 «Чтение людей» с этого момента закрываются: журнал, следующий шаг и отметка
 о прогрессе обнуляются, а из базы знаний уходят записи об этих проектах и
 пустые самоотчёты.
+
+Дневник (`solo_thoughts`) чистится по тому же основанию: записи, где она
+рассуждает о закрытых проектах, уходят — иначе, перечитав свой дневник, она
+снова увидит «свой проект» и снова станет писать о чтении, которого не было.
+Журнал аудита инструментов (`tool_audit`) не трогается: это технический лог,
+а не её мысли.
 
 Скрипт ничего не удаляет молча: сначала делается копия базы в `data/backups`,
 потом правки, потом отчёт — что и сколько убрано.
@@ -72,6 +78,106 @@ def _named_material(text: str) -> bool:
 def _journal_line(line: str) -> str:
     """Строка журнала без отметки времени и ведущего дефиса."""
     return _STAMP_RE.sub("", str(line or "").strip().lstrip("- ")).strip()
+
+
+# Окончания русских слов, из-за которых одно и то же название пишется по-разному:
+# «Выбор в играх», «Выборе в играх», «выбора в игре». Основа слова отбрасывается
+# одинаково для всех падежей — иначе упоминание проекта в родительном падеже
+# проскочило бы мимо чистки.
+_WORD_ENDINGS = (
+    "иями",
+    "ями",
+    "ами",
+    "его",
+    "ому",
+    "ыми",
+    "ими",
+    "ях",
+    "ах",
+    "ой",
+    "ей",
+    "ый",
+    "ий",
+    "ая",
+    "яя",
+    "ое",
+    "ее",
+    "ам",
+    "ям",
+    "ом",
+    "ем",
+    "ы",
+    "и",
+    "а",
+    "я",
+    "о",
+    "е",
+    "у",
+    "ю",
+    "ь",
+)
+# Короче трёх букв основа не разбирается: «игра» и «игр» должны сойтись.
+_MIN_STEM = 3
+
+
+def _stem(word: str) -> str:
+    """Основа слова без падежного окончания."""
+    text = str(word or "").strip().lower().replace("ё", "е")
+    changed = True
+    while changed and len(text) > _MIN_STEM:
+        changed = False
+        for ending in _WORD_ENDINGS:
+            if text.endswith(ending) and len(text) - len(ending) >= _MIN_STEM:
+                text = text[: -len(ending)]
+                changed = True
+                break
+    return text
+
+
+def project_mention_patterns(title: str) -> list[re.Pattern[str]]:
+    """Как в тексте может встретиться название проекта.
+
+    Два вида упоминаний: само название («Выбор в играх») и «проект про
+    выбор» — когда проект называют не названием, а темой.
+    """
+    words = [word for word in re.split(r"\W+", str(title or "").lower()) if word]
+    stems = [_stem(word) for word in words]
+    if not stems:
+        return []
+    title_re = r"\s+".join(rf"{re.escape(stem)}\w*" for stem in stems)
+    # «проект про выбор» и «проект о чтении»: тема вместо названия.
+    topic_re = rf"проект\w*\s+(?:про|о)\s+{re.escape(stems[0])}\w*"
+    return [re.compile(pattern, re.IGNORECASE) for pattern in (title_re, topic_re)]
+
+
+def mentions_project(text: str, titles: tuple[str, ...]) -> bool:
+    """Назван ли в тексте один из закрытых проектов."""
+    blob = str(text or "")
+    if not blob:
+        return False
+    for title in titles:
+        for pattern in project_mention_patterns(title):
+            if pattern.search(blob):
+                return True
+    return False
+
+
+def clean_diary(conn: sqlite3.Connection, titles: tuple[str, ...]) -> int:
+    """Дневник: убрать рассуждения о закрытых проектах.
+
+    Удаляются записи, где проект назван прямо («Выбор в играх», «Выборе в
+    играх») или назван темой («мой проект про выбор»). Мысли о выборе вообще
+    остаются: это её собственная биография, а не отчёт о несуществующей работе.
+    """
+    rows = conn.execute("SELECT id, topic, text FROM solo_thoughts").fetchall()
+    removed = 0
+    for row in rows:
+        blob = f"{row['topic'] or ''}\n{row['text'] or ''}"
+        if not mentions_project(blob, titles):
+            continue
+        conn.execute("DELETE FROM solo_thoughts WHERE id = ?", (int(row["id"]),))
+        removed += 1
+    return removed
 
 
 def backup_database(db_path: Path) -> Path:
@@ -227,9 +333,20 @@ def main() -> int:
                     "SELECT count(*) FROM activities WHERE target = 'projects.progress'"
                 ).fetchone()[0]
             )
+            diary_total = int(
+                conn.execute("SELECT count(*) FROM solo_thoughts").fetchone()[0]
+            )
+            diary_hits = sum(
+                1
+                for row in conn.execute("SELECT topic, text FROM solo_thoughts")
+                if mentions_project(
+                    f"{row['topic'] or ''}\n{row['text'] or ''}", titles
+                )
+            )
             print(f"Строк в журналах проектов: {lines_total}")
             print(f"Записей в базе знаний: {knowledge_total}")
             print(f"Отметок о работе по проектам: {activities_total}")
+            print(f"Записей в дневнике: {diary_total} (из них уйдут: {diary_hits})")
             print("Это только прогноз: база не тронута.")
             return 0
 
@@ -238,6 +355,7 @@ def main() -> int:
 
         project_report = clean_projects(conn, titles)
         knowledge_removed = clean_knowledge(conn, titles)
+        diary_removed = clean_diary(conn, titles)
         activities_removed = clean_activities(conn)
         marks_removed = clean_marks(conn)
         conn.commit()
@@ -249,6 +367,7 @@ def main() -> int:
         )
         print(f"Строк журнала убрано: {project_report['journal_lines_removed']}")
         print(f"Записей базы знаний убрано: {knowledge_removed}")
+        print(f"Записей дневника убрано: {diary_removed}")
         print(f"Отметок о работе по проектам убрано: {activities_removed}")
         print(f"Служебных отметок убрано: {marks_removed}")
         return 0
