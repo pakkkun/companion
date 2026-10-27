@@ -162,12 +162,27 @@ autonomy:
     - web.read_news
     - web.read_twitter
     - web.find_books
+    # Материал для проектов и разговора: найти страницу и прочитать её.
+    # Только чтение, ничего она не публикует.
+    - web.search
+    - web.read_page
+    - fs.read
     - browser.open
     - browser.read
     - notes.write
     - machine.observe
     - screen.watch
+    # Картинки: посмотреть, нарисовать схему, сохранить и прикрепить.
+    - image.look
+    - canvas.look
+    - canvas.draw
+    - canvas.save
     - projects.progress
+    # Материал проекта: что читать и что приложить. Это чтение и запись
+    # в её собственные проекты, не во внешний мир.
+    - projects.source
+    - projects.sources
+    - projects.attach
     - self.reflect
     - discord.servers
     - discord.read_channel

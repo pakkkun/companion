@@ -1808,6 +1808,79 @@ def _register_canvas(registry: Registry) -> None:
             "description": (description or "").strip(),
         }
 
+    @registry.tool(
+        "canvas.save",
+        "Сохранить нарисованное на холсте как картинку и прикрепить к проекту. "
+        "Так схема остаётся в её памяти: её можно потом показать, сравнить и "
+        "описать.",
+        {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "номер проекта; 0 — просто сохранить",
+                },
+                "name": {"type": "string", "description": "название файла"},
+            },
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def canvas_save(
+        project_id: int = 0,
+        name: str = "",
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import record_evidence
+
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        page = await _canvas_page(tabs, ctx)
+        if page is None:
+            return {"ok": False, "reason": "холст не открылся"}
+        shot = await tabs.screenshot(tab=page)
+        data = shot.get("image") if isinstance(shot, dict) else None
+        if not data:
+            return {"ok": False, "reason": "снимок холста не получился"}
+        gateway = (ctx or {}).get("gateway")
+        root = Path(getattr(gateway, "root", ".")) if gateway is not None else Path(".")
+        stem = "".join(
+            ch for ch in str(name or "схема") if ch.isalnum() or ch in " _-"
+        ).strip() or "схема"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = root / "data" / "her" / f"canvas-{stamp}-{stem[:40]}.png"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bytes(data))
+        except OSError as exc:
+            return {"ok": False, "reason": f"не сохранилось: {exc}"}
+        relative = str(target.relative_to(root)) if str(target).startswith(str(root)) else str(target)
+        result: dict[str, Any] = {"ok": True, "path": relative}
+        if project_id and conn is not None:
+            from ...memory import images as image_memory
+
+            remembered = image_memory.remember_pictures(
+                conn,
+                [
+                    {
+                        "path": str(target),
+                        "data": bytes(data),
+                        "description": f"Схема, нарисованная на холсте: {stem}",
+                        "label": target.name,
+                    }
+                ],
+                source="проект",
+            )
+            image_id = int(remembered[0]["id"]) if remembered else 0
+            if image_id:
+                image_memory.link_image(conn, image_id, "project", int(project_id), stem)
+            record_evidence(conn, int(project_id), "canvas.save", stem)
+            result.update({"project_id": int(project_id), "image_id": image_id})
+        return result
+
 
 async def _canvas_page(tabs: Any, ctx: Any) -> int | None:
     """Номер вкладки с холстом: открыть, если её ещё нет."""
@@ -2178,6 +2251,10 @@ def _register_notes(registry: Registry) -> None:
         "Отметить, что сделала по своему проекту: только сделанное, в прошедшем "
         "времени. Намерение («начну», «записать») не считается делом — оно "
         "запишется как следующий шаг, а проект останется стоять. "
+        "Записывать можно только то, что ты правда прочитала или посмотрела: "
+        "если материала не было, отметка не засчитается, а текст уйдёт в "
+        "следующий шаг. В заметке назови материал (название, автор, цитату) и "
+        "то, что из него поняла. "
         "next_step — что собираешься делать дальше; это план, а не сделанное.",
         {
             "type": "object",
@@ -2218,8 +2295,219 @@ def _register_notes(registry: Registry) -> None:
                 "reason": "это план, а не сделанное: записала его в следующий шаг",
                 "project": row,
             }
+        if row.get("no_evidence"):
+            # Не прочитала — значит, и разбора не было. Отметка не принята,
+            # текст остался в следующем шаге, проект продолжает стоять.
+            return {
+                "ok": False,
+                "no_evidence": True,
+                "reason": (
+                    "ничего не прочитано, поэтому отметка не принята: "
+                    "прочитай материал и запиши, что из него поняла"
+                ),
+                "project": row.get("project") or row,
+            }
+        if row.get("not_grounded"):
+            # Прочитала, но заметка ни о чём прочитанном: это отчёт о чтении.
+            return {
+                "ok": False,
+                "not_grounded": True,
+                "reason": row.get("reason") or "заметка не связана с прочитанным",
+                "project": row.get("project") or row,
+            }
+        if row.get("wrong_project"):
+            # Заметка про другой проект: в чужой журнал она попала бы незаметно.
+            return {
+                "ok": False,
+                "wrong_project": True,
+                "reason": row.get("reason") or "это заметка про другой проект",
+                "project": row.get("project") or row,
+            }
         saved = _remember_project_note(conn, row, note)
         return {"ok": True, "project": row, **({"knowledge": saved} if saved else {})}
+
+    @registry.tool(
+        "projects.source",
+        "Прикрепить к проекту материал, который есть что прочитать: адрес "
+        "страницы (url), поисковый запрос (query), файл в твоей папке (file) "
+        "или кусок текста (text). Пока материала нет, проект стоит: записывать "
+        "«я разобрала» не на чем.",
+        {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "номер проекта"},
+                "kind": {
+                    "type": "string",
+                    "description": "url | query | file | text",
+                },
+                "value": {"type": "string", "description": "сам материал"},
+                "note": {"type": "string", "description": "зачем он тебе"},
+            },
+            "required": ["kind", "value"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def projects_source(
+        project_id: int = 0,
+        kind: str = "",
+        value: str = "",
+        note: str = "",
+        conn: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import add_source, list_projects, rotate
+
+        target = project_id or (rotate(conn) or {}).get("id", 0)
+        if not target:
+            active = list_projects(conn, only_active=True)
+            target = active[0]["id"] if active else 0
+        if not target:
+            return {"ok": False, "reason": "нет проектов"}
+        result = add_source(conn, target, kind, value, note=note)
+        if not result:
+            return {"ok": False, "reason": "нет такого проекта"}
+        if not result.get("ok"):
+            return result
+        row = conn.execute(
+            "SELECT title FROM projects WHERE id = ?", (int(target),)
+        ).fetchone()
+        return {**result, "title": str(row["title"] or "") if row else ""}
+
+    @registry.tool(
+        "projects.sources",
+        "Показать, какие материалы прикреплены к проектам и что ещё не прочитано.",
+        {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "номер проекта; 0 — все"},
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def projects_sources(
+        project_id: int = 0, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import list_projects, list_sources
+
+        items = list_projects(conn, only_active=True)
+        if project_id:
+            items = [item for item in items if int(item.get("id") or 0) == int(project_id)]
+        result = []
+        for item in items:
+            sources = list_sources(conn, int(item.get("id") or 0))
+            result.append(
+                {
+                    "project_id": int(item.get("id") or 0),
+                    "title": str(item.get("title") or ""),
+                    "goal": str(item.get("goal") or ""),
+                    "sources": [
+                        {
+                            "kind": str(source.get("kind") or ""),
+                            "value": str(source.get("value") or "")[:200],
+                            "used": bool(source.get("used_ts")),
+                        }
+                        for source in sources
+                    ],
+                }
+            )
+        return {"ok": True, "projects": result}
+
+    @registry.tool(
+        "projects.attach",
+        "Прикрепить картинку к проекту: схему, референс, кадр. По адресу или "
+        "пути к файлу. Она посмотрит картинку, запомнит её и привяжет к "
+        "проекту: картинка станет его материалом, по которому можно работать.",
+        {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "номер проекта"},
+                "url": {
+                    "type": "string",
+                    "description": "адрес картинки (http/https) или путь к файлу",
+                },
+                "note": {"type": "string", "description": "зачем она тебе"},
+            },
+            "required": ["url"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def projects_attach(
+        project_id: int = 0,
+        url: str = "",
+        note: str = "",
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...autonomy.projects import list_projects, record_evidence, rotate
+        from ...channels.attachments import (
+            describe_image,
+            fetch_image,
+            read_saved_image,
+            save_image,
+        )
+        from ...memory import images as image_memory
+
+        target = project_id or (rotate(conn) or {}).get("id", 0)
+        if not target:
+            active = list_projects(conn, only_active=True)
+            target = active[0]["id"] if active else 0
+        if not target:
+            return {"ok": False, "reason": "нет проектов"}
+        address = str(url or "").strip()
+        if not address:
+            return {"ok": False, "reason": "нужен адрес картинки или путь к файлу"}
+        if address.startswith(("http://", "https://")):
+            fetched = await fetch_image(address)
+            if fetched is None:
+                return {"ok": False, "reason": "не скачалось или это не картинка"}
+            data, _kind = fetched
+            name = address.split("?")[0].rsplit("/", 1)[-1] or "image.png"
+        else:
+            saved = read_saved_image(address)
+            if saved is None:
+                return {"ok": False, "reason": "не нашла такой картинки"}
+            data, _kind = saved
+            name = Path(address).name or "image.png"
+        context = ctx or {}
+        router = context.get("router")
+        description = ""
+        if router is not None:
+            description = await describe_image(router, data, ask=str(note or ""))
+        path = save_image(data, name)
+        if not path:
+            return {"ok": False, "reason": "картинку не сохранила"}
+        remembered = image_memory.remember_pictures(
+            conn,
+            [
+                {
+                    "path": path,
+                    "data": data,
+                    "description": description,
+                    "label": name,
+                }
+            ],
+            source="проект",
+        )
+        image_id = int(remembered[0]["id"]) if remembered else 0
+        if image_id:
+            image_memory.link_image(conn, image_id, "project", int(target), note)
+        # Картинка — тоже материал: после неё запись о проекте засчитывается.
+        record_evidence(conn, int(target), "projects.attach", description[:200])
+        row = conn.execute(
+            "SELECT title FROM projects WHERE id = ?", (int(target),)
+        ).fetchone()
+        return {
+            "ok": True,
+            "project_id": int(target),
+            "title": str(row["title"] or "") if row else "",
+            "image_id": image_id,
+            "path": path,
+            "description": description,
+        }
 
     @registry.tool(
         "projects.plan",

@@ -22,6 +22,7 @@ from ..emotions.life import apply_life_event, save_state
 from ..emotions.scars import remember_scar
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND, ScreenWatcher
+from ..memory.store import record_activity
 from ..solo import SoloChat, last_thought, save_thought
 from . import projects
 from .absence import (
@@ -40,6 +41,7 @@ from .activities import (
     describe_activity,
     do_activity,
     notes_age_hours,
+    summarize_result,
     weighted_choice,
 )
 from .noticing import Noticer
@@ -105,6 +107,22 @@ ACTION_TO_TOOL = {
     "чат": "discord.open_chat",
     "ничего": "",
     "спать": "",
+}
+
+# Заметка по проекту: что она поняла из материала и что будет дальше.
+PROJECT_NOTE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "note": {
+            "type": "string",
+            "description": "заметка в журнал проекта: материал и вывод из него",
+        },
+        "next_step": {
+            "type": "string",
+            "description": "что делать дальше по проекту",
+        },
+    },
+    "required": ["note"],
 }
 
 
@@ -531,6 +549,224 @@ class AutonomyLoop:
             return None
         return max(options, key=lambda item: item["overdue"])
 
+    # --- работа над проектом --------------------------------------------------
+    #
+    # Раньше проект «двигался» одной записью, и запись была отчётом о
+    # прочитанном, которого не было. Теперь порядок жёсткий: сначала
+    # материал, потом заметка об этом материале. Прочитать нечего — значит,
+    # записи не будет: проект продолжает стоять, и это честно.
+
+    async def _work_on_project(self, project: dict[str, Any]) -> dict[str, Any]:
+        """Сессия работы: прочитать, потом записать."""
+        project_id = int(project.get("id") or 0)
+        if not project_id:
+            return {"ok": False, "reason": "нет проекта"}
+        material = await self._read_material(project)
+        if not material.get("ok"):
+            log.info(
+                "Автономия: по проекту %s читать нечего — %s",
+                project_id,
+                material.get("reason"),
+            )
+            projects.mark_worked(self.conn, project_id)
+            return {
+                "ok": False,
+                "reason": str(material.get("reason") or "нечего читать"),
+                "project_id": project_id,
+            }
+        note_data = await self._write_project_note(project, material)
+        note = str(note_data.get("note") or "").strip()
+        next_step = str(note_data.get("next_step") or "").strip()
+        if not note:
+            projects.mark_worked(self.conn, project_id)
+            return {
+                "ok": False,
+                "reason": "не смогла сформулировать заметку",
+                "project_id": project_id,
+            }
+        result = await self.gateway.execute(
+            "projects.progress",
+            {
+                "project_id": project_id,
+                "note": note,
+                "next_step": next_step,
+            },
+            channel="system",
+            ctx=self._tool_ctx(),
+        )
+        projects.mark_worked(self.conn, project_id)
+        value = result.value if isinstance(result.value, dict) else {}
+        if not result.ok or not value.get("ok"):
+            return {
+                "ok": False,
+                "reason": str(value.get("reason") or result.reason or "не принято"),
+                "project_id": project_id,
+                "note": note,
+            }
+        record_activity(
+            self.conn,
+            kind="self",
+            target="projects.progress",
+            result=f"по проекту «{project.get('title')}»: {note[:120]}",
+            note="сама, без просьбы",
+        )
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "note": note,
+            "material": material.get("label"),
+        }
+
+    async def _read_material(self, project: dict[str, Any]) -> dict[str, Any]:
+        """Прочитать что-нибудь для проекта: источник проекта или поиск по цели."""
+        project_id = int(project.get("id") or 0)
+        ctx = {
+            **self._tool_ctx(),
+            "project_id": project_id,
+            "project_detail": str(project.get("title") or ""),
+        }
+        source = projects.next_source(self.conn, project_id)
+        if source:
+            kind = str(source.get("kind") or "")
+            value = str(source.get("value") or "").strip()
+            if kind == "text" and value:
+                # Текст, прикреплённый к проекту, — это материал: его не
+                # надо нигде искать, его надо прочитать. Отмечаем прочитанное,
+                # иначе запись о разборе не засчитается.
+                projects.record_evidence(
+                    self.conn,
+                    project_id,
+                    "projects.material",
+                    str(source.get("note") or "")[:300],
+                    value,
+                )
+                projects.mark_source_used(self.conn, project_id, value)
+                return {
+                    "ok": True,
+                    "tool": "text",
+                    "label": value[:120],
+                    "text": value,
+                }
+            if kind == "url" and value:
+                read = await self._call_tool(
+                    "web.read_page", {"url": value, "limit": 40}, ctx
+                )
+                material = _material_of(read)
+                if material.get("ok"):
+                    projects.mark_source_used(self.conn, project_id, value)
+                    return material
+                return material
+            if kind == "file" and value:
+                read = await self._call_tool("fs.read", {"path": value}, ctx)
+                material = _material_of(read)
+                if material.get("ok"):
+                    projects.mark_source_used(self.conn, project_id, value)
+                    return material
+                return material
+            if kind == "query" and value:
+                return await self._search_and_read(project, value, ctx)
+        # Источников нет: ищем по цели проекта. Тема — это её цель и
+        # следующий шаг, а не общие слова.
+        query = _project_query(project)
+        if not query:
+            return {"ok": False, "reason": "нечего читать: у проекта нет цели"}
+        return await self._search_and_read(project, query, ctx)
+
+    async def _search_and_read(
+        self, project: dict[str, Any], query: str, ctx: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Найти страницу по запросу и прочитать её."""
+        found = await self._call_tool("web.search", {"query": query, "limit": 5}, ctx)
+        value = found.get("value") if isinstance(found, dict) else {}
+        items = value.get("items") if isinstance(value, dict) else None
+        url = ""
+        for item in list(items or []):
+            if isinstance(item, dict) and str(item.get("url") or "").startswith("http"):
+                url = str(item["url"])
+                break
+        if not url:
+            return {
+                "ok": False,
+                "reason": f"поиск ничего не дал: {query}",
+            }
+        read = await self._call_tool("web.read_page", {"url": url, "limit": 40}, ctx)
+        material = _material_of(read)
+        if not material.get("ok"):
+            return material
+        return {**material, "query": query}
+
+    async def _call_tool(
+        self, name: str, args: dict[str, Any], ctx: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Вызвать инструмент через шлюз: те же правила, аудит и отметка о чтении."""
+        result = await self.gateway.execute(name, args, channel="system", ctx=ctx)
+        value = result.value if isinstance(result.value, dict) else {}
+        if result.ok and value.get("ok"):
+            record_activity(
+                self.conn,
+                kind="self",
+                target=name,
+                result=summarize_result(value),
+                note="сама, без просьбы",
+            )
+            return {"ok": True, "value": value}
+        return {
+            "ok": False,
+            "reason": str(value.get("reason") or result.reason or "не получилось"),
+            "value": value,
+        }
+
+    async def _write_project_note(
+        self, project: dict[str, Any], material: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Написать заметку по прочитанному: материал и вывод из него."""
+        limit = max(200, int(self.config.autonomy.project_session_material_chars))
+        text = str(material.get("text") or "")[:limit]
+        label = str(material.get("label") or "")
+        goal = str(project.get("goal") or "").strip()
+        title = str(project.get("title") or "").strip()
+        prompt = (
+            f"Ты работаешь над своим проектом «{title}». Цель: {goal}\n\n"
+            f"Ты только что прочитала материал.\nЗаголовок: {label}\n"
+            f"Материал:\n{text}\n\n"
+            "Напиши одну заметку в журнал проекта. В ней должны быть: что за "
+            "материал (название, автор или адрес), что в нём сказано по теме "
+            "проекта и что ты из этого поняла. Пиши по-русски, от женского "
+            "лица, в прошедшем времени. Не пиши «взяла текст», «сравнила "
+            "приёмы», «записала в заметки» — это отчёт о действии, а не "
+            "работа. Если из материала по теме ничего не следует — напиши это "
+            "прямо, и это будет честная заметка."
+        )
+        try:
+            data = await self.router.structured(
+                "autonomy",
+                [
+                    {"role": "system", "content": "Отвечай по-русски, кратко, от женского лица."},
+                    {"role": "user", "content": prompt},
+                ],
+                PROJECT_NOTE_SCHEMA,
+                {"conversation": "autonomy"},
+            )
+        except Exception as exc:  # noqa: BLE001 - без модели просто нет заметки
+            log.info(
+                "Автономия: заметку по проекту написать не удалось (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            return {}
+        note = str((data or {}).get("note") or "").strip()
+        if not note:
+            return {}
+        if not _grounded(note, material, self.config):
+            # Заметка без единого общего слова с материалом — это отчёт о
+            # чтении, а не запись о разборе. Такую не принимаем.
+            log.info("Автономия: заметка по проекту без привязки к материалу")
+            return {}
+        return {
+            "note": note,
+            "next_step": str((data or {}).get("next_step") or "").strip(),
+        }
+
     # --- её собственная жизнь ------------------------------------------------
 
     def _mood(self) -> tuple[str, float]:
@@ -784,6 +1020,48 @@ class AutonomyLoop:
                 }
             )
             return result
+        if tool == "projects.progress":
+            # Проект — это работа, а не отметка о работе: сначала читает
+            # материал, потом пишет заметку об этом материале.
+            target = next(
+                (
+                    item
+                    for item in list_projects(self.conn, only_active=True)
+                    if int(item.get("id") or 0) == int(args.get("project_id") or 0)
+                ),
+                None,
+            )
+            if target is None:
+                result.update(
+                    {
+                        **lifecycle,
+                        "acted": False,
+                        "reason": "проект не найден",
+                        "plan": plan,
+                    }
+                )
+                return result
+            session = await self._work_on_project(target)
+            result.update(
+                {
+                    **lifecycle,
+                    "acted": bool(session.get("ok")),
+                    "tool": tool,
+                    "plan": plan,
+                    "result": session,
+                    "reason": str(session.get("reason") or ""),
+                }
+            )
+            if session.get("ok"):
+                self._feel(
+                    "прогресс",
+                    detail=str(session.get("note") or "")[:80],
+                    cooldown_minutes=LIFE_PROGRESS_COOLDOWN,
+                )
+            else:
+                log.info("Автономия: проект не сдвинулся — %s", session.get("reason"))
+            self.last_plan = {}
+            return result
         tool_result = await do_activity(
             tool,
                 self.gateway,
@@ -791,13 +1069,6 @@ class AutonomyLoop:
                 args=args,
                 ctx=self._tool_ctx(),
         )
-        if tool == "projects.progress":
-            # Подступилась — значит, какое-то время к этому проекту не
-            # возвращается. Кулдаун считается и по неудачной попытке: иначе
-            # запись-намерение повторялась бы каждый тик.
-            worked_id = int(args.get("project_id") or 0)
-            if worked_id:
-                projects.mark_worked(self.conn, worked_id)
         result.update(
             {
                 **lifecycle,
@@ -1140,6 +1411,31 @@ class AutonomyLoop:
             if not tool or tool not in self.allowed:
                 return {"acted": False, "kind": "сделать", "reason": "не поняла, что делать"}
             args = self._args_for(tool, detail)
+            if tool == "projects.progress":
+                # Даже по инициативе проект двигается через сессию:
+                # сначала материал, потом заметка.
+                target = next(
+                    (
+                        item
+                        for item in list_projects(self.conn, only_active=True)
+                        if int(item.get("id") or 0) == int(args.get("project_id") or 0)
+                    ),
+                    None,
+                )
+                if target is None:
+                    return {
+                        "acted": False,
+                        "kind": "сделать",
+                        "reason": "проект не найден",
+                    }
+                session = await self._work_on_project(target)
+                return {
+                    "acted": bool(session.get("ok")),
+                    "kind": "сделать",
+                    "reason": str(session.get("reason") or seen),
+                    "tool": tool,
+                    "result": session,
+                }
             tool_result = await do_activity(
                 tool,
                 self.gateway,
@@ -1245,6 +1541,56 @@ class AutonomyLoop:
                 "next_step": next_step.strip(),
             }
         return {}
+
+
+def _material_of(read: dict[str, Any]) -> dict[str, Any]:
+    """Разобрать результат чтения на заголовок и текст материала."""
+    if not isinstance(read, dict) or not read.get("ok"):
+        return {
+            "ok": False,
+            "reason": str((read or {}).get("reason") or "не прочиталось"),
+        }
+    value = read.get("value") if isinstance(read.get("value"), dict) else {}
+    title = str(value.get("title") or value.get("url") or "").strip()
+    text = str(value.get("text") or "").strip()
+    parts: list[str] = []
+    for item in list(value.get("items") or []):
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            head = str(item.get("title") or "").strip()
+            body = str(item.get("text") or "").strip()
+            parts.append(f"{head}\n{body}".strip())
+    if not text and parts:
+        text = "\n".join(parts)
+    if not text.strip():
+        return {"ok": False, "reason": "страница оказалась пустой"}
+    if not title:
+        title = (parts[0].splitlines() or [""])[0][:120]
+    return {"ok": True, "label": title[:200], "text": text}
+
+
+def _project_query(project: dict[str, Any]) -> str:
+    """Запрос для поиска материала: тема проекта, а не общие слова."""
+    parts = [
+        str(project.get("goal") or "").strip(),
+        str(project.get("next_step") or "").strip(),
+    ]
+    text = " ".join(part for part in parts if part)
+    text = text.replace("«", "").replace("»", "").strip()
+    return text[:200]
+
+
+def _grounded(note: str, material: dict[str, Any], config: Any) -> bool:
+    """Заметка привязана к материалу: есть ли общее значащее слово.
+
+    Без этой проверки модель писала «прочитала и сравнила» — отчёт о
+    действии, в котором нет ни слова о том, что именно она читала.
+    """
+    need = int(getattr(config.autonomy, "project_note_ground_words", 1))
+    min_len = int(getattr(config.autonomy, "project_note_ground_min_len", 6))
+    source = f"{material.get('label') or ''} {material.get('text') or ''}"
+    return projects.grounded(note, source, need=need, min_len=min_len)
 
 
 def _tool_to_action(tool: str) -> str:

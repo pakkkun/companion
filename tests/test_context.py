@@ -144,6 +144,9 @@ def test_her_projects_are_in_the_conversation(dialogue):
         dialogue.conn, "разбор его игр", "записать в базу знаний, что поняла"
     )
     project_id = int(created["project"]["id"])
+    # Запись о проекте засчитывается только после прочитанного: иначе журнал
+    # наполнялся отчётами о чтении, которого не было.
+    projects.record_evidence(dialogue.conn, project_id, "web.read_page", "страница")
     projects.add_progress(
         dialogue.conn,
         project_id,

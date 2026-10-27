@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
@@ -25,6 +26,18 @@ MAX_PER_DAY = 10
 # Ключ в kv: когда она последний раз подступалась к проекту. Нужен для
 # кулдауна — иначе она возвращается к тому же проекту каждый тик.
 WORK_KEY = "project:worked:{}"
+
+# Ключ в kv: чем она последний раз читала материал по проекту. Пока
+# прочитанного нет, запись о проекте не может считаться сделанной.
+EVIDENCE_KEY = "project:evidence:{}"
+
+# Ключ в kv: последнее прочитанное вообще, без привязки к проекту. Такая
+# отметка подойдёт любому проекту, но сработает только один раз.
+LAST_EVIDENCE_KEY = "project:evidence:last"
+
+# Какие бывают источники материала: адрес страницы, поисковый запрос, файл
+# в её песочнице или кусок текста, который ей дали.
+SOURCE_KINDS = ("url", "query", "file", "text")
 
 # Журнал проекта пишется строкой «- [21.10 11:52] текст». В промпт он идёт
 # без ведущего дефиса: это её записи, а не список.
@@ -295,6 +308,9 @@ def add_progress(
     *,
     next_step: str | None = None,
     require_done: bool = True,
+    require_evidence: bool = True,
+    evidence_tools: tuple[str, ...] | None = None,
+    evidence_window_minutes: float | None = None,
 ) -> dict[str, Any] | None:
     """Отметить продвижение. Это и есть «биография» проекта.
 
@@ -303,6 +319,11 @@ def add_progress(
     план, а не прогресс: она сама принимала его за дело, и журнал заполнялся
     обещаниями. Такой текст уходит в `next_step`, а `last_progress_ts` стоит
     на месте — долг остаётся долгом.
+
+    Второе условие — прочитано. Пока она ничего не читала и не смотрела,
+    запись о разборе не считается сделанным: именно так журнал наполнился
+    отчётами о чтении, которого не было. Без прочитанного текст уходит в
+    следующий шаг, а проект продолжает стоять.
     """
     row = conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone()
     if row is None:
@@ -315,6 +336,63 @@ def add_progress(
         # Пометка живёт только в ответе: в базе у проекта нет такого поля, и
         # журнал не должен притворяться, что шаг сделан.
         return {**planned, "plan_only": True}
+    other = names_other_project(conn, row, text)
+    if other:
+        # Заметка про другой проект: в журнал она попала бы не туда, и через
+        # несколько записей её уже не отличить от настоящей работы.
+        return {
+            "ok": False,
+            "wrong_project": True,
+            "reason": f"это заметка про «{other}», а не про «{row['title']}»",
+            "project": dict(row),
+        }
+    if require_evidence and text:
+        fresh, evidence = has_evidence(
+            conn,
+            project_id,
+            window_minutes=evidence_window_minutes,
+            tools=evidence_tools,
+        )
+        if not fresh:
+            # Мысль не теряется: она становится следующим шагом, а проект
+            # остаётся стоящим — пока читать нечего, врать не о чем.
+            planned = set_next_step(conn, project_id, next_step or text)
+            return {
+                **(planned or dict(row)),
+                "ok": False,
+                "no_evidence": True,
+                "reason": "ничего не прочитано: сначала прочитай, потом записывай",
+                "project": dict(row),
+            }
+        # Заметка должна говорить о прочитанном, а не о самом чтении.
+        # «Прочитала текст и разобрала» — это отчёт о действии; без общего
+        # слова с материалом это снова самоотчёт.
+        need = 1
+        min_len = 6
+        try:
+            from ..config import load_config
+
+            cfg = load_config()
+            need = int(cfg.autonomy.project_note_ground_words)
+            min_len = int(cfg.autonomy.project_note_ground_min_len)
+        except Exception:  # noqa: BLE001 - без конфига берём значения по умолчанию
+            pass
+        material = str(evidence.get("text") or "")
+        # Проверяем привязку только когда текст известен: если прочитанное
+        # не сохранилось текстом, судить не по чему, и доказательством
+        # остаётся сам факт чтения.
+        if material and not grounded(text, material, need=need, min_len=min_len):
+            planned = set_next_step(conn, project_id, next_step or text)
+            return {
+                **(planned or dict(row)),
+                "ok": False,
+                "not_grounded": True,
+                "reason": (
+                    "заметка не связана с прочитанным: назови материал "
+                    "(название, автора, цитату) и то, что из него поняла"
+                ),
+                "project": dict(row),
+            }
     merged = (row["notes"] or "").strip()
     stamp = datetime.now().strftime("%d.%m %H:%M")
     if text:
@@ -326,7 +404,311 @@ def add_progress(
         params.append(str(next_step or "").strip()[:300])
     params.append(int(project_id))
     conn.execute(f"UPDATE projects SET {', '.join(fields)} WHERE id = ?", params)
+    # Одно прочитанное — одна запись: иначе один кадр годен был бы десятку
+    # заметок, и журнал снова наполнился бы отчётами.
+    clear_evidence(conn, project_id)
     return dict(conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone())
+
+
+# --- материал проекта --------------------------------------------------------
+
+
+def _sources_raw(project: Any) -> list[dict[str, Any]]:
+    """Список источников проекта из JSON-колонки."""
+    raw = str((project or {}).get("sources") or "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def list_sources(conn: sqlite3.Connection, project_id: int) -> list[dict[str, Any]]:
+    """Источники материала проекта: что читать, когда берётся за дело."""
+    row = conn.execute(
+        "SELECT sources FROM projects WHERE id = ?", (int(project_id),)
+    ).fetchone()
+    if row is None:
+        return []
+    return _sources_raw(dict(row))
+
+
+def add_source(
+    conn: sqlite3.Connection,
+    project_id: int,
+    kind: str,
+    value: str,
+    *,
+    note: str = "",
+    max_sources: int | None = None,
+) -> dict[str, Any] | None:
+    """Прикрепить материал к проекту: адрес, запрос, файл или кусок текста.
+
+    Материал — это то, что можно прочитать. Пока источников нет, записать
+    «я разобрала» не на чем, и проект честно стоит.
+    """
+    row = conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone()
+    if row is None:
+        return None
+    kind = str(kind or "").strip().lower()
+    if kind not in SOURCE_KINDS:
+        return {"ok": False, "reason": f"не знаю, что это за материал: {kind}"}
+    text = str(value or "").strip()
+    if not text:
+        return {"ok": False, "reason": "пустой материал"}
+    if max_sources is None:
+        from ..config import load_config
+
+        max_sources = int(load_config().autonomy.project_sources_max)
+    sources = _sources_raw(dict(row))
+    if len(sources) >= max(0, int(max_sources)):
+        return {
+            "ok": False,
+            "reason": f"источников уже {len(sources)}, больше не прикрепить",
+        }
+    sources.append(
+        {
+            "kind": kind,
+            "value": text[:500],
+            "note": str(note or "").strip()[:200],
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "used_ts": "",
+        }
+    )
+    conn.execute(
+        "UPDATE projects SET sources = ? WHERE id = ?",
+        (json.dumps(sources, ensure_ascii=False), int(project_id)),
+    )
+    return {"ok": True, "project_id": int(project_id), "source": sources[-1], "count": len(sources)}
+
+
+def next_source(conn: sqlite3.Connection, project_id: int) -> dict[str, Any] | None:
+    """Следующий не использованный источник: сначала прикреплённые."""
+    for item in list_sources(conn, project_id):
+        if not item.get("used_ts"):
+            return item
+    return None
+
+
+def mark_source_used(conn: sqlite3.Connection, project_id: int, value: str) -> None:
+    """Отметить источник прочитанным: в следующий раз возьмёт другой."""
+    row = conn.execute(
+        "SELECT sources FROM projects WHERE id = ?", (int(project_id),)
+    ).fetchone()
+    if row is None:
+        return
+    sources = _sources_raw(dict(row))
+    changed = False
+    for item in sources:
+        if str(item.get("value") or "") == str(value or "") and not item.get("used_ts"):
+            item["used_ts"] = datetime.now().isoformat(timespec="seconds")
+            changed = True
+            break
+    if changed:
+        conn.execute(
+            "UPDATE projects SET sources = ? WHERE id = ?",
+            (json.dumps(sources, ensure_ascii=False), int(project_id)),
+        )
+
+
+# --- доказательство чтения ---------------------------------------------------
+
+# Слова, из-за которых слово считается служебным, а не содержательным.
+GROUND_STOPWORDS = frozenset(
+    {
+        "который",
+        "которая",
+        "которое",
+        "которые",
+        "этого",
+        "этому",
+        "также",
+        "потому",
+        "поэтому",
+        "своими",
+        "своих",
+        "свой",
+        "своя",
+        "свое",
+        "сделала",
+        "взяла",
+        "прочитала",
+        "записала",
+        "разобрала",
+        "сравнила",
+        "посмотрела",
+        "изучила",
+        "нашла",
+        "говорит",
+        "сказано",
+        "написано",
+        "можно",
+        "нужно",
+        "чтобы",
+        "прочитал",
+        "прочитано",
+        "сделано",
+        "записано",
+        "разобрано",
+    }
+)
+
+
+def significant_words(text: str, min_len: int = 6) -> set[str]:
+    """Значащие слова текста: длинные и не служебные."""
+    pattern = rf"[а-яёa-z]{{{max(1, int(min_len))},}}"
+    words = set(re.findall(pattern, str(text or "").lower()))
+    return words - GROUND_STOPWORDS
+
+
+def grounded(note: str, material: str, need: int = 1, min_len: int = 6) -> bool:
+    """Заметка привязана к материалу: есть ли общее значащее слово.
+
+    Без этой проверки модель писала «прочитала и разобрала» — отчёт о
+    действии, в котором нет ни слова о том, что именно она читала.
+    """
+    if int(need) <= 0:
+        return True
+    note_words = significant_words(note, min_len)
+    if not note_words:
+        return False
+    material_words = significant_words(material, min_len)
+    return len(note_words & material_words) >= int(need)
+
+
+def record_evidence(
+    conn: sqlite3.Connection,
+    project_id: int,
+    tool: str,
+    detail: str = "",
+    text: str = "",
+) -> dict[str, Any]:
+    """Запомнить, что она прочитала: чем, что, когда и сам текст.
+
+    Это то, чем потом проверяется запись о проекте. Без такой отметки
+    прогресс не засчитывается, а без текста — нельзя проверить, что
+    заметка говорит о прочитанном, а не о самом факте чтения.
+
+    `project_id` = 0 означает «читала, но не для конкретного проекта»:
+    такая отметка подойдёт любому проекту, но не более одной записи.
+    """
+    payload = {
+        "ts": time.time(),
+        "tool": str(tool or ""),
+        "detail": str(detail or "")[:300],
+        "text": str(text or "")[:20000],
+        "project_id": int(project_id or 0),
+    }
+    body = json.dumps(payload, ensure_ascii=False)
+    if int(project_id or 0):
+        set_kv(conn, EVIDENCE_KEY.format(int(project_id)), body)
+    else:
+        # Общая отметка: читала, но не для конкретного проекта. Такая
+        # отметка подойдёт любому проекту, но сработает только один раз.
+        set_kv(conn, LAST_EVIDENCE_KEY, body)
+    return payload
+
+
+def has_evidence(
+    conn: sqlite3.Connection,
+    project_id: int,
+    *,
+    window_minutes: float | None = None,
+    tools: tuple[str, ...] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Прочитала ли она что-нибудь по этому проекту недавно.
+
+    Возвращает (свежее ли, отметка). Пустой список инструментов означает
+    «любой инструмент считается чтением».
+    """
+    if window_minutes is None:
+        from ..config import load_config
+
+        window_minutes = float(load_config().autonomy.project_evidence_window_minutes)
+    if tools is None:
+        from ..config import load_config
+
+        tools = tuple(load_config().autonomy.project_evidence_tools)
+
+    def _fresh(raw: str) -> tuple[bool, dict[str, Any]]:
+        if not raw:
+            return False, {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return False, {}
+        if not isinstance(data, dict):
+            return False, {}
+        try:
+            stamp = float(data.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            return False, {}
+        if stamp <= 0:
+            return False, {}
+        if (time.time() - stamp) / 60.0 > max(0.0, float(window_minutes)):
+            return False, data
+        if tools and str(data.get("tool") or "") not in tools:
+            return False, data
+        return True, data
+
+    fresh, data = _fresh(get_kv(conn, EVIDENCE_KEY.format(int(project_id)), ""))
+    if fresh:
+        return True, data
+    # Общая отметка: читала без привязки к проекту. Если отметка была
+    # сделана для конкретного проекта — она к этому проекту не относится.
+    fresh, data = _fresh(get_kv(conn, LAST_EVIDENCE_KEY, ""))
+    if not fresh:
+        return False, data
+    if int(data.get("project_id") or 0) not in (0, int(project_id)):
+        return False, data
+    return True, data
+
+
+def clear_evidence(conn: sqlite3.Connection, project_id: int) -> None:
+    """Сбросить отметку о чтении: следующая запись снова потребует материала."""
+    if int(project_id or 0):
+        set_kv(conn, EVIDENCE_KEY.format(int(project_id)), "")
+    set_kv(conn, LAST_EVIDENCE_KEY, "")
+
+
+def names_other_project(
+    conn: sqlite3.Connection, project: Any, note: str
+) -> str:
+    """Назван ли в заметке другой проект: вернуть его название.
+
+    Она путала «Чтение людей» с «Выбор в играх» — и заметка о разборе уезжала
+    в чужой журнал. Теперь такая заметка не принимается вовсе.
+    """
+    text = str(note or "").strip()
+    if not text:
+        return ""
+    # Проект приходит и как словарь, и как строка из sqlite — берём
+    # название одинаково, чтобы проверка не ломалась на типе.
+    if isinstance(project, dict):
+        current = str(project.get("title") or "").strip().lower()
+    else:
+        try:
+            current = str(project["title"] or "").strip().lower()
+        except (KeyError, IndexError, TypeError):
+            current = ""
+    for item in list_projects(conn, only_active=True):
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        lowered = title.lower()
+        if lowered == current:
+            continue
+        if f"«{title}»" in text or f"«{title.lower()}»" in text:
+            return title
+        # Название без кавычек — только если оно длинное и не совпадает
+        # с общим словом: «выбор в играх» внутри фразы — ещё одно дело.
+        if len(title) >= 8 and lowered in text.lower():
+            return title
+    return ""
 
 
 def set_next_step(
@@ -471,18 +853,28 @@ def remember_in_knowledge(
 
 
 __all__ = [
+    "EVIDENCE_KEY",
     "MAX_ACTIVE",
     "MAX_PER_DAY",
+    "SOURCE_KINDS",
     "WORK_KEY",
     "add_progress",
+    "add_source",
     "choose_project",
+    "clear_evidence",
     "close_project",
     "create_project",
+    "has_evidence",
     "journal_tail",
     "list_projects",
+    "list_sources",
     "looks_like_plan",
+    "mark_source_used",
     "mark_worked",
     "minutes_since_work",
+    "names_other_project",
+    "next_source",
+    "record_evidence",
     "remember_in_knowledge",
     "rotate",
     "seed_projects",

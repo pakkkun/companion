@@ -500,6 +500,39 @@ class AutonomyConfig:
     # Начиная с этой длины запись о сделанном попадает и в базу знаний, а не
     # только в журнал проекта. Короткие «вернулась к…» туда не идут.
     project_knowledge_min_chars: int = 80
+    # Инструменты, чей результат считается прочитанным материалом. Пока она
+    # не прочитала (или не посмотрела), запись о проекте не может считаться
+    # сделанным: иначе журнал наполняется самоотчётами о чтении, которого
+    # не было.
+    project_evidence_tools: tuple[str, ...] = (
+        "web.read_page",
+        "web.find_books",
+        "browser.read",
+        "fs.read",
+        "screen.look",
+        "screen.scene",
+        "machine.observe",
+        "knowledge.recall",
+        "image.look",
+        "canvas.look",
+        "canvas.save",
+        "projects.attach",
+        "projects.material",
+    )
+    # Сколько минут прочитанное считается свежим доказательством.
+    project_evidence_window_minutes: float = 120.0
+    # Сколько источников может быть привязано к проекту.
+    project_sources_max: int = 12
+    # Сколько единиц материала читать за одну сессию работы над проектом.
+    project_session_reads: int = 2
+    # Сколько символов материала уходит в промпт, когда она пишет заметку.
+    project_session_material_chars: int = 4000
+    # Заметка должна быть привязана к материалу: сколько общих «значащих»
+    # слов нужно, чтобы она считалась записью об этом материале, а не
+    # самоотчётом о том, что она что-то прочитала.
+    project_note_ground_words: int = 1
+    # Минимальная длина слова, которое считается значащим.
+    project_note_ground_min_len: int = 6
     # Проекты, которые заводятся при первом запуске (если своих ещё нет).
     # Заготовок в коде нет: темы придумывает она сама. Но если человек описал
     # проект здесь — это его слово, и оно выполняется.
@@ -906,6 +939,38 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             project_knowledge_min_chars=max(
                 0, int(_sub(raw, "autonomy").get("project_knowledge_min_chars", 80))
+            ),
+            project_evidence_tools=tuple(
+                str(name)
+                for name in (
+                    _sub(raw, "autonomy").get("project_evidence_tools")
+                    or AutonomyConfig.project_evidence_tools
+                )
+            ),
+            project_evidence_window_minutes=max(
+                0.0,
+                float(
+                    _sub(raw, "autonomy").get(
+                        "project_evidence_window_minutes",
+                        AutonomyConfig.project_evidence_window_minutes,
+                    )
+                ),
+            ),
+            project_sources_max=max(
+                1, int(_sub(raw, "autonomy").get("project_sources_max", 12))
+            ),
+            project_session_reads=max(
+                1, int(_sub(raw, "autonomy").get("project_session_reads", 2))
+            ),
+            project_session_material_chars=max(
+                200,
+                int(_sub(raw, "autonomy").get("project_session_material_chars", 4000)),
+            ),
+            project_note_ground_words=max(
+                0, int(_sub(raw, "autonomy").get("project_note_ground_words", 1))
+            ),
+            project_note_ground_min_len=max(
+                3, int(_sub(raw, "autonomy").get("project_note_ground_min_len", 6))
             ),
             seed_projects=tuple(
                 dict(item) for item in (_sub(raw, "autonomy").get("seed_projects") or [])

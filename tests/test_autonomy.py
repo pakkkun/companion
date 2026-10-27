@@ -90,9 +90,47 @@ class FakeRouter:
         return "день был обычный"
 
 
+class ProjectRouter(FakeRouter):
+    """Роутер, который умеет и решить, и написать заметку по материалу.
+
+    Заметка должна быть привязана к материалу: иначе её не примет сам
+    проект — и это правильно, а не дефект заглушки.
+    """
+
+    def __init__(self, note: str, next_step: str = "") -> None:
+        super().__init__({"action": "читать", "detail": "новости", "mood": "скука"})
+        self.note = note
+        self.next_step = next_step
+
+    async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
+        self.calls.append(("structured", role))
+        if "note" in (schema.get("properties") or {}):
+            return {"note": self.note, "next_step": self.next_step}
+        return self.plan
+
+
 def make_gateway(conn: sqlite3.Connection) -> ToolGateway:
     policy = load_config(REPO_ROOT).tool_policy
     return ToolGateway(register_all(Registry()), policy, conn)
+
+
+def _read_something(db: sqlite3.Connection, project_id: int) -> None:
+    """Отметка о прочитанном: без неё запись о проекте не засчитывается."""
+    projects.record_evidence(db, project_id, "web.read_page", "страница с текстом")
+
+
+# Материал и заметка для сессии работы над проектом: заметка обязана быть
+# привязана к материалу — общее значащее слово здесь есть.
+PROJECT_MATERIAL = "Механики игр: выбор Builds и рычаги силы в Elden Ring"
+PROJECT_NOTE = "Прочитала «Механики игр»: там разбирают выбор Builds — поняла про рычаги силы."
+
+
+def _project_with_material(db: sqlite3.Connection, title: str = "разбор его игр") -> int:
+    """Проект с материалом: иначе читать ему нечего и сессия не начнётся."""
+    created = projects.create_project(db, title, "разобрать выбор Builds в играх")
+    project_id = int(created["project"]["id"])
+    projects.add_source(db, project_id, "text", PROJECT_MATERIAL)
+    return project_id
 
 
 # --- сон и пробуждение --------------------------------------------------------
@@ -243,15 +281,106 @@ def test_the_active_projects_are_capped(db):
 def test_progress_appends_to_notes(db):
     projects.create_project(db, "свой рассказ")
     project = projects.rotate(db)
+    _read_something(db, int(project["id"]))
     updated = projects.add_progress(db, project["id"], "написала абзац")
     assert "написала абзац" in updated["notes"]
     assert updated["last_progress_ts"] is not None
+
+
+def test_progress_without_reading_is_not_progress(db):
+    """Не прочитала — значит, и разбора не было.
+
+    Именно этот механизм держал журнал: она писала «прочитала текст», не
+    прочитав ничего, и проверка по грамматике это пропускала.
+    """
+    projects.create_project(db, "свой рассказ")
+    project_id = int(projects.rotate(db)["id"])
+    result = projects.add_progress(
+        db, project_id, "прочитала текст и записала, как в нём выдаётся чувство"
+    )
+    assert result["no_evidence"] is True
+    row = db.execute(
+        "SELECT * FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()
+    assert row["last_progress_ts"] is None
+    assert not (row["notes"] or "")
+    # Мысль не потерялась: она стала следующим шагом.
+    assert "прочитала текст" in (row["next_step"] or "")
+
+
+def test_stale_reading_does_not_count(db):
+    """Старое прочитанное не обслуживает новую запись: сначала читай, потом пиши."""
+    projects.create_project(db, "свой рассказ")
+    project_id = int(projects.rotate(db)["id"])
+    projects.record_evidence(db, project_id, "web.read_page", "старая страница")
+    db.execute(
+        "UPDATE kv SET value = ? WHERE key = ?",
+        ('{"ts": 1.0, "tool": "web.read_page", "detail": ""}',
+         projects.EVIDENCE_KEY.format(project_id)),
+    )
+    result = projects.add_progress(db, project_id, "разобрала прочитанное")
+    assert result["no_evidence"] is True
+
+
+def test_one_reading_serves_one_note(db):
+    """Одно прочитанное — одна запись: иначе журнал снова наполнится отчётами."""
+    projects.create_project(db, "свой рассказ")
+    project_id = int(projects.rotate(db)["id"])
+    _read_something(db, project_id)
+    first = projects.add_progress(db, project_id, "разобрала первую страницу")
+    assert not first.get("no_evidence")
+    second = projects.add_progress(db, project_id, "разобрала вторую страницу")
+    assert second["no_evidence"] is True
+
+
+def test_a_note_about_another_project_is_refused(db):
+    """Заметка о чужом проекте в журнал не попадает: проекты путались."""
+    created = projects.create_project(db, "Чтение людей")
+    other = projects.create_project(db, "Выбор в играх")
+    project_id = int(created["project"]["id"])
+    _read_something(db, project_id)
+    result = projects.add_progress(
+        db, project_id, "взяла текст для проекта «Выбор в играх» и записала"
+    )
+    assert result["wrong_project"] is True
+    row = db.execute(
+        "SELECT * FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()
+    assert not (row["notes"] or "")
+    assert row["last_progress_ts"] is None
+    assert other["ok"] is True
+
+
+def test_project_sources_are_stored_and_used_once(db):
+    """Источники материала: прикрепил — прочитала — взяла другой."""
+    projects.create_project(db, "Чтение людей")
+    project_id = int(projects.rotate(db)["id"])
+    added = projects.add_source(db, project_id, "url", "https://example.org/text")
+    assert added["ok"] is True
+    assert len(projects.list_sources(db, project_id)) == 1
+    first = projects.next_source(db, project_id)
+    assert first["value"] == "https://example.org/text"
+    projects.mark_source_used(db, project_id, "https://example.org/text")
+    assert projects.next_source(db, project_id) is None
+
+
+def test_source_limit_is_respected(db):
+    projects.create_project(db, "Чтение людей")
+    project_id = int(projects.rotate(db)["id"])
+    for index in range(2):
+        result = projects.add_source(
+            db, project_id, "query", f"тема {index}", max_sources=2
+        )
+        assert result["ok"] is True
+    refused = projects.add_source(db, project_id, "query", "тема 2", max_sources=2)
+    assert refused["ok"] is False
 
 
 def test_rotate_picks_least_recently_touched(db):
     projects.create_project(db, "первый")
     projects.create_project(db, "второй")
     first = projects.rotate(db)
+    _read_something(db, int(first["id"]))
     projects.add_progress(db, first["id"], "поговорила о сне")
     second = projects.rotate(db)
     assert second["id"] != first["id"]
@@ -265,6 +394,7 @@ def test_project_has_a_next_step_that_is_not_a_report(db):
     """Следующий шаг — план, а не запись о том, что уже сделано."""
     projects.create_project(db, "свой рассказ")
     project = projects.rotate(db)
+    _read_something(db, int(project["id"]))
     updated = projects.add_progress(
         db, project["id"], "написала абзац", next_step="придумать финал"
     )
@@ -300,6 +430,7 @@ def test_a_done_note_moves_the_project(db):
     """Отчёт о сделанном — двигает: «записала» это уже не намерение."""
     projects.create_project(db, "разбор его игр")
     project_id = int(projects.rotate(db)["id"])
+    _read_something(db, project_id)
     updated = projects.add_progress(
         db, project_id, "записала в базу знаний разбор Elden Ring"
     )
@@ -313,6 +444,7 @@ def test_journal_tail_is_readable_and_short(db):
     projects.create_project(db, "своя страница")
     project_id = int(projects.rotate(db)["id"])
     for text in ("поговорила о сне", "записала первый абзац", "свела заметки в план"):
+        _read_something(db, project_id)
         projects.add_progress(db, project_id, text)
     # Старые записи писались намерениями: читать их как сделанное нельзя.
     current = db.execute(
@@ -677,11 +809,14 @@ def test_diary_duty_when_notes_are_stale(db, cfg, monkeypatch):
 async def test_duty_overrides_reading_news(db, cfg, monkeypatch):
     """Пока есть долг, «почитать новости» его не отменяет."""
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
-    router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
-    projects.create_project(db, "разбор его игр")
+    router = ProjectRouter(PROJECT_NOTE, "собрать примеры сборок")
+    project_id = _project_with_material(db)
     loop = make_loop(db, cfg, router)
     _touch_all_projects(db)
-    db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
+    db.execute(
+        "UPDATE projects SET last_progress_ts = ? WHERE id = ?",
+        (_age_hours_ago(5), project_id),
+    )
     result = await loop.tick(force=True)
     assert result["tool"] == "projects.progress"
     row = db.execute(
@@ -693,14 +828,20 @@ async def test_duty_overrides_reading_news(db, cfg, monkeypatch):
 async def test_duty_works_on_the_project_it_names(db, cfg, monkeypatch):
     """Заметка и шаг должны быть про один и тот же проект."""
     monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
-    router = FakeRouter({"action": "читать", "detail": "новости", "mood": "скука"})
-    projects.create_project(db, "разбор его игр")
+    router = ProjectRouter(PROJECT_NOTE, "собрать примеры сборок")
+    project_id = _project_with_material(db)
     loop = make_loop(db, cfg, router)
     _touch_all_projects(db)
-    db.execute("UPDATE projects SET last_progress_ts = ? WHERE id = 1", (_age_hours_ago(5),))
+    db.execute(
+        "UPDATE projects SET last_progress_ts = ? WHERE id = ?",
+        (_age_hours_ago(5), project_id),
+    )
     await loop.tick(force=True)
-    row = db.execute("SELECT * FROM projects WHERE id = 1").fetchone()
-    assert "стоял" in (row["notes"] or "")
+    row = db.execute(
+        "SELECT * FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()
+    # В журнале — заметка о материале, а не отчёт «вернулась к проекту».
+    assert "Механики игр" in (row["notes"] or "")
     assert row["last_progress_ts"] is not None
 
 

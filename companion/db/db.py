@@ -142,6 +142,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "next_step_ts" not in project_columns:
         conn.execute("ALTER TABLE projects ADD COLUMN next_step_ts TEXT")
         log.info("База обновлена: в projects добавлена колонка next_step_ts")
+    if "sources" not in project_columns:
+        # Источники материала проекта: что читать, когда берётся за дело.
+        conn.execute("ALTER TABLE projects ADD COLUMN sources TEXT")
+        log.info("База обновлена: в projects добавлена колонка sources")
     if "character_profiles" not in tables:
         # Образы появились позже: у старой базы их просто нет.
         conn.executescript(_PROFILE_SCHEMA)

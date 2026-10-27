@@ -244,7 +244,8 @@ CREATE TABLE IF NOT EXISTS projects (
     last_progress_ts TEXT,
     notes            TEXT,
     next_step        TEXT,                    -- что она планирует сделать дальше
-    next_step_ts     TEXT                     -- когда поставила себе этот план
+    next_step_ts     TEXT,                    -- когда поставила себе этот план
+    sources          TEXT                     -- JSON: материалы (url | query | file | text)
 );
 
 -- ---------------------------------------------------------------------------

@@ -38,6 +38,52 @@ def _has_negation(text: str, index: int) -> bool:
     return any(marker in before for marker in _NEGATIONS)
 
 
+def _evidence_text(value: Any) -> str:
+    """Текст прочитанного из результата инструмента.
+
+    Нужен для проверки, что заметка о проекте говорит о материале, а не
+    просто отчиталась о чтении. Берём то, что реально прочитано: текст
+    страницы, строки файла, подпись к картинке, названия книг.
+    """
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return ""
+    parts: list[str] = []
+    for key in ("text", "description", "content", "body"):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip():
+            parts.append(item.strip())
+    lines = value.get("lines")
+    if isinstance(lines, list):
+        parts.extend(str(line) for line in lines if str(line).strip())
+    items = value.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                for key in ("title", "text", "snippet", "description"):
+                    value_item = item.get(key)
+                    if isinstance(value_item, str) and value_item.strip():
+                        parts.append(value_item.strip())
+                        break
+    books = value.get("books")
+    if isinstance(books, list):
+        for item in books:
+            if isinstance(item, dict):
+                title = str(item.get("title") or "").strip()
+                author = str(item.get("author") or item.get("authors") or "").strip()
+                parts.append(" ".join(part for part in (title, author) if part))
+            elif isinstance(item, str):
+                parts.append(item)
+    if parts:
+        return "\n".join(parts).strip()
+    # Ничего знакомого не нашлось — берём сырой результат: пусть даже он
+    # технический, он всё же настоящий, а не пустота.
+    return str(value)[:20000].strip()
+
+
 @dataclass
 class ToolResult:
     ok: bool
@@ -375,8 +421,33 @@ class ToolGateway:
         self._last_call[tool.name] = time.time()
         if tool.name == "discord.send_file":
             self._sent_files[self._send_key(args)] = time.time()
+        self._note_evidence(tool.name, ctx or {}, value)
         self._audit(name, args, "ok", summary=clamp(str(value), load_limits().audit_summary))
         return ToolResult(ok=True, value=value)
+
+    def _note_evidence(
+        self, tool_name: str, ctx: dict[str, Any], value: Any = None
+    ) -> None:
+        """Прочитанное — доказательство для проекта.
+
+        Отметка ставится всегда, когда она что-то прочитала: без привязки к
+        проекту она идёт в общую отметку, с привязкой — в отметку проекта.
+        Текст тоже запоминается: по нему проверяется, что заметка говорит о
+        прочитанном, а не о самом факте чтения.
+        """
+        from ..autonomy.projects import record_evidence
+        from ..config import load_config
+
+        if tool_name not in load_config().autonomy.project_evidence_tools:
+            return
+        project_id = int(ctx.get("project_id") or 0)
+        record_evidence(
+            self.conn,
+            project_id,
+            tool_name,
+            str(ctx.get("project_detail") or "")[:300],
+            _evidence_text(value),
+        )
 
     def _send_key(self, args: dict[str, Any]) -> tuple[str, str]:
         """Ключ отправки: тот же файл в ту же беседу.
