@@ -212,3 +212,58 @@ def test_news_feeds_come_from_config():
 
     assert news_feeds() == dict(load_config().news.feeds)
     assert news_feeds()
+
+
+# --- поиск книг: длинная фраза и честная пустота ---------------------------------
+
+
+def _books_client(monkeypatch, payload: str) -> list[dict]:
+    """Каталог книг без сети: видно, каким запросом искали."""
+    calls: list[dict] = []
+
+    async def fake_get(self, url, **kwargs):  # noqa: ANN001
+        calls.append({"url": url, "params": kwargs.get("params") or {}})
+        return _Resp(payload)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    return calls
+
+
+def test_query_terms_drops_service_words():
+    """Из фразы остаются значащие слова: служебные только мешают каталогу."""
+    from companion.tools.bookquery import query_terms
+
+    terms = query_terms("книга про то, как читать людей в играх", ("книга", "про", "как", "в"), 4)
+    assert terms == ["читать", "людей", "играх"]
+
+
+async def test_find_books_shortens_a_long_phrase(monkeypatch):
+    """Длинная фраза ищется по значащим словам: целиком она не находилась."""
+    from companion.tools.builtin import _register_web
+    from companion.tools.registry import Registry
+
+    calls = _books_client(monkeypatch, BOOKS_JSON)
+    registry = Registry()
+    _register_web(registry)
+    result = await registry.get("web.find_books").handler(
+        query="книга про то, как читать людей в играх", limit=2
+    )
+    assert result["ok"] is True
+    assert result["books"]
+    asked = calls[0]["params"]["q"]
+    assert len(asked.split()) <= 4
+    assert "книги" not in asked
+
+
+async def test_find_books_says_when_nothing_found(monkeypatch):
+    """Пусто — значит пусто: она не выдумывает книги по теме."""
+    from companion.tools.builtin import _register_web
+    from companion.tools.registry import Registry
+
+    _books_client(monkeypatch, '{"docs":[]}')
+    registry = Registry()
+    _register_web(registry)
+    result = await registry.get("web.find_books").handler(query="выдуманная тема", limit=2)
+    assert result["ok"] is False
+    assert result["books"] == []
+    assert "ничего не нашлось" in result["reason"]

@@ -1185,7 +1185,10 @@ def _register_web(registry: Registry) -> None:
 
     @registry.tool(
         "web.find_books",
-        "Найти книги по теме в открытом каталоге",
+        "Найти книги по теме в открытом каталоге. Длинная фраза сокращается "
+        "до значащих слов: «книга про то, как читать людей» ищется по словам "
+        "«читать людей». Если по теме ничего не нашлось — так и говорится, "
+        "выдумывать книги нельзя.",
         {
             "type": "object",
             "properties": {
@@ -1198,23 +1201,57 @@ def _register_web(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def web_find_books(query: str, limit: int = 3, **_: Any) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.get(
-                BOOKS_API,
-                params={"q": query, "limit": max(1, min(int(limit), 8)), "fields": "title,author_name,first_publish_year"},
-                headers={"User-Agent": USER_AGENT},
-            )
-            resp.raise_for_status()
-            docs = resp.json().get("docs") or []
-        books = [
-            {
-                "title": doc.get("title"),
-                "authors": (doc.get("author_name") or [])[:3],
-                "year": doc.get("first_publish_year"),
+        from ...config import load_config
+        from ..bookquery import search_variants
+
+        cfg = load_config()
+        variants = search_variants(
+            query, cfg.autonomy.book_query_stopwords, cfg.autonomy.book_query_terms
+        )
+        if not variants:
+            return {
+                "ok": False,
+                "reason": "запрос пустой: нечего искать",
+                "query": query,
+                "books": [],
             }
-            for doc in docs
-        ]
-        return {"query": query, "books": books}
+        books: list[dict[str, Any]] = []
+        used = variants[0]
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            for variant in variants:
+                resp = await client.get(
+                    BOOKS_API,
+                    params={
+                        "q": variant,
+                        "limit": max(1, min(int(limit), 8)),
+                        "fields": "title,author_name,first_publish_year",
+                    },
+                    headers={"User-Agent": USER_AGENT},
+                )
+                resp.raise_for_status()
+                docs = resp.json().get("docs") or []
+                books = [
+                    {
+                        "title": doc.get("title"),
+                        "authors": (doc.get("author_name") or [])[:3],
+                        "year": doc.get("first_publish_year"),
+                    }
+                    for doc in docs
+                ]
+                used = variant
+                if books:
+                    break
+        if not books:
+            # Честный пустой ответ: выдумывать книги нельзя.
+            return {
+                "ok": False,
+                "reason": f"по запросу «{used}» в каталоге ничего не нашлось",
+                "query": query,
+                "search": used,
+                "books": [],
+                "hint": "попробуй другие слова или ищи через web.search",
+            }
+        return {"ok": True, "query": query, "search": used, "books": books}
 
     @registry.tool(
         "web.search",

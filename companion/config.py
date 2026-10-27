@@ -533,6 +533,41 @@ class AutonomyConfig:
     project_note_ground_words: int = 1
     # Минимальная длина слова, которое считается значащим.
     project_note_ground_min_len: int = 6
+    # Поиск книг по теме: из длинной фразы берём только значащие слова —
+    # иначе каталог не находит ничего. Сколько слов оставлять.
+    book_query_terms: int = 4
+    # Слова, которые в запросе о книгах только мешают: служебные и общие.
+    book_query_stopwords: tuple[str, ...] = (
+        "и",
+        "в",
+        "во",
+        "не",
+        "что",
+        "как",
+        "про",
+        "о",
+        "об",
+        "для",
+        "от",
+        "по",
+        "на",
+        "за",
+        "из",
+        "до",
+        "или",
+        "но",
+        "а",
+        "к",
+        "со",
+        "такой",
+        "тема",
+        "книга",
+        "книги",
+        "найти",
+        "поискать",
+        "хочу",
+        "нужно",
+    )
     # Проекты, которые заводятся при первом запуске (если своих ещё нет).
     # Заготовок в коде нет: темы придумывает она сама. Но если человек описал
     # проект здесь — это его слово, и оно выполняется.
@@ -971,6 +1006,17 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             ),
             project_note_ground_min_len=max(
                 3, int(_sub(raw, "autonomy").get("project_note_ground_min_len", 6))
+            ),
+            book_query_terms=max(
+                1, int(_sub(raw, "autonomy").get("book_query_terms", 4))
+            ),
+            book_query_stopwords=tuple(
+                str(word).strip().lower()
+                for word in (
+                    _sub(raw, "autonomy").get("book_query_stopwords")
+                    or AutonomyConfig.book_query_stopwords
+                )
+                if str(word).strip()
             ),
             seed_projects=tuple(
                 dict(item) for item in (_sub(raw, "autonomy").get("seed_projects") or [])
