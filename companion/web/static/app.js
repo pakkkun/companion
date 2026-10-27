@@ -919,19 +919,71 @@ async function refreshMemory(query) {
   );
 }
 
+let imageOffset = 0;
+let imageLimit = 60;
+
 async function refreshImages(query) {
-  const data = await api.get(`/api/images?q=${encodeURIComponent(query || "")}&limit=100`);
+  const pinned = $("#image-pinned-filter").value;
+  const importance = $("#image-importance-filter").value;
+  const params = new URLSearchParams();
+  if (query) params.set("q", query);
+  if (pinned) params.set("pinned", pinned);
+  if (importance) params.set("min_importance", importance);
+  params.set("limit", imageLimit);
+  params.set("offset", imageOffset);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const data = await api.get(`/api/images${qs}`);
   const images = data.images || [];
-  $("#image-count").textContent = images.length
-    ? images.length + " картинок"
+  const total = data.total || 0;
+  $("#image-count").textContent = total
+    ? total + " картинок"
     : "картинок нет";
+  const shown = Math.min(imageLimit, Math.max(0, total - imageOffset));
+  const hasPrev = imageOffset > 0;
+  const hasNext = imageOffset + imageLimit < total;
+  $("#image-pagination").innerHTML = [
+    hasPrev ? `<button id="image-prev">‹ назад</button>` : "",
+    `показано ${imageOffset + 1}–${imageOffset + shown} из ${total}`,
+    hasNext ? `<button id="image-next">вперёд ›</button>` : "",
+  ].join(" ");
   $("#image-grid").innerHTML = images.length
     ? images.map(renderImageCard).join("")
     : '<span class="pill">картинок пока нет</span>';
   $$("[data-image-pin]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const pinned = btn.dataset.pinned !== "1";
-      await api.post(`/api/images/${btn.dataset.imagePin}/importance`, { pinned });
+      const pinnedNew = btn.dataset.pinned !== "1";
+      await api.post(`/api/images/${btn.dataset.imagePin}/importance`, { pinned: pinnedNew });
+      refreshImages($("#image-query").value.trim());
+    });
+  });
+  $$("[data-image-forget]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Забыть картинку? Из памяти она уйдёт, файл — в мусорку.")) return;
+      await api.del(`/api/images/${btn.dataset.imageForget}`);
+      refreshImages($("#image-query").value.trim());
+    });
+  });
+  // Пагинация.
+  const prevBtn = $("#image-prev");
+  const nextBtn = $("#image-next");
+  if (prevBtn) {
+    prevBtn.disabled = !hasPrev;
+    prevBtn.addEventListener("click", () => {
+      imageOffset = Math.max(0, imageOffset - imageLimit);
+      refreshImages($("#image-query").value.trim());
+    });
+  }
+  if (nextBtn) {
+    nextBtn.disabled = !hasNext;
+    nextBtn.addEventListener("click", () => {
+      imageOffset += imageLimit;
+      refreshImages($("#image-query").value.trim());
+    });
+  }
+  $$("[data-image-pin]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pinnedNew = btn.dataset.pinned !== "1";
+      await api.post(`/api/images/${btn.dataset.imagePin}/importance`, { pinned: pinnedNew });
       refreshImages($("#image-query").value.trim());
     });
   });
@@ -1560,10 +1612,22 @@ $("#knowledge-modal").addEventListener("click", (event) => {
   if (event.target === $("#knowledge-modal")) $("#knowledge-modal").close();
 });
 
-$("#image-search").addEventListener("click", () =>
-  refreshImages($("#image-query").value.trim()),
-);
-$("#image-all").addEventListener("click", () => refreshImages());
+$("#image-search").addEventListener("click", () => {
+  imageOffset = 0;
+  refreshImages($("#image-query").value.trim());
+});
+$("#image-all").addEventListener("click", () => {
+  imageOffset = 0;
+  refreshImages();
+});
+$("#image-pinned-filter").addEventListener("change", () => {
+  imageOffset = 0;
+  refreshImages($("#image-query").value.trim());
+});
+$("#image-importance-filter").addEventListener("change", () => {
+  imageOffset = 0;
+  refreshImages($("#image-query").value.trim());
+});
 
 // Кнопка перезапуска сервиса: запрашивает у сервера запуск нового процесса,
 // текущий процесс при этом завершается — страница перезагрузится сама, когда

@@ -1096,17 +1096,29 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return {"ok": True, "forgotten": image_id}
 
     @app.get("/api/images")
-    async def api_images(q: str = "", limit: int = 60) -> dict[str, Any]:
+    async def api_images(
+        q: str = "", limit: int = 60, offset: int = 0,
+        pinned: str = "", min_importance: float | None = None,
+    ) -> dict[str, Any]:
         """Все картинки памяти: для отдельной вкладки «Изображения».
 
-        Каждая картинка приходит с описанием, тегами, важностью, путём к файлу
-        и ссылками — включая «в какую запись знаний она вложена».
+        Поддерживает поиск (q), пагинацию (limit/offset), фильтр по закреплению
+        (pinned) и минимальной важности (min_importance).
         """
         from ..memory.images import list_images
 
         conn: sqlite3.Connection = state["conn"]
-        images = list_images(conn, q, limit=max(1, min(200, int(limit))))
-        return {"query": q, "images": images}
+        images = list_images(conn, q, limit=max(1, min(200, int(limit))),
+                             min_importance=min_importance)
+        # Фильтр по pinned и пагуинация на стороне кода (list_images не
+        # поддерживает offset/pinned, а картинок обычно немного).
+        if pinned:
+            wanted = pinned.strip().lower() in {"1", "true", "on", "yes", "да"}
+            images = [img for img in images if bool(img.get("pinned")) == wanted]
+        total = len(images)
+        page = images[int(offset): int(offset) + int(limit)]
+        return {"query": q, "images": page, "total": total,
+                "limit": int(limit), "offset": int(offset)}
 
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:
