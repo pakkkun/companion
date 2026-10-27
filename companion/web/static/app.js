@@ -1148,6 +1148,24 @@ async function refreshSettings() {
   $("#logs").innerHTML = `<pre>${esc(logs.lines.join("\n"))}</pre>`;
 }
 
+async function refreshServiceStatus() {
+  let data;
+  try {
+    data = await api.get("/api/service/status");
+  } catch (err) {
+    $("#service-status").textContent = "офлайн";
+    $("#service-status").className = "badge offline";
+    $("#service-restart").disabled = false;
+    return;
+  }
+  const badge = $("#service-status");
+  badge.textContent = `онлайн · ${data.uptime}`;
+  badge.className = "badge online";
+  const btn = $("#service-restart");
+  btn.disabled = false;
+  btn.title = `Перезапустить сервис (pid ${data.pid}, работает ${data.uptime})`;
+}
+
 const REFRESHERS = {
   chat: refreshState,
   life: refreshLife,
@@ -1156,6 +1174,7 @@ const REFRESHERS = {
   memory: refreshMemory,
   knowledge: refreshKnowledge,
   images: refreshImages,
+  service: refreshServiceStatus,
   emotions: refreshEmotions,
   activity: refreshActivity,
   machine: refreshMachine,
@@ -1175,6 +1194,7 @@ const TAB_NAMES = {
   machine: "машина",
   tools: "инструменты",
   settings: "настройки",
+  service: "сервис",
 };
 const POLL_MS = 4000;
 const busy = new Set();
@@ -1210,6 +1230,7 @@ async function refreshTab(name) {
 function refreshAll() {
   refreshTab("chat");
   refreshWatch();
+  refreshServiceStatus();
   const active = $$(".tab").find((t) => t.classList.contains("active"))?.dataset.tab;
   if (active && active !== "chat") refreshTab(active);
 }
@@ -1288,6 +1309,24 @@ $("#image-search").addEventListener("click", () =>
   refreshImages($("#image-query").value.trim()),
 );
 $("#image-all").addEventListener("click", () => refreshImages());
+
+// Кнопка перезапуска сервиса: запрашивает у сервера запуск нового процесса,
+// текущий процесс при этом завершается — страница перезагрузится сама, когда
+// новый сервис поднимет сокет.
+$("#service-restart").addEventListener("click", async () => {
+  const btn = $("#service-restart");
+  btn.disabled = true;
+  btn.textContent = "перезапуск…";
+  try {
+    await api.post("/api/service/restart", {});
+    // Не ждём ответа: сервер умирает. Страница обновится, когда новый процесс
+    // поднимет сокет (браузер покажет ошибку соединения, затем — новую страницу).
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "🔄";
+    setStatus(`не удалось перезапустить: ${err && err.message ? err.message : err}`, true);
+  }
+});
 
 // Кнопки одиночного чата: «подумать» и «подумать, посмотрев на экран».
 async function soloThink(look) {

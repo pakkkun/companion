@@ -13,6 +13,9 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
+import sys
+import time
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +56,9 @@ from ..tools.builtin import register_all
 from ..tools.gateway import ToolGateway
 from ..tools.registry import Registry
 from ..version import __version__
+
+# Время старта сервиса — для индикатора онлайн/офлайн и uptime на панели.
+SERVICE_STARTED_AT = time.time()
 
 log = logging.getLogger(__name__)
 
@@ -436,6 +442,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы сборщик
         # мусора не убил реплику на середине.
         "background": set(),
+        # Время старта и pid — для индикатора онлайн/офлайн на панели.
+        "started_at": SERVICE_STARTED_AT,
+        "pid": os.getpid(),
     }
 
     from contextlib import asynccontextmanager
@@ -1338,6 +1347,77 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "counters": store.counts(conn) if conn is not None else {},
             }
         )
+
+    # --- управление сервисом --------------------------------------------------
+
+    @app.get("/api/service/status")
+    async def api_service_status() -> dict[str, Any]:
+        """Статус сервиса: онлайн, uptime, pid, версия.
+
+        Для кнопки «онлайн/офлайн» на панели — чтобы точно знать, куда её
+        ставить, и когда стоит нажать «перезапустить».
+        """
+        started = float(state.get("started_at") or SERVICE_STARTED_AT)
+        uptime = time.time() - started
+        return {
+            "online": True,
+            "version": __version__,
+            "pid": int(state.get("pid") or os.getpid()),
+            "uptime_seconds": round(uptime, 1),
+            "uptime": _human_uptime(uptime),
+            "host": cfg.service.host,
+            "port": cfg.service.port,
+        }
+
+    @app.post("/api/service/restart")
+    async def api_service_restart() -> dict[str, Any]:
+        """Перезапуск сервиса: запускает новый процесс в фоне и завершает текущий.
+
+        Новый процесс стартует через pythonw.exe (без консольного окна), поэтому
+        после перезапуска сервис продолжает работать в фоне.
+        """
+        root = cfg.root
+        # Ищем pythonw.exe рядом с текущим интерпретатором: venv\Scripts\pythonw.exe.
+        python_exe = Path(sys.executable)
+        pythonw = python_exe.with_name("pythonw.exe")
+        if not pythonw.exists():
+            # Резервный вариант: ищем в venv относительно корня репозитория.
+            candidate = root / ".venv" / "Scripts" / "pythonw.exe"
+            if candidate.exists():
+                pythonw = candidate
+        serve_cmd = [str(pythonw), "-m", "companion", "serve"]
+        log.info("Перезапуск сервиса: %s (cwd=%s)", " ".join(serve_cmd), root)
+        try:
+            # Новый процесс — отдельный, не зависит от текущего.
+            # Popen здесь однократный запуск при перезапуске, а не в цикле —
+            # therefore blocking call is acceptable (noqa: ASYNC220).
+            subprocess.Popen(  # noqa: ASYNC220
+                serve_cmd,
+                cwd=str(root),
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+                if os.name == "nt"
+                else 0,
+                close_fds=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.info("Не удалось запустить новый процесс сервиса: %s", exc)
+            return {"ok": False, "error": str(exc)}
+        # Завершаем текущий процесс: новый уже поднимает сокет на 8770.
+        os._exit(0)
+
+    def _human_uptime(seconds: float) -> str:
+        """Uptime в человеческом виде: «2 ч 15 мин»."""
+        total = int(seconds)
+        hours, remainder = divmod(total, 3600)
+        minutes, secs = divmod(remainder, 60)
+        parts = []
+        if hours:
+            parts.append(f"{hours} ч")
+        if minutes:
+            parts.append(f"{minutes} мин")
+        if not parts or secs:
+            parts.append(f"{secs} сек")
+        return " ".join(parts)
 
     # --- статика -------------------------------------------------------------
 

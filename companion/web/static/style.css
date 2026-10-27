@@ -219,6 +219,23 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 .watch-widget button:hover:not(:disabled) { border-color: var(--accent); }
 .watch-widget button:disabled { opacity: .55; cursor: default; }
 
+/* Индикатор онлайн/офлайн сервиса и кнопка перезапуска. */
+#service-status {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  cursor: default;
+}
+#service-status.online { background: var(--good); color: #0b0d12; }
+#service-status.offline { background: var(--bad); color: #fff; }
+#service-restart {
+  background: #232833; border: 1px solid var(--line); color: var(--text);
+  border-radius: 8px; padding: 4px 10px; font-size: 13px; cursor: pointer;
+  margin-left: 8px;
+}
+#service-restart:hover { border-color: var(--accent); }
+#service-restart:active { background: var(--accent-dim); }
+
 /* Вкладка «Изображения»: все картинки памяти в одной сетке.
    Карточки крупнее, чем в разделе «Память», и сами подстраиваются под
    ширину окна — в полном экране по несколько в ряд, в половинчатом режиме
