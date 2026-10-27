@@ -491,6 +491,25 @@ def _register_memory(registry: Registry) -> None:
 # --- картинки ---------------------------------------------------------------
 
 
+def _resolve_profile(conn: Any, name: str) -> int | None:
+    """Найти образ по имени или по id. None — такого образа нет."""
+    from ...memory.profiles import list_profiles
+
+    text = str(name or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        wanted = int(text)
+        for profile in list_profiles(conn):
+            if int(profile["id"]) == wanted:
+                return wanted
+        return None
+    for profile in list_profiles(conn):
+        if str(profile["name"]).strip().lower() == text.lower():
+            return int(profile["id"])
+    return None
+
+
 def _register_images(registry: Registry) -> None:
     @registry.tool(
         "image.recall",
@@ -633,6 +652,93 @@ def _register_images(registry: Registry) -> None:
             "pinned": bool(row["pinned"]),
             "description": row["description"],
         }
+
+    @registry.tool(
+        "image.profile_create",
+        "Создать образ персонажа: имя и, если есть, заметка. Образ — это "
+        "набор опорных картинок, по которым она узнаёт этого персонажа "
+        "снова. Создай образ, когда человек показал картинки и назвал, "
+        "кого это.",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "имя образа: «2B», «девочка с PureRef»"},
+                "note": {"type": "string", "description": "заметка: кто это, откуда"},
+            },
+            "required": ["name"],
+        },
+        policy=WRITE,
+    )
+    async def image_profile_create(
+        name: str, note: str = "", conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.profiles import create_profile
+
+        return create_profile(conn, str(name), str(note or ""))
+
+    @registry.tool(
+        "image.profile_add",
+        "Добавить картинку в опоры образа: profile — имя или id образа, "
+        "image_id — из image.recall. Чем больше опор, тем надёжнее узнаёт. "
+        "Добавляй каждую картинку, которую этот человек назвал этим "
+        "персонажем.",
+        {
+            "type": "object",
+            "properties": {
+                "profile": {"type": "string", "description": "имя образа или его id"},
+                "image_id": {"type": "integer", "description": "id картинки из image.recall"},
+            },
+            "required": ["profile", "image_id"],
+        },
+        policy=WRITE,
+    )
+    async def image_profile_add(
+        profile: str, image_id: int, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.profiles import add_reference
+
+        profile_id = _resolve_profile(conn, str(profile))
+        if profile_id is None:
+            return {"ok": False, "error": f"образа «{profile}» нет"}
+        return add_reference(conn, profile_id, int(image_id))
+
+    @registry.tool(
+        "image.profile_list",
+        "Список образов персонажей с их опорными картинками.",
+        {"type": "object", "properties": {}},
+        policy=READ,
+    )
+    async def image_profile_list(conn: Any = None, **_: Any) -> dict[str, Any]:
+        from ...memory.profiles import list_profiles
+
+        items = list_profiles(conn)
+        return {"ok": True, "items": items, "count": len(items)}
+
+    @registry.tool(
+        "image.profile_check",
+        "Проверить картинку: чей это персонаж? image_id — из image.recall, "
+        "profile — имя или id образа (если не указан, проверяются все). "
+        "Отвечает «тот же ли это персонаж», а не «кто это»: имя и внешность "
+        "определяй по описанию картинки.",
+        {
+            "type": "object",
+            "properties": {
+                "image_id": {"type": "integer", "description": "id картинки из image.recall"},
+                "profile": {"type": "string", "description": "имя образа или его id"},
+            },
+            "required": ["image_id"],
+        },
+        policy=READ,
+    )
+    async def image_profile_check(
+        image_id: int, profile: str = "", conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.profiles import check_image
+
+        profile_id = _resolve_profile(conn, str(profile)) if profile else None
+        if profile and profile_id is None:
+            return {"ok": False, "error": f"образа «{profile}» нет"}
+        return check_image(conn, int(image_id), profile_id)
 
     @registry.tool(
         "image.forget",

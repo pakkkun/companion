@@ -226,6 +226,18 @@
 
   <!-- ИЗОБРАЖЕНИЯ -->
   <section id="tab-images" class="panel">
+    <h3>Образы персонажей</h3>
+    <p class="hint">
+      Образ — это набор опорных картинок, по которым она узнаёт этого персонажа
+      снова. CLIP отвечает «тот же ли это персонаж», но не «кто это»: имя
+      образа задаёшь ты. Чем больше опор, тем надёжнее узнаёт.
+    </p>
+    <div class="row">
+      <input id="profile-name" placeholder="имя образа: «2B», «девочка с PureRef»" />
+      <input id="profile-note" placeholder="заметка: кто это, откуда" />
+      <button id="profile-create">Создать образ</button>
+    </div>
+    <div id="profile-list" class="card"></div>
     <div class="row">
       <input id="image-query" placeholder="поиск по картинкам: описание, тег, имя файла…" />
       <select id="image-pinned-filter">
@@ -244,6 +256,7 @@
       <span class="pill" id="image-count">—</span>
       <span class="pill" id="image-pagination">—</span>
     </div>
+    <div id="profile-status" class="meta-line"></div>
     <div id="image-grid" class="image-memory"></div>
   </section>
 

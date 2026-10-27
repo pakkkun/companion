@@ -140,6 +140,27 @@ CREATE TABLE IF NOT EXISTS image_vectors (
     ts       TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Образ персонажа: набор опорных картинок, по которым она узнаёт его снова.
+-- CLIP не отвечает «кто это», но отвечает «тот же ли это персонаж» — для этого
+-- и нужен набор опор, а не одна похожая картинка.
+CREATE TABLE IF NOT EXISTS character_profiles (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,       -- как она называет этот образ
+    note       TEXT NOT NULL DEFAULT '',
+    ts         TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS character_profile_images (
+    profile_id INTEGER NOT NULL REFERENCES character_profiles(id) ON DELETE CASCADE,
+    image_id   INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    ts         TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (profile_id, image_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_images_profile
+    ON character_profile_images(profile_id);
+
 -- Профиль — короткие пары ключ/значение (имя, обращение, часовой пояс...)
 CREATE TABLE IF NOT EXISTS profile (
     key        TEXT PRIMARY KEY,

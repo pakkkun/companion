@@ -288,6 +288,26 @@ class ProfileRequest(BaseModel):
     value: str
 
 
+class CharacterProfileRequest(BaseModel):
+    """Создать образ персонажа: имя и заметка."""
+
+    name: str
+    note: str = ""
+
+
+class ProfileReferenceRequest(BaseModel):
+    """Добавить картинку в опоры образа."""
+
+    image_id: int
+
+
+class ProfileCheckRequest(BaseModel):
+    """Проверить картинку: чей это персонаж."""
+
+    image_id: int
+    profile: str = ""
+
+
 class DiscordSendRequest(BaseModel):
     """Проверка доставки: короткое сообщение прямо в Discord."""
 
@@ -1108,8 +1128,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.images import list_images
 
         conn: sqlite3.Connection = state["conn"]
+        # Фильтр по важности необязателен: без него показываем всё, а не роняем
+        # страницу на float(None).
         images = list_images(conn, q, limit=max(1, min(200, int(limit))),
-                             min_importance=min_importance)
+                             min_importance=min_importance or 0.0)
         # Фильтр по pinned и пагуинация на стороне кода (list_images не
         # поддерживает offset/pinned, а картинок обычно немного).
         if pinned:
@@ -1125,6 +1147,90 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn: sqlite3.Connection = state["conn"]
         store.set_profile(conn, request.key, request.value)
         return {"ok": True}
+
+    # --- образы персонажей ---------------------------------------------------
+
+    @app.get("/api/profiles")
+    async def api_profiles() -> dict[str, Any]:
+        """Образы персонажей с их опорными картинками.
+
+        Образ — это набор картинок, по которым она узнаёт персонажа снова.
+        CLIP отвечает «тот же ли это персонаж», но не «кто это»: имя образа
+        задаёт человек.
+        """
+        from ..memory.profiles import list_profiles
+
+        conn: sqlite3.Connection = state["conn"]
+        items = list_profiles(conn)
+        return {"ok": True, "items": items, "count": len(items)}
+
+    @app.post("/api/profiles")
+    async def api_create_profile(request: CharacterProfileRequest) -> dict[str, Any]:
+        """Создать образ персонажа."""
+        from ..memory.profiles import create_profile
+
+        conn: sqlite3.Connection = state["conn"]
+        result = create_profile(conn, request.name, request.note)
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("reason", "не получилось")}
+        return {"ok": True, "id": result["id"], "name": result["name"]}
+
+    @app.delete("/api/profiles/{profile_id}")
+    async def api_delete_profile(profile_id: int) -> dict[str, Any]:
+        """Убрать образ вместе с его опорами. Сами картинки в памяти останутся."""
+        from ..memory.profiles import delete_profile
+
+        conn: sqlite3.Connection = state["conn"]
+        if not delete_profile(conn, profile_id):
+            return {"ok": False, "error": "нет такого образа"}
+        return {"ok": True, "deleted": profile_id}
+
+    @app.post("/api/profiles/{profile_id}/references")
+    async def api_add_profile_reference(
+        profile_id: int, request: ProfileReferenceRequest
+    ) -> dict[str, Any]:
+        """Добавить картинку в опоры образа.
+
+        Отпечаток считается сразу, если его ещё нет: без него образ ничего
+        не узнает. CLIP поднимается в отдельном процессе и выгружается по
+        простою, поэтому первая добавка может занять несколько секунд.
+        """
+        from ..memory.profiles import add_reference
+
+        conn: sqlite3.Connection = state["conn"]
+        result = add_reference(conn, profile_id, request.image_id)
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("reason", "не получилось")}
+        return {"ok": True, **result}
+
+    @app.delete("/api/profiles/{profile_id}/references/{image_id}")
+    async def api_remove_profile_reference(
+        profile_id: int, image_id: int
+    ) -> dict[str, Any]:
+        """Убрать картинку из опор образа."""
+        from ..memory.profiles import remove_reference
+
+        conn: sqlite3.Connection = state["conn"]
+        if not remove_reference(conn, profile_id, image_id):
+            return {"ok": False, "error": "этой картинки в образе нет"}
+        return {"ok": True, "profile_id": profile_id, "image_id": image_id}
+
+    @app.post("/api/profiles/check")
+    async def api_check_profile(request: ProfileCheckRequest) -> dict[str, Any]:
+        """Проверить картинку: чей это персонаж?
+
+        Если образ не указан, проверяются все и отвечает ближайший.
+        """
+        from ..memory.profiles import check_image
+        from ..tools.builtin import _resolve_profile
+
+        conn: sqlite3.Connection = state["conn"]
+        profile_id = None
+        if request.profile:
+            profile_id = _resolve_profile(conn, request.profile)
+            if profile_id is None:
+                return {"ok": False, "error": f"образа «{request.profile}» нет"}
+        return check_image(conn, request.image_id, profile_id)
 
     # --- эмоции --------------------------------------------------------------
 

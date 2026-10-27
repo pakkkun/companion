@@ -33,6 +33,11 @@ def _unpack(blob: bytes) -> list[float]:
     return list(struct.unpack(f"<{count}f", blob))
 
 
+def decode(blob: bytes) -> list[float]:
+    """Разобрать отпечаток из BLOB. Public — им пользуются другие модули."""
+    return _unpack(blob)
+
+
 def save(conn: sqlite3.Connection, image_id: int, vector: list[float]) -> None:
     """Положить отпечаток картинки (старый заменяется)."""
     if not image_id or not vector:
@@ -121,4 +126,4 @@ def missing(conn: sqlite3.Connection, *, limit: int = 20) -> list[dict[str, Any]
     return [dict(row) for row in rows]
 
 
-__all__ = ["FORMAT", "embed_file", "get", "missing", "nearest", "save"]
+__all__ = ["FORMAT", "decode", "embed_file", "get", "missing", "nearest", "save"]

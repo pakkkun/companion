@@ -985,6 +985,13 @@ async function refreshMemory(query) {
 let imageOffset = 0;
 let imageLimit = 60;
 
+// Образы и картинки обновляются вместе: выбор образа в карточке картинки
+// должен знать, какие образы уже есть.
+async function refreshImagesTab() {
+  await refreshProfiles();
+  await refreshImages($("#image-query").value.trim());
+}
+
 async function refreshImages(query) {
   const pinned = $("#image-pinned-filter").value;
   const importance = $("#image-importance-filter").value;
@@ -1043,20 +1050,56 @@ async function refreshImages(query) {
       refreshImages($("#image-query").value.trim());
     });
   }
-  $$("[data-image-pin]").forEach((btn) => {
+  // Образы: добавить картинку в выбранный образ и проверить, чей это персонаж.
+  $$("[data-image-profile-add]").forEach((btn) =>
     btn.addEventListener("click", async () => {
-      const pinnedNew = btn.dataset.pinned !== "1";
-      await api.post(`/api/images/${btn.dataset.imagePin}/importance`, { pinned: pinnedNew });
-      refreshImages($("#image-query").value.trim());
-    });
-  });
-  $$("[data-image-forget]").forEach((btn) => {
+      const card = btn.closest(".image-card");
+      const select = card ? card.querySelector("[data-profile-pick]") : null;
+      const name = select ? select.value : "";
+      if (!name) {
+        profileStatus("сначала создай образ — тогда есть, куда добавлять", true);
+        return;
+      }
+      const profileId = profileIdByName(name);
+      if (!profileId) {
+        profileStatus(`образа «${name}» нет`, true);
+        return;
+      }
+      btn.disabled = true;
+      const res = await api.post(`/api/profiles/${profileId}/references`, {
+        image_id: Number(btn.dataset.imageProfileAdd),
+      });
+      btn.disabled = false;
+      if (!res.ok) {
+        profileStatus(res.error || "не получилось добавить", true);
+        return;
+      }
+      profileStatus(`картинка #${btn.dataset.imageProfileAdd} — в образ «${name}»`);
+      await refreshProfiles();
+    }),
+  );
+  $$("[data-image-profile-check]").forEach((btn) =>
     btn.addEventListener("click", async () => {
-      if (!confirm("Забыть картинку? Из памяти она уйдёт, файл — в мусорку.")) return;
-      await api.del(`/api/images/${btn.dataset.imageForget}`);
-      refreshImages($("#image-query").value.trim());
-    });
-  });
+      btn.disabled = true;
+      const res = await api.post("/api/profiles/check", {
+        image_id: Number(btn.dataset.imageProfileCheck),
+      });
+      btn.disabled = false;
+      if (!res.ok) {
+        profileStatus(res.error || res.reason || "не получилось проверить", true);
+        return;
+      }
+      if (!res.profile_name) {
+        profileStatus("образов нет — не с чем сравнивать", true);
+        return;
+      }
+      const verdict = res.matched ? "похоже" : "не похоже";
+      const other = res.other_score === null || res.other_score === undefined ? "—" : res.other_score;
+      profileStatus(
+        `#${res.image_id}: ${verdict} на «${res.profile_name}» · к образу ${res.score} · к остальным ${other}`,
+      );
+    }),
+  );
 }
 
 function renderImageCard(img) {
@@ -1077,8 +1120,97 @@ function renderImageCard(img) {
     `<div class="image-actions">` +
     `<button data-image-pin="${esc(img.id)}" data-pinned="${img.pinned ? 1 : 0}" title="${img.pinned ? "снять закрепление" : "закрепить: всегда перед глазами"}">📌</button>` +
     `<button data-image-forget="${esc(img.id)}" title="забыть: убрать из памяти, файл — в мусорку">✕</button>` +
+    `<select class="profile-pick" data-profile-pick="${esc(img.id)}" title="в какой образ добавить">${profileOptions()}</select>` +
+    `<button data-image-profile-add="${esc(img.id)}" title="добавить в выбранный образ">◈</button>` +
+    `<button data-image-profile-check="${esc(img.id)}" title="проверить, чей это персонаж">?</button>` +
     `</div></div>`
   );
+}
+
+/* --- образы персонажей ---------------------------------------------------- */
+
+// Образы нужны в двух местах: свой блок наверху и выбор в карточке картинки.
+// Поэтому держим их в одной переменной, а не перезапрашиваем отдельно.
+let profileItems = [];
+
+function profileOptions() {
+  if (!profileItems.length) return '<option value="">нет образов</option>';
+  return profileItems
+    .map((profile) => `<option value="${esc(profile.name)}">${esc(profile.name)}</option>`)
+    .join("");
+}
+
+function profileIdByName(name) {
+  const found = profileItems.find(
+    (profile) => String(profile.name).trim().toLowerCase() === String(name).trim().toLowerCase(),
+  );
+  return found ? Number(found.id) : 0;
+}
+
+async function refreshProfiles() {
+  const data = await api.get("/api/profiles");
+  profileItems = data.items || [];
+  renderProfiles();
+}
+
+function renderProfiles() {
+  const list = $("#profile-list");
+  if (!list) return;
+  if (!profileItems.length) {
+    list.innerHTML = '<span class="pill">образов пока нет</span>';
+    return;
+  }
+  list.innerHTML = profileItems.map(renderProfileCard).join("");
+  $$("[data-profile-delete]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm("Удалить образ? Опорные картинки останутся в памяти.")) return;
+      await api.del(`/api/profiles/${btn.dataset.profileDelete}`);
+      await refreshProfiles();
+      await refreshImages($("#image-query").value.trim());
+    }),
+  );
+  $$("[data-profile-ref-del]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      await api.del(
+        `/api/profiles/${btn.dataset.profileRefDel}/references/${btn.dataset.imageId}`,
+      );
+      await refreshProfiles();
+      await refreshImages($("#image-query").value.trim());
+    }),
+  );
+}
+
+function renderProfileCard(profile) {
+  const refs = profile.references || [];
+  const thumbs = refs
+    .map((ref) => {
+      const src = ref.path ? `/api/attachment?path=${encodeURIComponent(ref.path)}` : "";
+      return (
+        `<span class="profile-ref" title="${esc(ref.description || "опорная картинка")}">` +
+        (src
+          ? `<img src="${src}" alt="" loading="lazy" />`
+          : '<span class="profile-ref-missing">нет файла</span>') +
+        `<button data-profile-ref-del="${esc(profile.id)}" data-image-id="${esc(ref.image_id)}" title="убрать из образа">✕</button>` +
+        `</span>`
+      );
+    })
+    .join("");
+  return (
+    `<div class="profile-card">` +
+    `<div class="profile-head"><b>${esc(profile.name)}</b>` +
+    `<span class="pill">${refs.length} опор</span>` +
+    `<button data-profile-delete="${esc(profile.id)}" title="удалить образ">✕</button></div>` +
+    (profile.note ? `<div class="meta-line">${esc(profile.note)}</div>` : "") +
+    `<div class="profile-refs">${thumbs || '<span class="meta-line">опор пока нет</span>'}</div>` +
+    `</div>`
+  );
+}
+
+function profileStatus(text, isError) {
+  const el = $("#profile-status");
+  if (!el) return;
+  el.textContent = text;
+  el.className = isError ? "meta-line warn" : "meta-line";
 }
 
 async function refreshEmotions() {
@@ -1362,7 +1494,7 @@ const REFRESHERS = {
   solo: refreshSolo,
   memory: refreshMemory,
   knowledge: refreshKnowledge,
-  images: refreshImages,
+  images: refreshImagesTab,
   service: refreshServiceStatus,
   emotions: refreshEmotions,
   activity: refreshActivity,
@@ -1729,6 +1861,27 @@ $("#image-pinned-filter").addEventListener("change", () => {
 $("#image-importance-filter").addEventListener("change", () => {
   imageOffset = 0;
   refreshImages($("#image-query").value.trim());
+});
+
+// Создание образа персонажа: имя и заметка. Заметку можно оставить пустой —
+// главное имя, по которому она будет его узнавать.
+$("#profile-create").addEventListener("click", async () => {
+  const name = $("#profile-name").value.trim();
+  const note = $("#profile-note").value.trim();
+  if (!name) {
+    profileStatus("образу нужно имя", true);
+    return;
+  }
+  const res = await api.post("/api/profiles", { name, note });
+  if (!res.ok) {
+    profileStatus(res.error || "не получилось создать образ", true);
+    return;
+  }
+  $("#profile-name").value = "";
+  $("#profile-note").value = "";
+  profileStatus(`образ «${res.name}» создан — добавь в него картинки-опоры`);
+  await refreshProfiles();
+  await refreshImages($("#image-query").value.trim());
 });
 
 // Кнопка перезапуска сервиса: запрашивает у сервера запуск нового процесса,

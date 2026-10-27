@@ -40,6 +40,26 @@ CREATE TABLE IF NOT EXISTS knowledge (
 CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge(category_id);
 """
 
+# Образы персонажа: та же схема, что и в schema.sql, но отдельной строкой —
+# ею пользуется миграция для старых баз, где их ещё нет.
+_PROFILE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS character_profiles (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    note       TEXT NOT NULL DEFAULT '',
+    ts         TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS character_profile_images (
+    profile_id INTEGER NOT NULL REFERENCES character_profiles(id) ON DELETE CASCADE,
+    image_id   INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    ts         TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (profile_id, image_id)
+);
+CREATE INDEX IF NOT EXISTS idx_profile_images_profile
+    ON character_profile_images(profile_id);
+"""
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     """Открыть БД с настройками, нужными для одного процесса-сервиса."""
@@ -110,6 +130,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "next_step_ts" not in project_columns:
         conn.execute("ALTER TABLE projects ADD COLUMN next_step_ts TEXT")
         log.info("База обновлена: в projects добавлена колонка next_step_ts")
+    if "character_profiles" not in tables:
+        # Образы персонажа появились позже: у старой базы их просто нет.
+        conn.executescript(_PROFILE_SCHEMA)
+        log.info("База обновлена: добавлены образы персонажа")
 
 
 @contextmanager

@@ -198,6 +198,41 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 }
 .image-actions button:hover { border-color: var(--accent); }
 
+/* Образы персонажей: карточка образа и его опорные картинки */
+.profile-card {
+  background: #12151a; border: 1px solid var(--line); border-radius: 10px;
+  padding: 9px 11px; margin-bottom: 8px;
+}
+.profile-head { display: flex; align-items: center; gap: 8px; }
+.profile-head b { font-size: 14px; }
+.profile-head button {
+  background: #232833; color: var(--text); border: 1px solid var(--line);
+  border-radius: 7px; padding: 2px 8px; cursor: pointer; margin-left: auto;
+}
+.profile-head button:hover { border-color: var(--accent); }
+.profile-refs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.profile-ref { position: relative; display: inline-block; }
+.profile-ref img {
+  width: 72px; height: 72px; object-fit: cover; border-radius: 7px;
+  background: #0b0d12; border: 1px solid var(--line);
+}
+.profile-ref-missing {
+  display: flex; align-items: center; justify-content: center; width: 72px; height: 72px;
+  border-radius: 7px; background: #0b0d12; color: var(--muted); font-size: 10px;
+}
+.profile-ref button {
+  position: absolute; top: 2px; right: 2px; background: #232833; color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+  font-size: 10px; line-height: 1; padding: 2px 4px;
+}
+.profile-ref button:hover { border-color: var(--accent); }
+.image-actions .profile-pick {
+  background: #1b1f27; color: var(--text); border: 1px solid var(--line);
+  border-radius: 7px; font-size: 11px; max-width: 90px; padding: 2px 4px;
+}
+.hint { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 4px 0 10px; }
+.meta-line.warn { color: var(--warn); }
+
 /* Проекты: карточка — это дело, а не строка таблицы */
 .project-grid { display: flex; flex-direction: column; gap: 10px; }
 .project-card {
