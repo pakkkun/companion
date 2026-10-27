@@ -1530,7 +1530,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except Exception as exc:  # noqa: BLE001
             log.info("Не удалось запустить новый процесс сервиса: %s", exc)
             return {"ok": False, "error": str(exc)}
-        # Завершаем текущий процесс: новый уже поднимает сокет на 8770.
+        # Завершаем текущий процесс gracefully: останавливаем автономию и
+        # закрываем БД, чтобы не потерять несохранённое состояние.
+        try:
+            autonomy = state.get("autonomy")
+            if autonomy is not None:
+                await autonomy.stop()
+        except Exception as exc:  # noqa: BLE001
+            log.info("Автономию не остановили перед перезапуском: %s", exc)
+        try:
+            conn = state.get("conn")
+            if conn is not None:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            log.info("БД не закрылась перед перезапуском: %s", exc)
         os._exit(0)
 
     def _human_uptime(seconds: float) -> str:
