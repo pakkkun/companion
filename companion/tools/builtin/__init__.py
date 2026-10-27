@@ -539,6 +539,55 @@ def _register_images(registry: Registry) -> None:
         return {"ok": True, "items": found}
 
     @registry.tool(
+        "image.phash_similar",
+        "Быстрая проверка похожести картинок по pHash (без CLIP): находятся "
+        "картинки, которые почти идентичны (тот же кадр после сжатия или обрезки).",
+        {
+            "type": "object",
+            "properties": {
+                "image_id": {"type": "integer", "description": "id картинки из image.recall"},
+                "limit": {"type": "integer", "description": "сколько похожих, по умолчанию 5"},
+            },
+            "required": ["image_id"],
+        },
+        policy=READ,
+    )
+    async def image_phash_similar(
+        image_id: int, limit: int = 5, conn: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...memory.images import hamming_distance
+        from ..channels.attachments import read_saved_image
+
+        row = conn.execute(
+            "SELECT phash, path FROM attachments WHERE id = ?", (int(image_id),)
+        ).fetchone()
+        if not row or not row["phash"]:
+            return {"ok": True, "items": [], "reason": "у этой картинки нет отпечатка pHash"}
+        target = str(row["phash"])
+        max_dist = 5
+        candidates = conn.execute(
+            "SELECT id, phash, description, path FROM attachments "
+            "WHERE phash != '' AND phash IS NOT NULL AND id != ?",
+            (int(image_id),),
+        ).fetchall()
+        found = []
+        for cand in candidates:
+            dist = hamming_distance(target, str(cand["phash"] or ""))
+            if dist <= max_dist:
+                payload = read_saved_image(str(cand["path"] or ""))
+                found.append(
+                    {
+                        "id": int(cand["id"]),
+                        "distance": dist,
+                        "description": str(cand["description"] or ""),
+                        "path": str(cand["path"] or ""),
+                        "payload": payload[0] if payload else b"",
+                    }
+                )
+        found.sort(key=lambda item: item["distance"])
+        return {"ok": True, "items": found[: max(1, min(20, int(limit)))], "max_distance": max_dist}
+
+    @registry.tool(
         "image.importance",
         "Изменить важность картинки или закрепить её. importance: 0..1; "
         "pinned=true — картинка всегда перед глазами. image_id — из image.recall.",

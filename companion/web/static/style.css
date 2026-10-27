@@ -311,5 +311,27 @@ knowledge-modal { /* fallback for browsers without <dialog> support */ display: 
 .knowledge-modal-actions button:hover:first-child { background: var(--accent-dim); }
 .knowledge-modal-actions button:nth-child(2):hover { border-color: var(--accent); }
 
+.knowledge-modal-actions button:nth-child(2):hover { border-color: var(--accent); }
+
+/* Пагинация и фильтры базы знаний. */
+#knowledge-pagination {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+  color: var(--muted); margin-left: 10px;
+}
+#knowledge-pagination button {
+  background: var(--card); border: 1px solid var(--line); color: var(--text);
+  border-radius: 6px; padding: 2px 8px; font-size: 12px; cursor: pointer;
+}
+#knowledge-pagination button:hover { border-color: var(--accent); }
+#knowledge-pagination button:disabled { opacity: .5; cursor: default; }
+
+/* CLIP настройки: ползунок порога. */
+#settings-clip label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+#settings-clip input[type=range] { width: 160px; vertical-align: middle; margin-right: 8px; }
+#settings-clip #clip-threshold-val { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+#settings-clip button { background: var(--accent); color: #0b0d12; border: none; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; margin-left: 6px; }
+#settings-clip button:hover { background: var(--accent-dim); }
+#settings-clip button:disabled { opacity: .55; cursor: default; }
+
 /* Знания: столбец с кадром не ломает таблицу в узком окне. */
 .knowledge-thumb { width: 44px; height: 44px; }

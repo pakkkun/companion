@@ -149,21 +149,34 @@ def move_category(
 
 
 def list_records(
-    conn: sqlite3.Connection, *, category_id: int | None = None, limit: int = 50
+    conn: sqlite3.Connection, *, category_id: int | None = None, limit: int = 50,
+    offset: int = 0, source: str = "", min_confidence: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Записи знаний (по вкладке или все)."""
-    if category_id is None:
-        rows = conn.execute(
-            "SELECT id, category_id, title, text, source, confidence, checked_at, ts "
-            "FROM knowledge ORDER BY ts DESC LIMIT ?",
-            (int(limit),),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id, category_id, title, text, source, confidence, checked_at, ts "
-            "FROM knowledge WHERE category_id = ? ORDER BY ts DESC LIMIT ?",
-            (int(category_id), int(limit)),
-        ).fetchall()
+    """Записи знаний (по вкладке или все).
+
+    Поддерживает пагинацию (limit/offset), фильтр по источнику (source) и
+    минимальной важности (min_confidence).
+    """
+    base = "FROM knowledge"
+    conditions: list[str] = []
+    params: list[Any] = []
+    if category_id is not None:
+        conditions.append("category_id = ?")
+        params.append(int(category_id))
+    if source:
+        conditions.append("source = ?")
+        params.append(str(source))
+    if min_confidence is not None:
+        conditions.append("confidence >= ?")
+        params.append(float(min_confidence))
+    if conditions:
+        base += " WHERE " + " AND ".join(conditions)
+    base += " ORDER BY ts DESC LIMIT ? OFFSET ?"
+    params += [int(limit), int(offset)]
+    rows = conn.execute(
+        f"SELECT id, category_id, title, text, source, confidence, checked_at, ts {base}",
+        params,
+    ).fetchall()
     paths = {item["id"]: item["path"] for item in list_categories(conn)}
     # Картинки — одним запросом на весь список: у записи о кадре экрана должен
     # быть сам кадр, иначе «что он играл» остаётся словами без образа.
@@ -177,12 +190,14 @@ def list_records(
     return out
 
 
-def search_records(conn: sqlite3.Connection, query: str, limit: int = 10) -> list[dict[str, Any]]:
+def search_records(
+    conn: sqlite3.Connection, query: str, limit: int = 10, offset: int = 0
+) -> list[dict[str, Any]]:
     """Найти записи по словам."""
     words = [word for word in str(query or "").lower().split() if len(word) >= 3]
-    rows = list_records(conn, limit=200)
+    rows = list_records(conn, limit=500)
     if not words:
-        return rows[:limit]
+        return rows[offset : offset + limit]
     scored: list[tuple[int, dict[str, Any]]] = []
     for item in rows:
         haystack = f"{item['title']} {item['text']} {item.get('category_path', '')}".lower()
@@ -190,7 +205,7 @@ def search_records(conn: sqlite3.Connection, query: str, limit: int = 10) -> lis
         if hits:
             scored.append((hits, item))
     scored.sort(key=lambda pair: -pair[0])
-    return [item for _, item in scored[:limit]]
+    return [item for _, item in scored[offset : offset + limit]]
 
 
 def _words(title: str, text: str) -> set[str]:

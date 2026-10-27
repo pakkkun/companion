@@ -885,29 +885,58 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         }
 
     @app.get("/api/knowledge")
-    async def api_knowledge(q: str = "", category: str = "") -> dict[str, Any]:
+    async def api_knowledge(
+        q: str = "", category: str = "", limit: int = 50, offset: int = 0,
+        source: str = "", min_confidence: float | None = None,
+    ) -> dict[str, Any]:
         """База знаний: вкладки-дерево и записи.
 
         Факты живут в памяти, знания — здесь: то, что она подметила сама.
+        Поддерживает пагинацию (limit/offset), фильтр по источнику (source:
+        «слежение» или «своё») и минимальной важности (min_confidence).
         """
-        from ..memory.knowledge import find_category, list_categories, list_records, search_records
+        from ..memory.knowledge import (
+            find_category,
+            list_categories,
+            list_records,
+            search_records,
+        )
 
         conn: sqlite3.Connection = state["conn"]
         categories = list_categories(conn)
         if category:
             found = find_category(conn, category)
             records = (
-                list_records(conn, category_id=int(found["id"]), limit=200) if found else []
+                list_records(
+                    conn, category_id=int(found["id"]), limit=int(limit),
+                    offset=int(offset),
+                )
+                if found
+                else []
             )
+            total = len(records)
         elif q:
-            records = search_records(conn, q, limit=50)
+            records = search_records(
+                conn, q, limit=int(limit), offset=int(offset)
+            )
+            total = len(records)
         else:
-            records = list_records(conn, limit=200)
+            records = list_records(
+                conn, limit=int(limit), offset=int(offset),
+                source=source,
+                min_confidence=min_confidence,
+            )
+            total = int(
+                conn.execute("SELECT COUNT(*) AS c FROM knowledge").fetchone()["c"]
+            )
         return {
             "query": q,
             "category": category,
             "categories": categories,
             "records": records,
+            "total": total,
+            "limit": int(limit),
+            "offset": int(offset),
         }
 
     @app.get("/api/knowledge/{record_id}")
@@ -939,6 +968,64 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not delete_record(conn, record_id):
             return {"ok": False, "error": "нет такой записи"}
         return {"ok": True, "deleted": record_id}
+
+    @app.get("/api/knowledge/export")
+    async def api_knowledge_export() -> dict[str, Any]:
+        """Экспорт базы знаний в JSON: все записи, вкладки и связи с картинками."""
+        from ..memory.knowledge import list_categories, list_records
+
+        conn: sqlite3.Connection = state["conn"]
+        categories = list_categories(conn)
+        records = list_records(conn, limit=10000)
+        return {
+            "ok": True,
+            "categories": categories,
+            "records": records,
+            "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+
+    @app.post("/api/knowledge/import")
+    async def api_knowledge_import(request: Request) -> dict[str, Any]:
+        """Импорт базы знаний из JSON: записи и вкладки.
+
+        Записи с таким же title+text обновляются, новые добавляются.
+        Связи с картинками не импортируются (пути файлов могут не совпадать).
+        """
+        from ..memory.knowledge import ensure_category, write_record
+
+        conn: sqlite3.Connection = state["conn"]
+        body = await request.json()
+        categories = body.get("categories") or []
+        records = body.get("records") or []
+        imported = 0
+        updated = 0
+        for cat in categories:
+            ensure_category(
+                conn, str(cat.get("name") or ""), parent=str(cat.get("parent") or "")
+            )
+        for rec in records:
+            title = str(rec.get("title") or "").strip()
+            text = str(rec.get("text") or "").strip()
+            if not title and not text:
+                continue
+            category = None
+            cat_path = str(rec.get("category_path") or "")
+            if cat_path:
+                cat = ensure_category(conn, cat_path)
+                category = int(cat["id"]) if cat else None
+            result = write_record(
+                conn,
+                title=title,
+                text=text,
+                category_id=category,
+                source=str(rec.get("source") or ""),
+                confidence=float(rec.get("confidence") or 0.6),
+            )
+            if result.get("updated"):
+                updated += 1
+            else:
+                imported += 1
+        return {"ok": True, "imported": imported, "updated": updated}
 
     @app.post("/api/facts")
     async def api_add_fact(request: FactRequest) -> dict[str, Any]:
@@ -1304,6 +1391,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "fact_extract_every": cfg.memory.fact_extract_every,
                 "daily_summary_at": cfg.memory.daily_summary_at,
             },
+            "clip": {
+                "similar_threshold": float(
+                    getattr(cfg.memory, "image_similar_threshold", 0.9)
+                ),
+            },
             "autonomy": {
                 "enabled": cfg.autonomy.enabled,
                 "tick_seconds": cfg.autonomy.tick_seconds,
@@ -1315,6 +1407,27 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "budget_spent": _budget_spent(state["router"], cfg),
             "models": _models_view(cfg, state["router"]),
         }
+
+    @app.get("/api/settings/clip")
+    async def api_settings_clip() -> dict[str, Any]:
+        """Текущий порог похожести картинок CLIP (0..1)."""
+        from ..memory.images import get_similar_threshold
+
+        conn: sqlite3.Connection = state["conn"]
+        return {
+            "similar_threshold": get_similar_threshold(conn),
+        }
+
+    @app.post("/api/settings/clip")
+    async def api_settings_clip_set(request: Request) -> dict[str, Any]:
+        """Сохранить порог похожести картинок CLIP (0..1) в базе."""
+        from ..memory.images import set_similar_threshold
+
+        conn: sqlite3.Connection = state["conn"]
+        body = await request.json()
+        value = float(body.get("similar_threshold", 0.9))
+        set_similar_threshold(conn, value)
+        return {"ok": True, "similar_threshold": value}
 
     @app.get("/api/facts/{fact_id}/evidence")
     async def api_fact_evidence(fact_id: int) -> dict[str, Any]:

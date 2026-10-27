@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..channels.attachments import ATTACHMENT_DIR
+from ..db.db import get_kv, set_kv
 from . import vectors
 from .store import MemoryFragment
 
@@ -312,6 +313,10 @@ def remember_record_frame(
     digest = hashlib.sha256(data).hexdigest()
     text = str(description or "").strip()
     tags = tags_from_description(f"{text} {path.name}")
+    payload = _read_bytes(path)
+    phash_val = phash(payload) if payload else ""
+    if phash_val is None:
+        phash_val = ""
     row = conn.execute(
         "SELECT a.id FROM image_links l JOIN attachments a ON a.id = l.image_id "
         "WHERE l.kind = 'knowledge' AND l.target_id = ? ORDER BY a.id DESC LIMIT 1",
@@ -322,7 +327,7 @@ def remember_record_frame(
         conn.execute(
             "UPDATE attachments SET path = ?, filename = ?, mime = ?, sha256 = ?, "
             "size = ?, description = ?, tags = ?, last_seen_ts = datetime('now'), "
-            "seen_count = seen_count + 1 WHERE id = ?",
+            "seen_count = seen_count + 1, phash = ? WHERE id = ?",
             (
                 str(path),
                 path.name,
@@ -331,14 +336,15 @@ def remember_record_frame(
                 len(data),
                 text,
                 json.dumps(tags, ensure_ascii=False),
+                phash_val,
                 image_id,
             ),
         )
     else:
         cur = conn.execute(
             "INSERT INTO attachments(ts, path, filename, mime, sha256, size, description, "
-            "tags, source, importance, last_seen_ts) "
-            "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+            "tags, source, importance, last_seen_ts, phash) "
+            "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)",
             (
                 str(path),
                 path.name,
@@ -349,6 +355,7 @@ def remember_record_frame(
                 json.dumps(tags, ensure_ascii=False),
                 str(source or "watch"),
                 DEFAULT_IMPORTANCE,
+                phash_val,
             ),
         )
         image_id = int(cur.lastrowid or 0)
@@ -361,10 +368,109 @@ def remember_record_frame(
     return {"id": image_id, "path": str(path), "description": text}
 
 
-def _similar_threshold() -> float:
+CLIP_THRESHOLD_KV = "clip:similar_threshold"
+
+
+def get_similar_threshold(conn: sqlite3.Connection) -> float:
+    """Порог похожести картинок: runtime-значение из kv, иначе из конфига.
+
+    Можно менять из панели настроек без перезапуска сервиса.
+    """
+    val = get_kv(conn, CLIP_THRESHOLD_KV)
+    if val is not None:
+        try:
+            return max(0.0, min(1.0, float(val)))
+        except ValueError:
+            pass
     from ..config import load_memory
 
     return float(getattr(load_memory(), "image_similar_threshold", 0.9))
+
+
+def set_similar_threshold(conn: sqlite3.Connection, value: float) -> None:
+    """Сохранить порог похожести картинок в kv (держатся между перезапусками)."""
+    set_kv(
+        conn, CLIP_THRESHOLD_KV, str(max(0.0, min(1.0, float(value))))
+    )
+
+
+def _similar_threshold(conn: sqlite3.Connection) -> float:
+    return get_similar_threshold(conn)
+
+
+# --- pHash / dHash: быстрая предфильтрация перед CLIP ----------------------
+
+
+def _image_to_gray_8x8(data: bytes) -> list[int] | None:
+    """Уменьшить картинку до 8x8 grayscale (для pHash)."""
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            small = img.convert("L").resize((8, 8))
+            return list(small.getdata())
+    except Exception:
+        return None
+
+
+def phash(data: bytes) -> str | None:
+    """pHash картинки: 64-битная строка (шестнадцатерично).
+
+    Картинка уменьшается до 8x8 grayscale, вычисляется среднее значение,
+    каждый пиксель кодируется битом: 1 — выше среднего, 0 — ниже.
+    """
+    pixels = _image_to_gray_8x8(data)
+    if pixels is None:
+        return None
+    mean = sum(pixels) / len(pixels)
+    bits = 0
+    for i, pixel in enumerate(pixels):
+        if pixel > mean:
+            bits |= 1 << i
+    return f"{bits:016x}"
+
+
+def dhash(data: bytes) -> str | None:
+    """dHash картинки: 64-битная строка (шестнадцатерично).
+
+    Картинка уменьшается до 9x8 grayscale, соседние пиксели сравниваются
+    по горизонтали: 1 — левый ярче правого, 0 — иначе.
+    """
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            small = img.convert("L").resize((9, 8))
+            pixels = list(small.getdata())
+    except Exception:
+        return None
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            left = pixels[row * 9 + col]
+            right = pixels[row * 9 + col + 1]
+            if left > right:
+                bits |= 1 << (row * 8 + col)
+    return f"{bits:016x}"
+
+
+def hamming_distance(hash_a: str, hash_b: str) -> int:
+    """Расстояние Хэмминга между двумя хэшами (шестнадцатеричные строки)."""
+    try:
+        a = int(hash_a, 16)
+        b = int(hash_b, 16)
+    except (ValueError, TypeError):
+        return 64
+    return bin(a ^ b).count("1")
+
+
+def phash_similar(hash_a: str, hash_b: str, max_distance: int = 5) -> bool:
+    """Две картинки похожи по pHash, если расстояние Хэмминга <= max_distance."""
+    return hamming_distance(hash_a, hash_b) <= max_distance
 
 
 def _payload(data: bytes, path: str) -> bytes:
@@ -391,7 +497,7 @@ def _link_similar(conn: sqlite3.Connection, image_id: int, vector: list[float]) 
     старая запись не обрастает десятком обратных ссылок.
     """
     matches = vectors.nearest(
-        conn, vector, limit=2, exclude=int(image_id), min_score=_similar_threshold()
+        conn, vector, limit=2, exclude=int(image_id), min_score=_similar_threshold(conn)
     )
     for match in matches:
         link_image(
@@ -419,7 +525,7 @@ def similar_images(
         vector,
         limit=int(limit),
         exclude=int(image_id),
-        min_score=float(min_score) if min_score else _similar_threshold(),
+        min_score=float(min_score) if min_score else _similar_threshold(conn),
     )
 
 
@@ -484,7 +590,7 @@ def remember_pictures(
         initial = min(base, 0.35) if weak else base
 
         existing = conn.execute(
-            "SELECT id, importance, seen_count, path, description, tags FROM attachments "
+            "SELECT id, importance, seen_count, path, description, tags, phash FROM attachments "
             "WHERE sha256 = ? ORDER BY id DESC LIMIT 1",
             (digest,),
         ).fetchone()
@@ -523,11 +629,18 @@ def remember_pictures(
                 "weak": weak,
             }
         else:
+            # pHash — быстрый отпечаток для предфильтрации перед CLIP:
+            # одинаковые картинки дают одинаковый phash, почти одинаковые —
+            # близкие по расстоянию Хэмминга.
+            payload = bytes(data) if data else _read_bytes(path)
+            phash_val = phash(payload) if payload else ""
+            if phash_val is None:
+                phash_val = ""
             cur = conn.execute(
                 "INSERT INTO attachments(ts, path, filename, mime, sha256, size, "
                 "description, tags, source, channel, chat_id, message_id, importance, "
-                "last_seen_ts) "
-                "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                "phash, last_seen_ts) "
+                "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
                 (
                     path,
                     filename,
@@ -541,6 +654,7 @@ def remember_pictures(
                     str(chat_id or ""),
                     message_id,
                     initial,
+                    phash_val,
                 ),
             )
             image_id = int(cur.lastrowid or 0)

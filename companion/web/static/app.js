@@ -1102,7 +1102,12 @@ async function refreshTools() {
 async function refreshSettings() {
   const data = await api.get("/api/settings");
   $("#settings-service").innerHTML = kvTable({ ...data.service, ...data.latency });
-  $("#settings-memory").innerHTML = kvTable({ ...data.memory, ...data.autonomy, ...data.sleep });
+  $("#settings-memory").innerHTML = kvTable({
+    ...data.memory,
+    ...data.autonomy,
+    ...data.sleep,
+    ...data.clip,
+  });
   $("#settings-privacy").innerHTML = kvTable({ privacy: data.privacy, budgets: data.budgets });
   // Кто в какой роли и кто ответил последним: цепочка видна целиком, вместе
   // с запасными — по ней понятно, куда она переключится, если первая умрёт.
@@ -1146,6 +1151,41 @@ async function refreshSettings() {
     : '<span class="pill">счётчики пусты (сервис недавно перезапустился)</span>';
   const logs = await api.get("/api/logs?lines=40");
   $("#logs").innerHTML = `<pre>${esc(logs.lines.join("\n"))}</pre>`;
+
+  // CLIP: порог похожести картинок — можно менять без перезапуска.
+  try {
+    const clip = await api.get("/api/settings/clip");
+    const val = Number(clip.similar_threshold || 0.9).toFixed(2);
+    $("#settings-clip").innerHTML = `
+      <label>Порог «это уже было» (CLIP, 0–1):</label>
+      <input type="range" id="clip-threshold" min="0" max="1" step="0.05" value="${val}" />
+      <span id="clip-threshold-val">${val}</span>
+      <button id="clip-threshold-save">Сохранить</button>
+      <div class="meta-line">Тот же кадр после сжатия ≈ 0.96–0.99, обрезка ≈ 0.91, разные картинки ≤ 0.89.</div>
+    `;
+    const range = $("#clip-threshold");
+    const valEl = $("#clip-threshold-val");
+    range.addEventListener("input", () => {
+      valEl.textContent = range.value;
+    });
+    $("#clip-threshold-save").addEventListener("click", async () => {
+      const btn = $("#clip-threshold-save");
+      const value = parseFloat(range.value);
+      btn.disabled = true;
+      btn.textContent = "сохраняю…";
+      try {
+        await api.post("/api/settings/clip", { similar_threshold: value });
+        setStatus(`порог CLIP сохранён: ${value.toFixed(2)}`);
+      } catch (err) {
+        setStatus("не удалось сохранить порог CLIP", true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Сохранить";
+      }
+    });
+  } catch (err) {
+    $("#settings-clip").innerHTML = `<span class="pill">CLIP недоступен</span>`;
+  }
 }
 
 async function refreshServiceStatus() {
@@ -1247,8 +1287,20 @@ $("#memory-search").addEventListener("click", () => refreshMemory($("#memory-que
 $("#memory-all").addEventListener("click", () => refreshMemory());
 
 // База знаний: вкладки-дерево и записи — то, что она подметила сама.
+let knowledgeOffset = 0;
+let knowledgeLimit = 30;
+
 async function refreshKnowledge(query) {
-  const data = await api.get(`/api/knowledge${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+  const source = $("#knowledge-source-filter").value;
+  const confidence = $("#knowledge-confidence-filter").value;
+  const params = new URLSearchParams();
+  if (query) params.set("q", query);
+  if (source) params.set("source", source);
+  if (confidence) params.set("min_confidence", confidence);
+  params.set("limit", knowledgeLimit);
+  params.set("offset", knowledgeOffset);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const data = await api.get(`/api/knowledge${qs}`);
   const tabs = (data.categories || []).map(
     (c) =>
       `<div class="kv-row"><span>${esc(c.path)}</span><span class="pill">${esc(c.records)}</span></div>`,
@@ -1289,6 +1341,16 @@ async function refreshKnowledge(query) {
         `<button data-knowledge-del="${r.id}" title="удалить запись из базы знаний насовсем">🗑</button>`,
     },
   ]);
+  // Пагинация: показано X из Y, кнопки назад/вперёд.
+  const total = data.total || 0;
+  const shown = Math.min(knowledgeLimit, Math.max(0, total - knowledgeOffset));
+  const hasPrev = knowledgeOffset > 0;
+  const hasNext = knowledgeOffset + knowledgeLimit < total;
+  $("#knowledge-pagination").innerHTML = [
+    hasPrev ? `<button id="knowledge-prev">‹ назад</button>` : "",
+    `показано ${knowledgeOffset + 1}–${knowledgeOffset + shown} из ${total}`,
+    hasNext ? `<button id="knowledge-next">вперёд ›</button>` : "",
+  ].join(" ");
   // Удаление по кнопке: запись уходит из базы, значит и из мыслей — она эту
   // заметку больше не прочитает.
   $$("[data-knowledge-del]").forEach((btn) =>
@@ -1300,8 +1362,30 @@ async function refreshKnowledge(query) {
       } finally {
         btn.disabled = false;
       }
+      knowledgeOffset = 0;
       refreshKnowledge($("#knowledge-query").value.trim());
     }),
+  );
+  // Пагинация: назад/вперёд.
+  const prevBtn = $("#knowledge-prev");
+  const nextBtn = $("#knowledge-next");
+  if (prevBtn) {
+    prevBtn.disabled = !hasPrev;
+    prevBtn.addEventListener("click", () => {
+      knowledgeOffset = Math.max(0, knowledgeOffset - knowledgeLimit);
+      refreshKnowledge($("#knowledge-query").value.trim());
+    });
+  }
+  if (nextBtn) {
+    nextBtn.disabled = !hasNext;
+    nextBtn.addEventListener("click", () => {
+      knowledgeOffset += knowledgeLimit;
+      refreshKnowledge($("#knowledge-query").value.trim());
+    });
+  }
+  // Открытие записи по клику на заголовок (переподписываем после перерисовки).
+  $$("[data-knowledge-open]").forEach((btn) =>
+    btn.addEventListener("click", () => openKnowledgeRecord(btn.dataset.knowledgeOpen)),
   );
 }
 
@@ -1362,6 +1446,74 @@ async function openKnowledgeRecord(recordId) {
 
   modal.showModal();
 }
+
+$("#knowledge-search").addEventListener("click", () => {
+  knowledgeOffset = 0;
+  refreshKnowledge($("#knowledge-query").value.trim());
+});
+$("#knowledge-all").addEventListener("click", () => {
+  knowledgeOffset = 0;
+  refreshKnowledge();
+});
+$("#knowledge-source-filter").addEventListener("change", () => {
+  knowledgeOffset = 0;
+  refreshKnowledge($("#knowledge-query").value.trim());
+});
+$("#knowledge-confidence-filter").addEventListener("change", () => {
+  knowledgeOffset = 0;
+  refreshKnowledge($("#knowledge-query").value.trim());
+});
+
+// Экспорт базы знаний в JSON.
+$("#knowledge-export").addEventListener("click", async () => {
+  try {
+    const data = await api.get("/api/knowledge/export");
+    if (!data.ok) {
+      setStatus("экспорт не удался: " + (data.error || "неизвестная ошибка"), true);
+      return;
+    }
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `знания_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setStatus("база знаний экспортирована");
+  } catch (err) {
+    setStatus("ошибка экспорта: " + (err && err.message ? err.message : err), true);
+  }
+});
+
+// Импорт базы знаний из JSON.
+$("#knowledge-import").addEventListener("click", () => {
+  $("#knowledge-import-file").click();
+});
+$("#knowledge-import-file").addEventListener("change", async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const body = JSON.parse(text);
+    const data = await api.post("/api/knowledge/import", body);
+    if (!data.ok) {
+      setStatus("импорт не удался: " + (data.error || "неизвестная ошибка"), true);
+      return;
+    }
+    setStatus(
+      `импорт завершён: добавлено ${data.imported}, обновлено ${data.updated}`,
+    );
+    knowledgeOffset = 0;
+    refreshKnowledge($("#knowledge-query").value.trim());
+  } catch (err) {
+    setStatus(
+      "ошибка импорта: " + (err && err.message ? err.message : err),
+      true,
+    );
+  }
+});
 
 function switchToTab(tabName) {
   const btn = $$(".tab").find(b => b.dataset.tab === tabName);

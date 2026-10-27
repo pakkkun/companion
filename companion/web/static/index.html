@@ -173,8 +173,22 @@
   <section id="tab-knowledge" class="panel">
     <div class="row">
       <input id="knowledge-query" placeholder="поиск по базе знаний: что она подметила…" />
+      <select id="knowledge-source-filter">
+        <option value="">все источники</option>
+        <option value="слежение">только слежение</option>
+        <option value="своё">только свои записи</option>
+      </select>
+      <select id="knowledge-confidence-filter">
+        <option value="">все важности</option>
+        <option value="0.6">важность ≥ 0.6</option>
+        <option value="0.8">важность ≥ 0.8</option>
+      </select>
       <button id="knowledge-search">Найти</button>
       <button id="knowledge-all">Показать всё</button>
+      <button id="knowledge-export" title="Экспортировать базу знаний в JSON">⬇ Экспорт</button>
+      <button id="knowledge-import" title="Импортировать базу знаний из JSON">⬆ Импорт</button>
+      <input id="knowledge-import-file" type="file" accept=".json" hidden />
+      <span class="pill" id="knowledge-pagination">—</span>
     </div>
     <div class="grid">
       <div>
@@ -291,6 +305,10 @@
       <div><h3>Последние вызовы моделей</h3><div id="models-recent" class="card small"></div></div>
       <div><h3>Израсходовано</h3><div id="budgets-spent" class="card small"></div></div>
       <div><h3>Логи</h3><div id="logs" class="card small scroll"></div></div>
+      <div>
+        <h3>CLIP: смысл картинок</h3>
+        <div id="settings-clip" class="card small"></div>
+      </div>
     </div>
   </section>
 </main>
