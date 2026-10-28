@@ -131,6 +131,25 @@ def test_a_wrong_answer_is_not_a_part_list():
     assert parse_parts("я не разглядела").parts == []
 
 
+def test_boxes_of_the_fallback_model_are_understood():
+    """Запасная модель отдаёт части в своём формате: bbox_2d и подпись."""
+    answer = json.dumps(
+        [
+            {"bbox_2d": [0, 0, 175, 1000], "label": "Left Discord sidebar with server list"},
+            {
+                "bbox_2d": [175, 0, 750, 750],
+                "label": "Central art application window with drawing canvas",
+            },
+        ]
+    )
+    analysis = parse_parts(answer)
+    assert len(analysis.parts) == 2
+    assert analysis.parts[0].box == (0.0, 0.0, 0.175, 1.0)
+    assert "Discord" in analysis.parts[0].description
+    # Вид части угадывается по подписи: окно программы — это интерфейс.
+    assert analysis.parts[1].kind == "interface"
+
+
 def test_box_in_thousands_becomes_fractions():
     """Модель пишет координаты в тысячных — их надо привести к долям."""
     assert normalize_box([100, 200, 500, 800]) == (0.1, 0.2, 0.5, 0.8)

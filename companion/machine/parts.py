@@ -38,11 +38,19 @@ _KIND_ALIASES = {
     "человек": "person",
     "люди": "person",
     "character": "person",
+    "girl": "person",
+    "boy": "person",
+    "woman": "person",
+    "man": "person",
     "place": "place",
     "место": "place",
     "локация": "place",
     "фон": "place",
     "background": "place",
+    "room": "place",
+    "street": "place",
+    "city": "place",
+    "landscape": "place",
     "style": "style",
     "стиль": "style",
     "манера": "style",
@@ -52,11 +60,19 @@ _KIND_ALIASES = {
     "предметы": "thing",
     "вещь": "thing",
     "object": "thing",
+    "cat": "thing",
+    "dog": "thing",
     "interface": "interface",
     "интерфейс": "interface",
     "ui": "interface",
     "окно": "interface",
     "программа": "interface",
+    "toolbar": "interface",
+    "panel": "interface",
+    "sidebar": "interface",
+    "window": "interface",
+    "menu": "interface",
+    "button": "interface",
 }
 
 _KIND_WORDS = {
@@ -198,7 +214,9 @@ def _decoded_values(text: str) -> list[Any]:
     values: list[Any] = []
     decoder = json.JSONDecoder()
     for candidate in candidates:
-        for opener in ("{", "["):
+        # Обе скобки пробуем: массив частей начинается с «[», и если искать
+        # только «{», разберётся первый объект массива, а не сам массив.
+        for opener in ("[", "{"):
             start = candidate.find(opener)
             if start < 0:
                 continue
@@ -207,7 +225,6 @@ def _decoded_values(text: str) -> list[Any]:
             except ValueError:
                 continue
             values.append(value)
-            break
     return values
 
 
@@ -287,6 +304,12 @@ def _part_kind(raw: Any) -> str:
     text = str(raw or "").strip().lower()
     if text in _KIND_ALIASES:
         return _KIND_ALIASES[text]
+    # Сначала слово целиком: иначе «man» найдётся внутри слова «German»,
+    # а «cat» — внутри «catalog».
+    words = set(re.findall(r"[a-zа-яё]+", text))
+    for alias, kind in _KIND_ALIASES.items():
+        if alias in words:
+            return kind
     for alias, kind in _KIND_ALIASES.items():
         if alias in text:
             return kind
@@ -296,8 +319,14 @@ def _part_kind(raw: Any) -> str:
 def _parse_part(item: Any) -> Part | None:
     if not isinstance(item, dict):
         return None
+    # label — так границы отдаёт nemotron: «bbox_2d» и подпись вместо нашей
+    # схемы. Подпись идёт в описание части.
     description = str(
-        item.get("description") or item.get("text") or item.get("caption") or ""
+        item.get("description")
+        or item.get("text")
+        or item.get("caption")
+        or item.get("label")
+        or ""
     ).strip()
     if not description:
         # Часть без описания ни о чём не говорит: в опоры образа её не
@@ -307,12 +336,18 @@ def _parse_part(item: Any) -> Part | None:
     box = normalize_box(
         item.get("box")
         or item.get("bbox")
+        or item.get("bbox_2d")
         or item.get("region")
         or item.get("coordinates")
         or item.get("rect")
     )
+    kind_raw = item.get("kind") or item.get("type")
+    kind = _part_kind(kind_raw)
+    if not kind_raw:
+        # У запасной модели вида нет — он угадывается по подписи части.
+        kind = _part_kind(description)
     return Part(
-        kind=_part_kind(item.get("kind") or item.get("type")),
+        kind=kind,
         name=name,
         description=description,
         box=box,
@@ -321,12 +356,20 @@ def _parse_part(item: Any) -> Part | None:
 
 def parse_parts(text: str, *, max_parts: int = 0) -> PartsAnalysis:
     """Разобрать ответ модели на части кадра."""
+    # Ответ с описанием кадра предпочтительнее голого списка: в нём есть
+    # summary. Список частей без него — запасной вариант.
     chosen: tuple[str, list[Any]] | None = None
+    plain: tuple[str, list[Any]] | None = None
     for value in _decoded_values(text):
         picked = _pick_parts(value)
-        if picked is not None:
+        if picked is None:
+            continue
+        if picked[0]:
             chosen = picked
             break
+        if plain is None:
+            plain = picked
+    chosen = chosen or plain
     if chosen is None:
         return PartsAnalysis(reason="модель ответила не списком частей")
     summary, raw_parts = chosen

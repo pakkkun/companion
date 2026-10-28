@@ -86,6 +86,11 @@ DESCRIBE_ASK = (
     + PEOPLE_RULES
 )
 
+# Роль для подробного описания картинки. Отдельная от vision: промпт здесь
+# длинный, и minimax на нём уходит в размышления на минуты, а nemotron на
+# тех же кадрах отвечает за десятки секунд (см. models.yaml).
+ROLE_DESCRIBE = "vision_describe"
+
 # Сколько места описание занимает в разговоре: длинный пересказ всё равно
 # полезнее, чем ничего, но в контекст он должен влезать.
 DESCRIPTION_LIMIT = 2000
@@ -354,12 +359,12 @@ async def describe_image(router: Any, data: bytes, *, ask: str = "") -> str:
 
     try:
         if hasattr(router, "describe_image_result"):
-            result = await router.describe_image_result("vision", data, question)
+            result = await router.describe_image_result(ROLE_DESCRIBE, data, question)
             text = result.text
             if result.degraded:
                 text = f"неточно: {text}"
         else:
-            text = await router.describe_image("vision", data, question)
+            text = await router.describe_image(ROLE_DESCRIBE, data, question)
     except VisionRefused:
         # Это не «пусто», а честный отказ всех моделей: пусть она так и
         # скажет, вместо того чтобы выдумывать содержание.
@@ -466,6 +471,7 @@ __all__ = [
     "Attachment",
     "DESCRIBE_ASK",
     "MAX_IMAGE_BYTES",
+    "ROLE_DESCRIBE",
     "as_picture",
     "describe_attachments",
     "describe_image",

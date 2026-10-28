@@ -88,20 +88,29 @@ roles:
   thinking:  { primary: llm-minimax, fallbacks: [llm-vl] }
 
   vision:
-    primary: llm-minimax          # раньше откровенные кадры держала deepseek
-    fallbacks: [llm-vl]           # поводок 25 с: на большом кадре VL висит
-    retries: 3
+    primary: llm-minimax          # короткий вопрос про экран: 13–21 с
+    fallbacks: [llm-vl]
+    timeouts_ms: { llm-minimax: 45000, llm-vl: 60000 }
+    retries: 0                    # повтор зависшей модели = минуты молчания
+
+  vision_describe:
+    primary: llm-vl               # длинный промпт: nemotron отвечает за 11–63 с
+    fallbacks: [llm-minimax]
+    timeouts_ms: { llm-vl: 90000, llm-minimax: 45000 }
+    retries: 0
 
   vision_precise:
-    primary: llm-minimax
-    fallbacks: [llm-vl]
-    timeouts_ms: { llm-vl: 25000 }
+    primary: llm-vl               # точное чтение и сцена: 15–18 с
+    fallbacks: [llm-minimax]
+    timeouts_ms: { llm-vl: 90000, llm-minimax: 45000 }
+    retries: 0
 
   vision_watch:
-    primary: llm-minimax          # отвечает на кадре быстрее VL
-    fallbacks: [llm-vl]           # отказ — эскалация того же кадра, поводок 20 с
+    primary: llm-minimax          # слежение: отвечает на кадре быстрее VL
+    fallbacks: [llm-vl]           # отказ — эскалация того же кадра
     escalate_on_refusal: true
     escalate_on_vague: true
+    timeouts_ms: { llm-minimax: 30000, llm-vl: 25000 }
 ```
 
 Запасные модели — только те, что шлюз реально отдаёт. `llm-ultra`, `llm-bolt` и
@@ -110,8 +119,16 @@ roles:
 
 Таймауты: у диалога `first_chunk_timeout_ms: 25000` (minimax думает 2.5–3 с на текст),
 но у хода с картинкой свой поводок `picture_first_chunk_timeout_ms: 90000`: кадр
-обдумывается дольше, и общий порог заканчивался молчанием. У зрения и слежения — свои
-значения, иначе VL рубятся на размышлениях.
+обдумывается дольше, и общий порог заканчивался молчанием.
+
+Зрение разложено по промптам, а не по одной роли. Minimax на коротком вопросе
+отвечает за 13–21 с, но на длинном уходит в размышления на минуты (проверено: на
+четырёх кадрах не ответила за 150 с). Nemotron на тех же кадрах отвечает за
+11–63 с. Поэтому короткие вопросы про экран смотрит minimax, а длинные
+(`vision_describe`, `vision_precise`) — nemotron, и у каждой роли свой поводок и
+без повторов: четыре попытки по 45 с — это три минуты молчания. Отдельно отмечено:
+`reasoning_effort: low` у minimax сокращает её размышления (на кадре 238 —
+18–31 с вместо таймаута), но у nemotron ответ от этого может стать медленнее.
 
 ---
 

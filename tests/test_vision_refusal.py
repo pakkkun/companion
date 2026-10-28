@@ -103,8 +103,8 @@ def test_watch_refusal_escalates_the_same_frame(monkeypatch):
     assert first_image == second_image, "в minimax должен уйти тот же кадр"
 
 
-def test_vision_retries_the_primary_three_times_then_falls_back(monkeypatch):
-    """Основная модель получает четыре попытки, запасная — одну."""
+def test_vision_tries_the_primary_once_and_falls_back(monkeypatch):
+    """Роль зрения не повторяет зависшую модель: одна попытка, потом запасная."""
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
     calls: list[dict] = []
@@ -118,13 +118,33 @@ def test_vision_retries_the_primary_three_times_then_falls_back(monkeypatch):
         asyncio.run(router.describe_image_result("vision", PNG, "опиши"))
 
     assert raised.value.adult is True
-    assert [call["alias"] for call in calls] == [
-        "llm-minimax",
-        "llm-minimax",
-        "llm-minimax",
-        "llm-minimax",
-        "llm-vl",
-    ]
+    assert [call["alias"] for call in calls] == ["llm-minimax", "llm-vl"]
+
+
+def test_vision_roles_do_not_multiply_the_wait():
+    """Повторы в ролях зрения — это минуты молчания, поэтому их немного.
+
+    Каждая роль зрения получает один кадр: если модель зависла, ждать её
+    второй раз незачем, запасная модель ответит иначе.
+    """
+    cfg = load_config(REPO_ROOT)
+    roles = cfg.role_models()
+    for role in ("vision", "vision_describe", "vision_precise", "vision_parts"):
+        spec = roles[role]
+        assert int(spec.get("retries", 0)) <= 1, role
+        assert int(spec.get("fallback_retries", 0)) <= 1, role
+        # Поводок у каждой модели свой, и он не больше двух минут.
+        for alias, timeout_ms in (spec.get("timeouts_ms") or {}).items():
+            assert int(timeout_ms) <= 120000, f"{role}: {alias}"
+
+
+def test_description_has_its_own_role():
+    """Подробное описание живёт в отдельной роли: длинный промпт и модель."""
+    cfg = load_config(REPO_ROOT)
+    roles = cfg.role_models()
+    assert roles["vision_describe"]["primary"] != roles["vision"]["primary"]
+    for role in ("vision", "vision_describe", "vision_precise", "vision_parts"):
+        assert roles[role].get("requires") == ["vision"]
 
 
 def test_vague_adult_description_is_kept_when_precise_refuses(monkeypatch):
@@ -186,11 +206,14 @@ def test_scene_missing_is_retried_and_best_scene_wins(monkeypatch):
     """Подробный взгляд без сцены — повод повторить, а не молча принять."""
     cfg = load_config(REPO_ROOT)
     router = Router(cfg)
+    calls: list[dict] = []
     clients = {
-        "llm-minimax": FakeClient(
-            router.spec_for("llm-minimax"),
+        "llm-vl": FakeClient(
+            router.spec_for("llm-vl"),
             ["ОПИСАНИЕ: стол и чашка.", "ОПИСАНИЕ: стол и чашка.\nСЦЕНА: он пил кофе."],
+            calls=calls,
         ),
+        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), ["запасной ответ"], calls=calls),
     }
     _wire(monkeypatch, clients)
 
@@ -200,3 +223,4 @@ def test_scene_missing_is_retried_and_best_scene_wins(monkeypatch):
 
     assert result.scene_missing is False
     assert "СЦЕНА" in result.text
+    assert [call["alias"] for call in calls] == ["llm-vl", "llm-vl"]

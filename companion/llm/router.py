@@ -807,7 +807,15 @@ class Router:
                 log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
                 continue
 
-            for attempt_no in range(1, limit + 1):
+            # Ответ без сцены — повод спросить ещё раз, но это не повод
+            # повторять зависшую модель: поэтому у роли отдельный запас на
+            # сцену (scene_retries), а не общий счётчик попыток.
+            scene_retries = max(0, int(role_spec.get("scene_retries", 0) or 0))
+            attempt_no = 0
+            budget = limit
+            while budget > 0:
+                attempt_no += 1
+                budget -= 1
                 attempt_started = time.monotonic()
                 try:
                     text = await client.complete(messages, _params(spec, role_spec, params))
@@ -925,8 +933,12 @@ class Router:
                 if vague and role_spec.get("escalate_on_vague") and not last_spec:
                     candidates.append(result)
                     break
-                if scene_missing and attempt_no < limit:
+                if scene_missing and (attempt_no < limit or attempt_no <= scene_retries):
+                    # Модель ответила, но без сцены: спросим ещё раз. Это
+                    # дешёвый повтор (модель уже ответила), в отличие от
+                    # повтора зависшей модели.
                     candidates.append(result)
+                    budget = max(budget, 1)
                     continue
                 self.usage.bump(role)
                 self.record_call(

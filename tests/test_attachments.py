@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -21,10 +23,20 @@ class FakeRouter:
     def __init__(self, answer: str = "на картинке бинго-лист") -> None:
         self.answer = answer
         self.seen: list[bytes] = []
+        self.roles: list[str] = []
 
     async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
         self.seen.append(image)
+        self.roles.append(role)
         return self.answer
+
+
+def test_description_uses_its_own_role():
+    """Подробное описание живёт в своей роли: у неё свой бюджет и модель."""
+    router = FakeRouter()
+    text = asyncio.run(att.describe_image(router, PNG))
+    assert text
+    assert router.roles == [att.ROLE_DESCRIBE]
 
 
 # --- сбор вложений -----------------------------------------------------------

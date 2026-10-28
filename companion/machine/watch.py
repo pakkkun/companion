@@ -189,6 +189,32 @@ class ScreenWatcher:
             return default
         return getattr(vision, name, default)
 
+    def _role_budget_seconds(self, role: str) -> float:
+        """Весь бюджет роли в секундах: сумма поводков всех моделей цепочки.
+
+        Роль — это каскад: основная модель, потом запасная. Ждать надо весь
+        каскад, а не только самую долгую модель: иначе внешний предел обрывает
+        запасную на полуслове и взгляд остаётся без ответа.
+        """
+        try:
+            role_spec = self.router.config.role_models().get(role, {})
+            per_model = role_spec.get("timeouts_ms") or {}
+            default_timeout = float(role_spec.get("timeout_ms", 0) or 0)
+            primary_attempts = max(1, int(role_spec.get("retries", 0) or 0) + 1)
+            fallback_attempts = max(1, int(role_spec.get("fallback_retries", 0) or 0) + 1)
+            chain = list(self.router.chain(role, personal=True))
+            total = 0.0
+            for index, spec in enumerate(chain):
+                timeout = float(per_model.get(spec.alias, default_timeout) or 0)
+                attempts = primary_attempts if index == 0 else fallback_attempts
+                total += timeout * attempts
+            return total / 1000.0
+        except Exception:  # noqa: BLE001 - бюджет роли — украшение, а не причина
+            try:
+                return float(self.router.role_timeout_seconds(role))
+            except Exception:  # noqa: BLE001
+                return 0.0
+
     def enabled(self) -> bool:
         """Включён ли взгляд и разрешён ли снимок политикой."""
         if not bool(self._setting("watch_enabled", True)):
@@ -515,22 +541,12 @@ class ScreenWatcher:
         max_attempts: int | None = None,
     ) -> VisionResult | None:
         """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
-        # Наружный предел ожидания — не меньше, чем самый долгий таймаут
-        # модели в роли: minimax в слежении думает дольше быстрого датчика.
+        # Наружный предел ожидания — не меньше, чем весь бюджет роли: цепочка
+        # успевает попробовать основную модель и запасную, а внешний таймаут
+        # не обрывает запасную на полуслове.
         self.last_refused_adult = False
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
-        try:
-            role_spec = self.router.config.role_models().get(role, {})
-            per_model = role_spec.get("timeouts_ms") or {}
-            role_timeout = max(
-                [float(role_spec.get("timeout_ms", 0) or 0), *[float(v) for v in per_model.values()]]
-            ) / 1000.0
-        except Exception:  # noqa: BLE001 - таймаут роли — украшение, а не причина
-            try:
-                role_timeout = float(self.router.role_timeout_seconds(role))
-            except Exception:  # noqa: BLE001
-                role_timeout = 0.0
-        timeout = max(timeout, role_timeout + 5.0)
+        timeout = max(timeout, self._role_budget_seconds(role) + 5.0)
         try:
             data = await asyncio.to_thread(shot.read_bytes)
             prompt = ask if ask is not None else self._ask(precise=precise)
