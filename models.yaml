@@ -179,6 +179,9 @@ roles:
     # Одна попытка: четыре попытки по 45 с — это три минуты молчания.
     retries: 0
     fallback_retries: 0
+    # Пустой ответ — сразу запасная модель: minimax на длинном промпте съедает
+    # лимит размышлениями и возвращает пустоту, повтор того же не поможет.
+    escalate_on_empty: true
 
   vision_describe:
     # Подробное описание картинки: «посмотри, что на картинке», вложения в
@@ -198,6 +201,8 @@ roles:
     # Без повторов: один зависший вызов и так съедает весь бюджет роли.
     retries: 0
     fallback_retries: 0
+    # Пустой ответ — сразу запасная модель (см. vision).
+    escalate_on_empty: true
 
   vision_precise:
     # Подробное чтение кадра: описание и (по запросу) сцена. Дольше, поэтому
@@ -244,6 +249,8 @@ roles:
     fallback_retries: 1
     escalate_on_refusal: true
     escalate_on_vague: true
+    # Пустой ответ minimax (лимит съеден размышлениями) — сразу nemotron.
+    escalate_on_empty: true
     # minimax думает дольше датчика: на одном кадре ей нужен свой запас.
     # nemotron на кадре тоже думает, поэтому её поводок короткий.
     timeouts_ms: { llm-minimax: 30000, llm-vl: 25000 }
@@ -270,6 +277,8 @@ roles:
     # Одна попытка: две попытки по минуте — это две минуты на разбор.
     retries: 0
     fallback_retries: 0
+    # Пустой ответ — сразу запасная модель (см. vision).
+    escalate_on_empty: true
     timeouts_ms: { llm-vl: 60000, llm-minimax: 45000 }
 
   thinking:

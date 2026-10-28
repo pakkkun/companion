@@ -14,6 +14,7 @@ import pytest
 
 from companion.config import load_config
 from companion.llm.router import (
+    LLMUnavailable,
     Router,
     VisionRefused,
     is_adult_content,
@@ -224,3 +225,49 @@ def test_scene_missing_is_retried_and_best_scene_wins(monkeypatch):
     assert result.scene_missing is False
     assert "СЦЕНА" in result.text
     assert [call["alias"] for call in calls] == ["llm-vl", "llm-vl"]
+
+
+def test_empty_answer_goes_straight_to_the_fallback(monkeypatch):
+    """Пустой ответ — это провал модели, а не описание кадра.
+
+    Рассуждающая модель на длинном промпте съедает лимит токенов размышлениями
+    и возвращает пустоту. Повторять её бессмысленно: кадр уходит запасной
+    модели, и только она одна получает попытку.
+    """
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    calls: list[dict] = []
+    clients = {
+        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), [""], calls=calls),
+        "llm-vl": FakeClient(
+            router.spec_for("llm-vl"), ["ОПИСАНИЕ: стол. СЦЕНА: он пил кофе."], calls=calls
+        ),
+    }
+    _wire(monkeypatch, clients)
+
+    result = asyncio.run(router.describe_image_result("vision", PNG, "опиши"))
+
+    assert result.alias == "llm-vl"
+    assert "стол" in result.text
+    # Minimax один раз и сразу уходит: её пустой ответ не повторяется.
+    assert [call["alias"] for call in calls] == ["llm-minimax", "llm-vl"]
+    assert [attempt["status"] for attempt in result.attempts] == ["empty", "ok"]
+
+
+def test_all_models_empty_give_a_readable_error(monkeypatch):
+    """Если молчали все, ошибка должна называть причину, а не писать «None»."""
+    cfg = load_config(REPO_ROOT)
+    router = Router(cfg)
+    clients = {
+        "llm-minimax": FakeClient(router.spec_for("llm-minimax"), [""]),
+        "llm-vl": FakeClient(router.spec_for("llm-vl"), [""]),
+    }
+    _wire(monkeypatch, clients)
+
+    with pytest.raises(LLMUnavailable) as raised:
+        asyncio.run(router.describe_image_result("vision", PNG, "опиши"))
+
+    message = str(raised.value)
+    assert "None" not in message
+    assert "пустой ответ" in message
+    assert "llm-minimax" in message and "llm-vl" in message

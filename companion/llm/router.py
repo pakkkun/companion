@@ -784,9 +784,15 @@ class Router:
         attempts: list[dict[str, Any]] = []
         candidates: list[VisionResult] = []
         refusals: list[str] = []
+        empty_models: list[str] = []
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
+
+        # Пустой ответ рассуждающей модели детерминирован: тот же промпт при
+        # том же лимите токенов снова съест лимит размышлениями. Поэтому пустота
+        # — это сразу следующая модель, а не повтор той же.
+        escalate_empty = bool(role_spec.get("escalate_on_empty", True))
 
         for index, spec in enumerate(chain):
             last_spec = index == len(chain) - 1
@@ -879,6 +885,22 @@ class Router:
                             "seconds": round(time.monotonic() - attempt_started, 1),
                         }
                     )
+                    empty_models.append(spec.alias)
+                    self.record_call(
+                        role, (time.monotonic() - started) * 1000, False, spec.alias
+                    )
+                    log.info(
+                        "Роль %s: модель %s вернула пустой ответ (попытка %s/%s)",
+                        role,
+                        spec.id,
+                        attempt_no,
+                        limit,
+                    )
+                    # Сразу к запасной модели: повторять модель, у которой
+                    # лимит токенов ушёл на размышления, — это ещё минута
+                    # молчания ради того же пустого ответа.
+                    if escalate_empty and not last_spec:
+                        break
                     continue
 
                 if is_refusal(value):
@@ -961,9 +983,19 @@ class Router:
                 adult=any(is_adult_refusal(text) for text in refusals),
             )
 
+        if last_error is None and empty_models:
+            # Ни одна модель не ответила, но и не упала: все вернули пустоту.
+            # Причина обычно одна — лимит токенов ушёл на размышления.
+            names = ", ".join(dict.fromkeys(empty_models))
+            detail = f"модели {names} вернули пустой ответ (лимит ушёл на размышления)"
+        elif last_error is None:
+            detail = "у моделей нет ответа"
+        else:
+            detail = str(last_error)
+
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не разглядела картинку: "
-            f"{last_error}{_failure_hint(failed)}"
+            f"{detail}{_failure_hint(failed)}"
         )
 
     async def describe_image(
