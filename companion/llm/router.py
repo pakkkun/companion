@@ -30,6 +30,7 @@ from .client import (
     ModelSpec,
     build_client,
 )
+from .gate import LLMGate
 from .images import data_uri as image_data_uri
 
 log = logging.getLogger(__name__)
@@ -316,6 +317,15 @@ class Router:
         self.config = config
         self.probes = probes or {}
         self.usage = Usage()
+        # Общий вход к моделям: одновременно идёт не больше N запросов, а
+        # очередь обслуживается по приоритету (человек, слежение, проба, фон).
+        self.gate = LLMGate(
+            max_concurrency=config.llm.max_concurrency,
+            reserved_slots=config.llm.priority_reserved_slots,
+            priorities=config.llm.priorities,
+            groups=config.llm.priority_groups,
+            reserved_groups=config.llm.priority_reserved_groups,
+        )
         # Замеряем, сколько ждал первый кусок текста по каждой роли.
         # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
         # не только лог, но и вызывающий код.
@@ -708,46 +718,49 @@ class Router:
             agen = client.stream_chat(
                 messages, _params(spec, role_spec, params), on_chunk=ticks.bump
             )
-            try:
-                first = await _await_first_text(
-                    agen,
-                    silent_s=first_timeout,
-                    thinking_s=thinking_timeout or first_timeout,
-                    ticks=ticks,
-                )
-                if not first:
-                    raise LLMError("Модель вернула пустой первый чанк")
-            except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
-                # Поток не отдал текст — закрываем его, иначе соединение с
-                # моделью висит до сборщика мусора.
-                with suppress(Exception):
-                    await agen.aclose()
-                last_error = exc
-                failed.append(spec)
-                # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
-                self._count_requests(role, client, 0)
-                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
-                log.warning(
-                    "Роль %s: модель %s не подошла (%s)%s",
-                    role,
-                    spec.id,
-                    type(exc).__name__,
-                    ", пробуем следующую" if index < len(chain) - 1 else "",
-                )
-                continue
+            # Место у провайдера держим до конца потока: пока текст идёт,
+            # запрос живой, и место должно оставаться занятым.
+            async with self.gate.slot(role):
+                try:
+                    first = await _await_first_text(
+                        agen,
+                        silent_s=first_timeout,
+                        thinking_s=thinking_timeout or first_timeout,
+                        ticks=ticks,
+                    )
+                    if not first:
+                        raise LLMError("Модель вернула пустой первый чанк")
+                except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
+                    # Поток не отдал текст — закрываем его, иначе соединение с
+                    # моделью висит до сборщика мусора.
+                    with suppress(Exception):
+                        await agen.aclose()
+                    last_error = exc
+                    failed.append(spec)
+                    # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
+                    self._count_requests(role, client, 0)
+                    self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
+                    log.warning(
+                        "Роль %s: модель %s не подошла (%s)%s",
+                        role,
+                        spec.id,
+                        type(exc).__name__,
+                        ", пробуем следующую" if index < len(chain) - 1 else "",
+                    )
+                    continue
 
-            self._count_requests(role, client, 0)
-            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
-            log.info("Роль %s: ответ через %s", role, spec.id)
-            if on_model is not None:
-                on_model(spec.alias)
-            yield first
-            try:
-                async for chunk in agen:
-                    yield chunk
-            finally:
-                await agen.aclose()
-            return
+                self._count_requests(role, client, 0)
+                self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
+                log.info("Роль %s: ответ через %s", role, spec.id)
+                if on_model is not None:
+                    on_model(spec.alias)
+                yield first
+                try:
+                    async for chunk in agen:
+                        yield chunk
+                finally:
+                    await agen.aclose()
+                return
 
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
@@ -794,7 +807,8 @@ class Router:
                 log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
                 continue
             try:
-                text = await client.complete(messages, _params(spec, role_spec, params))
+                async with self.gate.slot(role):
+                    text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
@@ -851,9 +865,10 @@ class Router:
                 log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
                 continue
             try:
-                data = await client.structured(
-                    messages, schema, _params(spec, role_spec, params), retries=retries
-                )
+                async with self.gate.slot(role):
+                    data = await client.structured(
+                        messages, schema, _params(spec, role_spec, params), retries=retries
+                    )
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
@@ -890,6 +905,7 @@ class Router:
         if budget is not None:
             budget.check()
             budget.note_attempt()
+        self._check_budget(role)
         spec = self.spec_for(alias)
         role_spec = self.config.role_models().get(role, {})
         timeout_ms = _model_timeout(
@@ -900,7 +916,15 @@ class Router:
         if budget is not None:
             timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
         client = build_client(spec, _api_key(spec), timeout_ms)
-        return await client.complete(messages, _params(spec, role_spec, params))
+        try:
+            async with self.gate.slot(role):
+                text = await client.complete(messages, _params(spec, role_spec, params))
+        except (LLMError, OSError):
+            # Провал тоже стоит квоты: запрос уже ушёл провайдеру.
+            self._count_requests(role, client, 0)
+            raise
+        self._count_requests(role, client, 0)
+        return text
 
     async def describe_image_result(
         self,
@@ -1005,7 +1029,8 @@ class Router:
                 self._check_budget(role)
                 attempt_started = time.monotonic()
                 try:
-                    text = await client.complete(messages, _params(spec, role_spec, params))
+                    async with self.gate.slot(role):
+                        text = await client.complete(messages, _params(spec, role_spec, params))
                 except (LLMError, OSError) as exc:
                     counted = self._count_requests(role, client, counted)
                     last_error = exc

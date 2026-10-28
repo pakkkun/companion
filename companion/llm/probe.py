@@ -366,7 +366,10 @@ async def run_probes(
             break
         log.info("Проба модели %s ...", alias)
         try:
-            details = await probe_model(config, alias, usage=router.usage)
+            # Проба занимает место у провайдера наравне с остальными: иначе
+            # она могла бы завалить шлюз, пока человек ждёт реплику.
+            async with router.gate.slot(PROBE_ROLE):
+                details = await probe_model(config, alias, usage=router.usage)
         except LLMAuthError as exc:
             # Нет ключа — это не повод бросить остальные: модель просто
             # непригодна, и об этом пишется в её вердикт.

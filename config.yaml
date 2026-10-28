@@ -448,6 +448,33 @@ llm:
   # цепочка «переключить окно -> снять кадр -> найти кнопку -> нажать»
   # занимает четыре хода, и на трёх клик просто не помещался.
   max_tool_iterations: 5
+  # Общий вход к моделям: сколько запросов к провайдеру идёт одновременно.
+  # Шлюзы душат при параллельных запросах, а человек ждёт один.
+  max_concurrency: 3
+  # Места, зарезервированные под человека: фон не занимает их, пока человек
+  # ждёт, иначе реплика стояла бы в очереди за фоновой работой.
+  priority_reserved_slots: 1
+  # Приоритеты групп очереди: человек -> слежение -> проба -> фон.
+  priorities:
+    human: 100
+    watch: 60
+    probe: 40
+    background: 10
+  # Кто в какую группу попадает. Роль без записи считается фоновой.
+  priority_groups:
+    dialog: human
+    appraisal: human
+    vision_describe: human
+    vision_precise: human
+    vision_parts: human
+    vision: watch
+    vision_watch: watch
+    probe: probe
+    autonomy: background
+    summary: background
+    thinking: background
+  # Кто может занимать зарезервированные места.
+  priority_reserved_groups: [human]
 
 tools:
   policy_file: tools_policy.yaml
