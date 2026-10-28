@@ -452,6 +452,10 @@ class LLMConfig:
     privacy_require_zero_retention: bool = True
     request_timeout_ms: int = 25000
     max_tool_iterations: int = 3
+    # Общий дедлайн хода: сколько весь ход (мысль, оценка, ответ, инструменты)
+    # может длиться. Роли умеют ждать по очереди, и без общего предела ход
+    # расползается — человек ждёт реплику минутами, не понимая, что происходит.
+    turn_deadline_seconds: float = 150.0
 
 
 @dataclass(frozen=True)

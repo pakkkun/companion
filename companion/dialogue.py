@@ -58,6 +58,7 @@ from .emotions.scars import (
     remember_scar,
     scar_context,
 )
+from .llm.budget import TurnBudget, TurnBudgetExceeded, use_budget
 from .llm.client import LLMError, is_quota_message
 from .llm.images import data_uri as image_data_uri
 from .llm.router import Router, is_adult_content, is_refusal
@@ -1189,6 +1190,10 @@ class Dialogue:
     @staticmethod
     def _unavailable_text(exc: Exception) -> str:
         """Что она скажет, когда модель молчит: правда вместо выдумки."""
+        if isinstance(exc, TurnBudgetExceeded):
+            # Не поломка, а время: честнее сказать «не успела», чем «модель
+            # недоступна» — человек зря будет искать, что сломалось.
+            return "я не успела ответить вовремя — застряла на этом"
         reason = str(exc).lower()
         # "Free usage limit reached" и "provider.free-limit" — та же квота, но
         # без слова quota: раньше из-за этого она говорила общее «модель
@@ -1246,36 +1251,51 @@ class Dialogue:
         if not user_text and not picture:
             await stream.fail("пустое сообщение")
             return stream
-        # Мысль начинается вместе с оценкой эмоции: обе зовут модель, и ждать
-        # их по очереди — значит удвоить паузу перед ответом.
-        think_task = self._start_thinking(channel, chat_id, user_text)
-        try:
-            return await self._turn(
-                channel,
-                chat_id,
-                user_text,
-                stream,
-                mention=mention,
-                author_id=author_id,
-                think_task=think_task,
-                picture=picture,
-                may_silence=may_silence,
-                owner=owner,
-            )
-        except Exception as exc:  # noqa: BLE001 - ход не должен зависать
-            # Любая неожиданная ошибка внутри хода не должна оставлять человека
-            # перед пустым экраном: говорим честно, что сломалось.
-            log.exception("Диалог оборвался: %s", exc)
-            reply = "у меня внутри что-то сломалось, попробуй ещё раз"
+        # Общий дедлайн хода: мысль, оценка, ответ и инструменты внутри него
+        # делят одно время. Человек ждёт реплику, а не каждый её кусок.
+        budget = TurnBudget.seconds(
+            self.config.llm.turn_deadline_seconds, label=f"{channel}:{chat_id}"
+        )
+        with use_budget(budget):
+            # Мысль начинается вместе с оценкой эмоции: обе зовут модель, и ждать
+            # их по очереди — значит удвоить паузу перед ответом.
+            think_task = self._start_thinking(channel, chat_id, user_text)
             try:
-                await stream.fail(reply)
-            except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
-                log.exception("Диалог: не удалось отправить отказ")
-            return stream
-        finally:
-            # Мысль, о которой никто не спросил, не должна висеть в фоне.
-            if think_task is not None and not think_task.done():
-                think_task.cancel()
+                return await self._turn(
+                    channel,
+                    chat_id,
+                    user_text,
+                    stream,
+                    mention=mention,
+                    author_id=author_id,
+                    think_task=think_task,
+                    picture=picture,
+                    may_silence=may_silence,
+                    owner=owner,
+                )
+            except TurnBudgetExceeded as exc:
+                # Время кончилось — это не поломка: говорим честно, что не
+                # успели, вместо «у меня внутри что-то сломалось».
+                log.info("Ход не уложился в дедлайн: %s", exc)
+                try:
+                    await stream.fail(self._unavailable_text(exc))
+                except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
+                    log.exception("Диалог: не удалось отправить отказ по времени")
+                return stream
+            except Exception as exc:  # noqa: BLE001 - ход не должен зависать
+                # Любая неожиданная ошибка внутри хода не должна оставлять человека
+                # перед пустым экраном: говорим честно, что сломалось.
+                log.exception("Диалог оборвался: %s", exc)
+                reply = "у меня внутри что-то сломалось, попробуй ещё раз"
+                try:
+                    await stream.fail(reply)
+                except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
+                    log.exception("Диалог: не удалось отправить отказ")
+                return stream
+            finally:
+                # Мысль, о которой никто не спросил, не должна висеть в фоне.
+                if think_task is not None and not think_task.done():
+                    think_task.cancel()
 
     def _picture_parts(
         self, picture: dict[str, Any] | None

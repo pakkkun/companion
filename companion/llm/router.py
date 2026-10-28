@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..config import AppConfig
+from .budget import TurnBudget, current_budget
 from .client import (
     LLMAuthError,
     LLMError,
@@ -525,6 +526,7 @@ class Router:
         require_vision: bool = False,
         on_model: Callable[[str], None] | None = None,
         first_chunk_timeout_ms: int | None = None,
+        budget: TurnBudget | None = None,
     ) -> AsyncIterator[str]:
         """Поток текста с каскадом: если первая модель не пошла — берём следующую.
 
@@ -536,8 +538,14 @@ class Router:
 
         first_chunk_timeout_ms — свой поводок на первый кусок: кадр модель
         обдумывает дольше текста, и общий таймаут молча рубит такой ход.
+
+        budget — общий дедлайн хода. Если его не передали, берётся тот, что
+        объявлен для текущего хода (см. `llm.budget.use_budget`).
         """
-        self._check_budget(role)
+        budget = budget or current_budget()
+        if budget is not None:
+            # Дедлайн проверяется сразу: истёкший ход не начинается вовсе.
+            budget.check()
         chain = self.chain(role, personal=personal)
         if require_vision:
             chain = [spec for spec in chain if spec.supports_vision]
@@ -548,8 +556,18 @@ class Router:
         started = time.monotonic()
 
         for index, spec in enumerate(chain):
+            # Дедлайн хода проверяется перед каждой попыткой: иначе каскад
+            # успевает перебрать все модели после того, как человек уже ушёл.
+            if budget is not None:
+                budget.check()
+                budget.note_attempt()
+            # Лимит роли проверяется перед каждой попыткой: каскад не должен
+            # пробежать всю цепочку после того, как лимит уже исчерпан.
+            self._check_budget(role)
             role_spec = self.config.role_models()[role]
             timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+            if budget is not None:
+                timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
             try:
                 client = build_client(spec, _api_key(spec), timeout_ms)
             except LLMError as exc:
@@ -567,6 +585,8 @@ class Router:
             first_timeout = _first_chunk_timeout(spec, role_spec)
             if first_chunk_timeout_ms:
                 first_timeout = max(0.1, int(first_chunk_timeout_ms) / 1000)
+            if budget is not None:
+                first_timeout = max(0.05, budget.clamp(first_timeout))
             # Пока модель думает, поводок другой: размышления в потоке — это
             # жизнь, а не тишина. Если роль не задала своё число, ведём себя
             # как раньше — один поводок на всё.
@@ -629,8 +649,11 @@ class Router:
         *,
         personal: bool = True,
         require_vision: bool = False,
+        budget: TurnBudget | None = None,
     ) -> str:
-        self._check_budget(role)
+        budget = budget or current_budget()
+        if budget is not None:
+            budget.check()
         chain = self.chain(role, personal=personal)
         if require_vision:
             chain = [spec for spec in chain if spec.supports_vision]
@@ -643,8 +666,15 @@ class Router:
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
+            if budget is not None:
+                budget.check()
+                budget.note_attempt()
+            self._check_budget(role)
+            attempt_timeout_ms = timeout_ms
+            if budget is not None:
+                attempt_timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
             try:
-                client = build_client(spec, _api_key(spec), timeout_ms)
+                client = build_client(spec, _api_key(spec), attempt_timeout_ms)
             except LLMError as exc:
                 # У модели нет ключа — она просто не годится: идём дальше.
                 last_error = exc
@@ -674,8 +704,11 @@ class Router:
         params: dict[str, Any] | None = None,
         *,
         personal: bool = True,
+        budget: TurnBudget | None = None,
     ) -> dict[str, Any]:
-        self._check_budget(role)
+        budget = budget or current_budget()
+        if budget is not None:
+            budget.check()
         chain = self.chain(role, personal=personal)
         role_spec = self.config.role_models()[role]
         timeout_ms = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
@@ -685,11 +718,18 @@ class Router:
         failed: list[ModelSpec] = []
         started = time.monotonic()
         for spec in chain:
+            if budget is not None:
+                budget.check()
+                budget.note_attempt()
+            self._check_budget(role)
+            attempt_timeout_ms = timeout_ms
+            if budget is not None:
+                attempt_timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
             if spec.protocol == "systemone":
                 # Jev не генерирует JSON по инструкции — его вызывают напрямую (см. probe/appraisal)
                 continue
             try:
-                client = build_client(spec, _api_key(spec), timeout_ms)
+                client = build_client(spec, _api_key(spec), attempt_timeout_ms)
             except LLMError as exc:
                 # У модели нет ключа — она просто не годится: идём дальше.
                 last_error = exc
@@ -721,6 +761,7 @@ class Router:
         *,
         role: str = "dialog",
         params: dict[str, Any] | None = None,
+        budget: TurnBudget | None = None,
     ) -> str:
         """Позвать конкретную модель, минуя цепочку роли.
 
@@ -728,6 +769,10 @@ class Router:
         взрослой темы, и мы хотим дать слово другой модели, не меняя остальные
         ходы. Возвращает текст; ошибки пусть ловит вызывающий.
         """
+        budget = budget or current_budget()
+        if budget is not None:
+            budget.check()
+            budget.note_attempt()
         spec = self.spec_for(alias)
         role_spec = self.config.role_models().get(role, {})
         timeout_ms = _model_timeout(
@@ -735,6 +780,8 @@ class Router:
             role_spec,
             int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms)),
         )
+        if budget is not None:
+            timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
         client = build_client(spec, _api_key(spec), timeout_ms)
         return await client.complete(messages, _params(spec, role_spec, params))
 
@@ -747,6 +794,7 @@ class Router:
         *,
         require_scene: bool = False,
         max_attempts: int | None = None,
+        budget: TurnBudget | None = None,
     ) -> VisionResult:
         """Описать картинку и вернуть не только текст, но и качество ответа.
 
@@ -761,6 +809,9 @@ class Router:
         в основную модель.
         """
         self._check_budget(role)
+        budget = budget or current_budget()
+        if budget is not None:
+            budget.check()
         chain = [spec for spec in self.chain(role, personal=True) if spec.supports_vision]
         if not chain:
             raise LLMError(f"Для роли '{role}' нет модели со зрением")
@@ -805,6 +856,10 @@ class Router:
             else:
                 limit = max(1, int(role_spec.get("fallback_retries", 0)) + 1)
             timeout_ms = _model_timeout(spec, role_spec, default_timeout)
+            if budget is not None:
+                budget.check()
+                budget.note_attempt()
+                timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
             try:
                 client = build_client(spec, _api_key(spec), timeout_ms)
             except LLMError as exc:
@@ -818,10 +873,13 @@ class Router:
             # сцену (scene_retries), а не общий счётчик попыток.
             scene_retries = max(0, int(role_spec.get("scene_retries", 0) or 0))
             attempt_no = 0
-            budget = limit
-            while budget > 0:
+            attempts_left = limit
+            while attempts_left > 0:
                 attempt_no += 1
-                budget -= 1
+                attempts_left -= 1
+                if budget is not None:
+                    budget.check()
+                    budget.note_attempt()
                 attempt_started = time.monotonic()
                 try:
                     text = await client.complete(messages, _params(spec, role_spec, params))
@@ -960,7 +1018,9 @@ class Router:
                     # дешёвый повтор (модель уже ответила), в отличие от
                     # повтора зависшей модели.
                     candidates.append(result)
-                    budget = max(budget, 1)
+                    # Повтор без сцены разрешён, даже если общий запас попыток
+                    # уже исчерпан: счётчик возвращается на одну попытку.
+                    attempts_left = max(attempts_left, 1)
                     continue
                 self.usage.bump(role)
                 self.record_call(
