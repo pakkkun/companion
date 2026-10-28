@@ -351,7 +351,9 @@ class Initiator:
         except Exception as exc:  # noqa: BLE001 - нет модели = нет инициативы
             log.info("Инициативная реплика не удалась (%s): %s", type(exc).__name__, exc)
             return ""
-        return (text or "").strip()[: int(self.config.limits.initiative_max_chars)]
+        # Обрезка по границе предложения: срез по символам рвал реплику
+        # посреди слова («…я, конечно, не сп»), и это читалось как поломка.
+        return clamp((text or "").strip(), int(self.config.limits.initiative_max_chars))
 
     async def write(
         self,
@@ -390,7 +392,9 @@ class Initiator:
         allowed, why = self.may_write(phase, reason=reason, around=around)
         if not allowed:
             return {"wrote": False, "reason": why}
-        clean = (text or "").strip()[:400]
+        # Здесь тоже режем по границе, а не по символам: обрыв на полуслове
+        # выглядит как ошибка, а не как «она не успела договорить».
+        clean = clamp((text or "").strip(), int(self.config.limits.initiative_speak_max_chars))
         if not clean:
             return {"wrote": False, "reason": "нечего сказать"}
         return self._save(clean, reason, channel, chat_id)
