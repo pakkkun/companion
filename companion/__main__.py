@@ -15,6 +15,9 @@ from .config import load_config, load_env
 from .logging_setup import setup_logging
 from .version import __version__
 
+# Какие расширения считаем картинками при сборе опор из папки.
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+
 
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
@@ -124,6 +127,46 @@ def main(argv: list[str] | None = None) -> int:
     p_reset.add_argument("--yes", action="store_true", help="без этого вопроса не будет")
     p_reset.set_defaults(func=_reset)
 
+    p_profile = sub.add_parser(
+        "profile", help="образы: завести, наполнить опорами, проверить"
+    )
+    profile_sub = p_profile.add_subparsers(dest="profile_command")
+    p_profile_add = profile_sub.add_parser("add", help="создать образ и положить в него картинки")
+    p_profile_add.add_argument("--name", default="", help="имя образа (пусто — безымянный)")
+    p_profile_add.add_argument("--kind", default="person", help="person / place / style / thing")
+    p_profile_add.add_argument("--note", default="", help="заметка: кто это и откуда")
+    p_profile_add.add_argument(
+        "--dir",
+        action="append",
+        default=[],
+        help="папка с картинками-опорами (можно указать несколько)",
+    )
+    p_profile_add.add_argument(
+        "--file",
+        action="append",
+        default=[],
+        help="отдельный файл-опора (можно указать несколько)",
+    )
+    p_profile_add.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="не больше столько опор из каждой папки (0 — без ограничения)",
+    )
+    p_profile_add.add_argument(
+        "--describe",
+        action="store_true",
+        help="описать картинки моделью зрения, чтобы в памяти были слова",
+    )
+    p_profile_add.set_defaults(func=_profile_add)
+
+    p_profile_list = profile_sub.add_parser("list", help="показать образы с опорами")
+    p_profile_list.set_defaults(func=_profile_list)
+
+    p_profile_check = profile_sub.add_parser("check", help="проверить картинку: чей это образ?")
+    p_profile_check.add_argument("--file", required=True, help="путь к картинке")
+    p_profile_check.set_defaults(func=_profile_check)
+
     p_audit = sub.add_parser(
         "memory-audit", help="разобрать накопленную память: дубли, важность, «кто», выдумки"
     )
@@ -145,6 +188,161 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 1
     return int(args.func(args) or 0)
+
+
+def _profile_add(args: argparse.Namespace) -> int:
+    """Завёлся новый образ: положить в него картинки-опоры."""
+    import asyncio
+
+    from .db.db import connect, init_db
+    from .memory.profiles import create_profile, get_profile, import_references
+
+    load_env()
+    cfg = load_config()
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
+
+    files: list[Path] = []
+    for folder in args.dir or []:
+        root = Path(folder)
+        if not root.is_dir():
+            print(f"Папки нет: {root}")
+            return 1
+        found = sorted(
+            path
+            for path in root.iterdir()
+            if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES
+        )
+        if args.limit > 0:
+            found = found[: int(args.limit)]
+        files.extend(found)
+    for item in args.file or []:
+        path = Path(item)
+        if not path.is_file():
+            print(f"Файла нет: {path}")
+            return 1
+        files.append(path)
+    if not files:
+        print("Нечего добавлять: ни одной картинки.")
+        return 1
+
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        name = str(args.name or "").strip()
+        profile_id = 0
+        if name:
+            existing = conn.execute(
+                "SELECT id FROM character_profiles WHERE name = ?", (name,)
+            ).fetchone()
+            if existing is not None:
+                # Образ с таким именем уже есть: дополняем его, а не плодим копии.
+                profile_id = int(existing["id"])
+                print(f"Образ «{name}» уже есть (#{profile_id}) — добавляю опоры в него.")
+            else:
+                created = create_profile(conn, name, str(args.note or ""), str(args.kind or "person"))
+                if not created.get("ok"):
+                    print(f"Образ не создался: {created.get('reason', 'неизвестно')}")
+                    return 1
+                profile_id = int(created["id"])
+        else:
+            created = create_profile(conn, "", str(args.note or ""), str(args.kind or "person"))
+            if not created.get("ok"):
+                print(f"Образ не создался: {created.get('reason', 'неизвестно')}")
+                return 1
+            profile_id = int(created["id"])
+
+        descriptions: dict[str, str] = {}
+        if args.describe:
+            from .channels.attachments import DESCRIBE_ASK
+            from .llm.router import Router
+
+            router = Router(cfg)
+            for path in files:
+                text = asyncio.run(router.describe_image("vision_describe", path.read_bytes(), DESCRIBE_ASK))
+                if text:
+                    descriptions[str(path)] = text.strip()
+            print(f"Описано картинок: {len(descriptions)} из {len(files)}")
+
+        result = import_references(
+            conn, profile_id, files, descriptions=descriptions
+        )
+        profile = get_profile(conn, profile_id) or {}
+        print(f"Образ: {profile.get('display_name', profile_id)} (вид: {profile.get('kind', '?')})")
+        print(f"Опор добавлено: {len(result.get('added') or [])}")
+        print(f"Опор всего: {result.get('references', 0)}")
+        for line in result.get("failed") or []:
+            print(f"  не вышло: {line}")
+        return 0 if result.get("ok") else 1
+    finally:
+        conn.close()
+
+
+def _profile_list(args: argparse.Namespace) -> int:
+    """Какие образы заведены и на каких картинках они держатся."""
+    from .db.db import connect, init_db
+    from .memory.profiles import list_profiles
+
+    load_env()
+    cfg = load_config()
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        items = list_profiles(conn)
+        if not items:
+            print("Образов нет.")
+            return 0
+        for item in items:
+            print(f"#{item['id']} {item['display_name']} [{item['kind_name']}]")
+            if item.get("note"):
+                print(f"    заметка: {item['note']}")
+            if item.get("palette"):
+                print(f"    гамма: {item['palette']}")
+            for ref in item["references"]:
+                flags = []
+                if not ref.get("has_vector"):
+                    flags.append("без отпечатка")
+                if not ref.get("has_palette"):
+                    flags.append("без палитры")
+                suffix = f" ({', '.join(flags)})" if flags else ""
+                print(f"    - #{ref['image_id']} {ref['description'][:70]}{suffix}")
+        return 0
+    finally:
+        conn.close()
+
+
+def _profile_check(args: argparse.Namespace) -> int:
+    """Кому похож файл: тот образ и есть ответ."""
+    from .db.db import connect, init_db
+    from .memory.profiles import check_file
+
+    load_env()
+    cfg = load_config()
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        result = check_file(conn, Path(args.file))
+        if not result.get("ok"):
+            print(f"Проверить не вышло: {result.get('reason', 'неизвестно')}")
+            return 1
+        checks = result.get("checks") or []
+        if not checks:
+            print("Образов нет: сравнивать не с чем.")
+            return 0
+        for item in checks:
+            mark = "СОВПАЛО" if item.get("matched") else "нет"
+            print(
+                f"{mark:<8} {item['profile_name']} [{item['profile_kind']}] "
+                f"близость={item.get('score')} запас={item.get('gap')} "
+                f"палитра={item.get('palette_score')}"
+            )
+        return 0
+    finally:
+        conn.close()
 
 
 def _backup(args: argparse.Namespace) -> int:

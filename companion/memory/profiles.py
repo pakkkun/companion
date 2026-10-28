@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from . import palette, vectors
@@ -486,6 +487,145 @@ def add_reference(
     }
 
 
+def import_references(
+    conn: sqlite3.Connection,
+    profile_id: int,
+    files: list[Path],
+    *,
+    source: str = "profile-import",
+    descriptions: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Внести файлы с диска в память и сразу в опоры образа.
+
+    Обычно опоры набирают из картинок, которые уже в памяти, но арты и
+    скриншоты лежат на диске: без них в базе образу не с чем сравнивать.
+    Файл сначала копируется в data/attachments (чтобы память не зависела от
+    чужой папки), потом запоминается как обычная картинка и только после
+    этого становится опорой.
+    """
+    import hashlib
+
+    from ..channels.attachments import save_image
+    from .images import remember_pictures
+
+    if get_profile(conn, profile_id) is None:
+        return {"ok": False, "reason": "образа с таким id нет"}
+    added: list[int] = []
+    reused: list[int] = []
+    failed: list[str] = []
+    for item in files or []:
+        path = Path(item)
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            failed.append(f"{path.name}: не прочитался ({exc})")
+            continue
+        if not data:
+            failed.append(f"{path.name}: файл пустой")
+            continue
+        description = str((descriptions or {}).get(str(path), "")).strip()
+        # Картинка может уже быть в памяти (тот же файл прислали ещё раз).
+        # Тогда копировать её второй раз незачем: дедуп по отпечатку всё равно
+        # оставил бы новую копию файла сиротой.
+        digest = hashlib.sha256(data).hexdigest()
+        known = conn.execute(
+            "SELECT id FROM attachments WHERE sha256 = ? ORDER BY id LIMIT 1",
+            (digest,),
+        ).fetchone()
+        if known is not None:
+            image_id = int(known["id"])
+            if description:
+                conn.execute(
+                    "UPDATE attachments SET description = ? WHERE id = ? "
+                    "AND LENGTH(COALESCE(description, '')) < ?",
+                    (description, image_id, len(description)),
+                )
+            reused.append(image_id)
+        else:
+            saved = save_image(data, path.name)
+            if not saved:
+                failed.append(f"{path.name}: не сохранился в память")
+                continue
+            remembered = remember_pictures(
+                conn,
+                [
+                    {
+                        "path": saved,
+                        "data": data,
+                        "description": description,
+                        "label": path.name,
+                    }
+                ],
+                source=str(source or "profile-import"),
+            )
+            if not remembered:
+                failed.append(f"{path.name}: не запомнилась")
+                continue
+            image_id = int(remembered[0]["id"])
+        result = add_reference(conn, profile_id, image_id)
+        if not result.get("ok"):
+            failed.append(f"{path.name}: {result.get('reason', 'в образ не попала')}")
+            continue
+        added.append(image_id)
+    return {
+        "ok": not failed,
+        "profile_id": int(profile_id),
+        "added": added,
+        "reused": reused,
+        "failed": failed,
+        "references": len(profile_references(conn, profile_id)),
+    }
+
+
+def check_file(conn: sqlite3.Connection, path: Path) -> dict[str, Any]:
+    """Кому из образов похож файл с диска — без добавления его в память.
+
+    Отдельный путь для проверки: картинка может быть не в базе (например,
+    новый скриншот игры), и показывать, кому она похожа, полезно до того,
+    как она попадёт в память.
+    """
+    from . import clip, palette
+
+    try:
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        return {"ok": False, "reason": f"файл не прочитался: {exc}"}
+    if not data:
+        return {"ok": False, "reason": "файл пустой"}
+    vector = clip.embed_image(data)
+    if not vector:
+        return {"ok": False, "reason": "CLIP не посчитал отпечаток"}
+    values = palette.histogram(data)
+    checks: list[dict[str, Any]] = []
+    for row in conn.execute("SELECT id, name, kind FROM character_profiles ORDER BY id"):
+        result = match_vector(
+            conn,
+            int(row["id"]),
+            vector,
+            palette_values=values,
+        )
+        if not result.get("ok"):
+            continue
+        checks.append(
+            {
+                "profile_id": int(row["id"]),
+                "profile_name": display_name(str(row["name"] or ""), int(row["id"])),
+                "profile_kind": str(row["kind"] or "person"),
+                "matched": bool(result.get("matched")),
+                "score": result.get("score"),
+                "gap": result.get("gap"),
+                "palette_score": result.get("palette_score"),
+            }
+        )
+    checks.sort(key=lambda item: -float(item.get("score") or 0.0))
+    return {
+        "ok": True,
+        "path": str(path),
+        "matched": any(bool(item["matched"]) for item in checks),
+        "checks": checks,
+    }
+
+
 def remove_reference(conn: sqlite3.Connection, profile_id: int, image_id: int) -> bool:
     """Убрать картинку из опор образа."""
     cur = conn.execute(
@@ -900,11 +1040,13 @@ __all__ = [
     "PALETTE_KINDS",
     "add_reference",
     "auto_assign",
+    "check_file",
     "check_image",
     "create_profile",
     "delete_profile",
     "display_name",
     "get_profile",
+    "import_references",
     "list_profiles",
     "match_vector",
     "profile_palette",
