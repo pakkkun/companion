@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..config import AppConfig
+from ..db.db import get_kv, set_kv
 from .budget import TurnBudget, current_budget
 from .client import (
     LLMAuthError,
@@ -34,6 +35,15 @@ from .images import data_uri as image_data_uri
 log = logging.getLogger(__name__)
 
 FIRST_CHUNK_TIMEOUT_S = 8.0
+
+# Ключ в таблице kv, где лежат счётчики расхода квоты. Они должны переживать
+# перезапуск: иначе после рестарта лимиты из models.yaml выглядят нетронутыми,
+# хотя апстрим уже видел все эти запросы.
+USAGE_KEY = "llm:usage"
+
+# Роль, под которой считаются пробы моделей: они тоже шлют запросы провайдеру,
+# и без отдельного счётчика их расход был бы невидим.
+PROBE_ROLE = "probe"
 
 
 @dataclass
@@ -65,14 +75,22 @@ class ProbeResult:
 
 @dataclass
 class Usage:
-    """Счётчики вызовов: роутер не даёт автономии съесть бюджет диалога."""
+    """Счётчики вызовов: роутер не даёт автономии съесть бюджет диалога.
+
+    Считаются попытки, а не удачные ответы: неудачный запрос тоже ушёл
+    провайдеру и тоже съел его квоту. Поэтому лимит из models.yaml — это
+    число попыток, а не число ответов.
+    """
 
     hour: dict[str, int] = field(default_factory=dict)
     day: dict[str, int] = field(default_factory=dict)
 
-    def bump(self, role: str) -> None:
-        self.hour[role] = self.hour.get(role, 0) + 1
-        self.day[role] = self.day.get(role, 0) + 1
+    def bump(self, role: str, count: int = 1) -> None:
+        """Учесть попыток: одна попытка — один запрос к провайдеру."""
+        if count <= 0:
+            return
+        self.hour[role] = self.hour.get(role, 0) + count
+        self.day[role] = self.day.get(role, 0) + count
 
     def reset_if_needed(self) -> None:
         """Сбросить счётчики, когда сменились час или сутки.
@@ -80,22 +98,47 @@ class Usage:
         Час и сутки — разные счётчики: раньше оба сбрасывались только при
         смене даты, и «лимит на час» оказывался лимитом на сутки — к
         вечеру она переставала отвечать, хотя лимит был не выбран.
+
+        Счётчик без метки времени считается текущим: он появился только что
+        (или приехал из БД без метки), и сбрасывать его нельзя — иначе первая
+        же попытка после старта исчезала бы из расхода.
         """
         now = datetime.now(UTC)
         today = now.date().isoformat()
         this_hour = now.strftime("%Y-%m-%dT%H")
-        if self.day.get("_day") != today:
+        if "_day" in self.day and self.day["_day"] != today:
             self.day.clear()
-            self.day["_day"] = today
-        if self.hour.get("_hour") != this_hour:
+        self.day.setdefault("_day", today)
+        if "_hour" in self.hour and self.hour["_hour"] != this_hour:
             self.hour.clear()
-            self.hour["_hour"] = this_hour
+        self.hour.setdefault("_hour", this_hour)
 
     def hourly(self, role: str) -> int:
         return self.hour.get(role, 0)
 
     def daily(self, role: str) -> int:
         return self.day.get(role, 0)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Снимок счётчиков для сохранения в БД."""
+        return {"hour": dict(self.hour), "day": dict(self.day)}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> Usage:
+        """Восстановить счётчики из БД. Мусор в значении не должен ронять сервис."""
+        usage = cls()
+        if not isinstance(raw, dict):
+            return usage
+        for key, target in (("hour", usage.hour), ("day", usage.day)):
+            section = raw.get(key)
+            if not isinstance(section, dict):
+                continue
+            for name, value in section.items():
+                try:
+                    target[str(name)] = int(value)
+                except (TypeError, ValueError):
+                    continue
+        return usage
 
 
 class BudgetExceeded(LLMError):
@@ -285,6 +328,69 @@ class Router:
         # на последнюю реплику — это должно быть видно в панели, а не только
         # в логе.
         self._calls: deque[tuple[str, str, float, bool]] = deque(maxlen=30)
+        # БД, в которой счётчики расхода квоты переживают перезапуск.
+        self._usage_conn: sqlite3.Connection | None = None
+
+    # --- Расход квоты -----------------------------------------------------------
+
+    def bind_usage(self, conn: sqlite3.Connection) -> None:
+        """Подключить БД и подхватить счётчики: рестарт не обнуляет лимиты."""
+        self.attach_usage_store(conn)
+        self.load_usage(conn)
+
+    def attach_usage_store(self, conn: sqlite3.Connection) -> None:
+        """Подключить БД для записи счётчиков, не трогая уже посчитанные."""
+        self._usage_conn = conn
+
+    def load_usage(self, conn: sqlite3.Connection) -> None:
+        """Прочитать счётчики из БД."""
+        raw = get_kv(conn, USAGE_KEY)
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            log.warning("Счётчики квоты в БД не читаются: начинаем с нуля")
+            return
+        usage = Usage.from_dict(data if isinstance(data, dict) else None)
+        # Час и сутки могли смениться, пока сервис стоял: старые счётчики
+        # сбрасываются, а не тащат в новый час.
+        usage.reset_if_needed()
+        self.usage.hour = usage.hour
+        self.usage.day = usage.day
+
+    def save_usage(self, conn: sqlite3.Connection | None = None) -> None:
+        """Сохранить счётчики в БД."""
+        target = conn or self._usage_conn
+        if target is None:
+            return
+        # Перед записью сверяемся со временем: счётчики прошлого часа или
+        # прошлых суток в БД не нужны.
+        self.usage.reset_if_needed()
+        try:
+            set_kv(target, USAGE_KEY, json.dumps(self.usage.as_dict(), ensure_ascii=False))
+        except sqlite3.Error:
+            # Счётчики — вспомогательные: ошибка записи не должна ронять ход.
+            log.warning("Счётчики квоты не сохранились", exc_info=True)
+
+    def _count_requests(self, role: str, client: Any, already: int) -> int:
+        """Учесть реальные запросы к провайдеру и вернуть, сколько уже учтено.
+
+        Считаем по счётчику клиента: внутри клиента бывают свои повторы
+        (невалидный JSON, ответ съеден размышлениями), и каждый из них — тоже
+        запрос, который тратит квоту провайдера.
+        """
+        counter = getattr(client, "requests", None)
+        if counter is None:
+            # Тестовая или сторонняя реализация без счётчика: считаем попытку.
+            used = 1
+            total = already + used
+        else:
+            total = int(counter)
+            used = max(0, total - already)
+        self.usage.bump(role, used)
+        self.save_usage()
+        return total
 
     def record_call(self, role: str, elapsed_ms: float, ok: bool, alias: str = "") -> None:
         # «Кто ответил» — только про удачный вызов: провалившаяся модель
@@ -504,6 +610,10 @@ class Router:
 
     # --- Бюджеты --------------------------------------------------------------
 
+    def check_budget(self, role: str) -> None:
+        """Проверить лимит роли: бросает BudgetExceeded, если он исчерпан."""
+        self._check_budget(role)
+
     def _check_budget(self, role: str) -> None:
         self.usage.reset_if_needed()
         budgets = self.config.models.get("budgets") or {}
@@ -614,6 +724,8 @@ class Router:
                     await agen.aclose()
                 last_error = exc
                 failed.append(spec)
+                # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
+                self._count_requests(role, client, 0)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.warning(
                     "Роль %s: модель %s не подошла (%s)%s",
@@ -624,7 +736,7 @@ class Router:
                 )
                 continue
 
-            self.usage.bump(role)
+            self._count_requests(role, client, 0)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             log.info("Роль %s: ответ через %s", role, spec.id)
             if on_model is not None:
@@ -686,10 +798,12 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
+                # Провал тоже стоит квоты: запрос уже ушёл провайдеру.
+                self._count_requests(role, client, 0)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
-            self.usage.bump(role)
+            self._count_requests(role, client, 0)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return text
         raise LLMUnavailable(
@@ -743,10 +857,13 @@ class Router:
             except (LLMError, OSError) as exc:
                 last_error = exc
                 failed.append(spec)
+                # Внутренние повторы клиента тоже считаются: невалидный JSON
+                # стоил провайдеру ещё одного запроса.
+                self._count_requests(role, client, 0)
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
-            self.usage.bump(role)
+            self._count_requests(role, client, 0)
             self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
             return data
         raise LLMUnavailable(
@@ -874,16 +991,23 @@ class Router:
             scene_retries = max(0, int(role_spec.get("scene_retries", 0) or 0))
             attempt_no = 0
             attempts_left = limit
+            # Сколько запросов по этой модели уже учтено: клиент один на все
+            # попытки, а счётчик запросов у него общий.
+            counted = 0
             while attempts_left > 0:
                 attempt_no += 1
                 attempts_left -= 1
                 if budget is not None:
                     budget.check()
                     budget.note_attempt()
+                # Лимит роли — тоже перед каждой попыткой: повтор «на сцену»
+                # не должен проскакивать мимо исчерпанного лимита.
+                self._check_budget(role)
                 attempt_started = time.monotonic()
                 try:
                     text = await client.complete(messages, _params(spec, role_spec, params))
                 except (LLMError, OSError) as exc:
+                    counted = self._count_requests(role, client, counted)
                     last_error = exc
                     failed.append(spec)
                     attempts.append(
@@ -905,6 +1029,7 @@ class Router:
                     )
                     continue
 
+                counted = self._count_requests(role, client, counted)
                 served_by = str(getattr(client, "last_served_by", "") or "")
                 if _is_substituted(served_by, spec):
                     # Шлюз умеет тихо отдать другую модель и назвать её
@@ -1022,7 +1147,6 @@ class Router:
                     # уже исчерпан: счётчик возвращается на одну попытку.
                     attempts_left = max(attempts_left, 1)
                     continue
-                self.usage.bump(role)
                 self.record_call(
                     role, (time.monotonic() - started) * 1000, True, spec.alias
                 )
@@ -1033,7 +1157,6 @@ class Router:
             best.attempts = attempts
             # Это запасное общее описание: точная модель не ответила.
             best.degraded = True
-            self.usage.bump(role)
             self.record_call(role, (time.monotonic() - started) * 1000, True, best.alias)
             return best
 

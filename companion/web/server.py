@@ -272,10 +272,10 @@ class ProjectPlanRequest(BaseModel):
 
 
 def _budget_spent(router: Router, cfg: AppConfig) -> dict[str, Any]:
-    """Сколько вызовов каждой роли ушло за час и за сутки.
+    """Сколько попыток каждой роли ушло за час и за сутки.
 
-    Счётчики живут в памяти процесса, поэтому после перезапуска они
-    обнуляются — но показывать их полезно: видно, кто съедает квоту.
+    Считаются попытки, а не удачные ответы: неудачный запрос тоже съел квоту
+    провайдера. Счётчики хранятся в БД, поэтому перезапуск их не обнуляет.
     """
     budgets = cfg.models.get("budgets") or {}
     per_hour = budgets.get("per_hour") or {}
@@ -466,7 +466,7 @@ async def _probe_loop(conn: sqlite3.Connection, router: Router) -> None:
                     due = True
             if due:
                 log.info("Пробы моделей: проверяю %d моделей", len(aliases))
-                await run_probes(cfg, conn, aliases)
+                await run_probes(cfg, conn, aliases, router=router)
                 # Свежие вердикты — сразу в работу: иначе роутер держит старые
                 # до перезапуска сервиса.
                 router.load_probes(conn)
@@ -517,6 +517,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         router = Router(cfg)
         router.load_probes(conn)
+        # Счётчики расхода квоты живут в БД: перезапуск сервиса не должен
+        # выглядеть так, будто лимиты из models.yaml не тронуты.
+        router.bind_usage(conn)
 
         registry = register_all(Registry())
         gateway = ToolGateway(

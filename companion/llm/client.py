@@ -143,6 +143,11 @@ class BaseClient:
         # именем. Настоящее имя приходит только в zen_served_by; роутер
         # сверяет его и не принимает чужой отказ за ответ запрошенной модели.
         self.last_served_by = ""
+        # Сколько запросов реально ушло провайдеру. Роутер считает по этому
+        # счётчику: внутри клиента бывают свои повторы (невалидный JSON,
+        # ответ съеден размышлениями), и они тоже тратят квоту — считать
+        # только удачные ответы нельзя.
+        self.requests = 0
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -271,6 +276,7 @@ class OpenAICompatClient(BaseClient):
         url = f"{self.spec.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
+                self.requests += 1
                 async with client.stream(
                     "POST", url, headers=self._headers(), json=self._payload(messages, params, True)
                 ) as resp:
@@ -346,6 +352,7 @@ class OpenAICompatClient(BaseClient):
         url = f"{self.spec.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
+                self.requests += 1
                 resp = await client.post(
                     url, headers=self._headers(), json=self._payload(messages, params, False)
                 )
@@ -422,6 +429,7 @@ class SystemOneClient(BaseClient):
         payload = {"model": self.spec.id, "state": state, "questions": questions}
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
+                self.requests += 1
                 resp = await client.post(self.url, headers=self._headers(), json=payload)
             except httpx.HTTPError as exc:
                 raise _transport_failure(exc, self.spec.id) from exc

@@ -18,7 +18,7 @@ import httpx
 
 from ..config import AppConfig
 from .client import LLMAuthError, LLMBadOutput, LLMError, ModelSpec, build_client
-from .router import Router
+from .router import PROBE_ROLE, BudgetExceeded, Router, Usage
 
 log = logging.getLogger(__name__)
 
@@ -237,8 +237,28 @@ async def check_catalog(config: AppConfig, timeout_s: float = 5.0) -> dict[str, 
     }
 
 
-async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True) -> dict[str, Any]:
-    """Прогнать набор проверок и вернуть детали (без записи в БД)."""
+async def probe_model(
+    config: AppConfig,
+    alias: str,
+    *,
+    skip_vision: bool = True,
+    usage: Usage | None = None,
+) -> dict[str, Any]:
+    """Прогнать набор проверок и вернуть детали (без записи в БД).
+
+    usage — счётчик квоты: проба шлёт провайдеру настоящие запросы, и их
+    расход должен быть виден, а не прятаться в фоне.
+    """
+    details, requests = await _probe_model(config, alias, skip_vision=skip_vision)
+    if usage is not None and requests > 0:
+        usage.bump(PROBE_ROLE, requests)
+    return details
+
+
+async def _probe_model(
+    config: AppConfig, alias: str, *, skip_vision: bool
+) -> tuple[dict[str, Any], int]:
+    """Собственно проба: вернуть детали и число ушедших провайдеру запросов."""
     router = Router(config)
     spec = router.spec_for(alias)
     probe_cfg = config.models.get("probe") or {}
@@ -258,7 +278,7 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
     if spec.protocol == "systemone":
         details["systemone"] = await _check_systemone(client)
         details["ok"] = details["systemone"]["ok"]
-        return details
+        return details, int(getattr(client, "requests", 0) or 0)
 
     reachable, latency_ms = await _check_reachable(client)
     details["reachable"] = reachable
@@ -266,7 +286,7 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
 
     if not reachable:
         details["ok"] = False
-        return details
+        return details, int(getattr(client, "requests", 0) or 0)
 
     details["stream"] = await _check_stream(
         client, int(probe_cfg.get("stream_max_tokens", 600))
@@ -279,7 +299,7 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
         details["json_schema"] = {"ok": False, "note": "пропущено: поток не пошёл"}
         details["tool_plan"] = {"ok": False, "note": "пропущено: поток не пошёл"}
         details["ok"] = False
-        return details
+        return details, int(getattr(client, "requests", 0) or 0)
 
     details["json_schema"] = await _check_json_schema(
         client, min_ratio=float(probe_cfg.get("min_json_valid_ratio", 0.8))
@@ -297,7 +317,7 @@ async def probe_model(config: AppConfig, alias: str, *, skip_vision: bool = True
         and details["tool_plan"]["ok"]
         and latency_ms <= float(probe_cfg.get("max_dialog_p50_ms", 3000)) * 2
     )
-    return details
+    return details, int(getattr(client, "requests", 0) or 0)
 
 
 def _key(spec: ModelSpec | None = None) -> str:
@@ -323,14 +343,30 @@ async def run_probes(
     config: AppConfig,
     conn: sqlite3.Connection,
     aliases: list[str],
+    router: Router | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Прогнать пробы и записать результаты. Плохая модель не роняет остальные."""
-    router = Router(config)
+    """Прогнать пробы и записать результаты. Плохая модель не роняет остальные.
+
+    router — тот же, что у сервиса: иначе пробы считали бы квоту в своём
+    счётчике и затирали бы счётчики настоящих ролей.
+    """
+    if router is None:
+        router = Router(config)
+        router.bind_usage(conn)
+    else:
+        router.attach_usage_store(conn)
     results: list[tuple[str, dict[str, Any]]] = []
     for alias in aliases:
+        try:
+            router.check_budget(PROBE_ROLE)
+        except BudgetExceeded as exc:
+            # Пробы сами едят квоту провайдера: упёрлись в лимит — не тратим
+            # её дальше, а ждём следующего окна.
+            log.info("Пробы остановлены: %s", exc)
+            break
         log.info("Проба модели %s ...", alias)
         try:
-            details = await probe_model(config, alias)
+            details = await probe_model(config, alias, usage=router.usage)
         except LLMAuthError as exc:
             # Нет ключа — это не повод бросить остальные: модель просто
             # непригодна, и об этом пишется в её вердикт.
@@ -340,6 +376,7 @@ async def run_probes(
         router.save_probe(
             conn, alias, str(router.spec_for(alias).id), bool(details.get("ok")), details
         )
+        router.save_usage(conn)
         results.append((alias, details))
         status = "OK" if details.get("ok") else "FAIL"
         log.info("Проба %s: %s %s", alias, status, json.dumps(details, ensure_ascii=False)[:160])

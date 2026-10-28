@@ -426,6 +426,7 @@ def _memory_check(args: argparse.Namespace) -> int:
     try:
         router = Router(cfg)
         router.load_probes(conn)
+        router.bind_usage(conn)
         if args.build:
             case = asyncio.run(build_from_db(conn, router, messages=int(args.messages)))
             save_cases(path, [case])
@@ -526,6 +527,7 @@ def _memory_audit(args: argparse.Namespace) -> int:
         ]
         router = Router(cfg)
         router.load_probes(conn)
+        router.bind_usage(conn)
         auditor = MemoryAuditor(router, tiers)
 
         # Свидетельства: его собственные слова и то, что открывалось у него на
