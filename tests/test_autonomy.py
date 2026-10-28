@@ -1038,3 +1038,36 @@ async def test_dream_skips_day_without_events(db, cfg):
     assert result["ok"] is True
     assert result.get("skipped") is True
     assert dreamer.episodes() == []
+
+
+async def test_dream_with_a_foreign_database_keeps_files_and_backups(
+    db, cfg, tmp_path, monkeypatch
+):
+    """Сон с чужой базой не убирает файлы и не копирует настоящую базу.
+
+    Так тесты однажды унесли весь архив вложений: сон сверил диск с временной
+    базой, где нет ни одной картинки, и счёл все файлы сиротами. Настоящая база
+    об этом не узнавала: строки остались, а файлов не стало.
+    """
+    from companion.memory import images
+
+    folder = tmp_path / "attachments"
+    folder.mkdir()
+    monkeypatch.setattr(images, "ATTACHMENT_DIR", str(folder))
+    photo = folder / "photo.png"
+    photo.write_bytes(b"\x89PNG\r\n\x1a\n")
+    import os
+    import time
+
+    old = time.time() - 7200
+    os.utime(photo, (old, old))
+
+    store.save_message(db, channel="web", chat_id="local", role="user", text="привет")
+    backups = cfg.root / "data" / "backups"
+    before = len(list(backups.glob("companion-*.db"))) if backups.is_dir() else 0
+
+    await Dreamer(cfg, db, FakeRouter()).run_once()
+
+    assert photo.exists(), "сон с чужой базой не должен уносить файлы"
+    after = len(list(backups.glob("companion-*.db"))) if backups.is_dir() else 0
+    assert after == before, "сон с чужой базой не должен копировать настоящую базу"

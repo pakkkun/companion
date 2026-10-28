@@ -183,6 +183,20 @@ def _read_bytes(path: str) -> bytes:
         return b""
 
 
+def file_on_disk(path: str) -> bool:
+    """Лежит ли файл картинки на диске.
+
+    Путь в базе может вести в никуда: файл уехал в мусорку, а строка осталась.
+    Панель должна говорить об этом прямо, а не показывать битую картинку.
+    """
+    if not path:
+        return False
+    try:
+        return absolute_path(path).is_file()
+    except OSError:
+        return False
+
+
 def _digest(data: bytes, path: str) -> str:
     if not data:
         data = _read_bytes(path)
@@ -998,6 +1012,9 @@ def list_images(
         data["tags"] = parse_tags(data.get("tags"))
         data["tier"] = "pinned" if data.get("pinned") else ""
         data["seen"] = f"видел(а) {int(data.get('seen_count') or 1)} раз"
+        # Файл на месте или нет: панель показывает «нет файла», а не битую
+        # картинку, если файл куда-то делся.
+        data["exists"] = file_on_disk(str(data.get("path") or ""))
         data["links"] = [
             dict(link)
             for link in conn.execute(
@@ -1155,6 +1172,7 @@ def reconcile_attachments(
     trash_dir: str,
     *,
     grace_minutes: float = 60.0,
+    max_orphans: int = 25,
 ) -> dict[str, int]:
     """Сверить файлы на диске с записями в базе.
 
@@ -1163,7 +1181,15 @@ def reconcile_attachments(
     Запись без файла — битая ссылка: картинку не открыть, и досчёт
     отпечатков бьётся об неё снова и снова.
 
-    Возвращает: сколько сирот убрали и сколько битых ссылок нашли.
+    Уборка опасна тем, что файлы уезжают, а строки в базе остаются: картинки
+    перестают открываться. Поэтому здесь два предохранителя. Первый: если база
+    не знает ни одного файла, значит, это не та база, в которой живут картинки
+    (чужой прогон, пустая копия), и трогать папку нельзя. Второй: за один
+    проход уносится не больше max_orphans файлов — массовая потеря не
+    «уборка», а беда, и о ней лучше написать в лог, чем сделать молча.
+
+    Возвращает: сколько сирот убрали, сколько битых ссылок нашли и сколько
+    проходов пропустили из-за предохранителей.
     """
     known: set[str] = set()
     for row in conn.execute("SELECT path FROM attachments WHERE path != ''").fetchall():
@@ -1171,7 +1197,12 @@ def reconcile_attachments(
             known.add(str(absolute_path(str(row["path"])).resolve()).lower())
         except OSError:
             continue
-    orphans = 0
+    if not known:
+        # База ничего не знает о картинках: файлы ей не принадлежат, а унести
+        # их всё равно можно. Так тестовый прогон однажды унёс весь архив.
+        log.warning("Сверка картинок пропущена: база не знает ни одного файла")
+        return {"orphans": 0, "missing": 0, "skipped": 1}
+    candidates: list[Path] = []
     root = absolute_path(ATTACHMENT_DIR)
     if root.is_dir():
         now = time.time()
@@ -1188,13 +1219,28 @@ def reconcile_attachments(
             # Свежий файл мог ещё не попасть в базу: не спешим.
             if age_minutes < float(grace_minutes):
                 continue
+            candidates.append(item)
+    orphans = 0
+    skipped = 0
+    if len(candidates) > int(max_orphans):
+        log.warning(
+            "Сверка картинок пропущена: сирот %d больше, чем можно унести за раз (%d)",
+            len(candidates),
+            int(max_orphans),
+        )
+        skipped = 1
+    else:
+        for item in candidates:
             if _move_to_trash(str(item), trash_dir):
                 orphans += 1
+                # Без записи в логе не видно, куда делись файлы: уборка
+                # обязана оставлять след.
+                log.info("Сирота убрана в мусорку: %s", item.name)
     missing = 0
     for row in conn.execute("SELECT id, path FROM attachments WHERE path != ''").fetchall():
         if not absolute_path(str(row["path"])).exists():
             missing += 1
-    return {"orphans": orphans, "missing": missing}
+    return {"orphans": orphans, "missing": missing, "skipped": skipped}
 
 
 def prune_dangling_links(conn: sqlite3.Connection) -> int:
@@ -1301,6 +1347,7 @@ __all__ = [
     "decay_images",
     "description_from_note",
     "embed_missing_images",
+    "file_on_disk",
     "remember_missing_palettes",
     "forget_image",
     "get_character_threshold",

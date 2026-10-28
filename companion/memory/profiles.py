@@ -407,10 +407,20 @@ def profile_references(conn: sqlite3.Connection, profile_id: int) -> list[dict[s
             "importance": float(row["importance"] or 0.0),
             "has_vector": bool(row["has_vector"]),
             "has_palette": bool(row["has_palette"]),
+            # Файл на месте или нет: без этого панель показывает битую
+            # картинку вместо честного «нет файла».
+            "exists": _file_on_disk(str(row["path"] or "")),
             "ts": str(row["ts"] or ""),
         }
         for row in rows
     ]
+
+
+def _file_on_disk(path: str) -> bool:
+    """Лежит ли файл картинки на диске."""
+    from .images import file_on_disk
+
+    return file_on_disk(path)
 
 
 def _reference_palettes(

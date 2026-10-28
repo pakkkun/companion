@@ -260,6 +260,15 @@ def test_orphan_files_are_moved_to_trash(tmp_path, monkeypatch, db: sqlite3.Conn
     folder = tmp_path / "attachments"
     folder.mkdir()
     monkeypatch.setattr(images, "ATTACHMENT_DIR", str(folder))
+    # В базе есть своя картинка: значит, база знает про файлы и «сирота» —
+    # действительно лишний файл, а не чужое подключение.
+    known = folder / "known.png"
+    known.write_bytes(PNG)
+    db.execute(
+        "INSERT INTO attachments(ts, path, filename) "
+        "VALUES (datetime('now'), ?, 'known.png')",
+        (str(known),),
+    )
     orphan = folder / "orphan.png"
     orphan.write_bytes(PNG)
     fresh = folder / "fresh.png"
@@ -284,6 +293,64 @@ def test_orphan_files_are_moved_to_trash(tmp_path, monkeypatch, db: sqlite3.Conn
     assert not orphan.exists()
     assert (tmp_path / "trash" / "orphan.png").exists()
     assert fresh.exists()
+
+
+def test_reconcile_keeps_files_when_the_database_knows_nothing(
+    tmp_path, monkeypatch, db: sqlite3.Connection
+):
+    """Пустая база — это не «всё лишнее», а чужое подключение.
+
+    Так тестовый прогон однажды унёс весь архив вложений: сон сверил диск с
+    пустой базой и решил, что не знает ни одного файла.
+    """
+    folder = tmp_path / "attachments"
+    folder.mkdir()
+    monkeypatch.setattr(images, "ATTACHMENT_DIR", str(folder))
+    old_file = folder / "photo.png"
+    old_file.write_bytes(PNG)
+    import os
+    import time
+
+    old = time.time() - 7200
+    os.utime(old_file, (old, old))
+
+    result = images.reconcile_attachments(
+        db, str(tmp_path / "trash"), grace_minutes=60.0
+    )
+    assert result["orphans"] == 0
+    assert result["skipped"] == 1
+    assert old_file.exists()
+
+
+def test_reconcile_stops_when_there_are_too_many_orphans(
+    tmp_path, monkeypatch, db: sqlite3.Connection
+):
+    """Массовая потеря — не уборка: лучше не тронуть ничего."""
+    folder = tmp_path / "attachments"
+    folder.mkdir()
+    monkeypatch.setattr(images, "ATTACHMENT_DIR", str(folder))
+    known = folder / "known.png"
+    known.write_bytes(PNG)
+    db.execute(
+        "INSERT INTO attachments(ts, path, filename) "
+        "VALUES (datetime('now'), ?, 'known.png')",
+        (str(known),),
+    )
+    import os
+    import time
+
+    old = time.time() - 7200
+    for index in range(4):
+        item = folder / f"orphan-{index}.png"
+        item.write_bytes(PNG)
+        os.utime(item, (old, old))
+
+    result = images.reconcile_attachments(
+        db, str(tmp_path / "trash"), grace_minutes=60.0, max_orphans=2
+    )
+    assert result["orphans"] == 0
+    assert result["skipped"] == 1
+    assert len(list(folder.iterdir())) == 5
 
 
 def test_records_without_files_are_counted_as_broken(db: sqlite3.Connection):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from ..core.clock import db_ts
@@ -47,16 +48,26 @@ class Dreamer:
         # начинается только с ответа ему.
         await self._leave_thought(summary)
         self._decay_importance()
-        images_forgotten = self._decay_images()
+        # Уборка файлов и копия базы имеют смысл только на живой базе: с чужой
+        # (тестовой, временной) сон решит, что все картинки — сироты, и унесёт
+        # их в мусорку, а настоящая база об этом не узнает.
+        cleanup_ok = self._cleanup_allowed()
+        if not cleanup_ok:
+            log.info("Уборка файлов пропущена: база не та, что настроена")
+        images_forgotten = self._decay_images() if cleanup_ok else 0
         self._prune_old()
         forgotten = self._forget_low()
         corrections = self._purge_corrections()
         retracted = self._purge_retracted()
-        housekeeping = self._housekeeping()
+        housekeeping = (
+            self._housekeeping()
+            if cleanup_ok
+            else {"orphans": 0, "missing": 0, "links": 0, "messages": 0}
+        )
         # Ночная копия базы и уборка старых снимков: сон — единственный момент,
         # когда никто не работает с базой.
-        backup = self._backup()
-        shots = self._prune_screenshots()
+        backup = self._backup() if cleanup_ok else ""
+        shots = self._prune_screenshots() if cleanup_ok else 0
         audit = self._audit_memory()
         knowledge = await self._organize_knowledge()
         # Сколько места она занимает: лишнее убрано, но если всё равно много —
@@ -93,6 +104,34 @@ class Dreamer:
             disk_note,
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
+
+    def _cleanup_allowed(self) -> bool:
+        """Можно ли трогать файлы и копировать базу.
+
+        Сон работает с той базой, к которой подключён. Если это не та база,
+        что настроена в конфиге (тест, временная копия, база в памяти), то
+        уборка картинок и копия будут делаться не с той картиной: база не
+        знает о файлах, и все они выглядят сиротами. Один такой прогон
+        унёс весь архив вложений, а строки в настоящей базе остались.
+
+        Поэтому: умеем убирать — только когда база именно та, что настроена.
+        """
+        try:
+            rows = self.conn.execute("PRAGMA database_list").fetchall()
+        except sqlite3.Error:
+            return False
+        if not rows:
+            return False
+        path = str(rows[0][2] or "")
+        if not path:
+            # База в памяти: файлов она не знает вовсе, убирать нечего.
+            return False
+        try:
+            current = Path(path).resolve()
+            wanted = Path(self.config.paths.db_file).resolve()
+        except OSError:
+            return False
+        return current == wanted
 
     async def _organize_knowledge(self) -> dict[str, Any]:
         """Ночной разбор базы знаний: что устарело, что лежит не там.
@@ -331,6 +370,7 @@ class Dreamer:
                     self.conn,
                     trash_dir=str(self.config.memory.image_trash_dir),
                     grace_minutes=float(self.config.memory.image_orphan_grace_minutes),
+                    max_orphans=int(self.config.memory.image_orphan_batch_limit),
                 )
             )
             result["links"] = prune_dangling_links(self.conn)

@@ -13,6 +13,25 @@ function attachmentSrc(path, version) {
   return `/api/attachment?path=${encodeURIComponent(path)}${v}`;
 }
 
+// Битая картинка: если файла нет, браузер показывает значок сломанной
+// картинки. Вместо него — честное «нет файла»: так видно, что пропало
+// именно изображение, а не что панель сломалась. Событие error не
+// всплывает, поэтому слушаем его в фазе захвата.
+document.addEventListener(
+  "error",
+  (ev) => {
+    const node = ev.target;
+    if (!(node instanceof HTMLImageElement)) return;
+    node.replaceWith(
+      Object.assign(document.createElement("span"), {
+        className: "image-missing",
+        textContent: "нет файла",
+      }),
+    );
+  },
+  true,
+);
+
 // Внутренние имена слоёв памяти — на панели они должны быть человеческими.
 const KIND_WORDS = { message: "реплика", fact: "факт", image: "картинка", activity: "её дела" };
 const SELF_WORDS = {
@@ -1217,7 +1236,7 @@ async function refreshImages(query) {
 }
 
 function renderImageCard(img) {
-  const src = attachmentSrc(img.path, img.sha256 || img.last_seen_ts);
+  const src = img.exists === false ? "" : attachmentSrc(img.path, img.sha256 || img.last_seen_ts);
   const tags = (img.tags || []).slice(0, 8).map((tag) => `<span>${esc(tag)}</span>`).join("");
   const links = img.links || [];
   const knowledgeLink = links.find((l) => l.kind === "knowledge");
@@ -1383,7 +1402,7 @@ function renderProfileCard(profile) {
   const refs = profile.references || [];
   const thumbs = refs
     .map((ref) => {
-      const src = attachmentSrc(ref.path, ref.sha256);
+      const src = ref.exists === false ? "" : attachmentSrc(ref.path, ref.sha256);
       return (
         `<span class="profile-ref" title="${esc(ref.description || "опорная картинка")}">` +
         (src
