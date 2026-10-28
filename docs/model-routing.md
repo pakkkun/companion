@@ -111,6 +111,12 @@ roles:
     escalate_on_refusal: true
     escalate_on_vague: true
     timeouts_ms: { llm-minimax: 30000, llm-vl: 25000 }
+
+  vision_parts:
+    primary: llm-vl               # разбор на части: 30–42 с, границы в своём формате
+    fallbacks: [llm-minimax]
+    timeouts_ms: { llm-vl: 60000, llm-minimax: 45000 }
+    retries: 0
 ```
 
 Запасные модели — только те, что шлюз реально отдаёт. `llm-ultra`, `llm-bolt` и
