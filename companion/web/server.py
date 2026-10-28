@@ -271,6 +271,34 @@ class ProjectPlanRequest(BaseModel):
     next_step: str = ""
 
 
+def _clip_status() -> dict[str, Any]:
+    """Состояние CLIP: держит ли он память прямо сейчас.
+
+    Модель тяжёлая, и её выгружают при простое. Если картинки не узнаются,
+    первым делом смотрят сюда: выгруженная модель молча не работает.
+    """
+    try:
+        from ..memory import clip
+
+        return {
+            "available": clip.available(),
+            "loaded": clip.loaded(),
+            "idle_seconds": round(clip.idle_seconds()),
+        }
+    except Exception as exc:  # noqa: BLE001 - диагностика не должна падать
+        return {"available": False, "loaded": False, "error": type(exc).__name__}
+
+
+def _ocr_status() -> dict[str, Any]:
+    """Состояние движка OCR: есть ли он на машине и поднят ли сейчас."""
+    try:
+        from ..machine import screen
+
+        return screen.ocr_status()
+    except Exception as exc:  # noqa: BLE001 - диагностика не должна падать
+        return {"available": False, "started": False, "ready": False, "error": type(exc).__name__}
+
+
 def _budget_spent(router: Router, cfg: AppConfig) -> dict[str, Any]:
     """Сколько попыток каждой роли ушло за час и за сутки.
 
@@ -626,6 +654,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             conn.close()
 
     app = FastAPI(title="Companion", version=__version__, lifespan=lifespan)
+    # Состояние сервиса — снаружи приложения: иначе его не видно ни из
+    # диагностики, ни из тестов (а диагностика — это как раз то, что мы
+    # чиним).
+    app.state.companion_state = state
 
     # --- чат -----------------------------------------------------------------
 
@@ -1716,15 +1748,61 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/health")
     async def api_health() -> JSONResponse:
+        """Диагностика сервиса: что живо, что сломано и что занимает очередь.
+
+        Раньше здесь было четыре поля, и по ним нельзя было понять, почему
+        она молчит: не отвечает ли база, не забит ли вход к моделям, жив ли
+        OCR и держит ли CLIP память.
+        """
         conn: sqlite3.Connection | None = state.get("conn")
-        return JSONResponse(
-            {
-                "status": "ok" if conn is not None else "starting",
-                "version": __version__,
-                "time": datetime.now().isoformat(timespec="seconds"),
-                "counters": store.counts(conn) if conn is not None else {},
-            }
-        )
+        router: Router | None = state.get("router")
+        counters: dict[str, Any] = {}
+        db_ok = True
+        if conn is not None:
+            try:
+                counters = store.counts(conn)
+            except Exception as exc:  # noqa: BLE001 - диагностика не должна падать
+                db_ok = False
+                log.warning("Счётчики в БД не прочитались: %s", exc)
+        started = float(state.get("started_at") or SERVICE_STARTED_AT)
+        payload: dict[str, Any] = {
+            "status": "starting" if conn is None else ("ok" if db_ok else "degraded"),
+            "version": __version__,
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "uptime_seconds": round(time.time() - started, 1),
+            "counters": counters,
+            "db": {"ok": db_ok},
+            "queue": router.gate.stats() if router is not None else {},
+            "clip": _clip_status(),
+            "ocr": _ocr_status(),
+            "roles": router.role_stats() if router is not None else {},
+        }
+        return JSONResponse(payload)
+
+    @app.get("/api/router/stats")
+    async def api_router_stats() -> dict[str, Any]:
+        """Подробно про роутер: кто отвечает, сколько съедено квоты, где отказы.
+
+        Тот же набор, что и в панели, но целиком: видно по каждой роли, какая
+        модель ответила последней, сколько было вызовов, сколько отказов и
+        какого они типа (таймаут, квота, пусто, отказ модели), сколько ушло
+        места в общей очереди.
+        """
+        router: Router | None = state.get("router")
+        if router is None:
+            return {"status": "starting", "roles": {}, "recent": [], "budget": {}}
+        return {
+            "status": "ok",
+            "roles": router.role_stats(),
+            "recent": router.recent_calls(20),
+            "budget": _budget_spent(router, cfg),
+            "failures": router.failure_stats(),
+            "queue": router.gate.stats(),
+            "limits": {
+                "per_hour": (cfg.models.get("budgets") or {}).get("per_hour") or {},
+                "per_day": (cfg.models.get("budgets") or {}).get("per_day") or {},
+            },
+        }
 
     # --- управление сервисом --------------------------------------------------
 

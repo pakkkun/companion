@@ -77,6 +77,22 @@ def read_text_in_image(path: Path | str) -> str:
         return ""
 
 
+def ocr_status() -> dict[str, Any]:
+    """Состояние движка OCR: есть ли он на этой машине и поднят ли сейчас.
+
+    Нужен для диагностики: если чтение текста с экрана молчит, первым делом
+    проверяют, есть ли движок и жив ли работник, а не ищут проблему в модели.
+    """
+    from .vision_worker import SCRIPT
+
+    worker = _ocr_worker
+    return {
+        "available": SCRIPT.exists(),
+        "started": worker is not None,
+        "ready": bool(getattr(worker, "ready", False)) if worker is not None else False,
+    }
+
+
 def enable_dpi_awareness() -> bool:
     """Сделать процесс DPI-осознанным: окна и координаты — в физических пикселях.
 

@@ -26,6 +26,8 @@ from .budget import TurnBudget, current_budget
 from .client import (
     LLMAuthError,
     LLMError,
+    LLMQuotaExceeded,
+    LLMTimeout,
     LLMUnavailable,
     ModelSpec,
     build_client,
@@ -144,6 +146,28 @@ class Usage:
 
 class BudgetExceeded(LLMError):
     """Лимит вызовов исчерпан — дальше звать модель нельзя."""
+
+
+def _failure_kind(exc: Exception) -> str:
+    """Что именно сломалось: по этому видно, куда смотреть.
+
+    Таймаут, исчерпанная квота провайдера и отказ модели — разные поломки,
+    и лечатся они по-разному. Общая «ошибка» прятала бы всё это в одном
+    счётчике.
+    """
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, LLMTimeout):
+        return "timeout"
+    if isinstance(exc, LLMQuotaExceeded):
+        return "quota"
+    if isinstance(exc, LLMAuthError):
+        return "auth"
+    if isinstance(exc, BudgetExceeded):
+        return "budget"
+    if isinstance(exc, LLMUnavailable):
+        return "unavailable"
+    return "error"
 
 
 class VisionRefused(LLMError):
@@ -338,6 +362,12 @@ class Router:
         # на последнюю реплику — это должно быть видно в панели, а не только
         # в логе.
         self._calls: deque[tuple[str, str, float, bool]] = deque(maxlen=30)
+        # Счётчики отказов по типам: видно, что именно ломается — таймаут,
+        # квота провайдера, пустой ответ или отказ модели.
+        self.failures: dict[str, dict[str, int]] = {}
+        self.failure_total: dict[str, int] = {}
+        # Сколько вызовов и сколько из них удачных — по каждой роли.
+        self.role_calls: dict[str, dict[str, int]] = {}
         # БД, в которой счётчики расхода квоты переживают перезапуск.
         self._usage_conn: sqlite3.Connection | None = None
 
@@ -409,6 +439,39 @@ class Router:
             self.last_alias[role] = alias
         self.last_first_chunk_ms[role] = elapsed_ms
         self._calls.append((role, alias, elapsed_ms, ok))
+        counts = self.role_calls.setdefault(role, {"calls": 0, "ok": 0, "failed": 0})
+        counts["calls"] += 1
+        counts["ok" if ok else "failed"] += 1
+
+    def record_failure(self, role: str, kind: str) -> None:
+        """Отметить отказ по типу: таймаут, квота, пусто, отказ модели."""
+        counts = self.failures.setdefault(role, {})
+        counts[kind] = counts.get(kind, 0) + 1
+        self.failure_total[kind] = self.failure_total.get(kind, 0) + 1
+
+    def failure_stats(self) -> dict[str, Any]:
+        """Отказы по ролям и по типам."""
+        return {
+            "by_role": {
+                role: dict(sorted(counts.items())) for role, counts in sorted(self.failures.items())
+            },
+            "total": dict(sorted(self.failure_total.items())),
+        }
+
+    def role_stats(self) -> dict[str, Any]:
+        """По каждой роли: кто ответил последним, сколько было вызовов и отказов."""
+        roles: dict[str, Any] = {}
+        for role in sorted(set(self.role_calls) | set(self.last_alias)):
+            counts = self.role_calls.get(role, {})
+            roles[role] = {
+                "last_model": self.last_alias.get(role, ""),
+                "first_chunk_ms": round(self.last_first_chunk_ms.get(role, 0.0)),
+                "calls": counts.get("calls", 0),
+                "ok": counts.get("ok", 0),
+                "failed": counts.get("failed", 0),
+                "failures": dict(sorted(self.failures.get(role, {}).items())),
+            }
+        return roles
 
     def recent_calls(self, limit: int = 12) -> list[dict[str, Any]]:
         """Последние вызовы моделей, свежие сверху: роль, модель, время, удача."""
@@ -630,8 +693,10 @@ class Router:
         hourly = (budgets.get("per_hour") or {}).get(role)
         daily = (budgets.get("per_day") or {}).get(role)
         if hourly is not None and self.usage.hourly(role) >= int(hourly):
+            self.record_failure(role, "budget")
             raise BudgetExceeded(f"Часовой лимит роли '{role}' исчерпан")
         if daily is not None and self.usage.daily(role) >= int(daily):
+            self.record_failure(role, "budget")
             raise BudgetExceeded(f"Дневной лимит роли '{role}' исчерпан")
 
     # --- Вызовы ---------------------------------------------------------------
@@ -739,6 +804,7 @@ class Router:
                     failed.append(spec)
                     # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
                     self._count_requests(role, client, 0)
+                    self.record_failure(role, _failure_kind(exc))
                     self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                     log.warning(
                         "Роль %s: модель %s не подошла (%s)%s",
@@ -814,6 +880,7 @@ class Router:
                 failed.append(spec)
                 # Провал тоже стоит квоты: запрос уже ушёл провайдеру.
                 self._count_requests(role, client, 0)
+                self.record_failure(role, _failure_kind(exc))
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
@@ -875,6 +942,7 @@ class Router:
                 # Внутренние повторы клиента тоже считаются: невалидный JSON
                 # стоил провайдеру ещё одного запроса.
                 self._count_requests(role, client, 0)
+                self.record_failure(role, _failure_kind(exc))
                 self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
@@ -1033,6 +1101,7 @@ class Router:
                         text = await client.complete(messages, _params(spec, role_spec, params))
                 except (LLMError, OSError) as exc:
                     counted = self._count_requests(role, client, counted)
+                    self.record_failure(role, _failure_kind(exc))
                     last_error = exc
                     failed.append(spec)
                     attempts.append(
@@ -1064,6 +1133,7 @@ class Router:
                         f"{spec.id}: шлюз подменил модель на {served_by}"
                     )
                     failed.append(spec)
+                    self.record_failure(role, "substituted")
                     attempts.append(
                         {
                             "alias": spec.alias,
@@ -1094,6 +1164,7 @@ class Router:
                         }
                     )
                     empty_models.append(spec.alias)
+                    self.record_failure(role, "empty")
                     self.record_call(
                         role, (time.monotonic() - started) * 1000, False, spec.alias
                     )
@@ -1113,6 +1184,7 @@ class Router:
 
                 if is_refusal(value):
                     refusals.append(value)
+                    self.record_failure(role, "refusal")
                     attempts.append(
                         {
                             "alias": spec.alias,

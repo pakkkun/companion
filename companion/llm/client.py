@@ -40,6 +40,14 @@ class LLMQuotaExceeded(LLMUnavailable):
     """
 
 
+class LLMTimeout(LLMUnavailable):
+    """Модель не ответила вовремя.
+
+    Отдельный тип нужен для диагностики: молчание модели и обрыв связи —
+    разные поломки, и в одном счётчике «недоступна» их не различить.
+    """
+
+
 # Фразы, по которым провайдер прямо говорит, что бесплатный лимит кончился.
 # Обычные "429 Too Many Requests" и "rate limit" сюда не входят: это может
 # быть временное ограничение, и путать его с квотой нельзя.
@@ -79,7 +87,7 @@ def _transport_failure(exc: Exception, spec_id: str) -> LLMUnavailable:
     не пробовались, а в лог попадала пустая строка вместо причины.
     """
     if isinstance(exc, httpx.TimeoutException):
-        return LLMUnavailable(f"{spec_id}: не ответила вовремя ({type(exc).__name__})")
+        return LLMTimeout(f"{spec_id}: не ответила вовремя ({type(exc).__name__})")
     return LLMUnavailable(
         f"{spec_id}: ошибка связи ({type(exc).__name__}: {exc or 'без подробностей'})"
     )
