@@ -136,7 +136,9 @@
     <div class="grid">
       <div>
         <h3>Её мысли (она одна с собой)</h3>
-        <div id="solo-thoughts" class="card scroll"></div>
+        <!-- Карточка растёт вместе с мыслями: страница идёт вниз, а не в
+             узкую щель с внутренней прокруткой. -->
+        <div id="solo-thoughts" class="card scroll grow"></div>
       </div>
     </div>
   </section>
@@ -151,7 +153,9 @@
     <div class="grid">
       <div>
         <h3>Что помнит (глобальная память)</h3>
-        <div id="facts" class="card"></div>
+        <!-- Таблица фактов длинная: у неё своя прокрутка, иначе страница
+             памяти вырастает на десятки экранов. -->
+        <div id="facts" class="card scroll"></div>
       </div>
       <div>
         <h3>Результат поиска</h3>
@@ -167,7 +171,9 @@
     <h3>Свидетельства факта</h3>
     <div id="fact-evidence" class="card small" hidden></div>
     <h3>Картинки в памяти</h3>
-    <div id="image-memory" class="card image-memory"></div>
+    <!-- Превью картинок здесь — справочное: своя прокрутка, чтобы вкладка
+         памяти не превращалась в длинную ленту. -->
+    <div id="image-memory" class="card image-memory scroll"></div>
   </section>
 
   <!-- ЗНАНИЯ -->

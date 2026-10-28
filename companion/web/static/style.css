@@ -10,38 +10,67 @@
   --good: #9ece6a;
   --warn: #e0af68;
   --bad: #f7768e;
+  /* Ширина колонки с содержимым и ширина полосы вкладок.
+     Панель идёт по высоте: одна колонка, а не размазанные по экрану блоки. */
+  --content-width: 1180px;
+  --nav-width: 190px;
 }
 * { box-sizing: border-box; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+  display: grid;
+  grid-template-columns: var(--nav-width) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 100vh;
 }
 header {
+  grid-column: 1 / -1;
   display: flex; align-items: center; justify-content: space-between;
   padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel);
+  gap: 12px; flex-wrap: wrap;
 }
 header h1 { font-size: 16px; margin: 0; letter-spacing: .3px; }
-header .meta { display: flex; gap: 10px; align-items: center; color: var(--muted); font-size: 12px; }
+header .meta { display: flex; gap: 10px; align-items: center; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
 .badge { padding: 2px 8px; border: 1px solid var(--line); border-radius: 10px; }
-nav { display: flex; gap: 2px; padding: 8px 18px 0; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
-.tab {
-  background: none; border: 1px solid transparent; border-bottom: none; color: var(--muted);
-  padding: 7px 14px; cursor: pointer; border-radius: 8px 8px 0 0; font-size: 13px;
+/* Вкладки — вертикальным списком: иначе двенадцать кнопок в ряд съедают
+   верх экрана, а содержимое всё равно уезжает вширь. */
+nav {
+  grid-column: 1; grid-row: 2;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 10px 8px; border-right: 1px solid var(--line); background: var(--panel);
+  position: sticky; top: 0; align-self: start;
+  max-height: 100vh; overflow-y: auto;
 }
+.tab {
+  background: none; border: 1px solid transparent; color: var(--muted);
+  padding: 7px 10px; cursor: pointer; border-radius: 8px; font-size: 13px;
+  text-align: left; width: 100%;
+}
+.tab:hover { color: var(--text); background: #1c2027; }
 .tab.active { color: var(--text); background: var(--bg); border-color: var(--line); }
-main { padding: 16px 18px 40px; }
+main {
+  grid-column: 2; grid-row: 2;
+  padding: 16px 20px 48px; min-width: 0;
+  width: 100%; max-width: var(--content-width);
+}
 .panel { display: none; }
 .panel.active { display: block; }
 h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 14px 0 6px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; overflow-x: auto; }
 .card.small { font-size: 12px; }
-.scroll { max-height: 320px; overflow: auto; }
+/* Внутренняя прокрутка осталась только там, где список правда длинный:
+   раньше потолок в 320px превращал половину панели в узкую щель. */
+.scroll { max-height: 70vh; overflow: auto; }
+/* Карточка, которая растёт вместе с содержимым: страница идёт вниз. */
+.grow { max-height: none; overflow: visible; }
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, Consolas, monospace; }
 
 /* чат */
 #tab-chat { display: none; }
-#tab-chat.active { display: grid; grid-template-columns: 1fr 340px; gap: 16px; }
-.chat-wrap { background: var(--card); border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; height: calc(100vh - 150px); }
+/* Чат сверху, «Она сейчас» и прочее — под ним: по высоте, а не в две колонки. */
+#tab-chat.active { display: flex; flex-direction: column; gap: 14px; }
+.chat-wrap { background: var(--card); border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; height: calc(100vh - 190px); }
 .chat-tabs { display: flex; align-items: center; gap: 6px; padding: 8px 10px 0; }
 .chat-tabs .chan {
   background: none; border: 1px solid transparent; border-bottom: none; color: var(--muted);
@@ -91,38 +120,20 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 
   border: 1px solid var(--line); border-radius: 8px; background: #12151a;
 }
 .side .card { margin-bottom: 8px; }
+.side { display: flex; flex-direction: column; }
+/* Промпт хода бывает на несколько экранов: без потолка он утаскивал
+   всю страницу вниз, а читать его было неудобно. */
+#now-context { max-height: 60vh; overflow: auto; }
 
-/* сетка панелей */
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
-/* Resizeable панели: разделитель между колонками */
-.grid-resizeable {
-  display: flex;
-  gap: 0;
-  align-items: stretch;
-}
-.grid-resizeable > .resize-column {
-  flex: 1 1 300px;
-  min-width: 250px;
-  display: flex;
-  flex-direction: column;
-}
-.grid-resizeable > .resize-column > .card {
-  flex: 1;
-  min-height: 0;
-}
-.grid-resizeable .resize-handle {
-  width: 6px;
-  background: var(--line);
-  cursor: col-resize;
-  user-select: none;
-  z-index: 5;
-}
-.grid-resizeable .resize-handle:hover,
-.grid-resizeable .resize-handle.is-dragging {
-  background: var(--accent);
-}
-.row { display: flex; gap: 8px; margin-bottom: 12px; }
-.row input { flex: 1; background: #12151a; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); font: inherit; }
+/* сетка панелей: блоки идут рядами, сверху вниз.
+   Раньше колонки расходились по ширине, и на большом мониторе половина
+   экрана пустовала, а половина таблицы уезжала за край. */
+.grid { display: flex; flex-direction: column; gap: 14px; }
+.grid > div { width: 100%; min-width: 0; }
+/* Ряд кнопок и полей: переносится, а не вылезает за край окна. */
+.row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.row input { flex: 1 1 240px; min-width: 0; background: #12151a; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); font: inherit; }
+.row select { max-width: 100%; background: #12151a; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); font: inherit; }
 .row button { background: var(--card); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
 .row button:hover { border-color: var(--accent); }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -370,6 +381,24 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
   .image-memory .image-copy { font-size: 12px; }
   .image-memory .image-meta { font-size: 10px; }
   .image-memory .image-actions button { font-size: 11px; padding: 2px 6px; }
+}
+
+/* Узкий экран: полоса вкладок возвращается наверх, в один ряд.
+   Вертикальный список там занимал бы весь экран и съедал бы содержимое. */
+@media (max-width: 820px) {
+  body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+  nav {
+    grid-column: 1; grid-row: 2;
+    flex-direction: row; flex-wrap: wrap;
+    border-right: none; border-bottom: 1px solid var(--line);
+    position: static; max-height: none; overflow: visible;
+  }
+  .tab { width: auto; }
+  main { grid-column: 1; grid-row: 3; padding: 14px 12px 40px; }
+  .chat-wrap { height: calc(100vh - 230px); }
 }
 
 /* Уже очень узко: одна картинка в ряд, чтобы ничего не обрезалось. */
