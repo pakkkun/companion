@@ -246,6 +246,18 @@ class PinRequest(BaseModel):
     pinned: bool = True
 
 
+class FactEditRequest(BaseModel):
+    """Править факт руками: текст, важность, закрепление.
+
+    None — поле не трогать. Пустой текст сервер не примет: факт без текста
+    в памяти не нужен.
+    """
+
+    text: str | None = None
+    importance: float | None = None
+    pinned: bool | None = None
+
+
 class ImageImportanceRequest(BaseModel):
     """Изменить важность картинки или закрепить её."""
 
@@ -1094,6 +1106,25 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not store.retract_fact(conn, fact_id):
             return {"ok": False, "error": "факт уже перекрыт"}
         return {"ok": True, "retracted": fact_id}
+
+    @app.patch("/api/facts/{fact_id}")
+    async def api_edit_fact(fact_id: int, request: FactEditRequest) -> dict[str, Any]:
+        """Править факт руками: текст, важность, закрепление.
+
+        Правка человека защищает факт от ночной уборки: после неё факт
+        помечается источником «manual».
+        """
+        conn: sqlite3.Connection = state["conn"]
+        result = store.edit_fact(
+            conn,
+            fact_id,
+            text=request.text,
+            importance=request.importance,
+            pinned=request.pinned,
+        )
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("reason", "не получилось")}
+        return {"ok": True, "changed": bool(result.get("changed")), "fact": result.get("fact", {})}
 
     @app.delete("/api/facts/{fact_id}/purge")
     async def api_purge_fact(fact_id: int) -> dict[str, Any]:

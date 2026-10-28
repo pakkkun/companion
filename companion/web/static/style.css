@@ -151,6 +151,26 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
 }
 .fact-actions button:hover { border-color: var(--accent); }
 
+/* Правка факта руками: форма живёт строкой под фактом. */
+.fact-edit-row td { background: #12151a; }
+.fact-edit { display: flex; flex-direction: column; gap: 6px; padding: 4px 0 6px; }
+.fact-edit textarea {
+  width: 100%; resize: vertical; background: #0b0d12; color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px;
+  font: inherit; font-size: 12px;
+}
+.fact-edit-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.fact-edit-controls label { color: var(--muted); font-size: 11px; display: inline-flex; align-items: center; gap: 4px; }
+.fact-edit-controls input[type="number"] {
+  width: 70px; background: #0b0d12; color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 2px 6px; font: inherit; font-size: 12px;
+}
+.fact-edit-controls button {
+  background: #232833; border: 1px solid var(--line); color: var(--text);
+  border-radius: 6px; padding: 3px 12px; cursor: pointer; font-size: 12px;
+}
+.fact-edit-controls button:hover { border-color: var(--accent); }
+
 /* свидетельства факта: его слова и наблюдения */
 .ev-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .ev-head h4 { margin: 0; }
@@ -226,6 +246,22 @@ canvas { background: var(--card); border: 1px solid var(--line); border-radius: 
   font-size: 10px; line-height: 1; padding: 2px 4px;
 }
 .profile-ref button:hover { border-color: var(--accent); }
+/* Форма правки образа: раньше вместо неё вылезали системные окна prompt(). */
+.profile-edit {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
+  padding-top: 8px; border-top: 1px solid var(--line);
+}
+.profile-edit.hidden { display: none; }
+.profile-edit input, .profile-edit select {
+  background: #0b0d12; color: var(--text); border: 1px solid var(--line);
+  border-radius: 7px; padding: 4px 8px; font-size: 13px; min-width: 140px;
+}
+.profile-edit input { flex: 1 1 180px; }
+.profile-edit button {
+  background: #232833; color: var(--text); border: 1px solid var(--line);
+  border-radius: 7px; padding: 4px 10px; cursor: pointer;
+}
+.profile-edit button:hover { border-color: var(--accent); }
 .image-actions .profile-pick {
   background: #1b1f27; color: var(--text); border: 1px solid var(--line);
   border-radius: 7px; font-size: 11px; max-width: 90px; padding: 2px 4px;

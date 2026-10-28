@@ -862,6 +862,47 @@ const SUBJECT_WORDS = {
   project: "проект",
 };
 
+/* Правка факта руками: форма прямо в таблице памяти. */
+let factItems = [];
+// Открытый редактор: null — форма закрыта, иначе id правимого факта.
+let factEditId = null;
+
+function factById(id) {
+  return factItems.find((f) => Number(f.id) === Number(id)) || null;
+}
+
+// Форма правки: текст, важность (в процентах, так привычнее) и закрепление.
+function factEditForm(fact) {
+  const percent = Math.round(Number(fact.importance || 0) * 100);
+  return (
+    `<tr class="fact-edit-row"><td colspan="4"><div class="fact-edit">` +
+    `<textarea data-fact-text rows="2" placeholder="текст факта">${esc(fact.text || "")}</textarea>` +
+    `<div class="fact-edit-controls">` +
+    `<label>важность <input type="number" min="0" max="100" step="5" data-fact-importance value="${percent}" /></label>` +
+    `<label class="fact-edit-pin"><input type="checkbox" data-fact-pinned ${fact.pinned ? "checked" : ""} /> закрепить</label>` +
+    `<button data-fact-save="${esc(fact.id)}">сохранить</button>` +
+    `<button data-fact-cancel="${esc(fact.id)}">отмена</button>` +
+    `</div></div></td></tr>`
+  );
+}
+
+// Форма ставится строкой под тем фактом, который правят: так таблица не
+// рассыпается и видно, что именно редактируется.
+function renderFactEditor() {
+  if (!factEditId) return;
+  const fact = factById(factEditId);
+  const button = $(`[data-edit="${factEditId}"]`);
+  const row = button ? button.closest("tr") : null;
+  if (!fact || !row) {
+    factEditId = null;
+    return;
+  }
+  if (row.nextElementSibling && row.nextElementSibling.classList.contains("fact-edit-row")) return;
+  row.insertAdjacentHTML("afterend", factEditForm(fact));
+  const area = row.nextElementSibling.querySelector("[data-fact-text]");
+  if (area) area.focus();
+}
+
 function imageMemoryCard(images) {
   if (!images || !images.length) return '<span class="pill">пока пусто</span>';
   return (
@@ -888,6 +929,7 @@ function imageMemoryCard(images) {
 
 async function refreshMemory(query) {
   const data = await api.get(`/api/memory${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+  factItems = data.facts || [];
   const cols = [
     { label: "факт", key: "text" },
     { label: "кто", get: (r) => SUBJECT_WORDS[r.subject] || r.subject },
@@ -898,6 +940,7 @@ async function refreshMemory(query) {
       get: (r) =>
         `<span class="fact-actions">` +
         `<button data-evidence="${r.id}" title="показать, на чём этот факт стоит: его слова и наблюдения">?</button>` +
+        `<button data-edit="${r.id}" title="править факт руками: текст, важность, закрепление">✎</button>` +
         `<button data-pin="${r.id}" data-pinned="${r.pinned ? 1 : 0}" title="${r.pinned ? "снять закрепление: факт больше не всегда перед глазами" : "закрепить: факт всегда перед глазами"}">📌</button>` +
         `<button data-del="${r.id}" title="перекрыть: факт останется в базе, но уйдёт из памяти">✕</button>` +
         `<button data-purge="${r.id}" title="удалить насовсем: стереть из базы и из памяти">🗑</button>` +
@@ -905,13 +948,17 @@ async function refreshMemory(query) {
     },
   ];
   $("#facts").innerHTML = TIERS.map((tier) => {
-    const rows = (data.facts || []).filter((f) => f.tier === tier.key);
+    const rows = factItems.filter((f) => f.tier === tier.key);
     return (
       `<h4 class="tier-title">${esc(tier.title)} <span class="tier-count">${rows.length}</span></h4>` +
       `<div class="tier-hint">${esc(tier.hint)}</div>` +
       table(rows, cols)
     );
   }).join("");
+  // Открытый редактор возвращается после автообновления: вкладка памяти
+  // перерисовывается каждые четыре секунды, и без этого правка исчезала бы
+  // из-под курсора.
+  renderFactEditor();
   // Открытые свидетельства не прячем при автообновлении: иначе карточка
   // исчезает через четыре секунды, и кнопка «?» выглядит нерабочей.
   $("#profile").innerHTML = data.profile && Object.keys(data.profile).length ? kvTable(data.profile) : '<span class="pill">пусто</span>';
@@ -990,6 +1037,50 @@ async function refreshMemory(query) {
       const value = btn.dataset.pinned === "1" ? false : true;
       await api.post(`/api/facts/${btn.dataset.pin}/pin`, { pinned: value });
       refreshMemory();
+    }),
+  );
+  // Правка факта: форма открывается прямо в таблице и переживает
+  // автообновление вкладки.
+  $$("[data-edit]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.edit);
+      factEditId = factEditId === id ? null : id;
+      refreshMemory($("#memory-query").value.trim());
+    }),
+  );
+  $$("[data-fact-cancel]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      factEditId = null;
+      refreshMemory($("#memory-query").value.trim());
+    }),
+  );
+  $$("[data-fact-save]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const form = btn.closest(".fact-edit");
+      if (!form) return;
+      const area = form.querySelector("[data-fact-text]");
+      const importance = form.querySelector("[data-fact-importance]");
+      const pinned = form.querySelector("[data-fact-pinned]");
+      const text = area ? area.value.trim() : "";
+      if (!text) {
+        area && area.focus();
+        setStatus("факт не может быть пустым", true);
+        return;
+      }
+      btn.disabled = true;
+      const res = await api.patch(`/api/facts/${btn.dataset.factSave}`, {
+        text,
+        importance: importance ? Math.max(0, Math.min(100, Number(importance.value))) / 100 : undefined,
+        pinned: pinned ? pinned.checked : undefined,
+      });
+      btn.disabled = false;
+      if (!res.ok) {
+        setStatus(res.error || "не получилось исправить факт", true);
+        return;
+      }
+      factEditId = null;
+      setStatus("факт исправлен", false);
+      refreshMemory($("#memory-query").value.trim());
     }),
   );
   $$("[data-del]").forEach((btn) =>
@@ -1082,7 +1173,7 @@ async function refreshImages(query) {
       const select = card ? card.querySelector("[data-profile-pick]") : null;
       const profileId = select ? Number(select.value) : 0;
       if (!profileId) {
-        profileStatus("сначала создай образ — тогда есть, куда добавлять", true);
+        profileStatus("выбери образ — без него добавлять некуда", true);
         return;
       }
       btn.disabled = true;
@@ -1131,6 +1222,15 @@ function renderImageCard(img) {
   const links = img.links || [];
   const knowledgeLink = links.find((l) => l.kind === "knowledge");
   const linkText = knowledgeLink ? `в записи #${knowledgeLink.target_id}` : "";
+  // Образ, в который картинка уже положилась: он и подставляется в выбор,
+  // а у остальных картинок остаётся пустой вариант.
+  const profileLink = links.find((l) => l.kind === "profile");
+  const profile = profileLink
+    ? profileItems.find((item) => Number(item.id) === Number(profileLink.target_id))
+    : null;
+  const profileText = profile
+    ? ` · образ: ${profile.display_name || profile.name}`
+    : "";
 
   return (
     `<div class="image-card">` +
@@ -1138,12 +1238,12 @@ function renderImageCard(img) {
       ? `<a href="${src}" target="_blank" rel="noopener"><img class="image-thumb" src="${src}" alt="${esc(img.description || "картинка")}" loading="lazy" /></a>`
       : '<div class="image-missing">нет файла</div>') +
     `<div class="image-copy"><b>#${esc(img.id)}</b> ${esc(img.description || "без описания")}</div>` +
-    `<div class="image-meta">важность ${Math.round((img.importance || 0) * 100)}% · ${esc(img.seen || "")}${img.pinned ? " · 📌" : ""}${links.length ? ` · связей ${links.length}` : ""}${linkText ? ` · ${esc(linkText)}` : ""}</div>` +
+    `<div class="image-meta">важность ${Math.round((img.importance || 0) * 100)}% · ${esc(img.seen || "")}${img.pinned ? " · 📌" : ""}${links.length ? ` · связей ${links.length}` : ""}${linkText ? ` · ${esc(linkText)}` : ""}${esc(profileText)}</div>` +
     (tags ? `<div class="image-tags">${tags}</div>` : "") +
     `<div class="image-actions">` +
     `<button data-image-pin="${esc(img.id)}" data-pinned="${img.pinned ? 1 : 0}" title="${img.pinned ? "снять закрепление" : "закрепить: всегда перед глазами"}">📌</button>` +
     `<button data-image-forget="${esc(img.id)}" title="забыть: убрать из памяти, файл — в мусорку">✕</button>` +
-    `<select class="profile-pick" data-profile-pick="${esc(img.id)}" title="в какой образ добавить">${profileOptions()}</select>` +
+    `<select class="profile-pick" data-profile-pick="${esc(img.id)}" title="в какой образ добавить">${profileOptions(profileLink ? profileLink.target_id : 0)}</select>` +
     `<button data-image-profile-add="${esc(img.id)}" title="добавить в выбранный образ">◈</button>` +
     `<button data-image-profile-check="${esc(img.id)}" title="проверить, чей это образ">?</button>` +
     `</div></div>`
@@ -1156,15 +1256,26 @@ function renderImageCard(img) {
 // Поэтому держим их в одной переменной, а не перезапрашиваем отдельно.
 let profileItems = [];
 
-function profileOptions() {
-  if (!profileItems.length) return '<option value="">нет образов</option>';
-  return profileItems
-    .map(
-      (profile) =>
-        `<option value="${esc(profile.id)}">${esc(profile.display_name || profile.name)}` +
-        ` (${esc(profile.kind_name || profile.kind || "персонаж")})</option>`,
-    )
-    .join("");
+// Пустой вариант обязателен: без него браузер выбирал первый образ сам, и
+// у каждой картинки светилось «2B (персонаж)» — будто система решила, что
+// всё на свете это 2B. На деле это был просто выбор «куда добавить».
+function profileOptions(selectedId = 0) {
+  const chosen = Number(selectedId || 0);
+  const none = `<option value=""${chosen ? "" : " selected"}>— без образа —</option>`;
+  if (!profileItems.length) return `${none}<option value="" disabled>образов пока нет</option>`;
+  return (
+    none +
+    profileItems
+      .map((profile) => {
+        const id = Number(profile.id);
+        const mark = id === chosen ? " selected" : "";
+        return (
+          `<option value="${esc(profile.id)}"${mark}>${esc(profile.display_name || profile.name)}` +
+          ` (${esc(profile.kind_name || profile.kind || "персонаж")})</option>`
+        );
+      })
+      .join("")
+  );
 }
 
 function profileIdByName(name) {
@@ -1207,33 +1318,65 @@ function renderProfiles() {
     }),
   );
   $$("[data-profile-rename]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      // Форма живёт в самой карточке: системные prompt() здесь и не работали
+      // как надо — окно вылезало поверх панели, а кнопка выглядела мёртвой.
+      const card = btn.closest(".profile-card");
+      const form = card ? card.querySelector("[data-profile-edit]") : null;
+      if (!form) return;
+      const hidden = form.classList.toggle("hidden");
+      btn.textContent = hidden ? "✎" : "✕";
+      if (!hidden) {
+        const input = form.querySelector("[data-profile-name]");
+        if (input) input.focus();
+      }
+    }),
+  );
+  $$("[data-profile-cancel]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const form = btn.closest("[data-profile-edit]");
+      if (form) form.classList.add("hidden");
+    }),
+  );
+  $$("[data-profile-save]").forEach((btn) =>
     btn.addEventListener("click", async () => {
-      const profile = profileItems.find(
-        (item) => Number(item.id) === Number(btn.dataset.profileRename),
-      );
-      if (!profile) return;
-      const name = prompt(
-        "Как называть этот образ? (пусто — пока безымянный)",
-        profile.name || "",
-      );
-      if (name === null) return;
-      const kind = prompt(
-        "Вид образа: person, place, style, thing",
-        profile.kind || "person",
-      );
-      if (kind === null) return;
-      const res = await api.patch(`/api/profiles/${profile.id}`, {
-        name,
-        kind,
+      const form = btn.closest("[data-profile-edit]");
+      if (!form) return;
+      const nameInput = form.querySelector("[data-profile-name]");
+      const kindInput = form.querySelector("[data-profile-kind]");
+      btn.disabled = true;
+      const res = await api.patch(`/api/profiles/${btn.dataset.profileSave}`, {
+        name: nameInput ? nameInput.value : "",
+        kind: kindInput ? kindInput.value : "person",
       });
+      btn.disabled = false;
       if (!res.ok) {
         profileStatus(res.error || "не получилось переименовать", true);
         return;
       }
-      profileStatus(`образ теперь «${res.display_name || name}»`);
+      // Сервер отдаёт обновлённый образ в profile: display_name есть и у
+      // безымянного образа («без имени»), поэтому берём то, что он прислал.
+      const shown = res.profile?.display_name || res.profile?.name || (nameInput ? nameInput.value : "");
+      profileStatus(`образ теперь «${shown}»`);
       await refreshProfiles();
     }),
   );
+}
+
+// Виды образа: те же четыре, что и на сервере.
+const PROFILE_KINDS = [
+  ["person", "персонаж"],
+  ["place", "локация"],
+  ["style", "стиль"],
+  ["thing", "предмет"],
+];
+
+function profileKindOptions(selected) {
+  const current = String(selected || "person");
+  return PROFILE_KINDS.map(
+    ([key, title]) =>
+      `<option value="${key}"${key === current ? " selected" : ""}>${title}</option>`,
+  ).join("");
 }
 
 function renderProfileCard(profile) {
@@ -1264,6 +1407,12 @@ function renderProfileCard(profile) {
     `<button data-profile-delete="${esc(profile.id)}" title="удалить образ">✕</button></div>` +
     (profile.note ? `<div class="meta-line">${esc(profile.note)}</div>` : "") +
     `<div class="profile-refs">${thumbs || '<span class="meta-line">опор пока нет</span>'}</div>` +
+    `<div class="profile-edit hidden" data-profile-edit="${esc(profile.id)}">` +
+    `<input data-profile-name value="${esc(profile.name || "")}" placeholder="имя образа (пусто — безымянный)" />` +
+    `<select data-profile-kind title="вид образа">${profileKindOptions(kind)}</select>` +
+    `<button data-profile-save="${esc(profile.id)}">сохранить</button>` +
+    `<button data-profile-cancel="${esc(profile.id)}">отмена</button>` +
+    `</div>` +
     `</div>`
   );
 }

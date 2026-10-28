@@ -784,10 +784,19 @@ def nightly_pass(
     groups = plan(facts)["groups"]
     if groups:
         # apply_decisions ждёт пары: (кто остаётся, кого убираем).
+        by_id = {int(fact["id"]): fact for fact in facts}
         pairs = []
         for group in groups:
             keeper = pick_keeper(facts, group)
-            pairs.append((keeper, [fid for fid in group if fid != keeper]))
+            # Факт, поправленный человеком, дублем не считается: иначе правка
+            # тихо исчезала бы в ночной уборке, и человек её потом не найдёт.
+            dups = [
+                fid
+                for fid in group
+                if fid != keeper and not _is_protected(by_id.get(fid, {}))
+            ]
+            if dups:
+                pairs.append((keeper, dups))
         apply_decisions(conn, facts, {}, duplicates=pairs, tiers=tiers)
         report["duplicates"] = sum(len(dups) for _, dups in pairs)
 

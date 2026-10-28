@@ -400,6 +400,59 @@ def pin_fact(conn: sqlite3.Connection, fact_id: int, pinned: bool = True) -> boo
     return bool(cur.rowcount)
 
 
+def edit_fact(
+    conn: sqlite3.Connection,
+    fact_id: int,
+    *,
+    text: str | None = None,
+    importance: float | None = None,
+    pinned: bool | None = None,
+) -> dict[str, Any]:
+    """Править факт руками: текст, важность, закрепление.
+
+    Правка человека — его решение: после неё факт получает источник
+    «manual», и ночная уборка не перекроет его как неподтверждённый.
+    Иначе исправленный вечером факт наутро снова исчезал бы из памяти.
+
+    None — не трогать поле. Пустой текст — ошибка: факт без текста в
+    памяти не нужен.
+    """
+    from ..config import load_limits
+
+    row = conn.execute("SELECT * FROM facts WHERE id = ?", (int(fact_id),)).fetchone()
+    if row is None:
+        return {"ok": False, "reason": "нет такого факта"}
+    fields: dict[str, Any] = {}
+    if text is not None:
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return {"ok": False, "reason": "факт не может быть пустым"}
+        limit = int(load_limits().fact_text_max_chars)
+        if len(clean) > limit:
+            return {"ok": False, "reason": f"слишком длинный факт: максимум {limit} символов"}
+        if clean != str(row["text"] or ""):
+            fields["text"] = clean
+            fields["source"] = "manual"
+    if importance is not None:
+        fields["importance"] = max(0.0, min(1.0, float(importance)))
+    if pinned is not None:
+        fields["pinned"] = 1 if pinned else 0
+    if fields:
+        sets = ", ".join(f"{key} = ?" for key in fields)
+        conn.execute(
+            f"UPDATE facts SET {sets} WHERE id = ?",  # noqa: S608 - поля из кода, не из ввода
+            [*fields.values(), int(fact_id)],
+        )
+        # Правка возвращает факт в память: человек его починил, а не убрал.
+        conn.execute(
+            "UPDATE facts SET retracted = 0, retracted_by = '' "
+            "WHERE id = ? AND retracted = 1",
+            (int(fact_id),),
+        )
+    updated = conn.execute("SELECT * FROM facts WHERE id = ?", (int(fact_id),)).fetchone()
+    return {"ok": True, "changed": bool(fields), "fact": dict(updated or {})}
+
+
 def list_profile(conn: sqlite3.Connection) -> dict[str, str]:
     return {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM profile")}
 
