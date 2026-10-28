@@ -29,6 +29,7 @@ from typing import Any
 
 from ..llm.router import VisionRefused, VisionResult
 from .screen import (
+    PEOPLE_RULES,
     READ_SCREEN_RULES,
     active_window_region,
     capture_screen,
@@ -225,6 +226,10 @@ class ScreenWatcher:
         список имён), minimax уходила в размышления на шесть тысяч токенов,
         упиралась в лимит и не говорила ни слова: в логе это выглядело как
         «модель не ответила за 35 с», а на деле ответа не было вовсе.
+
+        Поэтому всё, что добавляется, — одна короткая фраза. Правило про
+        одежду тоже короткое: если после него ответы стали пустыми, его
+        надо убрать, а не раздувать.
         """
         words = int(self._setting("max_words", 40) or 40)
         if precise:
@@ -236,7 +241,13 @@ class ScreenWatcher:
                 "разговор: участников по окну не узнать. "
                 + READ_SCREEN_RULES
             )
-        return f"Отвечай по-русски. Опиши коротко, не больше {words} слов, что на экране."
+        # Про одежду — отдельным предложением: без него описание игрового
+        # кадра сводится к «две девушки с оружием», и нагота пропадает.
+        return (
+            f"Отвечай по-русски. Опиши коротко, не больше {words} слов, "
+            "что на экране. "
+            + PEOPLE_RULES
+        )
 
     def _ask_with_truth(self, *, precise: bool, window: str, known: list[str]) -> str:
         """Тот же вопрос, но с настоящим названием окна.

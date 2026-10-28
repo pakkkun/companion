@@ -95,6 +95,26 @@ async def test_a_look_describes_the_active_window(shots: Path, tmp_path: Path):
     assert len(router.calls) == 1
 
 
+async def test_the_look_asks_about_clothes(shots: Path, tmp_path: Path):
+    """Одежда на кадре — заметная деталь.
+
+    Без вопроса про одежду описание игрового кадра сводится к «две девушки
+    с оружием», и нагота пропадает из описания целиком.
+    """
+    prompts: list[str] = []
+
+    class PromptRouter(FakeRouter):
+        async def describe_image(self, role: str, image: bytes, prompt: str) -> str:
+            prompts.append(prompt)
+            return await super().describe_image(role, image, prompt)
+
+    router = PromptRouter(["окно открыто"])
+    watcher = ScreenWatcher(FakeConfig(tmp_path), router)
+    result = await watcher.look()
+    assert result["ok"] is True
+    assert any("одет" in prompt for prompt in prompts)
+
+
 async def test_unchanged_screen_is_not_described_twice(shots: Path, tmp_path: Path):
     """Экран не изменился — модель не зовём: бюджет зрения не безграничен."""
     router = FakeRouter(["одно и то же"])

@@ -18,7 +18,7 @@ from urllib.parse import quote_plus
 
 from ...browser import POSTS_WITH_IMAGES_JS
 from ...config import load_limits
-from ...machine.screen import READ_SCREEN_RULES
+from ...machine.screen import PEOPLE_RULES, READ_SCREEN_RULES
 from ...machine.verify import suspect_names
 from ...text import clamp
 from ..registry import ATTACH, READ, WRITE, Registry
@@ -3101,7 +3101,9 @@ def _register_screen(registry: Registry) -> None:
         )
         # Правило честности — всегда, даже когда вопрос задала она сама:
         # размытый текст модель додумывает, а потом говорит это как правду.
-        ask = f"{ask}\n\n{READ_SCREEN_RULES}"
+        # Про людей — тоже всегда: без одежды описание кадра молчит о том,
+        # что персонаж почти голый.
+        ask = f"{ask}\n\n{READ_SCREEN_RULES}\n\n{PEOPLE_RULES}"
         # Текст с экрана читает движок OCR: он не понимает картинку, но буквы
         # достаёт одинаково. Слова от него — настоящие, а всё, чего в списке
         # нет, модель не видела.

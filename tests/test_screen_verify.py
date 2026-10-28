@@ -92,6 +92,17 @@ async def test_a_made_up_server_is_read_again(tool, screen):
     assert "Your Know" not in result["description"]
 
 
+async def test_the_look_asks_about_clothes(tool, screen):
+    """Одежда на кадре — часть описания: без неё нагота молчит."""
+    router = FakeRouter(["Вижу окно Discord, переписка"])
+    await tool.handler(
+        question="Что видно в окне",
+        conn=None,
+        ctx={"router": router, "discord": FakeDiscord(), "policy": POLICY},
+    )
+    assert any("одет" in prompt for prompt in router.prompts)
+
+
 async def test_a_clean_answer_is_not_read_again(tool, screen):
     """Нет выдумки — второй запрос не делаем: бюджет зрения не безграничен."""
     router = FakeRouter(["Вижу окно Discord, переписка"])
