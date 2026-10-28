@@ -192,3 +192,137 @@ def test_picture_importance_can_be_changed(db: sqlite3.Connection):
     assert row is not None
     assert row["importance"] == 0.85
     assert row["pinned"] == 1
+
+
+def test_one_file_cannot_get_two_records(db: sqlite3.Connection):
+    """Один и тот же файл не может лечь в память дважды.
+
+    Раньше дедуп сначала смотрел в базу и только потом вставлял: две
+    одновременные записи проходили мимо этой проверки. Теперь дубли
+    запрещает уникальный индекс по отпечатку файла.
+    """
+    digest = "a" * 64
+    db.execute(
+        "INSERT INTO attachments(ts, path, filename, sha256) "
+        "VALUES (datetime('now'), 'data/attachments/cat.png', 'cat.png', ?)",
+        (digest,),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute(
+            "INSERT INTO attachments(ts, path, filename, sha256) "
+            "VALUES (datetime('now'), 'data/attachments/cat-2.png', 'cat-2.png', ?)",
+            (digest,),
+        )
+    assert db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 1
+
+
+def test_duplicate_links_are_ignored(db: sqlite3.Connection):
+    """Связь «картинка — сообщение» не дублируется."""
+    saved = images.remember_pictures(db, [_picture()], source="web")[0]
+    images.link_image(db, saved["id"], "message", 7)
+    images.link_image(db, saved["id"], "message", 7)
+    count = db.execute(
+        "SELECT COUNT(*) FROM image_links WHERE image_id = ?", (saved["id"],)
+    ).fetchone()[0]
+    assert count == 1
+
+
+def test_forget_image_drops_the_record_even_if_the_file_stays(
+    tmp_path, monkeypatch, db: sqlite3.Connection
+):
+    """Забывание сначала убирает запись, и только потом — файл.
+
+    Обратный порядок оставлял после сбоя запись, указывающую на уже
+    удалённый файл: такая картинка потом считалась «битой» и портила
+    досчёт отпечатков.
+    """
+    folder = tmp_path / "attachments"
+    folder.mkdir()
+    outside = tmp_path / "elsewhere.png"
+    outside.write_bytes(PNG)
+    monkeypatch.setattr(images, "ATTACHMENT_DIR", str(folder))
+    saved = images.remember_pictures(
+        db, [_picture(path=str(outside), data=b"")], source="web"
+    )[0]
+
+    assert images.forget_image(db, saved["id"], str(tmp_path / "trash")) is True
+    assert db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0
+    # Файл лежит вне папки вложений — он остаётся, но базы о нём уже нет.
+    assert outside.exists()
+
+
+def test_orphan_files_are_moved_to_trash(tmp_path, monkeypatch, db: sqlite3.Connection):
+    """Файл без записи в базе — сирота: он занимает место впустую.
+
+    Ночная сверка убирает такие файлы в мусорку, а свежие не трогает:
+    файл мог сохраниться, а запись ещё не легла.
+    """
+    folder = tmp_path / "attachments"
+    folder.mkdir()
+    monkeypatch.setattr(images, "ATTACHMENT_DIR", str(folder))
+    orphan = folder / "orphan.png"
+    orphan.write_bytes(PNG)
+    fresh = folder / "fresh.png"
+    fresh.write_bytes(PNG)
+
+    result = images.reconcile_attachments(
+        db, str(tmp_path / "trash"), grace_minutes=60.0
+    )
+    assert result["orphans"] == 0
+    assert orphan.exists() and fresh.exists()
+
+    # Старый сирота: файлу больше часа, а записи так и нет.
+    import os
+    import time
+
+    old = time.time() - 7200
+    os.utime(orphan, (old, old))
+    result = images.reconcile_attachments(
+        db, str(tmp_path / "trash"), grace_minutes=60.0
+    )
+    assert result["orphans"] == 1
+    assert not orphan.exists()
+    assert (tmp_path / "trash" / "orphan.png").exists()
+    assert fresh.exists()
+
+
+def test_records_without_files_are_counted_as_broken(db: sqlite3.Connection):
+    """Запись, чей файл исчез, видна: её можно почистить."""
+    db.execute(
+        "INSERT INTO attachments(ts, path, filename) "
+        "VALUES (datetime('now'), 'data/attachments/нет-такого.png', 'x.png')"
+    )
+    result = images.reconcile_attachments(db, "data/trash/attachments")
+    assert result["missing"] == 1
+
+
+def test_dangling_links_to_deleted_facts_are_pruned(db: sqlite3.Connection):
+    """Связь на удалённый факт — мусор: она засоряет базу."""
+    saved = images.remember_pictures(db, [_picture()], source="web")[0]
+    images.link_image(db, saved["id"], "fact", 999)
+    removed = images.prune_dangling_links(db)
+    assert removed == 1
+    left = db.execute(
+        "SELECT COUNT(*) FROM image_links WHERE image_id = ? AND kind = 'fact'",
+        (saved["id"],),
+    ).fetchone()[0]
+    assert left == 0
+
+
+def test_missing_fingerprints_skip_broken_files(db: sqlite3.Connection, tmp_path):
+    """Досчёт отпечатков не застревает на записях без файла."""
+    from companion.memory import vectors
+
+    alive = tmp_path / "alive.png"
+    alive.write_bytes(PNG)
+    broken = tmp_path / "broken.png"
+    broken.write_bytes(PNG)
+    for path in (alive, broken):
+        db.execute(
+            "INSERT INTO attachments(ts, path, filename) VALUES (datetime('now'), ?, 'x.png')",
+            (str(path),),
+        )
+    db.execute("UPDATE attachments SET path = ? WHERE filename = 'x.png' AND path = ?",
+               (str(tmp_path / "нет-такого.png"), str(broken)))
+    missing = vectors.missing(db)
+    assert [item["path"] for item in missing] == [str(alive)]

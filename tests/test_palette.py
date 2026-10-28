@@ -29,10 +29,13 @@ def db(tmp_path):
     conn.close()
 
 
-def _insert_image(conn) -> int:
+def _insert_image(conn, tmp_path) -> int:
+    """Запись о картинке с настоящим файлом: досчёт пропускает битые ссылки."""
+    picture = tmp_path / "a.png"
+    picture.write_bytes(_png((20, 120, 40)))
     cur = conn.execute(
-        "INSERT INTO attachments(ts, path, filename) "
-        "VALUES (datetime('now'), 'data/attachments/a.png', 'a.png')"
+        "INSERT INTO attachments(ts, path, filename) VALUES (datetime('now'), ?, 'a.png')",
+        (str(picture),),
     )
     return int(cur.lastrowid or 0)
 
@@ -100,10 +103,10 @@ def test_an_empty_centroid_is_empty():
     assert palette.centroid([]) == []
 
 
-def test_a_palette_survives_the_database(db):
+def test_a_palette_survives_the_database(db, tmp_path):
     """Палитра лежит в базе рядом с картинкой."""
     conn = db
-    image_id = _insert_image(conn)
+    image_id = _insert_image(conn, tmp_path)
     values = palette.histogram(_png((20, 120, 40)))
     assert values is not None
     palette.save(conn, image_id, values)
@@ -114,10 +117,10 @@ def test_a_palette_survives_the_database(db):
     assert palette.similarity(loaded, values) == pytest.approx(1.0, abs=1e-6)
 
 
-def test_a_palette_of_another_model_is_not_used(db):
+def test_a_palette_of_another_model_is_not_used(db, tmp_path):
     """Отпечаток чужой модели нельзя использовать: он про другое."""
     conn = db
-    image_id = _insert_image(conn)
+    image_id = _insert_image(conn, tmp_path)
     values = palette.histogram(_png((20, 120, 40)))
     assert values is not None
     palette.save(conn, image_id, values)
@@ -125,16 +128,33 @@ def test_a_palette_of_another_model_is_not_used(db):
     assert palette.get(conn, image_id) is None
 
 
-def test_missing_palettes_are_listed(db):
+def test_missing_palettes_are_listed(db, tmp_path):
     """Картинки без палитры видно: их можно досчитать."""
     conn = db
-    first = _insert_image(conn)
-    second = _insert_image(conn)
+    first = _insert_image(conn, tmp_path)
+    second = _insert_image(conn, tmp_path)
     values = palette.histogram(_png((20, 120, 40)))
     assert values is not None
     palette.save(conn, first, values)
     missing = palette.missing(conn)
     assert [item["id"] for item in missing] == [second]
+
+
+def test_broken_pictures_are_not_offered_for_counting(db, tmp_path):
+    """Запись, чей файл исчез, досчёту не подлежит: считать нечего.
+
+    Иначе досчёт застревал бы на битой записи и до живых картинок не
+    доходил.
+    """
+    conn = db
+    alive = _insert_image(conn, tmp_path)
+    broken = _insert_image(conn, tmp_path)
+    conn.execute(
+        "UPDATE attachments SET path = ? WHERE id = ?",
+        (str(tmp_path / "нет-такого.png"), broken),
+    )
+    missing = palette.missing(conn)
+    assert [item["id"] for item in missing] == [alive]
 
 
 def test_old_pictures_get_their_palette_counted(db, tmp_path, monkeypatch):

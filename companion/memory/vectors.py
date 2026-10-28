@@ -13,6 +13,7 @@ import struct
 from array import array
 from typing import Any
 
+from ..channels.attachments import absolute_path
 from . import clip
 
 log = logging.getLogger(__name__)
@@ -115,15 +116,27 @@ def nearest(
 
 
 def missing(conn: sqlite3.Connection, *, limit: int = 20) -> list[dict[str, Any]]:
-    """Картинки, у которых ещё нет отпечатка: их можно досчитать потихоньку."""
+    """Картинки, у которых ещё нет отпечатка: их можно досчитать потихоньку.
+
+    Пропускаются две беды: отпечаток, посчитанный другой моделью (после
+    смены весов его надо пересчитать), и запись, чей файл исчез — иначе
+    досчёт бился бы об одну и ту же битую картинку и не доходил до живых.
+    """
     rows = conn.execute(
         "SELECT a.id, a.path, a.description FROM attachments a "
         "LEFT JOIN image_vectors v ON v.image_id = a.id "
-        "WHERE v.image_id IS NULL AND a.path != '' "
+        "WHERE (v.image_id IS NULL OR v.model != ?) AND a.path != '' "
         "ORDER BY a.importance DESC, a.id DESC LIMIT ?",
-        (int(limit),),
+        (clip.model_key(), max(int(limit) * 4, int(limit))),
     ).fetchall()
-    return [dict(row) for row in rows]
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not absolute_path(str(row["path"])).exists():
+            continue
+        out.append(dict(row))
+        if len(out) >= int(limit):
+            break
+    return out
 
 
 __all__ = ["FORMAT", "decode", "embed_file", "get", "missing", "nearest", "save"]

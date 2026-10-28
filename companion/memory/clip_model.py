@@ -14,6 +14,7 @@ import importlib.util
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +28,27 @@ DIM = 512
 _lock = threading.Lock()
 _model: Any = None
 _preprocess: Any = None
-# Одна неудача — и больше не пытаемся: иначе каждая картинка будет ждать
-# две секунды на импорт, который всё равно не сработает.
+# После неудачи модель какое-то время не трогают: иначе каждая картинка
+# ждала бы импорт, который всё равно не сработает. Потом пробуем снова —
+# сеть или веса могли появиться.
 _failed = False
+_failed_at = 0.0
+_failures = 0
+
+
+def _retry_after_seconds() -> float:
+    """Сколько ждать до следующей попытки поднять модель."""
+    try:
+        from ..config import ClipConfig, load_clip
+
+        return max(1.0, float(load_clip().retry_after_seconds))
+    except Exception:  # noqa: BLE001 - без конфига берём значение по умолчанию
+        try:
+            from ..config import ClipConfig
+
+            return max(1.0, float(ClipConfig().retry_after_seconds))
+        except Exception:  # noqa: BLE001 - конфига нет вовсе
+            return 600.0
 
 
 def model_key() -> str:
@@ -44,7 +63,9 @@ def enabled() -> bool:
 
 def available() -> bool:
     """Есть ли чем считать отпечатки: пакеты на месте и модель не отключена."""
-    if _failed or not enabled():
+    if not enabled():
+        return False
+    if _failed and (time.monotonic() - _failed_at) < _retry_after_seconds():
         return False
     return (
         importlib.util.find_spec("torch") is not None
@@ -68,12 +89,16 @@ def weights_are_cached(cache: Path) -> bool:
 
 def load() -> tuple[Any, Any] | tuple[None, None]:
     """Поднять модель. None — если не вышло (пакетов нет или веса не скачались)."""
-    global _model, _preprocess, _failed
+    global _model, _preprocess, _failed, _failed_at, _failures
     with _lock:
         if _model is not None:
             return _model, _preprocess
         if _failed:
-            return None, None
+            if (time.monotonic() - _failed_at) < _retry_after_seconds():
+                return None, None
+            # Срок вышел: веса или сеть могли появиться — пробуем снова.
+            log.info("CLIP: прошло %s с после неудачи, пробую снова", int(_retry_after_seconds()))
+            _failed = False
         try:
             # Веса — в data/: там они не мешают и не попадают в git. Ставим
             # переменные до импорта: huggingface_hub читает их при загрузке.
@@ -95,10 +120,19 @@ def load() -> tuple[Any, Any] | tuple[None, None]:
             )
             model.eval()
             _model, _preprocess = model, preprocess
+            _failures = 0
             log.info("CLIP готов: %s, отпечаток %d чисел", model_key(), DIM)
         except Exception as exc:  # noqa: BLE001 - без CLIP память работает на словах
             _failed = True
-            log.info("CLIP не поднялся, картинки останутся без отпечатка: %s", exc)
+            _failed_at = time.monotonic()
+            _failures += 1
+            # Предупреждение, а не info: по умолчанию info не видно в логе
+            # сервиса, а молчащий CLIP выглядит как «картинки просто не узнаются».
+            log.warning(
+                "CLIP не поднялся (попытка %d), картинки останутся без отпечатка: %s",
+                _failures,
+                exc,
+            )
             return None, None
         return _model, _preprocess
 

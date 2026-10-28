@@ -15,12 +15,14 @@ import logging
 import re
 import shutil
 import sqlite3
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..channels.attachments import ATTACHMENT_DIR
-from ..db.db import get_kv, set_kv
-from . import palette, profiles, vectors
+from ..channels.attachments import ATTACHMENT_DIR, absolute_path
+from ..db.db import get_kv, set_kv, transaction
+from . import clip, palette, profiles, vectors
 from .store import MemoryFragment
 
 log = logging.getLogger(__name__)
@@ -176,10 +178,7 @@ def _read_bytes(path: str) -> bytes:
     if not path:
         return b""
     try:
-        target = Path(path)
-        if not target.is_absolute():
-            target = Path.cwd() / target
-        return target.read_bytes()
+        return absolute_path(path).read_bytes()
     except OSError:
         return b""
 
@@ -194,10 +193,7 @@ def _file_size(data: bytes, path: str) -> int:
     if data:
         return len(data)
     try:
-        target = Path(path)
-        if not target.is_absolute():
-            target = Path.cwd() / target
-        return int(target.stat().st_size)
+        return int(absolute_path(path).stat().st_size)
     except OSError:
         return 0
 
@@ -214,21 +210,13 @@ def link_image(
     target_id: int | None,
     note: str = "",
 ) -> None:
-    """Связать картинку с сообщением, фактом или проектом — без дублей."""
-    if target_id is None:
-        row = conn.execute(
-            "SELECT 1 FROM image_links WHERE image_id = ? AND kind = ? AND target_id IS NULL",
-            (int(image_id), kind),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT 1 FROM image_links WHERE image_id = ? AND kind = ? AND target_id = ?",
-            (int(image_id), kind, int(target_id)),
-        ).fetchone()
-    if row:
-        return
+    """Связать картинку с сообщением, фактом или проектом — без дублей.
+
+    Дубли защищает уникальный индекс: две одновременные записи проходят
+    мимо «сначала посмотри, потом вставь» иначе.
+    """
     conn.execute(
-        "INSERT INTO image_links(image_id, kind, target_id, note) "
+        "INSERT OR IGNORE INTO image_links(image_id, kind, target_id, note) "
         "VALUES (?, ?, ?, ?)",
         (int(image_id), kind, target_id, str(note or "")[:300]),
     )
@@ -322,10 +310,21 @@ def remember_record_frame(
     if phash_val is None:
         phash_val = ""
     row = conn.execute(
-        "SELECT a.id FROM image_links l JOIN attachments a ON a.id = l.image_id "
+        "SELECT a.id, a.sha256 FROM image_links l JOIN attachments a ON a.id = l.image_id "
         "WHERE l.kind = 'knowledge' AND l.target_id = ? ORDER BY a.id DESC LIMIT 1",
         (int(record_id),),
     ).fetchone()
+    # Отпечаток CLIP считаем до записи в базу: это единственное дорогое
+    # место, и держать ради него запись всей базы нельзя.
+    # Считаем только когда кадр действительно изменился: слежка бьёт
+    # одинаковый кадр каждые пол-минуты, а платить за это CLIP-ом незачем.
+    stale = row is None or str(row["sha256"] or "") != digest
+    vector: list[float] | None = None
+    if stale and payload:
+        try:
+            vector = clip.embed_image(payload)
+        except Exception as exc:  # noqa: BLE001 - отпечаток не важнее кадра
+            log.info("Отпечаток кадра #%s не посчитался: %s", record_id, exc)
     if row is not None:
         image_id = int(row["id"])
         conn.execute(
@@ -344,6 +343,10 @@ def remember_record_frame(
                 image_id,
             ),
         )
+        # Кадр сменился — старый отпечаток описывал бы прежнюю картинку.
+        if vector:
+            vectors.save(conn, image_id, vector)
+            _link_similar(conn, image_id, vector)
     else:
         cur = conn.execute(
             "INSERT INTO attachments(ts, path, filename, mime, sha256, size, description, "
@@ -366,8 +369,8 @@ def remember_record_frame(
         link_image(conn, image_id, "knowledge", int(record_id), note=text[:200])
         # Отпечаток нужен только у первого кадра записи: окно и сцена те же,
         # а каждый новый кадр считается заново только ради смены сцены.
-        vector = _remember_vector(conn, image_id, data)
         if vector:
+            vectors.save(conn, image_id, vector)
             _link_similar(conn, image_id, vector)
     return {"id": image_id, "path": str(path), "description": text}
 
@@ -640,6 +643,255 @@ def remember_missing_palettes(conn: sqlite3.Connection, *, limit: int = 10) -> i
     return done
 
 
+@dataclass
+class PicturePlan:
+    """Картинка, разобранная заранее — до записи в базу.
+
+    Отпечаток CLIP и палитра считаются отдельным шагом (``fill_fingerprints``):
+    это единственное дорогое место во всей операции, и держать ради него
+    запись базы нельзя.
+    """
+
+    path: str
+    payload: bytes
+    filename: str
+    description: str
+    digest: str
+    size: int
+    mime: str
+    phash: str
+    weak: bool
+    importance: float
+    tags: list[str] = field(default_factory=list)
+    known: bool = False
+    vector: list[float] | None = None
+    palette: list[float] | None = None
+
+
+def plan_pictures(
+    conn: sqlite3.Connection,
+    pictures: list[dict[str, Any]],
+    *,
+    importance: float = DEFAULT_IMPORTANCE,
+) -> list[PicturePlan]:
+    """Разобрать присланные картинки — без единой записи в базу.
+
+    Здесь только дешёвые вычисления и чтение: отпечаток файла, pHash, вид
+    картинки и проверка «видели ли мы её раньше». Дорогие отпечатки CLIP
+    считаются после — этот шаг можно унести в отдельный поток.
+    """
+    plans: list[PicturePlan] = []
+    base = max(0.0, min(1.0, float(importance)))
+    for item in pictures or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        data = bytes(item.get("data") or b"")
+        if not path and not data:
+            continue
+        description = str(item.get("description") or "").strip()
+        if not description:
+            description = description_from_note(str(item.get("note") or ""))
+        filename = str(
+            item.get("label") or item.get("filename") or Path(path).name or "картинка"
+        )
+        digest = _digest(data, path)
+        if not digest:
+            continue
+        payload = data or _read_bytes(path)
+        mime = str(item.get("mime") or "").strip()
+        if not mime:
+            from ..channels.attachments import sniff_image_kind
+
+            mime = sniff_image_kind(payload) or ""
+        # «Не разглядела» — это не полноценное воспоминание: важность ниже,
+        # но путь и факт показа остаются, чтобы картинку можно было открыть.
+        weak = (
+            not description
+            or "не разглядела" in description
+            or "не получилось" in description
+        )
+        initial = min(base, 0.35) if weak else base
+        phash_val = phash(payload) if payload else ""
+        if phash_val is None:
+            phash_val = ""
+        known = (
+            conn.execute(
+                "SELECT 1 FROM attachments WHERE sha256 = ? LIMIT 1", (digest,)
+            ).fetchone()
+            is not None
+        )
+        plans.append(
+            PicturePlan(
+                path=path,
+                payload=payload,
+                filename=filename,
+                description=description,
+                digest=digest,
+                size=_file_size(data, path),
+                mime=mime,
+                phash=phash_val,
+                weak=weak,
+                importance=initial,
+                tags=tags_from_description(f"{description} {filename}"),
+                known=known,
+            )
+        )
+    return plans
+
+
+def fill_fingerprints(plans: list[PicturePlan]) -> None:
+    """Посчитать палитру и отпечаток CLIP — самая дорогая часть операции.
+
+    Ни базы, ни файлов здесь нет: только вычисления. Поэтому шаг можно
+    выполнить в отдельном потоке и не держать запись базы.
+
+    CLIP считается только для новых картинок: у повтора отпечаток уже есть,
+    а считать его снова — значит платить временем за то же самое.
+    """
+    for plan in plans:
+        if not plan.payload:
+            continue
+        try:
+            values = palette.histogram(plan.payload)
+        except Exception as exc:  # noqa: BLE001 - палитра не важнее картинки
+            log.info("Палитра не посчиталась: %s", exc)
+            values = None
+        plan.palette = values
+        if plan.known:
+            continue
+        try:
+            plan.vector = clip.embed_image(plan.payload)
+        except Exception as exc:  # noqa: BLE001 - отпечаток не важнее картинки
+            log.info("Отпечаток не посчитался: %s", exc)
+            plan.vector = None
+
+
+def store_pictures(
+    conn: sqlite3.Connection,
+    plans: list[PicturePlan],
+    *,
+    source: str = "",
+    channel: str = "",
+    chat_id: str = "",
+    message_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Записать разобранные картинки в память.
+
+    Вызывается внутри транзакции: записи, связи и отпечатки должны
+    появиться вместе или не появиться вовсе.
+    """
+    out: list[dict[str, Any]] = []
+    for plan in plans:
+        existing = conn.execute(
+            "SELECT id, importance, seen_count, path, description, tags, phash FROM attachments "
+            "WHERE sha256 = ? ORDER BY id DESC LIMIT 1",
+            (plan.digest,),
+        ).fetchone()
+        if existing is not None:
+            seen = int(existing["seen_count"] or 1) + 1
+            # Повтор — слабое подкрепление. Он не воскрешает специально
+            # забытую картинку, но и не даёт важной угаснуть от одного показа.
+            old_importance = float(existing["importance"] or plan.importance)
+            new_importance = min(1.0, max(old_importance, old_importance + 0.02))
+            old_description = str(existing["description"] or "").strip()
+            new_description = (
+                plan.description
+                if len(plan.description) > len(old_description)
+                else old_description
+            )
+            merged_tags = _merge_tags(existing["tags"], plan.tags)
+            conn.execute(
+                "UPDATE attachments SET seen_count = ?, last_seen_ts = datetime('now'), "
+                "message_id = COALESCE(?, message_id), "
+                "path = CASE WHEN path = '' THEN ? ELSE path END, "
+                "description = ?, tags = ?, importance = ? WHERE id = ?",
+                (
+                    seen,
+                    message_id if message_id is not None else None,
+                    plan.path,
+                    new_description,
+                    json.dumps(merged_tags, ensure_ascii=False),
+                    new_importance,
+                    int(existing["id"]),
+                ),
+            )
+            image_id = int(existing["id"])
+            result = {
+                "id": image_id,
+                "description": new_description,
+                "tags": merged_tags,
+                "importance": new_importance,
+                "seen_count": seen,
+                "path": str(existing["path"] or plan.path),
+                "weak": plan.weak,
+            }
+        else:
+            cur = conn.execute(
+                "INSERT INTO attachments(ts, path, filename, mime, sha256, size, "
+                "description, tags, source, channel, chat_id, message_id, importance, "
+                "phash, last_seen_ts) "
+                "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                (
+                    plan.path,
+                    plan.filename,
+                    plan.mime,
+                    plan.digest,
+                    plan.size,
+                    plan.description,
+                    json.dumps(plan.tags, ensure_ascii=False),
+                    str(source or channel or ""),
+                    str(channel or ""),
+                    str(chat_id or ""),
+                    message_id,
+                    plan.importance,
+                    plan.phash,
+                ),
+            )
+            image_id = int(cur.lastrowid or 0)
+            result = {
+                "id": image_id,
+                "description": plan.description,
+                "tags": plan.tags,
+                "importance": plan.importance,
+                "seen_count": 1,
+                "path": plan.path,
+                "weak": plan.weak,
+            }
+        if not image_id:
+            continue
+        if message_id is not None:
+            link_image(conn, image_id, "message", int(message_id))
+        # Отпечаток — только у новой картинки: у повтора он уже есть, а
+        # считать его снова значит платить временем за то же самое.
+        if existing is None:
+            if plan.vector:
+                vectors.save(conn, image_id, plan.vector)
+            if plan.palette:
+                palette.save(conn, image_id, plan.palette)
+            if plan.vector:
+                _link_similar(conn, image_id, plan.vector)
+                # Картинка может быть частью образа сама: узнать её и положить
+                # в опоры дешевле, чем просить об этом модель.
+                profiles.auto_assign(
+                    conn, image_id, plan.vector, palette_values=plan.palette
+                )
+        else:
+            # Повтор: отпечаток уже есть, но образ мог появиться позже —
+            # тогда картинка сама в него вернётся.
+            vector = vectors.get(conn, image_id)
+            if vector:
+                values = palette.get(conn, image_id)
+                if values is None and plan.palette:
+                    palette.save(conn, image_id, plan.palette)
+                    values = plan.palette
+                profiles.auto_assign(
+                    conn, image_id, vector, palette_values=values
+                )
+        out.append(result)
+    return out
+
+
 def remember_pictures(
     conn: sqlite3.Connection,
     pictures: list[dict[str, Any]],
@@ -654,145 +906,21 @@ def remember_pictures(
 
     Повтор узнаётся по sha256: файл мог быть сохранён под другим именем, но
     это та же картинка. Повтор не создаёт вторую запись, а подкрепляет старую.
+
+    Отпечатки считаются до транзакции: CLIP работает в отдельном процессе и
+    может занять секунды, а транзакция держит запись всей базы.
     """
-    out: list[dict[str, Any]] = []
-    base = max(0.0, min(1.0, float(importance)))
-    for item in pictures or []:
-        if not isinstance(item, dict):
-            continue
-        path = str(item.get("path") or "").strip()
-        data = item.get("data") or b""
-        if not path and not data:
-            continue
-        description = str(item.get("description") or "").strip()
-        if not description:
-            description = description_from_note(str(item.get("note") or ""))
-        filename = str(item.get("label") or item.get("filename") or Path(path).name or "картинка")
-        tags = tags_from_description(f"{description} {filename}")
-        digest = _digest(bytes(data), path)
-        if not digest:
-            continue
-        size = _file_size(bytes(data), path)
-        mime = str(item.get("mime") or "").strip()
-        if not mime:
-            from ..channels.attachments import sniff_image_kind
-
-            mime = sniff_image_kind(bytes(data)) or ""
-
-        # «Не разглядела» — это не полноценное воспоминание: важность ниже,
-        # но путь и факт показа остаются, чтобы картинку можно было открыть.
-        weak = not description or "не разглядела" in description or "не получилось" in description
-        initial = min(base, 0.35) if weak else base
-
-        existing = conn.execute(
-            "SELECT id, importance, seen_count, path, description, tags, phash FROM attachments "
-            "WHERE sha256 = ? ORDER BY id DESC LIMIT 1",
-            (digest,),
-        ).fetchone()
-        if existing is not None:
-            seen = int(existing["seen_count"] or 1) + 1
-            # Повтор — слабое подкрепление. Он не воскрешает специально
-            # забытую картинку, но и не даёт важной угаснуть от одного показа.
-            old_importance = float(existing["importance"] or initial)
-            new_importance = min(1.0, max(old_importance, old_importance + 0.02))
-            old_description = str(existing["description"] or "").strip()
-            new_description = description if len(description) > len(old_description) else old_description
-            merged_tags = _merge_tags(existing["tags"], tags)
-            conn.execute(
-                "UPDATE attachments SET seen_count = ?, last_seen_ts = datetime('now'), "
-                "message_id = COALESCE(?, message_id), "
-                "path = CASE WHEN path = '' THEN ? ELSE path END, "
-                "description = ?, tags = ?, importance = ? WHERE id = ?",
-                (
-                    seen,
-                    message_id if message_id is not None else None,
-                    path,
-                    new_description,
-                    json.dumps(merged_tags, ensure_ascii=False),
-                    new_importance,
-                    int(existing["id"]),
-                ),
-            )
-            image_id = int(existing["id"])
-            result = {
-                "id": image_id,
-                "description": new_description,
-                "tags": merged_tags,
-                "importance": new_importance,
-                "seen_count": seen,
-                "path": str(existing["path"] or path),
-                "weak": weak,
-            }
-        else:
-            # pHash — быстрый отпечаток для предфильтрации перед CLIP:
-            # одинаковые картинки дают одинаковый phash, почти одинаковые —
-            # близкие по расстоянию Хэмминга.
-            payload = bytes(data) if data else _read_bytes(path)
-            phash_val = phash(payload) if payload else ""
-            if phash_val is None:
-                phash_val = ""
-            cur = conn.execute(
-                "INSERT INTO attachments(ts, path, filename, mime, sha256, size, "
-                "description, tags, source, channel, chat_id, message_id, importance, "
-                "phash, last_seen_ts) "
-                "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
-                (
-                    path,
-                    filename,
-                    mime,
-                    digest,
-                    size,
-                    description,
-                    json.dumps(tags, ensure_ascii=False),
-                    str(source or channel or ""),
-                    str(channel or ""),
-                    str(chat_id or ""),
-                    message_id,
-                    initial,
-                    phash_val,
-                ),
-            )
-            image_id = int(cur.lastrowid or 0)
-            result = {
-                "id": image_id,
-                "description": description,
-                "tags": tags,
-                "importance": initial,
-                "seen_count": 1,
-                "path": path,
-                "weak": weak,
-            }
-        if message_id is not None:
-            link_image(conn, image_id, "message", int(message_id))
-        # Отпечаток — только у новой картинки: у повтора он уже есть, а
-        # считать его снова значит платить временем за то же самое.
-        if result["id"] and existing is None:
-            payload = _payload(bytes(data), path)
-            vector = _remember_vector(conn, int(result["id"]), payload)
-            values = _remember_palette(conn, int(result["id"]), payload)
-            if vector:
-                _link_similar(conn, int(result["id"]), vector)
-                # Картинка может быть частью образа сама: узнать её и положить
-                # в опоры дешевле, чем просить об этом модель.
-                profiles.auto_assign(
-                    conn, int(result["id"]), vector, palette_values=values
-                )
-        elif result["id"]:
-            # Повтор: отпечаток уже есть, но образ мог появиться позже —
-            # тогда картинка сама в него вернётся.
-            vector = vectors.get(conn, int(result["id"]))
-            if vector:
-                values = palette.get(conn, int(result["id"]))
-                if values is None:
-                    values = _remember_palette(
-                        conn, int(result["id"]), _payload(bytes(data), path)
-                    )
-                profiles.auto_assign(
-                    conn, int(result["id"]), vector, palette_values=values
-                )
-        if result["id"]:
-            out.append(result)
-    return out
+    plans = plan_pictures(conn, pictures, importance=importance)
+    fill_fingerprints(plans)
+    with transaction(conn):
+        return store_pictures(
+            conn,
+            plans,
+            source=source,
+            channel=channel,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
 
 
 def link_recent_images_to_facts(
@@ -941,24 +1069,24 @@ def set_image_importance(
     return dict(fresh) if fresh is not None else None
 
 
-def _move_to_trash(path: str, trash_dir: str) -> None:
-    """Убрать файл из рабочей папки, не выходя за её пределы."""
+def _move_to_trash(path: str, trash_dir: str) -> bool:
+    """Убрать файл из рабочей папки, не выходя за её пределы.
+
+    True — файл убран. False — он остался на месте: его нет, он лежит вне
+    папки вложений или перенос не удался.
+    """
     if not path:
-        return
-    target = Path(path)
-    if not target.is_absolute():
-        target = Path.cwd() / target
+        return False
+    target = absolute_path(path)
     try:
         target = target.resolve()
-        root = Path(ATTACHMENT_DIR).resolve()
+        root = absolute_path(ATTACHMENT_DIR).resolve()
     except OSError:
-        return
+        return False
     if root not in target.parents or not target.exists():
-        return
+        return False
     try:
-        folder = Path(trash_dir)
-        if not folder.is_absolute():
-            folder = Path.cwd() / folder
+        folder = absolute_path(trash_dir)
         folder.mkdir(parents=True, exist_ok=True)
         dest = folder / target.name
         index = 1
@@ -968,14 +1096,24 @@ def _move_to_trash(path: str, trash_dir: str) -> None:
         shutil.move(str(target), str(dest))
     except OSError as exc:
         log.info("Картинку не убрала в мусорку: %s", exc)
+        return False
+    return True
 
 
 def forget_image(conn: sqlite3.Connection, image_id: int, trash_dir: str) -> bool:
+    """Забыть картинку: сначала запись, потом файл.
+
+    Обратный порядок оставлял после сбоя строку, указывающую на уже
+    удалённый файл. Поэтому запись убирают целиком (вместе со связями), и
+    только потом отправляют файл в мусорку. Если файл перенести не удалось,
+    он остаётся сиротой — заберёт ночная сверка.
+    """
     row = conn.execute("SELECT id, path FROM attachments WHERE id = ?", (int(image_id),)).fetchone()
     if row is None:
         return False
+    with transaction(conn):
+        conn.execute("DELETE FROM attachments WHERE id = ?", (int(image_id),))
     _move_to_trash(str(row["path"] or ""), trash_dir)
-    conn.execute("DELETE FROM attachments WHERE id = ?", (int(image_id),))
     return True
 
 
@@ -993,19 +1131,100 @@ def decay_images(
     ниже порога забывания запись и файл уходят в мусорку, но не стираются
     молча из истории чата.
     """
-    conn.execute(
-        "UPDATE attachments SET importance = ROUND(importance * ?, 3) "
-        "WHERE pinned = 0 AND importance < ?",
-        (float(factor), float(unforgettable)),
-    )
-    rows = conn.execute(
-        "SELECT id, path FROM attachments WHERE pinned = 0 AND importance < ?",
-        (float(forget),),
-    ).fetchall()
+    with transaction(conn):
+        conn.execute(
+            "UPDATE attachments SET importance = ROUND(importance * ?, 3) "
+            "WHERE pinned = 0 AND importance < ?",
+            (float(factor), float(unforgettable)),
+        )
+        rows = conn.execute(
+            "SELECT id, path FROM attachments WHERE pinned = 0 AND importance < ?",
+            (float(forget),),
+        ).fetchall()
+        for row in rows:
+            conn.execute("DELETE FROM attachments WHERE id = ?", (int(row["id"]),))
+    # Файлы — после commit: оборванная уборка не должна оставить запись,
+    # указывающую на уже нетронутый или уже исчезнувший файл.
     for row in rows:
         _move_to_trash(str(row["path"] or ""), trash_dir)
-        conn.execute("DELETE FROM attachments WHERE id = ?", (int(row["id"]),))
     return len(rows)
+
+
+def reconcile_attachments(
+    conn: sqlite3.Connection,
+    trash_dir: str,
+    *,
+    grace_minutes: float = 60.0,
+) -> dict[str, int]:
+    """Сверить файлы на диске с записями в базе.
+
+    Файл без записи — сирота: он занимает место, но память о нём ничего не
+    знает (так бывает, когда запись откатилась, а файл уже сохранили).
+    Запись без файла — битая ссылка: картинку не открыть, и досчёт
+    отпечатков бьётся об неё снова и снова.
+
+    Возвращает: сколько сирот убрали и сколько битых ссылок нашли.
+    """
+    known: set[str] = set()
+    for row in conn.execute("SELECT path FROM attachments WHERE path != ''").fetchall():
+        try:
+            known.add(str(absolute_path(str(row["path"])).resolve()).lower())
+        except OSError:
+            continue
+    orphans = 0
+    root = absolute_path(ATTACHMENT_DIR)
+    if root.is_dir():
+        now = time.time()
+        for item in sorted(root.iterdir()):
+            if not item.is_file():
+                continue
+            try:
+                resolved = str(item.resolve()).lower()
+                age_minutes = (now - item.stat().st_mtime) / 60.0
+            except OSError:
+                continue
+            if resolved in known:
+                continue
+            # Свежий файл мог ещё не попасть в базу: не спешим.
+            if age_minutes < float(grace_minutes):
+                continue
+            if _move_to_trash(str(item), trash_dir):
+                orphans += 1
+    missing = 0
+    for row in conn.execute("SELECT id, path FROM attachments WHERE path != ''").fetchall():
+        if not absolute_path(str(row["path"])).exists():
+            missing += 1
+    return {"orphans": orphans, "missing": missing}
+
+
+def prune_dangling_links(conn: sqlite3.Connection) -> int:
+    """Убрать связи картинок на то, чего больше нет.
+
+    Связи живут своей таблицей, и удаление факта или записи знаний не
+    трогало их: со временем в таблице копились ссылки в никуда.
+    """
+    removed = 0
+    cur = conn.execute(
+        "DELETE FROM image_links WHERE kind = 'fact' AND target_id IS NOT NULL "
+        "AND target_id NOT IN (SELECT id FROM facts)"
+    )
+    removed += int(cur.rowcount or 0)
+    cur = conn.execute(
+        "DELETE FROM image_links WHERE kind = 'knowledge' AND target_id IS NOT NULL "
+        "AND target_id NOT IN (SELECT id FROM knowledge)"
+    )
+    removed += int(cur.rowcount or 0)
+    cur = conn.execute(
+        "DELETE FROM image_links WHERE kind = 'project' AND target_id IS NOT NULL "
+        "AND target_id NOT IN (SELECT id FROM projects)"
+    )
+    removed += int(cur.rowcount or 0)
+    cur = conn.execute(
+        "DELETE FROM image_links WHERE kind = 'profile' AND target_id IS NOT NULL "
+        "AND target_id NOT IN (SELECT id FROM character_profiles)"
+    )
+    removed += int(cur.rowcount or 0)
+    return removed
 
 
 def apply_image_emotion(

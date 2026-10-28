@@ -39,18 +39,24 @@ def main() -> int:
     if stdin is None or stdout is None:
         return 1
     while True:
-        header = _read_exact(stdin, 4)
-        if len(header) < 4:
-            return 0
-        size = int.from_bytes(header, "little")
-        payload = _read_exact(stdin, size)
-        if len(payload) < size:
-            return 0
-        vector = clip_model.embed(payload)
-        reply = json.dumps({"vector": vector}).encode("utf-8")
-        stdout.write(len(reply).to_bytes(4, "little"))
-        stdout.write(reply)
-        stdout.flush()
+        try:
+            header = _read_exact(stdin, 4)
+            if len(header) < 4:
+                return 0
+            size = int.from_bytes(header, "little")
+            payload = _read_exact(stdin, size)
+            if len(payload) < size:
+                return 0
+            vector = clip_model.embed(payload)
+            reply = json.dumps({"vector": vector}).encode("utf-8")
+            stdout.write(len(reply).to_bytes(4, "little"))
+            stdout.write(reply)
+            stdout.flush()
+        except Exception as exc:  # noqa: BLE001 - падение должно быть видно
+            # Раньше работник просто умирал, а stderr уходил в никуда: отказ
+            # выглядел как «CLIP молчит». Теперь причина видна в логе сервиса.
+            print(f"Работник CLIP упал: {exc}", file=sys.stderr, flush=True)
+            return 1
 
 
 if __name__ == "__main__":

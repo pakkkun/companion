@@ -29,6 +29,8 @@ import struct
 from array import array
 from typing import Any
 
+from ..channels.attachments import absolute_path
+
 log = logging.getLogger(__name__)
 
 # Разбиение гистограммы. Оттенок важнее: именно он отличает «зелёный лес»
@@ -148,15 +150,27 @@ def get(conn: sqlite3.Connection, image_id: int) -> list[float] | None:
 
 
 def missing(conn: sqlite3.Connection, *, limit: int = 20) -> list[dict[str, Any]]:
-    """Картинки без палитры: их можно досчитать потихоньку."""
+    """Картинки без палитры: их можно досчитать потихоньку.
+
+    Пропускаются палитры чужой модели (после смены гистограммы их надо
+    пересчитать) и записи, чей файл исчез: считать нечего, иначе досчёт
+    застревал бы на битой записи.
+    """
     rows = conn.execute(
         "SELECT a.id, a.path FROM attachments a "
         "LEFT JOIN image_palettes p ON p.image_id = a.id "
-        "WHERE p.image_id IS NULL AND a.path != '' "
+        "WHERE (p.image_id IS NULL OR p.model != ?) AND a.path != '' "
         "ORDER BY a.importance DESC, a.id DESC LIMIT ?",
-        (int(limit),),
+        (MODEL, max(int(limit) * 4, int(limit))),
     ).fetchall()
-    return [dict(row) for row in rows]
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not absolute_path(str(row["path"])).exists():
+            continue
+        out.append(dict(row))
+        if len(out) >= int(limit):
+            break
+    return out
 
 
 def dominant_bins(palette: list[float], count: int = 3) -> list[int]:

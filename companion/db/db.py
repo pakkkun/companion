@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import sqlite3
 from collections.abc import Iterator
@@ -156,6 +157,96 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # Палитра — второй признак образа (локация, стиль, предмет).
         conn.executescript(_PALETTE_SCHEMA)
         log.info("База обновлена: добавлены палитры картинок")
+    _migrate_image_dedup(conn)
+
+
+def _merge_attachment(conn: sqlite3.Connection, keeper: int, duplicate: int) -> None:
+    """Слить две записи об одном файле в одну.
+
+    Связи и опоры переносятся на сохраняемую запись, отпечаток берётся из
+    дубля, если у сохраняемой его ещё нет. Сам дубль удаляется: с его
+    отпечатками, палитрой и связями — всё это уносит каскад.
+    """
+    if (
+        conn.execute(
+            "SELECT 1 FROM image_vectors WHERE image_id = ?", (keeper,)
+        ).fetchone()
+        is None
+    ):
+        conn.execute(
+            "INSERT OR IGNORE INTO image_vectors(image_id, model, dim, vector, ts) "
+            "SELECT ?, model, dim, vector, ts FROM image_vectors WHERE image_id = ?",
+            (keeper, duplicate),
+        )
+    if (
+        conn.execute(
+            "SELECT 1 FROM image_palettes WHERE image_id = ?", (keeper,)
+        ).fetchone()
+        is None
+    ):
+        conn.execute(
+            "INSERT OR IGNORE INTO image_palettes(image_id, model, dim, palette, ts) "
+            "SELECT ?, model, dim, palette, ts FROM image_palettes WHERE image_id = ?",
+            (keeper, duplicate),
+        )
+    for link in conn.execute(
+        "SELECT kind, target_id, note FROM image_links WHERE image_id = ?",
+        (duplicate,),
+    ).fetchall():
+        conn.execute(
+            "INSERT OR IGNORE INTO image_links(image_id, kind, target_id, note) "
+            "VALUES (?, ?, ?, ?)",
+            (keeper, link["kind"], link["target_id"], link["note"]),
+        )
+    conn.execute("DELETE FROM image_links WHERE image_id = ?", (duplicate,))
+    conn.execute(
+        "INSERT OR IGNORE INTO character_profile_images(profile_id, image_id, ts) "
+        "SELECT profile_id, ?, ts FROM character_profile_images WHERE image_id = ?",
+        (keeper, duplicate),
+    )
+    conn.execute("DELETE FROM character_profile_images WHERE image_id = ?", (duplicate,))
+    conn.execute("DELETE FROM attachments WHERE id = ?", (duplicate,))
+
+
+def _migrate_image_dedup(conn: sqlite3.Connection) -> None:
+    """Схлопнуть дубли картинок и запретить их появление.
+
+    Старые базы могли получить две записи об одном файле: дедуп по sha256
+    искал «сначала SELECT, потом INSERT», и две одновременные записи
+    проходили мимо него. Теперь отпечаток защищён уникальным индексом, а
+    связи — тоже, и гонка больше не создаёт второй записи.
+    """
+    groups = conn.execute(
+        "SELECT sha256 FROM attachments WHERE sha256 != '' "
+        "GROUP BY sha256 HAVING COUNT(*) > 1"
+    ).fetchall()
+    for group in groups:
+        digest = str(group["sha256"] or "")
+        rows = conn.execute(
+            "SELECT id FROM attachments WHERE sha256 = ? ORDER BY id", (digest,)
+        ).fetchall()
+        keeper = int(rows[0]["id"])
+        for extra in rows[1:]:
+            _merge_attachment(conn, keeper, int(extra["id"]))
+        log.info("База обновлена: дубли картинки %s схлопнуты", digest[:12])
+    # Дубли связей: та же гонка, только в image_links.
+    conn.execute(
+        "DELETE FROM image_links WHERE id NOT IN ("
+        "SELECT MIN(id) FROM image_links GROUP BY image_id, kind, COALESCE(target_id, -1)"
+        ")"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_sha_unique "
+        "ON attachments(sha256) WHERE sha256 != ''"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_image_links_unique "
+        "ON image_links(image_id, kind, target_id) WHERE target_id IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_image_links_unique_null "
+        "ON image_links(image_id, kind) WHERE target_id IS NULL"
+    )
 
 
 def _migrate_profiles(conn: sqlite3.Connection) -> None:
@@ -165,18 +256,25 @@ def _migrate_profiles(conn: sqlite3.Connection) -> None:
     «NOT NULL UNIQUE» на пустое имя и нельзя добавить колонку с ограничением.
     Пересоздание идёт при выключенных внешних ключах, иначе удаление старой
     таблицы стёрло бы связи с картинками.
+
+    Всё пересоздание — одна транзакция: если процесс упадёт между удалением
+    старой таблицы и переименованием новой, образы останутся на месте.
     """
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(character_profiles)")}
     if "kind" in columns:
         return
-    conn.commit()
+    # PRAGMA foreign_keys нельзя менять внутри транзакции, поэтому выключаем
+    # его до BEGIN и возвращаем как было.
     conn.execute("PRAGMA foreign_keys = OFF")
     # legacy_alter_table: не трогать ссылки на таблицу в других таблицах —
     # после переименования имя и так станет прежним.
     conn.execute("PRAGMA legacy_alter_table = ON")
     try:
+        # BEGIN/COMMIT внутри скрипта: executescript сам по себе транзакцию не
+        # оборачивает, и падение на середине оставило бы базу без таблицы.
         conn.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE character_profiles_new (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 name       TEXT UNIQUE,
@@ -190,25 +288,70 @@ def _migrate_profiles(conn: sqlite3.Connection) -> None:
                 FROM character_profiles;
             DROP TABLE character_profiles;
             ALTER TABLE character_profiles_new RENAME TO character_profiles;
+            COMMIT;
             """
         )
+    except Exception:
+        # Откат: старая таблица с образами остаётся на месте.
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.execute("PRAGMA legacy_alter_table = OFF")
         conn.execute("PRAGMA foreign_keys = ON")
     log.info("База обновлена: у образов появился вид, имя может быть пустым")
 
 
+# Счётчик имён точек сохранения: они должны быть разными, иначе вложенный
+# откат съел бы чужую точку.
+_savepoint_counter = itertools.count(1)
+
+
+def _rollback_quietly(conn: sqlite3.Connection, nested: bool, savepoint: str) -> None:
+    """Откатить транзакцию, не затерев исходную ошибку.
+
+    Откат — служебное действие: если он сам падает, настоящая причина сбоя
+    должна остаться видимой, а не потеряться в «rollback failed».
+    """
+    try:
+        if nested:
+            conn.execute(f"ROLLBACK TO {savepoint}")
+            conn.execute(f"RELEASE {savepoint}")
+        elif conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        log.exception("Не удалось откатить транзакцию")
+
+
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Атомарный блок записи; при исключении — откат."""
-    conn.execute("BEGIN IMMEDIATE")
+    """Атомарный блок записи; при исключении — откат.
+
+    Вложенный вызов не открывает вторую транзакцию (SQLite так не умеет):
+    вместо неё ставится точка сохранения, и откат внутреннего блока не уносит
+    изменения внешнего. Ошибка COMMIT тоже означает откат — иначе соединение
+    осталось бы внутри незакрытой транзакции и следующая запись падала бы с
+    «cannot start a transaction within a transaction».
+    """
+    nested = conn.in_transaction
+    savepoint = f"companion_sp_{next(_savepoint_counter)}"
+    if nested:
+        conn.execute(f"SAVEPOINT {savepoint}")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
     except Exception:
-        conn.execute("ROLLBACK")
+        _rollback_quietly(conn, nested, savepoint)
         raise
-    else:
-        conn.execute("COMMIT")
+    try:
+        if nested:
+            conn.execute(f"RELEASE {savepoint}")
+        else:
+            conn.execute("COMMIT")
+    except Exception:
+        _rollback_quietly(conn, nested, savepoint)
+        raise
 
 
 # --- Небольшие хелперы, чтобы не таскать cursor по всему коду ------------------

@@ -41,17 +41,25 @@ MODEL_NAME = clip_model.MODEL_NAME
 PRETRAINED = clip_model.PRETRAINED
 DIM = clip_model.DIM
 
-# Сколько ждём ответа работника: холодный старт (импорт Torch и веса) —
-# около десяти секунд, сам кадр считается доли секунды.
-WORKER_TIMEOUT = 90.0
-# Сколько ждём, пока работник поднимется, до того как признаем его мёртвым.
-START_TIMEOUT = 120.0
-
 _lock = threading.RLock()
 _worker: subprocess.Popen[bytes] | None = None
 # Когда последний раз брали картинку: по этому считаем простой.
 _last_used_at = 0.0
 _killer: threading.Thread | None = None
+
+
+def _worker_timeout() -> float:
+    """Сколько ждём ответа работника: холодный старт (импорт Torch и веса) —
+    около десяти секунд, сам кадр считается доли секунды.
+    """
+    try:
+        from ..config import load_clip
+
+        return max(5.0, float(load_clip().worker_timeout_seconds))
+    except Exception:  # noqa: BLE001 - без конфига берём значение по умолчанию
+        from ..config import ClipConfig
+
+        return max(5.0, float(ClipConfig().worker_timeout_seconds))
 
 
 def model_key() -> str:
@@ -133,6 +141,24 @@ def _kill_tree(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _pump_stderr(process: subprocess.Popen[bytes]) -> None:
+    """Перекладывать stderr работника в лог сервиса.
+
+    Раньше stderr уходил в никуда: падение работника выглядело как «CLIP
+    просто молчит». Теперь причина видна.
+    """
+    stream = process.stderr
+    if stream is None:
+        return
+    try:
+        for line in iter(stream.readline, b""):
+            text = line.decode("utf-8", "replace").strip()
+            if text:
+                log.warning("Работник CLIP: %s", text)
+    except (OSError, ValueError):
+        pass
+
+
 def _stop_worker() -> None:
     """Закончить работника: процесс уходит, память уходит с ним."""
     global _worker
@@ -181,16 +207,21 @@ def _start_worker() -> bool:
             _worker_command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             cwd=str(root),
             env=env,
             # Сервис живёт без окна консоли: работник не должен открывать своё.
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
-        log.info("Работник CLIP не поднялся: %s", exc)
+        log.warning("Работник CLIP не поднялся: %s", exc)
         _worker = None
         return False
+    # stderr читаем отдельным потоком: иначе причина падения пропадала бы,
+    # а переполненная труба могла бы подвесить работника.
+    threading.Thread(
+        target=_pump_stderr, args=(_worker,), name="clip-stderr", daemon=True
+    ).start()
     log.info("Работник CLIP поднят: pid %s", _worker.pid)
     _start_killer()
     return True
@@ -243,10 +274,10 @@ def embed_image(data: bytes) -> list[float] | None:
     with _lock:
         if not _start_worker():
             return None
-        reply = _ask(data, WORKER_TIMEOUT)
+        reply = _ask(data, _worker_timeout())
         if reply is None:
             # Работник завис или умер: следующий кадр получит свежего.
-            log.info("Работник CLIP не ответил, поднимаю нового")
+            log.warning("Работник CLIP не ответил, поднимаю нового")
             _stop_worker()
             return None
     vector = reply.get("vector")

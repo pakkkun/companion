@@ -52,6 +52,7 @@ class Dreamer:
         forgotten = self._forget_low()
         corrections = self._purge_corrections()
         retracted = self._purge_retracted()
+        housekeeping = self._housekeeping()
         # Ночная копия базы и уборка старых снимков: сон — единственный момент,
         # когда никто не работает с базой.
         backup = self._backup()
@@ -75,7 +76,7 @@ class Dreamer:
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, "
             "картинок забыто: %d, пометок убрано: %d, "
             "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
-            "без свидетельств %d, знаний: %d%s",
+            "без свидетельств %d, знаний: %d, сирот: %d, старых реплик: %d%s",
             today,
             stats["messages"],
             forgotten,
@@ -87,6 +88,8 @@ class Dreamer:
             int(audit.get("duplicates", 0)),
             int(audit.get("ungrounded", 0)),
             int(knowledge.get("updated", 0)) + int(knowledge.get("moved", 0)),
+            int(housekeeping.get("orphans", 0)),
+            int(housekeeping.get("messages", 0)),
             disk_note,
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
@@ -312,6 +315,39 @@ class Dreamer:
         except Exception as exc:  # noqa: BLE001 - сон не должен падать из-за уборки
             log.info("Уборка картинок не вышла: %s", exc)
             return 0
+
+    def _housekeeping(self) -> dict[str, int]:
+        """Уборка места: файлы-сироты, связи в никуда, старая переписка.
+
+        Всё это копится незаметно: файлы без записей занимают диск, связи
+        на удалённые факты — базу, а переписка растёт без графика.
+        """
+        from .images import prune_dangling_links, reconcile_attachments
+
+        result = {"orphans": 0, "missing": 0, "links": 0, "messages": 0}
+        try:
+            result.update(
+                reconcile_attachments(
+                    self.conn,
+                    trash_dir=str(self.config.memory.image_trash_dir),
+                    grace_minutes=float(self.config.memory.image_orphan_grace_minutes),
+                )
+            )
+            result["links"] = prune_dangling_links(self.conn)
+        except Exception as exc:  # noqa: BLE001 - сон не должен падать из-за уборки
+            log.info("Сверка картинок не вышла: %s", exc)
+        try:
+            cutoff = db_ts(
+                datetime.now(UTC)
+                - timedelta(days=int(self.config.memory.keep_messages_days))
+            )
+            cur = self.conn.execute(
+                "DELETE FROM messages WHERE ts < ?", (cutoff,)
+            )
+            result["messages"] = int(cur.rowcount or 0)
+        except Exception as exc:  # noqa: BLE001 - сон не должен падать из-за уборки
+            log.info("Старая переписка не убралась: %s", exc)
+        return result
 
     def _prune_old(self) -> None:
         """Старое забывается, но не выбрасывается молча."""

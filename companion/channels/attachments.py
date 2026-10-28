@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..config import REPO_ROOT
 from ..machine.screen import PEOPLE_RULES
 
 log = logging.getLogger(__name__)
@@ -72,6 +73,19 @@ SCREENSHOT_DIR = "data/screenshots"
 def image_dirs() -> tuple[str, ...]:
     """Папки, из которых можно перечитать картинку."""
     return (ATTACHMENT_DIR, SCREENSHOT_DIR)
+
+
+def absolute_path(path: str) -> Path:
+    """Путь к файлу: относительный — от корня репозитория.
+
+    Раньше относительный путь разбирался от текущего каталога, и память о
+    картинках зависела от того, откуда запустили сервис: из папки проекта
+    картинка читалась, а из Планировщика — нет.
+    """
+    target = Path(str(path or ""))
+    if target.is_absolute():
+        return target
+    return REPO_ROOT / target
 
 DESCRIBE_ASK = (
     "Опиши эту картинку по-русски: что на ней изображено, какой текст на ней "

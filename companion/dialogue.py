@@ -1337,6 +1337,23 @@ class Dialogue:
         silence_seconds = self._silence_before_turn()
 
         image_rows: list[dict[str, Any]] = []
+        plans: list[Any] = []
+        if picture and picture.get("items"):
+            from .memory import images as image_memory
+
+            try:
+                # Отпечатки CLIP считаются ДО транзакции: это единственное
+                # дорогое место во всей операции, а транзакция держит запись
+                # всей базы. Считаем в отдельном потоке, чтобы ход не стоял.
+                plans = image_memory.plan_pictures(
+                    self.conn,
+                    list(picture.get("items") or []),
+                    importance=self.config.memory.image_importance,
+                )
+                await asyncio.to_thread(image_memory.fill_fingerprints, plans)
+            except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
+                log.info("Отпечатки картинок не посчитались: %s", exc)
+                plans = []
         with transaction(self.conn):
             user_message_id = save_message(
                 self.conn,
@@ -1350,18 +1367,17 @@ class Dialogue:
             )
             # Картинки запоминаем вместе с репликой: в описании, тегах и с
             # числом показов. По нему видно, повторная это картинка или новая.
-            if picture and picture.get("items"):
-                from .memory.images import remember_pictures
+            if plans:
+                from .memory import images as image_memory
 
                 try:
-                    image_rows = remember_pictures(
+                    image_rows = image_memory.store_pictures(
                         self.conn,
-                        list(picture.get("items") or []),
+                        plans,
                         source=channel,
                         channel=channel,
                         chat_id=chat_id,
                         message_id=user_message_id,
-                        importance=self.config.memory.image_importance,
                     )
                 except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
                     log.info("Картинку не запомнила: %s", exc)
