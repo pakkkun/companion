@@ -74,12 +74,22 @@ class PathsConfig:
     db_file: Path
     logs_dir: Path
     screenshots_dir: Path
+    # Мусор и загрузки. Мусор — то, что забыли (картинки, файлы), загрузки —
+    # то, что она скачала. Обе папки растут сами по себе, поэтому у них есть
+    # свой срок жизни.
+    trash_dir: Path
+    downloads_dir: Path
     # Сколько снимков экрана хранить. Старые — в мусор: они не нужны ей,
     # а папка растёт без удержания.
     screenshots_keep: int = 40
     # Сколько гигабайт она может занимать на диске. После этого — предупреждение
     # в панели и в логе: лишнее она чистит сама, но человек должен знать.
     disk_limit_gb: float = 10.0
+    # Сколько дней лежат файлы в мусоре и в загрузках. Ноль или меньше —
+    # не трогать ничего: уборка не должна превращаться в массовую потерю
+    # из-за забытой настройки.
+    trash_keep_days: int = 30
+    downloads_keep_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -846,8 +856,12 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
         db_file=_resolve(root, str(paths_raw.get("db_file", "data/companion.db"))),
         logs_dir=_resolve(root, str(paths_raw.get("logs_dir", "data/logs"))),
         screenshots_dir=_resolve(root, str(paths_raw.get("screenshots_dir", "data/screenshots"))),
+        trash_dir=_resolve(root, str(paths_raw.get("trash_dir", "data/trash"))),
+        downloads_dir=_resolve(root, str(paths_raw.get("downloads_dir", "data/downloads"))),
         screenshots_keep=int(paths_raw.get("screenshots_keep", 40)),
         disk_limit_gb=float(paths_raw.get("disk_limit_gb", 10.0)),
+        trash_keep_days=int(paths_raw.get("trash_keep_days", 30)),
+        downloads_keep_days=int(paths_raw.get("downloads_keep_days", 30)),
     )
 
     channels_raw = _sub(raw, "channels")

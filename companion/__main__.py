@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .config import load_config, load_env
+from .core.clock import db_ts
 from .logging_setup import setup_logging
 from .version import __version__
 
@@ -126,6 +128,16 @@ def main(argv: list[str] | None = None) -> int:
     p_reset = sub.add_parser("reset", help="очистить память, факты и биографию")
     p_reset.add_argument("--yes", action="store_true", help="без этого вопроса не будет")
     p_reset.set_defaults(func=_reset)
+
+    p_cleanup = sub.add_parser(
+        "cleanup", help="убрать по возрасту: журнал вызовов, мусор и загрузки"
+    )
+    p_cleanup.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="только показать, что уйдёт (ничего не удалять)",
+    )
+    p_cleanup.set_defaults(func=_cleanup)
 
     p_profile = sub.add_parser(
         "profile", help="образы: завести, наполнить опорами, проверить"
@@ -400,6 +412,75 @@ def _reset(args: argparse.Namespace) -> int:
     if report["notes"]:
         print(f"  дневник: убрано файлов {len(report['notes'])}")
     return 0
+
+
+def _cleanup(args: argparse.Namespace) -> int:
+    """Уборка по возрасту: журнал вызовов, мусор и загрузки.
+
+    Обычно это делает ночной сон, но иногда нужно руками: например, перед
+    копией проекта. `--dry-run` показывает, что уйдёт, и ничего не трогает.
+    """
+    from .db.db import connect, init_db
+    from .memory.cleanup import prune_files, prune_tool_audit
+
+    load_env()
+    cfg = load_config()
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
+
+    audit = cfg.tool_policy.get("audit") or {}
+    audit_days = int(audit.get("keep_days", 0) or 0)
+    print(
+        f"Журнал вызовов: старше {audit_days} дн.  "
+        f"Мусор: старше {cfg.paths.trash_keep_days} дн.  "
+        f"Загрузки: старше {cfg.paths.downloads_keep_days} дн."
+    )
+
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        if args.dry_run:
+            old = conn.execute(
+                "SELECT COUNT(*) AS c FROM tool_audit WHERE ts < ?",
+                (db_ts(datetime.now(UTC) - timedelta(days=audit_days)),),
+            ).fetchone()
+            print(f"  записей журнала уйдёт: {int(old['c'] if old else 0)}")
+        else:
+            print(f"  записей журнала убрано: {prune_tool_audit(conn, audit_days)}")
+    finally:
+        conn.close()
+
+    for label, folder, days in (
+        ("мусора", cfg.paths.trash_dir, cfg.paths.trash_keep_days),
+        ("загрузок", cfg.paths.downloads_dir, cfg.paths.downloads_keep_days),
+    ):
+        if args.dry_run:
+            count = _count_older_than(folder, days)
+            print(f"  файлов {label} уйдёт: {count}")
+        else:
+            print(f"  файлов {label} убрано: {prune_files(folder, days)}")
+    return 0
+
+
+def _count_older_than(folder: Path, days: int) -> int:
+    """Сколько файлов в папке старше срока: для `--dry-run` ничего не трогаем."""
+    if days <= 0 or not Path(folder).exists():
+        return 0
+    cutoff = (datetime.now(UTC) - timedelta(days=days)).timestamp()
+    total = 0
+    for entry in Path(folder).rglob("*"):
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.stat().st_mtime < cutoff:
+                total += 1
+        except OSError:
+            continue
+    return total
 
 
 def _memory_check(args: argparse.Namespace) -> int:

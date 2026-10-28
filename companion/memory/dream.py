@@ -64,6 +64,9 @@ class Dreamer:
             if cleanup_ok
             else {"orphans": 0, "missing": 0, "links": 0, "messages": 0}
         )
+        # Уборка по возрасту: журнал вызовов, мусор и загрузки.
+        audit_rows = self._prune_audit()
+        pruned_files = self._prune_files()
         # Ночная копия базы и уборка старых снимков: сон — единственный момент,
         # когда никто не работает с базой.
         backup = self._backup() if cleanup_ok else ""
@@ -87,7 +90,8 @@ class Dreamer:
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, "
             "картинок забыто: %d, пометок убрано: %d, "
             "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
-            "без свидетельств %d, знаний: %d, сирот: %d, старых реплик: %d%s",
+            "без свидетельств %d, знаний: %d, сирот: %d, старых реплик: %d, "
+            "журнала убрано: %d, мусора на диске: %d, загрузок: %d%s",
             today,
             stats["messages"],
             forgotten,
@@ -101,6 +105,9 @@ class Dreamer:
             int(knowledge.get("updated", 0)) + int(knowledge.get("moved", 0)),
             int(housekeeping.get("orphans", 0)),
             int(housekeeping.get("messages", 0)),
+            audit_rows,
+            int(pruned_files.get("trash", 0)),
+            int(pruned_files.get("downloads", 0)),
             disk_note,
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
@@ -354,6 +361,45 @@ class Dreamer:
         except Exception as exc:  # noqa: BLE001 - сон не должен падать из-за уборки
             log.info("Уборка картинок не вышла: %s", exc)
             return 0
+
+    def _prune_audit(self) -> int:
+        """Журнал вызовов инструментов: за полугодом он уже археология.
+
+        Срок берётся из `tools_policy.yaml` (`audit.keep_days`) — раньше этот
+        ключ там стоял, но никто его не читал, и журнал рос бесконечно.
+        """
+        audit = self.config.tool_policy.get("audit") or {}
+        keep_days = int(audit.get("keep_days", 0) or 0)
+        from .cleanup import prune_tool_audit
+
+        return prune_tool_audit(self.conn, keep_days)
+
+    def _prune_files(self) -> dict[str, int]:
+        """Мусор и загрузки: файлы старше срока уходят, свежие остаются.
+
+        Папки общие для всего проекта, поэтому чистить их можно только на
+        живой базе: иначе тестовый прогон вычистил бы настоящие файлы.
+        Проверка стоит внутри метода, а не в вызывающем коде: так любой
+        вызов остаётся безопасным.
+        """
+        from .cleanup import prune_files
+
+        result = {"trash": 0, "downloads": 0}
+        if not self._cleanup_allowed():
+            log.info("Уборка мусора пропущена: база не та, что настроена")
+            return result
+        paths = self.config.paths
+        try:
+            result["trash"] = prune_files(paths.trash_dir, paths.trash_keep_days)
+        except OSError as exc:
+            log.info("Мусор не убран: %s", exc)
+        try:
+            result["downloads"] = prune_files(
+                paths.downloads_dir, paths.downloads_keep_days
+            )
+        except OSError as exc:
+            log.info("Загрузки не убраны: %s", exc)
+        return result
 
     def _housekeeping(self) -> dict[str, int]:
         """Уборка места: файлы-сироты, связи в никуда, старая переписка.
