@@ -176,6 +176,10 @@ autonomy:
     - image.look
     # Разбор кадра на части: одна картинка может дать несколько образов.
     - image.parts
+    # Свои образы: завести образ и положить в него кусок кадра. Запись идёт
+    # только в её память, наружу она ничего не публикует.
+    - image.profile_create
+    - image.profile_add
     - canvas.look
     - canvas.draw
     - canvas.save

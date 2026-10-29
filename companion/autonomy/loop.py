@@ -24,7 +24,7 @@ from ..machine import sensors
 from ..machine.watch import WATCH_KIND, ScreenWatcher
 from ..memory.store import record_activity
 from ..solo import SoloChat, last_thought, save_thought
-from . import projects
+from . import painting, portraits, projects
 from .absence import (
     DELTAS,
     AbsenceContext,
@@ -75,12 +75,15 @@ DECISION_SCHEMA: dict[str, Any] = {
             "description": (
                 "ничего | играть | читать | твиттер | искать | смотреть | вкладка | "
                 "следить | следить_за_экраном | работать | думать | спать | сервер | "
-                "серверы | друзья | чат | чаты"
+                "серверы | друзья | чат | чаты | рисовать | холст"
             ),
         },
         "detail": {
             "type": "string",
-            "description": "что именно, по-русски: если работала — что сделала",
+            "description": (
+                "что именно, по-русски: если работала — что сделала; если "
+                "рисуешь — какая картина; если смотришь холст — что интересует"
+            ),
         },
         "mood": {"type": "string", "description": "как она сейчас, одной меткой"},
         "next_step": {
@@ -106,6 +109,10 @@ ACTION_TO_TOOL = {
     "друзья": "discord.friends",
     "чаты": "discord.chats",
     "чат": "discord.open_chat",
+    # Рисование и разглядывание холста: раньше маршрута к ним не было, и
+    # инструмент отвечал «нет ни одного штриха».
+    "рисовать": "canvas.draw",
+    "холст": "canvas.look",
     "ничего": "",
     "спать": "",
 }
@@ -1135,6 +1142,22 @@ class AutonomyLoop:
         # База знаний: разбирает она сама, когда ей нечем заняться.
         await self._tidy_knowledge()
 
+        # Свои образы: увидела узнаваемого персонажа — завела образ. Отдельным
+        # шагом, а не одним из занятий: он дорогой (зрение плюс имя от модели)
+        # и должен случаться редко, а не на каждом тике.
+        portrait = await self._maybe_portrait()
+        if portrait.get("acted"):
+            result.update(
+                {
+                    **lifecycle,
+                    "acted": True,
+                    "tool": "image.profile_create",
+                    "reason": str(portrait.get("reason") or "завела образ"),
+                    "result": portrait,
+                }
+            )
+            return result
+
         plan = await self.decide()
         action = str(plan.get("action", "ничего")).lower().strip()
         detail = str(plan.get("detail", ""))[:PLAN_DETAIL_LIMIT]
@@ -1188,6 +1211,26 @@ class AutonomyLoop:
             else 0,
             next_step=next_step,
         )
+        if tool == "canvas.draw":
+            # Рисование: штрихи придумывает модель, а на холст их кладёт
+            # программа. Без плана инструмент отвечал «нет ни одного штриха».
+            session = await self._draw_picture(detail, mood=str(plan.get("mood") or ""))
+            result.update(
+                {
+                    **lifecycle,
+                    "acted": bool(session.get("ok")),
+                    "tool": tool,
+                    "plan": plan,
+                    "result": session,
+                    "reason": str(session.get("reason") or ""),
+                }
+            )
+            if session.get("ok"):
+                self._feel("прогресс", detail=detail[:80], cooldown_minutes=LIFE_PROGRESS_COOLDOWN)
+            else:
+                log.info("Автономия: картина не вышла — %s", session.get("reason"))
+            self.last_plan = {}
+            return result
         if tool == "projects.progress" and not int(args.get("project_id") or 0):
             log.info("Автономия: по проектам пауза — не берусь")
             result.update(
@@ -1328,6 +1371,276 @@ class AutonomyLoop:
                     )
         except Exception as exc:  # noqa: BLE001 - уборка не должна ломать тик
             log.info("Базу знаний прибрать не вышло: %s", exc)
+
+    # --- свои образы ---------------------------------------------------------
+
+    async def _maybe_portrait(self) -> dict[str, Any]:
+        """Завести образ по тому, что она увидела.
+
+        Сценарий: свежий кадр -> разбор на части (зрение) -> модель называет
+        части -> образ заводится, а кусок ложится в его опоры. Если образ с
+        таким именем уже есть, она его не заводит заново, а только укрепляет
+        опорами.
+
+        Отдельным шагом, а не одним из занятий: разбор кадра стоит зрения, а
+        имя от модели — догадки. Поэтому здесь и лимит на сутки, и порог
+        уверенности, и слова, которые именем быть не могут.
+        """
+        cfg = self.config.autonomy
+        if not bool(getattr(cfg, "portrait_enabled", True)):
+            return {"acted": False, "reason": "образы выключены"}
+        for tool in ("image.parts", "image.profile_create", "image.profile_add"):
+            if tool not in self.allowed:
+                return {"acted": False, "reason": f"политика не даёт {tool}"}
+        cooldown = float(getattr(cfg, "portrait_cooldown_minutes", 30.0) or 0)
+        if not portraits.pass_allowed(self.conn, cooldown):
+            return {"acted": False, "reason": "недавно разбирала кадр"}
+        hints = tuple(str(word).strip() for word in (getattr(cfg, "portrait_person_hints", ()) or ()))
+        frame = portraits.pick_frame(
+            self.conn,
+            minutes=int(getattr(cfg, "portrait_look_minutes", 20) or 20),
+            hints=hints,
+        )
+        if frame is None:
+            return {"acted": False, "reason": "свежих кадров с персонажами нет"}
+        # Отметки ставятся до работы: иначе неудачный разбор повторялся бы
+        # на каждом тике и съедал бы зрение.
+        portraits.note_pass(self.conn)
+        portraits.mark_frame(self.conn, int(frame.get("id") or 0))
+        ctx = self._tool_ctx()
+        split = await do_activity(
+            "image.parts",
+            self.gateway,
+            self.conn,
+            args={
+                "url": str(frame.get("path") or ""),
+                "question": "кто и что здесь изображено: персонажи, место, предметы",
+            },
+            ctx=ctx,
+        )
+        value = split.get("value") or {}
+        if not split.get("ok") or not value.get("ok"):
+            return {
+                "acted": False,
+                "reason": str(value.get("reason") or split.get("reason") or "разобрать кадр не вышло"),
+            }
+        candidates = [
+            part
+            for part in (value.get("parts") or [])
+            if isinstance(part, dict)
+            and str(part.get("kind") or "") in portraits.PROFILE_KINDS
+            and int(part.get("image_id") or 0)
+        ]
+        if not candidates:
+            return {"acted": False, "reason": "в кадре нет ничего, из чего образ"}
+        named = await self._name_portraits(candidates)
+        if not named:
+            return {"acted": False, "reason": "модель не назвала ни одной части"}
+        created, strengthened = await self._save_portraits(named, candidates)
+        if not created and not strengthened:
+            return {"acted": False, "reason": "образов не вышло"}
+        parts_text = ", ".join(created + strengthened)
+        log.info("Автономия: образы — %s", parts_text)
+        return {
+            "acted": True,
+            "created": created,
+            "strengthened": strengthened,
+            "reason": f"завела образы: {parts_text}",
+        }
+
+    async def _name_portraits(
+        self, candidates: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Как модель назовёт части кадра."""
+        from ..memory.profiles import list_profiles
+
+        known = [
+            str(profile.get("display_name") or profile.get("name") or "").strip()
+            for profile in list_profiles(self.conn)
+        ]
+        known = [name for name in known if name]
+        prompt = portraits.naming_prompt(candidates, known=known)
+        try:
+            data = await self.router.structured(
+                "autonomy",
+                [
+                    {"role": "system", "content": "Отвечай по-русски, кратко, от женского лица."},
+                    {"role": "user", "content": prompt},
+                ],
+                portraits.PORTRAIT_SCHEMA,
+                {"conversation": "autonomy"},
+            )
+        except Exception as exc:  # noqa: BLE001 - без модели образа не будет
+            log.info("Имена для образов не получились (%s): %s", type(exc).__name__, exc)
+            return []
+        named: list[dict[str, Any]] = []
+        for raw in data.get("portraits") or []:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                index = int(raw.get("index") or 0)
+            except (TypeError, ValueError):
+                continue
+            if index < 1 or index > len(candidates):
+                continue
+            named.append({**raw, "index": index, "part": candidates[index - 1]})
+        return named
+
+    async def _save_portraits(
+        self, named: list[dict[str, Any]], candidates: list[dict[str, Any]]
+    ) -> tuple[list[str], list[str]]:
+        """Завести образы и положить в них куски кадра."""
+        cfg = self.config.autonomy
+        min_confidence = float(getattr(cfg, "portrait_min_confidence", 0.7) or 0.0)
+        stopwords = tuple(
+            str(word) for word in (getattr(cfg, "portrait_name_stopwords", ()) or ())
+        )
+        limit = int(getattr(cfg, "portrait_creates_per_day", 2) or 0)
+        ctx = self._tool_ctx()
+        created: list[str] = []
+        strengthened: list[str] = []
+        for item in named:
+            if not int(item.get("worth") or 0):
+                continue
+            try:
+                confidence = float(item.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if confidence < min_confidence:
+                continue
+            name = str(item.get("name") or "").strip()
+            if portraits.generic_name(name, stopwords):
+                continue
+            kind = str(item.get("kind") or "").strip()
+            if kind not in portraits.PROFILE_KINDS:
+                kind = str((item.get("part") or {}).get("kind") or "person")
+            note = str(item.get("note") or "").strip()[:400]
+            part = item.get("part") or {}
+            image_id = int(part.get("image_id") or 0)
+            if not image_id:
+                continue
+            existing_id = self._profile_id_by_name(name)
+            if not existing_id and portraits.created_today(self.conn) >= limit:
+                # Дневной лимит новых образов исчерпан. Уже заведённый образ
+                # укреплять можно: это не новая запись, а его опоры.
+                log.info("Автономия: дневной лимит образов исчерпан — «%s» ждёт", name)
+                continue
+            profile = await do_activity(
+                "image.profile_create",
+                self.gateway,
+                self.conn,
+                args={"name": name, "kind": kind, "note": note},
+                ctx=ctx,
+            )
+            value = profile.get("value") or {}
+            profile_id = int(value.get("id") or 0)
+            if not profile_id:
+                # Образ с таким именем уже есть или имя не прошло: если
+                # профиль найден, его опоры просто укрепляются.
+                profile_id = self._profile_id_by_name(name)
+            if not profile_id:
+                continue
+            added = await do_activity(
+                "image.profile_add",
+                self.gateway,
+                self.conn,
+                args={"profile": str(profile_id), "image_id": image_id},
+                ctx=ctx,
+            )
+            added_value = added.get("value") or {}
+            if not added.get("ok") or not added_value.get("ok"):
+                log.info(
+                    "Автономия: кусок не лёг в образ «%s» — %s",
+                    name,
+                    added_value.get("reason") or added.get("reason"),
+                )
+                continue
+            if value.get("ok"):
+                portraits.note_created(self.conn)
+                created.append(name)
+            else:
+                strengthened.append(name)
+        return created, strengthened
+
+    def _profile_id_by_name(self, name: str) -> int:
+        """Найти образ по имени: так укрепляется уже заведённый."""
+        from ..memory.profiles import list_profiles
+
+        clean = str(name or "").strip().casefold()
+        if not clean:
+            return 0
+        for profile in list_profiles(self.conn):
+            title = str(profile.get("name") or "").strip().casefold()
+            shown = str(profile.get("display_name") or "").strip().casefold()
+            if clean in (title, shown):
+                return int(profile.get("id") or 0)
+        return 0
+
+    # --- рисование ------------------------------------------------------------
+
+    async def _draw_picture(self, idea: str, *, mood: str = "") -> dict[str, Any]:
+        """Нарисовать картину: план от модели, штрихи — на холст.
+
+        После рисования картина сохраняется в память (чтобы она не жила
+        только в перезаписываемом файле холста) и, если это разрешено,
+        рассматривается: картина, которую никто не видел, — это набор
+        координат.
+        """
+        cfg = self.config.autonomy
+        if not bool(getattr(cfg, "canvas_draw_enabled", True)):
+            return {"ok": False, "reason": "рисование выключено"}
+        width, height = self.config.canvas_size
+        plan = await painting.plan_picture(
+            self.router,
+            width=width,
+            height=height,
+            max_strokes=int(getattr(cfg, "canvas_strokes_max", 60) or 60),
+            idea=idea,
+            mood=mood,
+        )
+        if not plan.get("ok"):
+            return {"ok": False, "reason": str(plan.get("reason") or "плана картины нет")}
+        ctx = self._tool_ctx()
+        drawn = await do_activity(
+            "canvas.draw",
+            self.gateway,
+            self.conn,
+            args={
+                "strokes": plan["strokes"],
+                "clear": 1 if bool(getattr(cfg, "canvas_clear_before_draw", True)) else 0,
+            },
+            ctx=ctx,
+        )
+        drawn_value = drawn.get("value") or {}
+        if not drawn.get("ok") or not drawn_value.get("ok"):
+            return {
+                "ok": False,
+                "reason": str(drawn_value.get("reason") or drawn.get("reason") or "не нарисовалось"),
+            }
+        saved = await do_activity(
+            "canvas.save",
+            self.gateway,
+            self.conn,
+            args={"project_id": 0, "name": str(plan.get("title") or "картина")},
+            ctx=ctx,
+        )
+        review: dict[str, Any] = {}
+        if bool(getattr(cfg, "canvas_review_after_draw", True)):
+            review = await do_activity(
+                "canvas.look",
+                self.gateway,
+                self.conn,
+                args={"question": "Что получилось на холсте? Опиши коротко и честно."},
+                ctx=ctx,
+            )
+        saved_value = saved.get("value") or {}
+        return {
+            "ok": True,
+            "title": str(plan.get("title") or "картина"),
+            "strokes": len(plan["strokes"]),
+            "path": str(saved_value.get("path") or ""),
+            "review": str((review.get("value") or {}).get("description") or ""),
+        }
 
     def _load_last_action(self) -> None:
         """После перезапуска панель всё равно должна знать, чем она занималась.
@@ -1688,6 +2001,22 @@ class AutonomyLoop:
             # её собственное желание посмотреть, чем он занят.
             state = "выключить" if "выкл" in detail.lower() or "стоп" in detail.lower() else "включить"
             return {"state": state}
+        if tool == "canvas.look":
+            # Вопрос — из её плана: что именно она хочет разглядеть на холсте.
+            return {"question": detail.strip() or "Что сейчас на холсте?"}
+        if tool == "image.parts":
+            # Разбирать можно только то, что она видела: берём самый свежий
+            # кадр из её памяти.
+            frames = portraits.fresh_frames(
+                self.conn,
+                minutes=int(getattr(self.config.autonomy, "portrait_look_minutes", 20) or 20),
+            )
+            if not frames:
+                return {}
+            return {
+                "url": str(frames[0].get("path") or ""),
+                "question": "кто и что здесь изображено: персонажи, место, предметы",
+            }
         if tool == "projects.progress":
             # Если долг назвал конкретный проект, работаем именно с ним:
             # иначе заметка расскажет об одном, а шаг будет сделан в другом.

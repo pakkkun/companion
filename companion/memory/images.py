@@ -386,6 +386,17 @@ def remember_record_frame(
         if vector:
             vectors.save(conn, image_id, vector)
             _link_similar(conn, image_id, vector)
+    # Кадр может быть чьим-то знакомым: авто-привязка сама доложит его в
+    # опоры образа. Раньше это происходило только с присланными картинками,
+    # а кадры слежения в образы не попадали.
+    try:
+        current = vectors.get(conn, image_id)
+        if current:
+            profiles.auto_assign(
+                conn, image_id, current, palette_values=palette.get(conn, image_id)
+            )
+    except Exception as exc:  # noqa: BLE001 - авто-привязка не обязательна
+        log.info("Авто-привязка кадра #%s не вышла: %s", image_id, exc)
     return {"id": image_id, "path": str(path), "description": text}
 
 

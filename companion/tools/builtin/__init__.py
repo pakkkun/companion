@@ -1945,26 +1945,33 @@ def _register_canvas(registry: Registry) -> None:
             return {"ok": False, "reason": f"не сохранилось: {exc}"}
         relative = str(target.relative_to(root)) if str(target).startswith(str(root)) else str(target)
         result: dict[str, Any] = {"ok": True, "path": relative}
-        if project_id and conn is not None:
-            from ...memory import images as image_memory
+        # Картина остаётся в памяти даже без проекта: иначе нарисованное
+        # живёт только в перезаписываемом файле холста и пропадает вместе с
+        # следующей картиной.
+        from ...memory import images as image_memory
 
+        image_id = 0
+        if conn is not None:
             remembered = image_memory.remember_pictures(
                 conn,
                 [
                     {
                         "path": str(target),
                         "data": bytes(data),
-                        "description": f"Схема, нарисованная на холсте: {stem}",
+                        "description": f"Картина, нарисованная на холсте: {stem}",
                         "label": target.name,
                     }
                 ],
-                source="проект",
+                source="canvas",
             )
             image_id = int(remembered[0]["id"]) if remembered else 0
             if image_id:
+                result["image_id"] = image_id
+        if project_id and conn is not None:
+            if image_id:
                 image_memory.link_image(conn, image_id, "project", int(project_id), stem)
             record_evidence(conn, int(project_id), "canvas.save", stem)
-            result.update({"project_id": int(project_id), "image_id": image_id})
+            result.update({"project_id": int(project_id)})
         return result
 
 

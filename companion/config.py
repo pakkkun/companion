@@ -1083,6 +1083,86 @@ class AutonomyConfig:
         "неинформативный",
         "неинформативно",
     )
+    # --- свои образы -----------------------------------------------------------
+    # Заводить ли образы сама: увидела на экране узнаваемого персонажа —
+    # вырезала кусок, назвала и завела образ. Без этого образы появляются
+    # только вручную, а она так и не знает, кого увидела.
+    portrait_enabled: bool = True
+    # Насколько уверенной должна быть модель в имени образа: ниже порога
+    # кусок просто запоминается картинкой, без образа.
+    portrait_min_confidence: float = 0.7
+    # Сколько новых образов она может завести за сутки. Имена модель иногда
+    # выдумывает, и лимит нужен, чтобы память не набилась мусором.
+    portrait_creates_per_day: int = 2
+    # Сколько минут свежим считается кадр, из которого она берёт части.
+    portrait_look_minutes: int = 20
+    # Как часто она может разбирать кадр на части: это зрение, а зрение
+    # стоит квоты.
+    portrait_cooldown_minutes: float = 30.0
+    # Сколько частей кадра она разбирает за раз.
+    portrait_parts_max: int = 4
+    # Слова, которые не годятся на имя образа: «девушка», «человек» — это
+    # описание, а не имя.
+    portrait_name_stopwords: tuple[str, ...] = (
+        "девушка",
+        "девушки",
+        "девочка",
+        "парень",
+        "паренька",
+        "человек",
+        "люди",
+        "персонаж",
+        "герой",
+        "героиня",
+        "женщина",
+        "мужчина",
+        "неизвестный",
+        "неизвестная",
+        "незнакомец",
+        "незнакомка",
+        "кто-то",
+        "прохожий",
+        "прохожая",
+        "рисунок",
+        "картинка",
+        "изображение",
+        "персонажка",
+    )
+    # Слова, по которым в описании кадра угадывается персонаж. Разбирать кадр
+    # на части есть смысл только там, где кому-то можно дать имя: зрение
+    # стоит квоты, а терминал с таблицей персонажа не содержит.
+    portrait_person_hints: tuple[str, ...] = (
+        "человек",
+        "человека",
+        "девушка",
+        "девушки",
+        "девушку",
+        "парень",
+        "девочка",
+        "мальчик",
+        "женщина",
+        "мужчина",
+        "персонаж",
+        "персонажи",
+        "люди",
+        "людей",
+        "андроид",
+        "прохожий",
+        "спутник",
+        "герой",
+        "героиня",
+    )
+    # --- рисование ------------------------------------------------------------
+    # Рисовать ли на холсте. Раньше инструмент был, а маршрута к нему не
+    # было: к картине нельзя было даже прийти.
+    canvas_draw_enabled: bool = True
+    # Сколько штрихов она может положить на холст за один раз.
+    canvas_strokes_max: int = 60
+    # Смотреть ли на результат после рисования: картина, которую никто не
+    # видел, — это не картина, а набор координат.
+    canvas_review_after_draw: bool = True
+    # Стирать ли холст перед новой картиной.
+    canvas_clear_before_draw: bool = True
     # Проекты, которые заводятся при первом запуске (если своих ещё нет).
     # Заготовок в коде нет: темы придумывает она сама. Но если человек описал
     # проект здесь — это его слово, и оно выполняется.
@@ -1609,6 +1689,88 @@ def _read_config(root: Path) -> AppConfig:
             ),
             seed_projects=tuple(
                 dict(item) for item in (_sub(raw, "autonomy").get("seed_projects") or [])
+            ),
+            portrait_enabled=bool(
+                _sub(raw, "autonomy").get("portrait_enabled", True)
+            ),
+            portrait_min_confidence=max(
+                0.0,
+                min(
+                    1.0,
+                    float(
+                        _sub(raw, "autonomy").get(
+                            "portrait_min_confidence",
+                            AutonomyConfig.portrait_min_confidence,
+                        )
+                    ),
+                ),
+            ),
+            portrait_creates_per_day=max(
+                0,
+                int(
+                    _sub(raw, "autonomy").get(
+                        "portrait_creates_per_day",
+                        AutonomyConfig.portrait_creates_per_day,
+                    )
+                ),
+            ),
+            portrait_look_minutes=max(
+                1,
+                int(
+                    _sub(raw, "autonomy").get(
+                        "portrait_look_minutes", AutonomyConfig.portrait_look_minutes
+                    )
+                ),
+            ),
+            portrait_cooldown_minutes=max(
+                0.0,
+                float(
+                    _sub(raw, "autonomy").get(
+                        "portrait_cooldown_minutes",
+                        AutonomyConfig.portrait_cooldown_minutes,
+                    )
+                ),
+            ),
+            portrait_parts_max=max(
+                1,
+                int(
+                    _sub(raw, "autonomy").get(
+                        "portrait_parts_max", AutonomyConfig.portrait_parts_max
+                    )
+                ),
+            ),
+            portrait_name_stopwords=tuple(
+                str(word).strip().lower()
+                for word in (
+                    _sub(raw, "autonomy").get("portrait_name_stopwords")
+                    or AutonomyConfig.portrait_name_stopwords
+                )
+                if str(word).strip()
+            ),
+            portrait_person_hints=tuple(
+                str(word).strip().lower()
+                for word in (
+                    _sub(raw, "autonomy").get("portrait_person_hints")
+                    or AutonomyConfig.portrait_person_hints
+                )
+                if str(word).strip()
+            ),
+            canvas_draw_enabled=bool(
+                _sub(raw, "autonomy").get("canvas_draw_enabled", True)
+            ),
+            canvas_strokes_max=max(
+                1,
+                int(
+                    _sub(raw, "autonomy").get(
+                        "canvas_strokes_max", AutonomyConfig.canvas_strokes_max
+                    )
+                ),
+            ),
+            canvas_review_after_draw=bool(
+                _sub(raw, "autonomy").get("canvas_review_after_draw", True)
+            ),
+            canvas_clear_before_draw=bool(
+                _sub(raw, "autonomy").get("canvas_clear_before_draw", True)
             ),
         ),
         solo=SoloConfig(

@@ -31,6 +31,11 @@ SELF_ACTIVITY = (
     "screen.watch",
     "image.look",
     "image.parts",
+    # Образы она заводит сама: увидела узнаваемого персонажа — завела образ и
+    # положила кусок кадра в его опоры. Без этих двух инструментов автономия
+    # до образов не доходит: механизм есть, а дороги к нему нет.
+    "image.profile_create",
+    "image.profile_add",
     "canvas.look",
     "canvas.draw",
     "canvas.save",
@@ -333,6 +338,9 @@ ACTIVITY_WORDS = {
     "web.read_page": "читала страницу",
     "fs.read": "читала свой файл",
     "image.look": "смотрела картинку",
+    "image.parts": "разобрала кадр на части",
+    "image.profile_create": "завела образ",
+    "image.profile_add": "добавила опору в образ",
     "canvas.look": "смотрела на холст",
     "canvas.draw": "рисовала на холсте",
     "canvas.save": "сохранила схему",
