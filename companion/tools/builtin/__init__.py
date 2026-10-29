@@ -11,6 +11,7 @@ import json
 import logging
 import random
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from urllib.parse import quote_plus
 
 from ...browser import POSTS_WITH_IMAGES_JS
 from ...config import load_limits
+from ...llm.budget import TurnBudget, current_budget
 from ...machine.screen import PEOPLE_RULES, READ_SCREEN_RULES
 from ...machine.verify import suspect_names
 from ...text import clamp
@@ -137,11 +139,33 @@ async def _split_into_parts(
     vision = load_config().vision
     if not bool(getattr(vision, "parts_enabled", True)):
         return {}
+    # Разбор стоит минуту зрения. Если он идёт внутри хода диалога, времени
+    # может не хватить на реплику — и человек останется без ответа. Тогда
+    # разбор откладываем: кадр подождёт в памяти, а она ответит сейчас.
+    budget = current_budget()
+    parts_budget = None
+    if budget is not None:
+        min_budget = float(getattr(vision, "parts_min_budget_seconds", 90.0) or 0.0)
+        if budget.remaining() < min_budget:
+            log.info(
+                "Кадр на части не разбираю: в ходе осталось %.0f с, а нужно %s",
+                budget.remaining(),
+                min_budget,
+            )
+            return {"reason": "в ходе не хватило времени на разбор кадра"}
+        # Разбор получает свою часть хода: сколько бы он ни занял, на реплику
+        # время останется.
+        max_seconds = float(getattr(vision, "parts_max_seconds", 60.0) or 0.0)
+        parts_budget = TurnBudget(
+            deadline=min(budget.deadline, time.monotonic() + max_seconds),
+            label="разбор кадра",
+        )
     analysis = await analyze_parts(
         router,
         data,
         max_parts=int(getattr(vision, "parts_max", 6) or 6),
         ask=ask,
+        budget=parts_budget,
     )
     if not analysis.parts:
         return {"reason": analysis.reason}

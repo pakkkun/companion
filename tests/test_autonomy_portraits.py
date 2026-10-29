@@ -151,6 +151,28 @@ def test_profile_tools_are_allowed_to_her():
     assert "image.profile_add" in SELF_ACTIVITY
 
 
+def test_the_name_read_from_the_frame_is_trusted():
+    """Имя, прочитанное с кадра, — настоящее: модель не должна в нём сомневаться.
+
+    Без этой подсказки модель ставила confidence 0.5–0.6 даже для имени,
+    которое зрение прочитало с экрана, и порог не проходился — образы не
+    появлялись вовсе.
+    """
+    prompt = portraits.naming_prompt(
+        [
+            {
+                "kind": "thing",
+                "name": "Archmother",
+                "description": "огромный механический босс",
+                "image_id": 1,
+            }
+        ],
+        known=[],
+    )
+    assert "«Archmother» (имя с кадра)" in prompt
+    assert "0.9–1.0" in prompt
+
+
 # --- кадры ----------------------------------------------------------------------
 
 

@@ -20,6 +20,7 @@ from companion.machine.parts import (
     crop_part,
     normalize_box,
     parse_parts,
+    parts_prompt,
 )
 from companion.memory.parts import remember_parts, remember_source
 
@@ -197,6 +198,18 @@ def test_a_tiny_crop_is_skipped():
     assert crop_part(_png(400, 300), (0.0, 0.0, 0.05, 0.05), min_side=128) is None
 
 
+def test_parts_are_asked_for_in_russian():
+    """Описание на русском: по нему потом решают, что стоит запомнить."""
+    prompt = parts_prompt(max_parts=4)
+    assert "на русском языке" in prompt
+
+
+def test_a_name_may_be_a_recognized_character():
+    """Зрение знает, кто это: имя персонажа — не только надпись на кадре."""
+    prompt = parts_prompt(max_parts=4)
+    assert "персонаж из игры" in prompt
+
+
 async def test_analyze_parts_asks_the_vision_role():
     answer = json.dumps(
         {
@@ -306,3 +319,42 @@ async def test_the_tool_splits_a_picture_and_remembers_the_parts(db, picture_dir
     stored = db.execute("SELECT count(*) AS c FROM attachments").fetchone()["c"]
     # Исходный кадр и две части.
     assert stored == 3
+
+
+async def test_a_tight_turn_does_not_spend_time_on_parts(db, picture_dir):
+    """В ходе почти нет времени: разбор кадра ждёт, а человек — реплику.
+
+    Разбор стоит минуту зрения. Если он запустится в конце хода, реплики не
+    будет вовсе — а это ровно то, что Зера говорила в Discord: «я не успела
+    ответить вовремя».
+    """
+    from companion.llm.budget import TurnBudget, use_budget
+    from companion.tools.builtin import register_all
+    from companion.tools.registry import Registry
+
+    answer = json.dumps(
+        {
+            "summary": "кадр",
+            "parts": [
+                {"kind": "person", "description": "девочка", "box": [0.0, 0.0, 0.5, 0.5]}
+            ],
+        }
+    )
+    router = FakeRouter(answer)
+    picture = picture_dir / "art.png"
+    picture.write_bytes(_png())
+    tool = register_all(Registry()).get("image.parts")
+    budget = TurnBudget.seconds(5, label="discord:1")
+    with use_budget(budget):
+        result = await tool.handler(
+            url=str(picture),
+            conn=db,
+            ctx={
+                "router": router,
+                "policy": {"machine_observation": {"allowed": ["screenshot"]}},
+            },
+        )
+    assert result["ok"] is False
+    assert "времени" in str(result.get("reason") or "")
+    # Зрение не звали: кадр ждёт своего часа.
+    assert router.roles == []
