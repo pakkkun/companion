@@ -26,6 +26,43 @@ SETTLE_MS = 1500
 # Сколько ждать и пробовать снова, если страница ещё пустая.
 # Тяжёлые страницы (лента X) рисуются долго: элемент появляется раньше текста.
 RETRY_MS = 3000
+
+# Виртуальные действия в её окне. Клавиши и клики уходят прямо в страницу:
+# окно не выходит на передний план, курсор остаётся на месте.
+ACT_ACTIONS = (
+    "click",
+    "double_click",
+    "right_click",
+    "hover",
+    "type",
+    "fill",
+    "press",
+    "scroll",
+    "wait",
+)
+# Как она называет клавиши по-русски и по-английски.
+KEY_ALIASES = {
+    "enter": "Enter",
+    "return": "Enter",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "Space",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "up": "ArrowUp",
+    "down": "ArrowDown",
+    "left": "ArrowLeft",
+    "right": "ArrowRight",
+    "ctrl": "Control",
+    "control": "Control",
+    "alt": "Alt",
+    "shift": "Shift",
+    "pageup": "PageUp",
+    "pagedown": "PageDown",
+    "home": "Home",
+    "end": "End",
+}
 RETRY_ATTEMPTS = 3
 # Сколько текста забрать, если разобрать по элементам не вышло.
 TEXT_LIMIT = 4000
@@ -556,7 +593,151 @@ class TabManager:
             self._current = 0
         return {"ok": True, "tab": number}
 
+    async def act(
+        self,
+        action: str = "",
+        tab: int = 0,
+        selector: str = "",
+        text: str = "",
+        key: str = "",
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+        dx: float = 0,
+        dy: float = 0,
+        milliseconds: int = 500,
+        timeout_ms: int = 8000,
+        no_typing_hosts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Виртуальное действие в её окне: клик, печать, клавиша, прокрутка.
+
+        События уходят прямо в страницу, а не в операционную систему: окно не
+        выходит на передний план, курсор остаётся там, где был, и человек
+        может спокойно работать. Трогается только её собственный Chrome.
+
+        Печать запрещена на страницах, где пишут люди (``no_typing_hosts``):
+        это то же правило, что у discord.write_dm — писать людям можно только
+        по прямой просьбе.
+        """
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        kind = str(action or "").strip().lower().replace("-", "_")
+        if kind not in ACT_ACTIONS:
+            return {
+                "ok": False,
+                "reason": (
+                    f"не знаю действия «{action}». Можно: {', '.join(ACT_ACTIONS)}"
+                ),
+            }
+        url = self._url(page)
+        if kind in ("type", "fill", "press") and self._typing_forbidden(url, no_typing_hosts):
+            return {
+                "ok": False,
+                "reason": (
+                    "на этой странице я не печатаю: писать людям можно только "
+                    "по твоей прямой просьбе"
+                ),
+            }
+        try:
+            if kind in ("click", "double_click", "right_click", "hover"):
+                await self._pointer_action(
+                    page, kind, selector, x, y, button, timeout_ms
+                )
+            elif kind == "type":
+                if selector:
+                    # Клик нужен, чтобы поле получило фокус внутри страницы:
+                    # без него клавиши уходят в пустоту.
+                    locator = await self._click_selector(page, selector, timeout_ms)
+                    await locator.click(timeout=timeout_ms)
+                await page.keyboard.type(str(text or ""), delay=0)
+            elif kind == "fill":
+                if not selector:
+                    return {"ok": False, "reason": "для fill нужен selector"}
+                await page.fill(selector, str(text or ""))
+            elif kind == "press":
+                await page.keyboard.press(self._key_name(key))
+            elif kind == "scroll":
+                await page.mouse.wheel(float(dx or 0), float(dy or 0))
+            elif kind == "wait":
+                await page.wait_for_timeout(
+                    max(0, min(int(milliseconds or 0), 10000))
+                )
+        except Exception as exc:  # noqa: BLE001 - страница могла уйти из-под ног
+            return {"ok": False, "reason": f"не вышло: {exc}"}
+        number = self._number(page)
+        self._current = number
+        return {
+            "ok": True,
+            "action": kind,
+            "tab": number,
+            "url": self._url(page),
+            "title": await self._title(page),
+        }
+
     # --- внутреннее ---------------------------------------------------------
+
+    async def _click_selector(self, page: Any, selector: str, timeout_ms: int) -> Any:
+        """Элемент по селектору: дождаться, что он виден, и показать его."""
+        locator = page.locator(selector).first
+        await locator.wait_for(state="visible", timeout=timeout_ms)
+        await locator.scroll_into_view_if_needed(timeout=timeout_ms)
+        return locator
+
+    async def _pointer_action(
+        self,
+        page: Any,
+        kind: str,
+        selector: str,
+        x: float | None,
+        y: float | None,
+        button: str,
+        timeout_ms: int,
+    ) -> None:
+        """Клик или наведение: по элементу или по координатам окна."""
+        if selector:
+            locator = await self._click_selector(page, selector, timeout_ms)
+            if kind == "hover":
+                await locator.hover(timeout=timeout_ms)
+            elif kind == "double_click":
+                await locator.dblclick(timeout=timeout_ms)
+            elif kind == "right_click":
+                await locator.click(button="right", timeout=timeout_ms)
+            else:
+                await locator.click(button=button or "left", timeout=timeout_ms)
+            return
+        if x is None or y is None:
+            raise ValueError("без selector нужны координаты x и y")
+        await page.mouse.click(
+            float(x),
+            float(y),
+            button="right" if kind == "right_click" else (button or "left"),
+            click_count=2 if kind == "double_click" else 1,
+        )
+
+    def _key_name(self, key: str) -> str:
+        """Имя клавиши: «enter» -> Enter, «ctrl+a» -> Control+A."""
+        raw = str(key or "").strip()
+        if not raw:
+            return "Enter"
+        if "+" in raw:
+            parts = [
+                self._key_name(part) if part.strip() and part.strip() != "+" else "+"
+                for part in raw.split("+")
+            ]
+            return "+".join(parts)
+        name = KEY_ALIASES.get(raw.lower(), raw)
+        # Буквы-клавиши пишем с заглавной: «ctrl+a» -> «Control+A».
+        return name.upper() if len(name) == 1 else name
+
+    def _typing_forbidden(self, url: str, hosts: list[str] | None) -> bool:
+        """Печатать там, где пишут люди, нельзя без прямой просьбы."""
+        lowered = str(url or "").lower()
+        for host in hosts or []:
+            needle = str(host or "").strip().lower()
+            if needle and needle in lowered:
+                return True
+        return False
 
     async def evaluate(self, tab: int = 0, js: str = "", arg: Any = None) -> dict[str, Any]:
         """Выполнить скрипт на вкладке: так рисует холст."""

@@ -7,12 +7,67 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from companion.browser import CARDS_JS, TabManager, page_cards
 from companion.config import load_config
 from companion.tools.builtin import _register_browser, browser_pages
 from companion.tools.registry import Registry
 
 CFG = load_config()
+
+
+class FakeMouse:
+    """Мышь страницы: клики и прокрутка, которые она отдаёт окну."""
+
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+
+    async def click(self, x: float, y: float, button: str = "left", click_count: int = 1) -> None:
+        self.page.mouse_calls.append((x, y, button, click_count))
+
+    async def wheel(self, dx: float, dy: float) -> None:
+        self.page.wheel_calls.append((dx, dy))
+
+
+class FakeKeyboard:
+    """Клавиатура страницы: печать и нажатие клавиш."""
+
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+
+    async def type(self, text: str, delay: float = 0) -> None:
+        self.page.typed.append(text)
+
+    async def press(self, key: str) -> None:
+        self.page.pressed.append(key)
+
+
+class FakeLocator:
+    """Элемент страницы: по нему можно кликнуть или навести."""
+
+    def __init__(self, page: FakePage, selector: str) -> None:
+        self.page = page
+        self.selector = selector
+
+    @property
+    def first(self) -> FakeLocator:
+        return self
+
+    async def wait_for(self, state: str = "", **_: object) -> None:
+        self.page.waited.append((self.selector, state))
+
+    async def scroll_into_view_if_needed(self, **_: object) -> None:
+        self.page.scrolled.append(self.selector)
+
+    async def click(self, button: str = "left", **_: object) -> None:
+        self.page.clicks.append((self.selector, button))
+
+    async def dblclick(self, **_: object) -> None:
+        self.page.double_clicks.append(self.selector)
+
+    async def hover(self, **_: object) -> None:
+        self.page.hovers.append(self.selector)
 
 
 class FakePage:
@@ -26,6 +81,29 @@ class FakePage:
         self.closed = False
         self.front = False
         self.goto_calls: list[str] = []
+        # Виртуальные действия: что она нажала, напечатала и прокрутила.
+        self.typed: list[str] = []
+        self.pressed: list[str] = []
+        self.clicks: list[tuple[str, str]] = []
+        self.double_clicks: list[str] = []
+        self.hovers: list[str] = []
+        self.filled: list[tuple[str, str]] = []
+        self.mouse_calls: list[tuple[float, float, str, int]] = []
+        self.wheel_calls: list[tuple[float, float]] = []
+        self.waited: list[tuple[str, str]] = []
+        self.scrolled: list[str] = []
+        self.waits: list[int] = []
+        self.mouse = FakeMouse(self)
+        self.keyboard = FakeKeyboard(self)
+
+    def locator(self, selector: str) -> FakeLocator:
+        return FakeLocator(self, selector)
+
+    async def fill(self, selector: str, text: str) -> None:
+        self.filled.append((selector, text))
+
+    async def wait_for_timeout(self, milliseconds: int) -> None:
+        self.waits.append(milliseconds)
 
     async def goto(self, url: str, wait_until: str = "", **_: object) -> None:
         self.goto_calls.append(url)
@@ -183,6 +261,68 @@ async def test_cards_without_title_stay_readable():
     assert await page_cards(page) == ["Просто текст"]
 
 
+# --- виртуальные действия ------------------------------------------------------
+
+
+async def test_act_types_without_focusing_the_window():
+    """Печать идёт в страницу: окно не выходит на передний план."""
+    page = FakePage(url="https://example.com/", title="Пример")
+    manager = TabManager(FakeContext([page]))
+    result = await manager.act(action="type", selector="#q", text="привет")
+    assert result["ok"] is True
+    assert page.typed == ["привет"]
+    # Поле должно получить фокус внутри страницы: иначе клавиши уходят в пустоту.
+    assert page.clicks == [("#q", "left")]
+    assert not page.front
+
+
+async def test_act_clicks_by_selector():
+    """Клик по элементу: селектор, а не координаты."""
+    page = FakePage(url="https://example.com/")
+    manager = TabManager(FakeContext([page]))
+    result = await manager.act(action="click", selector="button.send")
+    assert result["ok"] is True
+    assert page.clicks == [("button.send", "left")]
+    assert page.scrolled == ["button.send"]
+
+
+async def test_act_clicks_by_coordinates():
+    """Без селектора клик идёт по координатам окна."""
+    page = FakePage(url="https://example.com/")
+    manager = TabManager(FakeContext([page]))
+    result = await manager.act(action="click", x=120, y=240)
+    assert result["ok"] is True
+    assert page.mouse_calls == [(120.0, 240.0, "left", 1)]
+
+
+async def test_act_presses_keys_by_name():
+    """Клавиша называется по-человечески: «enter» — это Enter."""
+    page = FakePage(url="https://example.com/")
+    manager = TabManager(FakeContext([page]))
+    await manager.act(action="press", key="enter")
+    await manager.act(action="press", key="ctrl+a")
+    assert page.pressed == ["Enter", "Control+A"]
+
+
+async def test_act_does_not_type_where_people_write():
+    """В Discord она не печатает: писать людям можно только по просьбе."""
+    page = FakePage(url="https://discord.com/channels/@me/1")
+    manager = TabManager(FakeContext([page]))
+    result = await manager.act(
+        action="type", text="привет", no_typing_hosts=["discord.com"]
+    )
+    assert result["ok"] is False
+    assert page.typed == []
+
+
+async def test_act_refuses_unknown_action():
+    """Незнакомое действие — отказ, а не догадка."""
+    manager = TabManager(FakeContext([FakePage(url="https://example.com/")]))
+    result = await manager.act(action="explode")
+    assert result["ok"] is False
+    assert result["reason"]
+
+
 # --- инструменты ---------------------------------------------------------------
 
 
@@ -194,8 +334,46 @@ def _registry() -> Registry:
 
 def test_browser_tools_are_registered():
     registry = _registry()
-    for name in ("browser.tabs", "browser.open", "browser.read", "browser.close", "browser.focus"):
+    for name in (
+        "browser.tabs",
+        "browser.open",
+        "browser.read",
+        "browser.close",
+        "browser.focus",
+        "browser.act",
+    ):
         assert registry.get(name) is not None
+
+
+async def test_browser_act_needs_no_permission():
+    """Виртуальные действия в её браузере: разрешения не требуется.
+
+    Инструмент не в списке verbal_authorization, поэтому шлюз выполняет его
+    без слов человека — события идут в её страницу, а не в его окно.
+    """
+    from companion.tools.gateway import ToolGateway
+    from companion.tools.registry import WRITE
+
+    registry = _registry()
+    tool = registry.get("browser.act")
+    assert tool is not None
+    assert tool.policy == WRITE
+    page = FakePage(url="https://example.com/")
+    manager = TabManager(FakeContext([page]))
+    gateway = ToolGateway(
+        registry,
+        CFG.tool_policy,
+        conn=sqlite3.connect(":memory:"),
+        audit_enabled=False,
+    )
+    result = await gateway.execute(
+        "browser.act",
+        {"action": "type", "text": "привет"},
+        user_request="",
+        ctx={"tabs": manager, "policy": CFG.tool_policy},
+    )
+    assert result.ok is True
+    assert page.typed == ["привет"]
 
 
 async def test_browser_tools_use_the_tabs_manager():

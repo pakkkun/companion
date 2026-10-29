@@ -1765,6 +1765,102 @@ def _register_browser(registry: Registry) -> None:
         return await tabs.close(tab=int(tab or 0))
 
 
+    @registry.tool(
+        "browser.act",
+        (
+            "Виртуальное действие в её браузере: клик, печать, клавиша, "
+            "прокрутка. Окно не фокусируется и курсор не двигается"
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "description": (
+                        "что сделать: click | double_click | right_click | hover | "
+                        "type | fill | press | scroll | wait"
+                    ),
+                },
+                "tab": {"type": "integer", "description": "номер вкладки; 0 — последняя"},
+                "selector": {
+                    "type": "string",
+                    "description": (
+                        "css-селектор элемента: на что нажать, куда печатать. "
+                        "Если нет — клик идёт по координатам x и y"
+                    ),
+                },
+                "text": {"type": "string", "description": "текст для type или fill"},
+                "key": {
+                    "type": "string",
+                    "description": (
+                        "клавиша для press: Enter, Tab, Escape, ArrowDown, Control+A"
+                    ),
+                },
+                "x": {"type": "number", "description": "координата клика по окну"},
+                "y": {"type": "number", "description": "координата клика по окну"},
+                "button": {
+                    "type": "string",
+                    "description": "какая кнопка мыши: left (по умолчанию), right, middle",
+                },
+                "dx": {"type": "number", "description": "прокрутка по горизонтали"},
+                "dy": {"type": "number", "description": "прокрутка по вертикали"},
+                "milliseconds": {
+                    "type": "integer",
+                    "description": "сколько ждать, если action = wait",
+                },
+            },
+            "required": ["action"],
+        },
+        policy=WRITE,
+        tags=["autonomy"],
+    )
+    async def browser_act(
+        action: str = "",
+        tab: int = 0,
+        selector: str = "",
+        text: str = "",
+        key: str = "",
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+        dx: float = 0,
+        dy: float = 0,
+        milliseconds: int = 500,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Клики и клавиши в её собственном окне.
+
+        Разрешения не нужно: это её Chrome, события идут в страницу, а не в
+        операционную систему. Правила (где печатать нельзя, сколько ждать)
+        лежат в политике, а не здесь.
+        """
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        policy = ((ctx or {}).get("policy") or {}).get("browser_act") or {}
+        if not policy.get("enabled", True):
+            return {"ok": False, "reason": "виртуальные действия в браузере выключены"}
+        timeout_ms = int(policy.get("act_timeout_ms") or 8000)
+        max_text = int(policy.get("act_max_text") or 2000)
+        payload = str(text or "")[:max_text]
+        return await tabs.act(
+            action=action,
+            tab=int(tab or 0),
+            selector=selector,
+            text=payload,
+            key=key,
+            x=x,
+            y=y,
+            button=button,
+            dx=dx,
+            dy=dy,
+            milliseconds=milliseconds,
+            timeout_ms=timeout_ms,
+            no_typing_hosts=list(policy.get("act_no_typing_hosts") or []),
+        )
+
+
 # --- холст --------------------------------------------------------------------
 # Рисование устроено так же, как крестики-нолики: правила и геометрия — в
 # коде, а модель решает, что нарисовать. Штрихи она задаёт списком, программа

@@ -25,6 +25,9 @@ SELF_ACTIVITY = (
     "web.read_page",
     "browser.open",
     "browser.read",
+    # Виртуальные действия в её же окне: прокрутить, нажать, напечатать.
+    # Разрешения не нужно — это её браузер, и события идут в страницу.
+    "browser.act",
     "fs.read",
     "notes.write",
     "machine.observe",
@@ -60,6 +63,7 @@ WEIGHTS = {
     "web.read_page": 1,
     "browser.open": 2,
     "browser.read": 2,
+    "browser.act": 1,
     "fs.read": 1,
     "notes.write": 1,
     "machine.observe": 1,
@@ -331,6 +335,7 @@ ACTIVITY_WORDS = {
     "web.find_books": "искала книги",
     "browser.open": "открывала страницу",
     "browser.read": "читала страницу",
+    "browser.act": "действовала в браузере",
     "notes.write": "записала мысль",
     "machine.observe": "смотрела на машину",
     "observe": "смотрела на машину",

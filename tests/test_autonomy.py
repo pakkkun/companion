@@ -545,6 +545,19 @@ def test_policy_and_code_agree_on_activities(db, cfg):
     assert loop.allowed == policy
 
 
+def test_browser_act_is_reachable_from_the_decision(db, cfg):
+    """Действие «прокрутить» ведёт в её окно, и что именно делать — задано."""
+    from companion.autonomy.loop import ACTION_TO_TOOL, DECISION_SCHEMA
+
+    assert ACTION_TO_TOOL["прокрутить"] == "browser.act"
+    description = str((DECISION_SCHEMA["properties"]["action"] or {}).get("description") or "")
+    assert "прокрутить" in description
+    loop = make_loop(db, cfg)
+    args = loop._args_for("browser.act", "хочу прочитать дальше")  # noqa: SLF001
+    assert args["action"] == "scroll"
+    assert args["dy"] > 0
+
+
 def test_policy_can_narrow_but_not_widen(db, cfg):
     from dataclasses import replace
 
