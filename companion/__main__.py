@@ -462,13 +462,18 @@ def _reset(args: argparse.Namespace) -> int:
 
 
 def _cleanup(args: argparse.Namespace) -> int:
-    """Уборка по возрасту: журнал вызовов, мусор и загрузки.
+    """Уборка по возрасту: журнал вызовов, мусор, загрузки, таблицы.
 
     Обычно это делает ночной сон, но иногда нужно руками: например, перед
     копией проекта. `--dry-run` показывает, что уйдёт, и ничего не трогает.
     """
     from .db.db import connect, init_db
-    from .memory.cleanup import prune_files, prune_tool_audit
+    from .memory.cleanup import (
+        prune_activities,
+        prune_files,
+        prune_machine_observations,
+        prune_tool_audit,
+    )
 
     load_env()
     cfg = load_config()
@@ -481,10 +486,14 @@ def _cleanup(args: argparse.Namespace) -> int:
 
     audit = cfg.tool_policy.get("audit") or {}
     audit_days = int(audit.get("keep_days", 0) or 0)
+    activities_days = int(cfg.memory.keep_activities_days)
+    observations_days = int(cfg.memory.keep_machine_observations_days)
     print(
         f"Журнал вызовов: старше {audit_days} дн.  "
         f"Мусор: старше {cfg.paths.trash_keep_days} дн.  "
-        f"Загрузки: старше {cfg.paths.downloads_keep_days} дн."
+        f"Загрузки: старше {cfg.paths.downloads_keep_days} дн.  "
+        f"Активность: старше {activities_days} дн.  "
+        f"Наблюдения: старше {observations_days} дн."
     )
 
     conn = connect(cfg.paths.db_file)
@@ -496,8 +505,22 @@ def _cleanup(args: argparse.Namespace) -> int:
                 (db_ts(datetime.now(UTC) - timedelta(days=audit_days)),),
             ).fetchone()
             print(f"  записей журнала уйдёт: {int(old['c'] if old else 0)}")
+            for label, table, days in (
+                ("активности", "activities", activities_days),
+                ("наблюдений", "machine_observations", observations_days),
+            ):
+                count = _count_rows_older_than(conn, table, days)
+                print(f"  записей {label} уйдёт: {count}")
         else:
             print(f"  записей журнала убрано: {prune_tool_audit(conn, audit_days)}")
+            print(
+                "  записей активности убрано: "
+                f"{prune_activities(conn, activities_days)}"
+            )
+            print(
+                "  записей наблюдений убрано: "
+                f"{prune_machine_observations(conn, observations_days)}"
+            )
     finally:
         conn.close()
 
@@ -511,6 +534,18 @@ def _cleanup(args: argparse.Namespace) -> int:
         else:
             print(f"  файлов {label} убрано: {prune_files(folder, days)}")
     return 0
+
+
+def _count_rows_older_than(conn, table: str, days: int) -> int:  # noqa: ANN001
+    """Сколько записей в таблице старше срока: для `--dry-run` ничего не трогаем."""
+    if days <= 0 or table not in ("activities", "machine_observations"):
+        return 0
+    cutoff = db_ts(datetime.now(UTC) - timedelta(days=days))
+    row = conn.execute(
+        f"SELECT COUNT(*) AS c FROM {table} WHERE ts < ?",  # noqa: S608
+        (cutoff,),
+    ).fetchone()
+    return int(row["c"] if row else 0)
 
 
 def _count_older_than(folder: Path, days: int) -> int:

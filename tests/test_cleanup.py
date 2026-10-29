@@ -23,7 +23,12 @@ import pytest
 from companion.config import load_config
 from companion.core.clock import db_ts
 from companion.db.db import connect, init_db
-from companion.memory.cleanup import prune_files, prune_tool_audit
+from companion.memory.cleanup import (
+    prune_activities,
+    prune_files,
+    prune_machine_observations,
+    prune_tool_audit,
+)
 from companion.memory.dream import Dreamer
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -206,6 +211,103 @@ def test_a_missing_folder_is_not_an_error(tmp_path):
     assert prune_files(tmp_path / "нет-такой", 30) == 0
 
 
+# --- активность и наблюдения --------------------------------------------------
+
+
+def _activity_row(conn, *, days_old: float) -> None:
+    """Запись активности с меткой времени в прошлом."""
+    when = db_ts(datetime.now(UTC) - timedelta(days=days_old))
+    conn.execute(
+        "INSERT INTO activities(ts, kind, target, result, note) "
+        "VALUES (?, 'game', 'steam', 'сыграла', '')",
+        (when,),
+    )
+
+
+def _observation_row(conn, *, days_old: float, kind: str = "screen") -> None:
+    """Наблюдение за машиной с меткой времени в прошлом."""
+    when = db_ts(datetime.now(UTC) - timedelta(days=days_old))
+    conn.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) VALUES (?, ?, '{}')",
+        (when, kind),
+    )
+
+
+def test_old_activities_are_removed_and_fresh_ones_stay(db):
+    """Активность — биография: свежая нужна, старая превращается в архив."""
+    _activity_row(db, days_old=200)
+    _activity_row(db, days_old=2)
+
+    removed = prune_activities(db, 180)
+
+    assert removed == 1
+    assert db.execute("SELECT COUNT(*) FROM activities").fetchone()[0] == 1
+
+
+def test_old_observations_are_removed_and_fresh_ones_stay(db):
+    """Наблюдения читают недавние: старые уходят без вреда."""
+    _observation_row(db, days_old=200)
+    _observation_row(db, days_old=1)
+
+    removed = prune_machine_observations(db, 180)
+
+    assert removed == 1
+    assert db.execute("SELECT COUNT(*) FROM machine_observations").fetchone()[0] == 1
+
+
+def test_a_non_positive_term_keeps_the_tables(db):
+    """Ноль или меньше — «не трогать»: забытая настройка не должна съесть историю."""
+    _activity_row(db, days_old=900)
+    _observation_row(db, days_old=900)
+
+    assert prune_activities(db, 0) == 0
+    assert prune_activities(db, -5) == 0
+    assert prune_machine_observations(db, 0) == 0
+    assert prune_machine_observations(db, -5) == 0
+    assert db.execute("SELECT COUNT(*) FROM activities").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM machine_observations").fetchone()[0] == 1
+
+
+def test_a_missing_table_does_not_break_the_sleep(db):
+    """Таблицы может не быть (старая база): уборка не должна ронять сон."""
+    db.execute("DROP TABLE activities")
+    db.execute("DROP TABLE machine_observations")
+
+    assert prune_activities(db, 180) == 0
+    assert prune_machine_observations(db, 180) == 0
+
+
+def test_the_sleep_prunes_the_tables_by_the_config_terms(cfg, db):
+    """Сроки таблиц берутся из конфига, а не из кода."""
+    _activity_row(db, days_old=200)
+    _observation_row(db, days_old=200)
+    memory = replace(
+        cfg.memory,
+        keep_activities_days=180,
+        keep_machine_observations_days=180,
+    )
+    dreamer = Dreamer(replace(cfg, memory=memory), db, router=None)
+
+    result = dreamer._prune_tables()
+
+    assert result["activities"] == 1
+    assert result["observations"] == 1
+    assert db.execute("SELECT COUNT(*) FROM activities").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM machine_observations").fetchone()[0] == 0
+
+
+def test_the_sleep_keeps_the_tables_with_a_zero_term(cfg, db):
+    """Срок «ноль» — значит, не трогать: даже сон ничего не удаляет."""
+    _activity_row(db, days_old=900)
+    memory = replace(cfg.memory, keep_activities_days=0)
+    dreamer = Dreamer(replace(cfg, memory=memory), db, router=None)
+
+    result = dreamer._prune_tables()
+
+    assert result["activities"] == 0
+    assert db.execute("SELECT COUNT(*) FROM activities").fetchone()[0] == 1
+
+
 # --- сон ----------------------------------------------------------------------
 
 
@@ -309,6 +411,8 @@ def test_the_dry_run_keeps_everything(cfg, db, tmp_path, monkeypatch):
     trash.mkdir()
     old = _age(trash / "old.png", 90)
     _audit_row(db, days_old=200)
+    _activity_row(db, days_old=200)
+    _observation_row(db, days_old=200)
 
     paths = replace(cfg.paths, trash_dir=trash, downloads_dir=tmp_path / "dl", db_file=_db_path(db))
     policy = {**cfg.tool_policy, "audit": {"keep_days": 180}}
@@ -321,3 +425,5 @@ def test_the_dry_run_keeps_everything(cfg, db, tmp_path, monkeypatch):
 
     assert old.exists()
     assert db.execute("SELECT COUNT(*) FROM tool_audit").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM activities").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM machine_observations").fetchone()[0] == 1

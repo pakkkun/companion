@@ -67,6 +67,8 @@ class Dreamer:
         # Уборка по возрасту: журнал вызовов, мусор и загрузки.
         audit_rows = self._prune_audit()
         pruned_files = self._prune_files()
+        # Уборка по возрасту: таблицы, которые растут сами.
+        pruned_tables = self._prune_tables()
         # Ночная копия базы и уборка старых снимков: сон — единственный момент,
         # когда никто не работает с базой.
         backup = self._backup() if cleanup_ok else ""
@@ -91,7 +93,8 @@ class Dreamer:
             "картинок забыто: %d, пометок убрано: %d, "
             "перекрытых убрано: %d, копия: %s, снимков убрано: %d, память: дублей %d, "
             "без свидетельств %d, знаний: %d, сирот: %d, старых реплик: %d, "
-            "журнала убрано: %d, мусора на диске: %d, загрузок: %d%s",
+            "журнала убрано: %d, мусора на диске: %d, загрузок: %d, "
+            "активности убрано: %d, наблюдений убрано: %d%s",
             today,
             stats["messages"],
             forgotten,
@@ -108,6 +111,8 @@ class Dreamer:
             audit_rows,
             int(pruned_files.get("trash", 0)),
             int(pruned_files.get("downloads", 0)),
+            int(pruned_tables.get("activities", 0)),
+            int(pruned_tables.get("observations", 0)),
             disk_note,
         )
         return {"ok": True, "day": today, "summary": summary, "stats": stats, "mood": mood}
@@ -400,6 +405,24 @@ class Dreamer:
         except OSError as exc:
             log.info("Загрузки не убраны: %s", exc)
         return result
+
+    def _prune_tables(self) -> dict[str, int]:
+        """Таблицы, которые растут сами: активность и наблюдения за машиной.
+
+        Обе нужны для поиска и контекста, но без графика растут бесконечно.
+        Сроки — в конфиге; ноль или меньше означает «не трогать».
+        """
+        from .cleanup import prune_activities, prune_machine_observations
+
+        memory = self.config.memory
+        return {
+            "activities": prune_activities(
+                self.conn, int(memory.keep_activities_days)
+            ),
+            "observations": prune_machine_observations(
+                self.conn, int(memory.keep_machine_observations_days)
+            ),
+        }
 
     def _housekeeping(self) -> dict[str, int]:
         """Уборка места: файлы-сироты, связи в никуда, старая переписка.
