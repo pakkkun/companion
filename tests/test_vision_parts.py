@@ -131,6 +131,24 @@ def test_a_wrong_answer_is_not_a_part_list():
     assert parse_parts("я не разглядела").parts == []
 
 
+def test_parts_survive_a_truncated_answer():
+    """Модель обрывает ответ на лимите токенов: закрывающих скобок нет.
+
+    Части внутри уже готовы — выбрасывать кадр из-за одной скобки незачем.
+    """
+    answer = (
+        '{"summary": "кадр", "parts": ['
+        '{"kind": "person", "description": "девушка с белыми волосами", '
+        '"box": [0.1, 0.1, 0.5, 0.9]}, '
+        '{"kind": "place", "description": "двор с фонарями", "box": [0, 0, 1, 1]}'
+    )
+    analysis = parse_parts(answer)
+    assert len(analysis.parts) == 2
+    assert analysis.parts[0].kind == "person"
+    assert analysis.parts[0].box == (0.1, 0.1, 0.5, 0.9)
+    assert analysis.parts[1].kind == "place"
+
+
 def test_boxes_of_the_fallback_model_are_understood():
     """Запасная модель отдаёт части в своём формате: bbox_2d и подпись."""
     answer = json.dumps(

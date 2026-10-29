@@ -228,6 +228,53 @@ def _decoded_values(text: str) -> list[Any]:
     return values
 
 
+def _salvaged_parts(text: str) -> list[Any]:
+    """Части из неполного JSON.
+
+    Модель иногда обрывает ответ на лимите токенов: закрывающих скобок не
+    хватает, и весь ответ не разбирается — а внутри уже есть готовые части.
+    Разбирать такой ответ целиком бессмысленно, но вытащить отдельные
+    объекты можно: каждый кусок между фигурными скобками проверяется сам по
+    себе, и годные части собираются в список.
+
+    Иначе кадр сгорал бы зря: модель части-то назвала, а синтаксис не
+    сойётся.
+    """
+    raw = str(text or "")
+    if not raw or "{" not in raw:
+        return []
+    decoder = json.JSONDecoder()
+    found: list[Any] = []
+    index = 0
+    while True:
+        start = raw.find("{", index)
+        if start < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(raw[start:])
+        except ValueError:
+            # Незакрытый объект: идём дальше, внутри могут быть целые части.
+            index = start + 1
+            continue
+        index = start + end
+        if isinstance(value, dict) and _looks_like_part(value):
+            found.append(value)
+    return found
+
+
+def _looks_like_part(value: dict[str, Any]) -> bool:
+    """Похоже на часть кадра: есть описание и границы."""
+    has_text = any(
+        str(value.get(key) or "").strip()
+        for key in ("description", "text", "caption", "label")
+    )
+    has_box = any(
+        value.get(key)
+        for key in ("box", "bbox", "bbox_2d", "region", "coordinates", "rect")
+    )
+    return has_text and has_box
+
+
 def _pick_parts(value: Any) -> tuple[str, list[Any]] | None:
     """Достать из разобранного JSON пару «описание кадра — список частей»."""
     if isinstance(value, list):
@@ -371,6 +418,11 @@ def parse_parts(text: str, *, max_parts: int = 0) -> PartsAnalysis:
             plain = picked
     chosen = chosen or plain
     if chosen is None:
+        # Ответ мог оборваться на лимите токенов: JSON не закрыт, но части
+        # внутри уже есть. Лучше взять их, чем списать кадр.
+        salvaged = _salvaged_parts(text)
+        if salvaged:
+            return PartsAnalysis(parts=[part for part in map(_parse_part, salvaged) if part])
         return PartsAnalysis(reason="модель ответила не списком частей")
     summary, raw_parts = chosen
     parts: list[Part] = []
