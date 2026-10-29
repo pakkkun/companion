@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from datetime import UTC, datetime, timedelta
@@ -241,6 +242,29 @@ def main(argv: list[str] | None = None) -> int:
         help="json с ручными правками решений: {\"152\": {\"action\": \"keep\"}}",
     )
     p_audit.set_defaults(func=_memory_audit)
+
+    p_quality = sub.add_parser(
+        "quality", help="проверки качества: прогон «день» и регресс личности"
+    )
+    quality_sub = p_quality.add_subparsers(dest="quality_command")
+
+    p_quality_scenario = quality_sub.add_parser(
+        "scenario", help="прогнать день через ядро и сравнить два прогона"
+    )
+    p_quality_scenario.set_defaults(func=_quality_scenario)
+
+    p_quality_regression = quality_sub.add_parser(
+        "regression", help="проверить банк эталонов и (с --live) прогнать живую модель"
+    )
+    p_quality_regression.add_argument(
+        "--live",
+        action="store_true",
+        help="дополнительно спросить живую модель (нужны ключи и сеть)",
+    )
+    p_quality_regression.add_argument(
+        "--replicas", type=int, default=2, help="сколько раз повторить ситуации"
+    )
+    p_quality_regression.set_defaults(func=_quality_regression)
 
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
@@ -894,6 +918,104 @@ def _probe(args: argparse.Namespace) -> int:
         extra = f" ~{details['latency_ms']:.0f}ms" if "latency_ms" in details else ""
         print(f"  [{status}] {alias:<20}{extra} {json.dumps(details, ensure_ascii=False)[:140]}")
     return 0
+
+
+def _quality_scenario(args: argparse.Namespace) -> int:
+    """Прогнать день через ядро дважды и сравнить состояние.
+
+    Критерий фазы «Качество и регрессии» — повторные прогоны не ломают
+    личность. Поэтому день прогоняется на двух чистых базах: если отпечатки
+    состояния разошлись, что-то в ядре зависит от случайности.
+    """
+    import asyncio
+
+    from .db.db import connect, init_db
+    from .quality.scenario import run_day, scenario_config
+
+    load_env()
+    cfg = load_config()
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
+
+    work_dir = cfg.paths.data_dir / "quality"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    run_cfg = scenario_config(cfg)
+
+    snapshots = []
+    for index in (1, 2):
+        conn = connect(work_dir / f"scenario-{index}.db")
+        init_db(conn)
+        try:
+            snapshots.append(asyncio.run(run_day(run_cfg, conn)))
+        finally:
+            conn.close()
+
+    first, second = snapshots
+    print(f"Ходов в дне: {len(first.turns)}")
+    print(f"Сообщений в базе: {first.messages}")
+    print(f"Эмоция после дня: {first.emotion.get('label')} ({first.emotion.get('intensity')})")
+    print(f"Фактов: {len(first.facts)}, мыслей: {len(first.thoughts)}, журнал: {len(first.activities)}")
+    print(f"Отпечаток прогона 1: {first.fingerprint()}")
+    print(f"Отпечаток прогона 2: {second.fingerprint()}")
+    same = first.fingerprint() == second.fingerprint()
+    print("Прогоны совпали" if same else "Прогоны разошлись — личность неустойчива")
+
+    report = work_dir / "scenario.json"
+    report.write_text(
+        json.dumps(
+            {
+                "first": first.as_dict(),
+                "second": second.as_dict(),
+                "same": same,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"Снимок состояния: {report}")
+    return 0 if same else 1
+
+
+def _quality_regression(args: argparse.Namespace) -> int:
+    """Проверить банк эталонов и, по желанию, живую модель."""
+    import asyncio
+
+    from .quality.regression import check_examples, load_examples, run_replicas
+
+    load_env()
+    cfg = load_config()
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
+
+    examples = load_examples(cfg)
+    problems = check_examples(cfg)
+    print(f"Эталонов проверено: {len(examples)}, замечаний: {len(problems)}")
+    for problem in problems:
+        print(f"  строка {problem.line}: {problem.reason} — «{problem.situation}»")
+    if not problems:
+        print("Банк эталонов в порядке.")
+
+    if not getattr(args, "live", False):
+        return 0 if not problems else 1
+
+    work_dir = cfg.paths.data_dir / "quality"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out = work_dir / "regression.json"
+    report = asyncio.run(
+        run_replicas(cfg, replicas=max(1, int(args.replicas)), out_path=out)
+    )
+    print(f"Живой прогон: {len(report['runs'])} копий по {len(report['probes'])} ситуациям")
+    print(f"Отчёт: {out}")
+    return 0 if not problems else 1
 
 
 if __name__ == "__main__":
