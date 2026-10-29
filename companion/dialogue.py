@@ -524,7 +524,7 @@ class Dialogue:
             channel=channel,
             now=datetime.now(),
             emotion=state,
-            style=style_for(state, channel),
+            style=style_for(state, channel, self.config.expression),
             memories=memories,
             history=history,
             machine=self._machine_line(),
@@ -1520,7 +1520,7 @@ class Dialogue:
         )
         await stream.emit("context", context=context.to_dict())
 
-        delay = compute_delay(state, user_text, self.config.latency)
+        delay = compute_delay(state, user_text, self.config.latency, self.config.expression)
         await stream.emit("delay", ms=delay)
         if delay:
             await asyncio_sleep(delay / 1000)
@@ -1731,12 +1731,21 @@ class Dialogue:
         # 4. выражение: убираем повторы, режем длину
         recent = [
             row["text"]
-            for row in recent_messages(self.conn, channel, chat_id, limit=12)
+            for row in recent_messages(
+                self.conn,
+                channel,
+                chat_id,
+                limit=self.config.expression.anti_repeat_window,
+            )
             if row["role"] == "her"
         ]
         text = self.clean_tool_markup(text)
         text = await self._russian_reply(text, messages, conversation, user_text)
-        text = anti_repeat(limit_length(clean_chat_text(text), state), recent)
+        text = anti_repeat(
+            limit_length(clean_chat_text(text), state, self.config.expression),
+            recent,
+            expr_cfg=self.config.expression,
+        )
 
         # 4а. Ответ, почти такой же, как только что: не отправляем второй раз.
         # Бывает: человек написал несколько сообщений подряд, она отвечает на

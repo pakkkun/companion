@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from companion.config import ExpressionConfig, load_config
 from companion.emotions.core import EMOTIONS, EmotionState
 from companion.emotions.expression import (
     STYLE_VARIANTS,
@@ -15,6 +16,8 @@ from companion.emotions.expression import (
     limit_length,
     style_for,
 )
+
+CFG = load_config()
 
 # Метка, у которой нет своих вариантов: спокойствие — это отсутствие тона.
 _WITHOUT_VARIANTS = {"спокойно"}
@@ -165,3 +168,78 @@ def test_anti_repeat_keeps_a_fresh_ending():
 
 def test_anti_repeat_without_history_changes_nothing():
     assert anti_repeat("обычная реплика", []) == "обычная реплика"
+
+
+# --- пороги в конфиге ----------------------------------------------------------
+
+
+def _expr(**overrides) -> ExpressionConfig:
+    """Конфиг выражения с подменёнными порогами."""
+    base = CFG.expression
+    return ExpressionConfig(**{**base.__dict__, **overrides})
+
+
+def test_the_config_carries_the_thresholds():
+    """Пороги выражения приезжают из config.yaml, а не из кода."""
+    expr = CFG.expression
+    assert expr.anti_repeat_threshold >= 1
+    assert expr.anti_repeat_window >= 1
+    assert expr.min_sentences >= 1
+    assert expr.max_sentences_by_label
+    assert expr.channel_style.get("web")
+    assert expr.delay_label_factors.get("обида", 0) > 1.0
+
+
+def test_the_length_threshold_follows_the_config():
+    """Смена порога в конфиге меняет длину реплики."""
+    strict = _expr(max_sentences_by_label={"скука": 1})
+    loose = _expr(max_sentences_by_label={"скука": 5})
+    text = "Раз. Два. Три. Четыре. Пять."
+    assert len(limit_length(text, _state("скука", 0.5), strict).split(". ")) == 1
+    assert len(limit_length(text, _state("скука", 0.5), loose).split(". ")) == 5
+
+
+def test_the_minimum_length_follows_the_config():
+    """Ниже порога реплику не режем: половина фразы — не реплика."""
+    expr = _expr(max_sentences_by_label={"скука": 2}, faint_penalty=5, min_sentences=2)
+    text = "да. не буду врать"
+    assert limit_length(text, _state("скука", 0.05), expr) == text
+
+
+def test_the_channel_style_follows_the_config():
+    """Формат канала приезжает из конфига, включая веб."""
+    expr = _expr(channel_style={"web": "формат веба: только текст"})
+    assert "формат веба" in style_for(_state("спокойно"), "web", expr)
+    assert "формат веба" not in style_for(_state("спокойно"), "telegram", expr)
+
+
+def test_the_intensity_bands_follow_the_config():
+    """Полосы силы чувства — из конфига."""
+    expr = _expr(intensity_bands=(0.5, 0.6, 0.7))
+    assert "еле заметно" in style_for(_state("радость", 0.4), "web", expr)
+    assert "сильно" in style_for(_state("радость", 0.8), "web", expr)
+
+
+def test_the_anti_repeat_threshold_follows_the_config():
+    """Порог повторов — из конфига: выше — реже срезает."""
+    recent = ["я поняла"] * 4
+    strict = _expr(anti_repeat_threshold=2)
+    loose = _expr(anti_repeat_threshold=10)
+    reply = "ну ладно. я поняла"
+    assert anti_repeat(reply, recent, expr_cfg=strict) != reply
+    assert anti_repeat(reply, recent, expr_cfg=loose) == reply
+
+
+def test_the_delay_floor_follows_the_config():
+    """Нижняя граница паузы — из конфига."""
+    expr = _expr(delay_min_ms=2000)
+    delay = compute_delay(_state("спокойно", 0.0), "", _Latency(), expr)
+    assert delay >= 2000
+
+
+def test_the_delay_factors_follow_the_config():
+    """Метка меняет скорость по конфигу, а не по таблице в коде."""
+    expr = _expr(delay_label_factors={"скука": 3.0, "радость": 0.1})
+    bored = compute_delay(_state("скука", 0.5), "ок", _Latency(), expr)
+    joyful = compute_delay(_state("радость", 0.5), "ок", _Latency(), expr)
+    assert bored > joyful

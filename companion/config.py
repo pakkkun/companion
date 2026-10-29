@@ -53,6 +53,55 @@ def _known(cls: type, raw: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in raw.items() if key in known}
 
 
+def _load_expression(raw: dict[str, Any]) -> ExpressionConfig:
+    """Читает секцию `expression`: как она говорит.
+
+    Отдельная функция, а не разбор в общей куче: здесь вложенные словари с
+    метками чувств, и их видно в одном месте.
+    """
+    default = ExpressionConfig()
+    anti = _sub(raw, "anti_repeat")
+    length = _sub(raw, "max_sentences")
+    delay = _sub(raw, "delay")
+    by_label = {
+        str(label): int(count)
+        for label, count in (length.get("by_label") or {}).items()
+    }
+    factors = {
+        str(label): float(value)
+        for label, value in (delay.get("label_factors") or {}).items()
+    }
+    bands = tuple(float(value) for value in (raw.get("intensity_bands") or ()))
+    channel_style = {
+        str(name): str(hint) for name, hint in (raw.get("channel_style") or {}).items()
+    }
+    return ExpressionConfig(
+        anti_repeat_threshold=int(anti.get("threshold", default.anti_repeat_threshold)),
+        anti_repeat_window=max(1, int(anti.get("window", default.anti_repeat_window))),
+        anti_repeat_min_words=max(
+            1, int(anti.get("min_words", default.anti_repeat_min_words))
+        ),
+        max_sentences_default=max(
+            1, int(length.get("default", default.max_sentences_default))
+        ),
+        min_sentences=max(1, int(length.get("min", default.min_sentences))),
+        max_sentences_by_label=by_label or dict(default.max_sentences_by_label),
+        closed_labels=tuple(
+            str(label) for label in (length.get("closed_labels") or default.closed_labels)
+        ),
+        strong_bonus=int(length.get("strong_bonus", default.strong_bonus)),
+        faint_penalty=int(length.get("faint_penalty", default.faint_penalty)),
+        strong_intensity=float(length.get("strong_intensity", default.strong_intensity)),
+        faint_intensity=float(length.get("faint_intensity", default.faint_intensity)),
+        intensity_bands=bands if len(bands) == 3 else default.intensity_bands,
+        channel_style=channel_style or dict(default.channel_style),
+        delay_min_ms=int(delay.get("min_ms", default.delay_min_ms)),
+        delay_jitter_min=float(delay.get("jitter_min", default.delay_jitter_min)),
+        delay_jitter_max=float(delay.get("jitter_max", default.delay_jitter_max)),
+        delay_label_factors=factors or dict(default.delay_label_factors),
+    )
+
+
 @dataclass(frozen=True)
 class ServiceConfig:
     host: str = "127.0.0.1"
@@ -111,6 +160,9 @@ class PersonaConfig:
     scene_file: str = "scenes/default.md"
     examples_file: str = "examples.jsonl"
     history_window: int = 40
+    # Правило «обычные ответы — 1–4 предложения» из инструкций личности.
+    # Регресс-личность проверяет по нему банк эталонов.
+    max_reply_sentences: int = 4
 
 
 @dataclass(frozen=True)
@@ -466,6 +518,91 @@ class EmotionsConfig:
 
 
 @dataclass(frozen=True)
+class ExpressionConfig:
+    """Как она выражает состояние: длина, повторы, тон, задержка.
+
+    Это её характер, а не деталь реализации: сколько предложений она может
+    сказать в одну реплику, как часто ей запрещено повторяться и как звучит
+    тон при разной силе чувства. Поэтому пороги живут в `config.yaml`
+    (`expression:`), а не в коде.
+    """
+
+    # Анти-повтор: сколько раз одно и то же слово должно встретиться в
+    # последних репликах, чтобы концовку новой реплики срезать.
+    anti_repeat_threshold: int = 6
+    # Сколько последних её реплик смотрим на повторы.
+    anti_repeat_window: int = 12
+    # Короче этой длины реплику не режем: иначе от «ок» не останется ничего.
+    anti_repeat_min_words: int = 4
+    # Длина реплики: сколько предложений можно при метке и силе чувства.
+    max_sentences_default: int = 6
+    # Ниже этого порога реплику не режем: половина фразы — не реплика, а
+    # намёк, и половина хорошей фразы («да. не буду врать») теряла смысл.
+    min_sentences: int = 2
+    max_sentences_by_label: dict[str, int] = field(
+        default_factory=lambda: {
+            "скука": 2,
+            "раздражение": 2,
+            "обида": 2,
+            "злость": 3,
+            "стыд": 3,
+            "тревога": 4,
+            "грусть": 4,
+            "нежность": 2,
+            "желание": 2,
+            "ревность": 2,
+            "смущение": 2,
+            "вина": 2,
+            "благодарность": 3,
+            "удивление": 3,
+            "усталость": 2,
+        }
+    )
+    # «Закрытые» чувства: сильное переживание сжимает речь, а не разжимает.
+    closed_labels: tuple[str, ...] = ("обида", "раздражение", "стыд", "скука")
+    # Сильное чувство разрешает сказать больше, еле заметное — меньше.
+    strong_bonus: int = 2
+    faint_penalty: int = 2
+    strong_intensity: float = 0.6
+    faint_intensity: float = 0.2
+    # Пороги силы, по которым меняется подсказка по тону.
+    intensity_bands: tuple[float, float, float] = (0.15, 0.4, 0.65)
+    # Формат реплики в каждом канале: веб тоже должен знать, что разметка
+    # здесь лишняя, иначе модель приносит заголовки и таблицы.
+    channel_style: dict[str, str] = field(
+        default_factory=lambda: {
+            "web": "формат веба: обычный текст, без заголовков и разметки",
+            "telegram": "формат телеграфа: короткие абзацы, без заголовков",
+            "discord": "формат дискорда: можно чуть длиннее, но без markdown-заголовков",
+        }
+    )
+    # Задержка до ответа: нижняя граница и разброс.
+    delay_min_ms: int = 150
+    delay_jitter_min: float = 0.85
+    delay_jitter_max: float = 1.2
+    # Как метка меняет скорость: обида — медленнее, злость — быстрее.
+    delay_label_factors: dict[str, float] = field(
+        default_factory=lambda: {
+            "обида": 1.6,
+            "тревога": 1.4,
+            "стыд": 1.3,
+            "злость": 0.6,
+            "радость": 0.6,
+            "интерес": 0.7,
+            "скука": 1.5,
+            "раздражение": 0.8,
+            "грусть": 1.5,
+            "желание": 0.8,
+            "удивление": 0.7,
+            "ревность": 0.9,
+            "смущение": 1.2,
+            "вина": 1.2,
+            "усталость": 1.4,
+        }
+    )
+
+
+@dataclass(frozen=True)
 class LatencyConfig:
     base_delay_ms: int = 900
     per_input_char_ms: int = 12
@@ -763,6 +900,7 @@ class AppConfig:
     memory: MemoryConfig
     clip: ClipConfig
     emotions: EmotionsConfig
+    expression: ExpressionConfig
     latency: LatencyConfig
     llm: LLMConfig
     tools: ToolsConfig
@@ -1011,6 +1149,7 @@ def load_config(root: Path = REPO_ROOT) -> AppConfig:
             appraisal_slow_ms=int(emo_raw.get("appraisal_slow_ms", 12000)),
             appraisal_skip_turns=int(emo_raw.get("appraisal_skip_turns", 5)),
         ),
+        expression=_load_expression(_sub(raw, "expression")),
         latency=LatencyConfig(**_known(LatencyConfig, _sub(raw, "latency"))),
         llm=LLMConfig(**_known(LLMConfig, llm_raw)),
         tools=ToolsConfig(**_known(ToolsConfig, _sub(raw, "tools"))),

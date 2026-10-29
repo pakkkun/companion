@@ -11,7 +11,12 @@ import re
 import zlib
 from dataclasses import dataclass
 
+from ..config import ExpressionConfig
 from ..emotions.core import EmotionState
+
+# Настройки по умолчанию: тот же характер, что и до появления секции
+# `expression` в конфиге. Нужны, когда выражение считают вне сервиса.
+DEFAULT_EXPRESSION = ExpressionConfig()
 
 
 @dataclass
@@ -23,12 +28,18 @@ class Expression:
     max_words: int
 
 
-def compute_delay(state: EmotionState, user_text: str, latency_cfg) -> int:
+def compute_delay(
+    state: EmotionState,
+    user_text: str,
+    latency_cfg,
+    expr_cfg: ExpressionConfig | None = None,
+) -> int:
     """Задержка «печатает...».
 
     Высокая активация — отвечает быстро. Обида и тревога — медленнее: сомневается.
     Длинная реплика — дольше «читает».
     """
+    cfg = expr_cfg or DEFAULT_EXPRESSION
     base = float(latency_cfg.base_delay_ms)
     per_char = float(latency_cfg.per_input_char_ms)
     arousal_weight = float(latency_cfg.arousal_weight)
@@ -37,27 +48,11 @@ def compute_delay(state: EmotionState, user_text: str, latency_cfg) -> int:
     reading = min(len(user_text) * per_char, base * 2.5)
     # ативация ускоряет, низкая — замедляет
     arousal_factor = 1.0 - arousal_weight * state.arousal
-    label_factor = {
-        "обида": 1.6,
-        "тревога": 1.4,
-        "стыд": 1.3,
-        "злость": 0.6,
-        "радость": 0.6,
-        "интерес": 0.7,
-        "скука": 1.5,
-        "раздражение": 0.8,
-        "грусть": 1.5,
-        "желание": 0.8,
-        "удивление": 0.7,
-        "ревность": 0.9,
-        "смущение": 1.2,
-        "вина": 1.2,
-        "усталость": 1.4,
-    }.get(state.label, 1.0)
+    label_factor = cfg.delay_label_factors.get(state.label, 1.0)
 
     delay = (base + reading) * max(0.3, arousal_factor) * label_factor
-    jitter = random.uniform(0.85, 1.2)
-    return int(min(max_delay, max(150, delay * jitter)))
+    jitter = random.uniform(cfg.delay_jitter_min, cfg.delay_jitter_max)
+    return int(min(max_delay, max(cfg.delay_min_ms, delay * jitter)))
 
 
 # Одно чувство — несколько способов его выразить. Принцип мультивариантности
@@ -187,32 +182,39 @@ def _choose_variant(label: str, intensity: float, reason: str, options: tuple[st
     return options[index]
 
 
-def style_for(state: EmotionState, channel: str) -> str:
+def style_for(
+    state: EmotionState,
+    channel: str,
+    expr_cfg: ExpressionConfig | None = None,
+) -> str:
     """Короткие указания по стилю, которые действительно меняют тон.
 
     Две части: метка говорит, КАК выражать, сила — СКОЛЬКО. Раньше сила почти
     ни на что не влияла, и одинаково «заметное» и «очень сильное» чувство
     звучали одинаково ровно.
     """
+    cfg = expr_cfg or DEFAULT_EXPRESSION
     hints: list[str] = []
     label = state.label
     variant = _choose_variant(label, state.intensity, state.reason, STYLE_VARIANTS.get(label, ()))
     if variant:
         hints.append(variant)
 
+    faint, light, clear = cfg.intensity_bands
     intensity = state.intensity
-    if intensity < 0.15:
+    if intensity < faint:
         hints.append("чувство еле заметно — не подчёркивай его словами")
-    elif intensity < 0.4:
+    elif intensity < light:
         hints.append("чувствуется слегка — не раздувай, но и не прячь совсем")
-    elif intensity < 0.65:
+    elif intensity < clear:
         hints.append("чувствуется заметно — пусть это видно в тоне и в выборе слов")
     else:
         hints.append("чувствуется сильно — не сглаживай и не прячь, дай это почувствовать")
-    if channel == "telegram":
-        hints.append("формат телеграфа: короткие абзацы, без заголовков")
-    elif channel == "discord":
-        hints.append("формат дискорда: можно чуть длиннее, но без markdown-заголовков")
+    # Формат канала: у каждого свои правила, и веб тоже должен знать, что
+    # разметка здесь лишняя.
+    channel_hint = cfg.channel_style.get(channel)
+    if channel_hint:
+        hints.append(channel_hint)
 
     return "; ".join(hints) if hints else "ровно, по-человечески"
 
@@ -238,7 +240,12 @@ def clean_chat_text(text: str) -> str:
 _WORDS = re.compile(r"[\wёЁ-Яа-я]{3,}", re.UNICODE)
 
 
-def anti_repeat(text: str, recent: list[str], threshold: int = 6) -> str:
+def anti_repeat(
+    text: str,
+    recent: list[str],
+    threshold: int | None = None,
+    expr_cfg: ExpressionConfig | None = None,
+) -> str:
     """Убирает её собственные заезженные формулировки.
 
     Это один из главных анти-ботовых приёмов: не даём ей повторять одну и ту же
@@ -246,12 +253,16 @@ def anti_repeat(text: str, recent: list[str], threshold: int = 6) -> str:
     """
     if not recent:
         return text
+    cfg = expr_cfg or DEFAULT_EXPRESSION
+    limit = int(cfg.anti_repeat_threshold if threshold is None else threshold)
+    window = max(1, int(cfg.anti_repeat_window))
+    min_words = max(1, int(cfg.anti_repeat_min_words))
     tail_counts: dict[str, int] = {}
-    for line in recent[-12:]:
+    for line in recent[-window:]:
         for match in _WORDS.findall(line.lower()):
             tail_counts[match] = tail_counts.get(match, 0) + 1
 
-    common = {word for word, count in tail_counts.items() if count >= threshold}
+    common = {word for word, count in tail_counts.items() if count >= limit}
     if not common:
         return text
 
@@ -259,41 +270,31 @@ def anti_repeat(text: str, recent: list[str], threshold: int = 6) -> str:
     last = words[-1].lower().strip(".,!?") if words else ""
     # Порог означает, что сл встречалась почти в каждой из последних реплик,
     # поэтому концовку подрезаем, чтобы не повторяться.
-    if last in common and len(words) >= 4:
+    if last in common and len(words) >= min_words:
         words = words[:-1]
     return " ".join(words)
 
 
-def limit_length(text: str, state: EmotionState) -> str:
+def limit_length(
+    text: str,
+    state: EmotionState,
+    expr_cfg: ExpressionConfig | None = None,
+) -> str:
     """Обрезает слишком длинные реплики: человек столько не пишет в чате.
 
     Длина зависит и от метки, и от силы чувства: то, что сильно задело,
     требует места, а еле заметное — одной фразы. Но у «закрытых» чувств
     (обида, раздражение, стыд) наоборот: чем сильнее, тем короче.
     """
+    cfg = expr_cfg or DEFAULT_EXPRESSION
     # «Закрытые» чувства: сильное переживание сжимает речь, а не разжимает.
-    closed = {"обида", "раздражение", "стыд", "скука"}
-    max_sentences = {
-        "скука": 2,
-        "раздражение": 2,
-        "обида": 2,
-        "злость": 3,
-        "стыд": 3,
-        "тревога": 4,
-        "грусть": 4,
-        "нежность": 2,
-        "желание": 2,
-        "ревность": 2,
-        "смущение": 2,
-        "вина": 2,
-        "благодарность": 3,
-        "удивление": 3,
-        "усталость": 2,
-    }.get(state.label, 6)
-    if state.intensity >= 0.6 and state.label not in closed:
-        max_sentences += 2
-    elif state.intensity < 0.2:
-        max_sentences = max(1, max_sentences - 2)
+    closed = set(cfg.closed_labels)
+    max_sentences = cfg.max_sentences_by_label.get(state.label, cfg.max_sentences_default)
+    if state.intensity >= cfg.strong_intensity and state.label not in closed:
+        max_sentences += cfg.strong_bonus
+    elif state.intensity < cfg.faint_intensity:
+        max_sentences = max(cfg.min_sentences, max_sentences - cfg.faint_penalty)
+    max_sentences = max(1, max_sentences)
     parts = re.split(r"(?<=[.!?…])\s+", text.strip())
     if len(parts) <= max_sentences:
         return text.strip()
