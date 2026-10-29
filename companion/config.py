@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
@@ -22,6 +23,11 @@ import yaml
 log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Конфиг кэшируется на пару секунд: правка файла видна почти сразу, но
+# десятки обращений внутри одного хода не разбирают YAML заново.
+_CONFIG_TTL_SECONDS = 2.0
+_CONFIG_CACHE: dict[Path, tuple[float, AppConfig]] = {}
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -996,6 +1002,25 @@ def load_env(root: Path = REPO_ROOT) -> None:
 
 
 def load_config(root: Path = REPO_ROOT) -> AppConfig:
+    """Конфиг из трёх YAML.
+
+    Читается не каждый раз: файлы тяжёлые, а конфиг спрашивают десятки раз
+    за один ход диалога (пороги памяти, имена в канале, ленты новостей).
+    Без кэша ход тратил на разбор файлов больше, чем на сборку промпта.
+    Кэш живёт пару секунд: правка руками видна почти сразу, и при этом
+    повторные запросы внутри одного хода не трогают диск.
+    """
+    key = Path(root).resolve()
+    now = time.monotonic()
+    cached = _CONFIG_CACHE.get(key)
+    if cached is not None and now - cached[0] < _CONFIG_TTL_SECONDS:
+        return cached[1]
+    config = _read_config(key)
+    _CONFIG_CACHE[key] = (now, config)
+    return config
+
+
+def _read_config(root: Path) -> AppConfig:
     raw = _load_yaml(root / "config.yaml")
     # Имена файлов — из конфига: иначе правка в config.yaml ничего не значила.
     llm_raw = raw.get("llm") or {}

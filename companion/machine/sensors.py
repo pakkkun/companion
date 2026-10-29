@@ -21,6 +21,16 @@ except ImportError:  # без psutil сенсоры процессов/CPU не�
 
 IS_WINDOWS = sys.platform == "win32"
 
+if psutil is not None:
+    try:
+        # Базовая линия для замера CPU без интервала: первый замер всегда 0.0,
+        # а дальше psutil считает среднее с прошлого вызова. Заодно это
+        # снимает блокировку на 0.2 с, из-за которой каждый ход диалога
+        # ждал замер нагрузки.
+        psutil.cpu_percent(interval=None)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Не удалось замерить CPU на старте: %s", exc)
+
 
 def active_window_title() -> str | None:
     """Заголовок активного окна. Требует pywin32 на Windows."""
@@ -70,7 +80,9 @@ def system_load() -> dict[str, Any]:
     if psutil is None:
         return out
     try:
-        out["cpu_percent"] = psutil.cpu_percent(interval=0.2)
+        # Без интервала: замер не блокирует вызывающий поток. Значение —
+        # средняя нагрузка с прошлого вызова, а не мгновенная.
+        out["cpu_percent"] = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
         out["ram_percent"] = mem.percent
         out["ram_total_gb"] = round(mem.total / (1024**3), 1)
