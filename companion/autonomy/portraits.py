@@ -138,6 +138,17 @@ def mark_frame(conn: sqlite3.Connection, image_id: int) -> None:
     set_kv(conn, FRAME_KEY.format(image_id=int(image_id)), str(time.time()))
 
 
+def unmark_frame(conn: sqlite3.Connection, image_id: int) -> None:
+    """Вернуть кадр в очередь: разбор не удался, а кадр ещё может пригодиться.
+
+    Помечать кадр разобранным нужно, чтобы не жечь зрение на нём каждый
+    тик. Но если разбор сорвался из-за отказа апстрима, кадр не виноват:
+    без возврата в очередь он потерялся бы навсегда, и персонаж остался бы
+    без образа.
+    """
+    conn.execute("DELETE FROM kv WHERE key = ?", (FRAME_KEY.format(image_id=int(image_id)),))
+
+
 def pass_allowed(conn: sqlite3.Connection, cooldown_minutes: float) -> bool:
     """Пора ли снова смотреть кадр."""
     last = float(get_kv(conn, LAST_PASS_KEY, "0") or 0)
@@ -238,4 +249,5 @@ __all__ = [
     "pass_allowed",
     "person_in_frame",
     "pick_frame",
+    "unmark_frame",
 ]

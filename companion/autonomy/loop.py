@@ -475,6 +475,13 @@ class AutonomyLoop:
             "фразой, чем именно. Если совсем не хочется — действие 'ничего'.\n"
             f"Ты недавно делала: {', '.join(recent) if recent else 'ничего'}"
         )
+        if bool(getattr(self.config.autonomy, "canvas_draw_enabled", True)):
+            # Холст — её, и без напоминания модель о нём забывает: в списке
+            # действий его нет среди привычных, а значит, картины не будет.
+            prompt += (
+                "\nУ тебя есть свой холст: иногда можно нарисовать картину "
+                "(действие «рисовать») и посмотреть на неё (действие «холст»)."
+            )
         hint = MOOD_HINTS.get(mood, "")
         if hint and intensity >= 0.2:
             prompt += f"\nСейчас тебе {mood}: {hint}."
@@ -1420,6 +1427,9 @@ class AutonomyLoop:
         )
         value = split.get("value") or {}
         if not split.get("ok") or not value.get("ok"):
+            # Кадр не виноват в отказе апстрима: возвращаем его в очередь,
+            # иначе он потерялся бы навсегда, а персонаж остался бы без образа.
+            portraits.unmark_frame(self.conn, int(frame.get("id") or 0))
             return {
                 "acted": False,
                 "reason": str(value.get("reason") or split.get("reason") or "разобрать кадр не вышло"),
@@ -1433,6 +1443,10 @@ class AutonomyLoop:
         ]
         if not candidates:
             return {"acted": False, "reason": "в кадре нет ничего, из чего образ"}
+        # Частей может быть много, а модель зовут один раз: лишние части
+        # она бы всё равно не назвала, а лимит держит в конфиге.
+        parts_max = int(getattr(cfg, "portrait_parts_max", 4) or 4)
+        candidates = candidates[:parts_max]
         named = await self._name_portraits(candidates)
         if not named:
             return {"acted": False, "reason": "модель не назвала ни одной части"}

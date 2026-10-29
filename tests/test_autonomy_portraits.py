@@ -315,6 +315,55 @@ async def test_the_same_frame_is_not_parsed_twice(db, cfg):
     assert gateway.calls.count("image.parts") == 1
 
 
+async def test_failed_split_returns_the_frame_to_the_queue(db, cfg):
+    """Отказ апстрима не должен сжечь кадр: персонаж ждёт следующего раза."""
+    add_picture(db, description="в игре девушка с белыми волосами")
+
+    class BrokenGateway(FakeGateway):
+        """Разбор кадра не удался: апстрим не ответил."""
+
+        async def execute(self, name, args, channel="system", ctx=None):  # noqa: ANN001
+            if name == "image.parts":
+                self.calls.append(name)
+                return FakeResult(False, {"ok": False, "reason": "зрение не ответило"})
+            return await super().execute(name, args, channel=channel, ctx=ctx)
+
+    gateway = BrokenGateway(db)
+    loop, _ = make_loop(db, cfg, FakeRouter(), gateway)
+    result = await loop._maybe_portrait()  # noqa: SLF001
+    assert result["acted"] is False
+    frame = db.execute(
+        "SELECT id FROM attachments WHERE source = 'watch' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert portraits.frame_seen(db, int(frame["id"])) is False
+
+
+async def test_only_a_limited_number_of_parts_is_named(db, cfg):
+    """Модель зовут один раз: частей больше лимита она всё равно не назовёт."""
+    tight = dataclasses.replace(
+        cfg, autonomy=dataclasses.replace(cfg.autonomy, portrait_parts_max=2)
+    )
+    add_picture(db, description="в игре девушка с белыми волосами")
+    parts = []
+    for index in range(4):
+        part_id = add_picture(db, source="vision-parts", description=f"часть {index}")
+        parts.append(
+            {
+                "kind": "person",
+                "name": "",
+                "description": f"персонаж {index}",
+                "image_id": part_id,
+            }
+        )
+    router = FakeRouter([named("2B")])
+    gateway = FakeGateway(db, parts)
+    loop, _ = make_loop(db, tight, router, gateway)
+    await loop._maybe_portrait()  # noqa: SLF001
+    prompt = router.prompts[-1]
+    listed = [line for line in prompt.splitlines() if line[:1].isdigit()]
+    assert len(listed) == 2
+
+
 async def test_the_tick_creates_a_portrait(db, cfg):
     """Сценарий образов живёт в самом тике, а не в отдельной кнопке."""
     add_picture(db, description="в игре девушка с белыми волосами")
