@@ -69,6 +69,9 @@ class FakeLocator:
     async def hover(self, **_: object) -> None:
         self.page.hovers.append(self.selector)
 
+    async def focus(self, **_: object) -> None:
+        self.page.focused.append(self.selector)
+
 
 class FakePage:
     """Вкладка-заглушка: видно, куда её увели и что с неё прочитали."""
@@ -92,6 +95,7 @@ class FakePage:
         self.wheel_calls: list[tuple[float, float]] = []
         self.waited: list[tuple[str, str]] = []
         self.scrolled: list[str] = []
+        self.focused: list[str] = []
         self.waits: list[int] = []
         self.mouse = FakeMouse(self)
         self.keyboard = FakeKeyboard(self)
@@ -273,6 +277,7 @@ async def test_act_types_without_focusing_the_window():
     assert page.typed == ["привет"]
     # Поле должно получить фокус внутри страницы: иначе клавиши уходят в пустоту.
     assert page.clicks == [("#q", "left")]
+    assert page.focused == ["#q"]
     assert not page.front
 
 

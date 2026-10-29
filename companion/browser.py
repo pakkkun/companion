@@ -650,6 +650,12 @@ class TabManager:
                     # без него клавиши уходят в пустоту.
                     locator = await self._click_selector(page, selector, timeout_ms)
                     await locator.click(timeout=timeout_ms)
+                    # Фокус ставим явно: окно может быть в фоне, и клик по
+                    # фоновому окну фокус поля не всегда ставит.
+                    try:
+                        await locator.focus(timeout=timeout_ms)
+                    except Exception:  # noqa: BLE001 - не всякий элемент умеет
+                        pass
                 await page.keyboard.type(str(text or ""), delay=0)
             elif kind == "fill":
                 if not selector:
