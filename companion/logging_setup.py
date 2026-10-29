@@ -11,6 +11,39 @@ from pathlib import Path
 # кадра) переносится в консоли на пол-экрана и ничего не говорит.
 MAX_LOG_CHARS = 200
 
+# Сколько байт читаем за раз, когда берём хвост лога. Лог весит мегабайты, а
+# панели нужны последние строки: читать файл целиком на каждый запрос слишком
+# дорого.
+TAIL_CHUNK_BYTES = 64 * 1024
+
+
+def tail_lines(path: Path, count: int, *, chunk_size: int = TAIL_CHUNK_BYTES) -> list[str]:
+    """Последние строки файла — без чтения его целиком.
+
+    Идём с конца файла блоками и останавливаемся, как только набрали нужное
+    число строк. Так запрос к панели не грузит в память весь лог.
+    """
+    wanted = max(1, int(count))
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= 0:
+        return []
+    chunks: list[bytes] = []
+    newlines = 0
+    position = size
+    with path.open("rb") as handle:
+        while position > 0 and newlines <= wanted:
+            read_size = min(chunk_size, position)
+            position -= read_size
+            handle.seek(position)
+            block = handle.read(read_size)
+            chunks.append(block)
+            newlines += block.count(b"\n")
+    text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+    return text.splitlines()[-wanted:]
+
 
 class ShortMessage(logging.Filter):
     """Обрезает длинные сообщения: в логе важна суть, а не простыня."""

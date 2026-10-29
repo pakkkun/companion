@@ -45,6 +45,7 @@ from ..db.db import connect, init_db, set_kv
 from ..dialogue import Dialogue
 from ..llm.probe import aliases_to_probe, run_probes
 from ..llm.router import Router
+from ..logging_setup import tail_lines
 from ..machine import sensors
 from ..memory import store
 from ..memory.disk import disk_usage
@@ -1750,10 +1751,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/logs")
     async def api_logs(lines: int = 60) -> dict[str, Any]:
+        """Хвост лога: последние строки, без чтения файла целиком.
+
+        Лог весит мегабайты, и читать его целиком на каждый запрос панели
+        значит грузить в память всё подряд. Поэтому читаем только конец файла.
+        """
+        wanted = min(max(1, int(lines)), cfg.service.log_tail_max_lines)
         log_file = cfg.paths.logs_dir / "companion.log"
         if not log_file.exists():
             return {"lines": []}
-        tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        tail = await asyncio.to_thread(tail_lines, log_file, wanted)
         return {"lines": tail}
 
     @app.get("/api/health")
