@@ -35,6 +35,11 @@ EVIDENCE_KEY = "project:evidence:{}"
 # отметка подойдёт любому проекту, но сработает только один раз.
 LAST_EVIDENCE_KEY = "project:evidence:last"
 
+# Ключ в kv: поиски по проекту — какие запросы уже уходили и что по ним
+# нашлось. Без этой памяти один и тот же запрос уходит в поисковик снова
+# и снова, а проект так и стоит на одной и той же выдаче.
+SEARCH_KEY = "project:searches:{}"
+
 # Какие бывают источники материала: адрес страницы, поисковый запрос, файл
 # в её песочнице или кусок текста, который ей дали.
 SOURCE_KINDS = ("url", "query", "file", "text")
@@ -515,6 +520,95 @@ def mark_source_used(conn: sqlite3.Connection, project_id: int, value: str) -> N
         )
 
 
+# --- память о поисках --------------------------------------------------------
+
+
+def search_history(conn: sqlite3.Connection, project_id: int) -> list[dict[str, Any]]:
+    """История поисков по проекту: какие запросы уходили и что нашлось."""
+    raw = str(get_kv(conn, SEARCH_KEY.format(int(project_id))) or "")
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def used_search_queries(conn: sqlite3.Connection, project_id: int) -> set[str]:
+    """Запросы, которые уже уходили в поисковик по этому проекту.
+
+    Неудачные попытки (поисковик не ответил) сюда не входят: их надо
+    повторить, когда браузер оживёт.
+    """
+    return {
+        str(item.get("query") or "").strip()
+        for item in search_history(conn, project_id)
+        if item.get("search_ok") and str(item.get("query") or "").strip()
+    }
+
+
+def read_urls(conn: sqlite3.Connection, project_id: int) -> set[str]:
+    """Адреса, которые она уже прочитала: к ним больше не ходим."""
+    return {
+        str(item.get("url") or "").strip()
+        for item in search_history(conn, project_id)
+        if item.get("read_ok") and str(item.get("url") or "").strip()
+    }
+
+
+def url_attempts(conn: sqlite3.Connection, project_id: int) -> dict[str, int]:
+    """Сколько раз пробовали прочитать каждый адрес по проекту."""
+    counts: dict[str, int] = {}
+    for item in search_history(conn, project_id):
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        counts[url] = counts.get(url, 0) + 1
+    return counts
+
+
+def remember_search(
+    conn: sqlite3.Connection,
+    project_id: int,
+    query: str,
+    url: str = "",
+    *,
+    search_ok: bool = True,
+    read_ok: bool = True,
+    max_entries: int | None = None,
+) -> None:
+    """Запомнить поиск по проекту: запрос, адрес и чем он закончился.
+
+    Пустой `url` означает, что выдача была, а взять из неё было нечего:
+    такой запрос тоже запоминается, чтобы не спрашивать его снова.
+    `search_ok=False` — поисковик не ответил: такой запрос стоит повторить
+    позже, когда браузер оживёт.
+    """
+    if max_entries is None:
+        from ..config import load_config
+
+        max_entries = int(load_config().autonomy.project_searches_max)
+    entries = search_history(conn, project_id)
+    entries.append(
+        {
+            "query": str(query or "").strip()[:200],
+            "url": str(url or "").strip()[:500],
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "search_ok": bool(search_ok),
+            "read_ok": bool(read_ok),
+        }
+    )
+    limit = max(1, int(max_entries))
+    set_kv(
+        conn,
+        SEARCH_KEY.format(int(project_id)),
+        json.dumps(entries[-limit:], ensure_ascii=False),
+    )
+
+
 # --- доказательство чтения ---------------------------------------------------
 
 # Слова, из-за которых слово считается служебным, а не содержательным.
@@ -856,6 +950,7 @@ __all__ = [
     "EVIDENCE_KEY",
     "MAX_ACTIVE",
     "MAX_PER_DAY",
+    "SEARCH_KEY",
     "SOURCE_KINDS",
     "WORK_KEY",
     "add_progress",
@@ -874,9 +969,14 @@ __all__ = [
     "minutes_since_work",
     "names_other_project",
     "next_source",
+    "read_urls",
     "record_evidence",
     "remember_in_knowledge",
+    "remember_search",
     "rotate",
+    "search_history",
     "seed_projects",
     "set_next_step",
+    "url_attempts",
+    "used_search_queries",
 ]

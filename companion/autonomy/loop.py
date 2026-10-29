@@ -47,6 +47,7 @@ from .activities import (
 from .noticing import Noticer
 from .presence import presence
 from .projects import list_projects
+from .queries import build_query_variants, shorten
 from .sleep import Phase, SleepController
 
 log = logging.getLogger(__name__)
@@ -123,6 +124,19 @@ PROJECT_NOTE_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["note"],
+}
+
+# Новые формулировки запроса: нужны, когда ключевые слова темы исчерпаны.
+SEARCH_QUERIES_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "queries": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "короткие поисковые запросы по теме проекта",
+        },
+    },
+    "required": ["queries"],
 }
 
 
@@ -635,7 +649,7 @@ class AutonomyLoop:
         }
 
     async def _read_material(self, project: dict[str, Any]) -> dict[str, Any]:
-        """Прочитать что-нибудь для проекта: источник проекта или поиск по цели."""
+        """Прочитать что-нибудь для проекта: источник проекта или поиск по теме."""
         project_id = int(project.get("id") or 0)
         ctx = {
             **self._tool_ctx(),
@@ -666,7 +680,9 @@ class AutonomyLoop:
                 }
             if kind == "url" and value:
                 read = await self._call_tool(
-                    "web.read_page", {"url": value, "limit": 40}, ctx
+                    "web.read_page",
+                    {"url": value, "limit": self.config.autonomy.search_read_limit},
+                    ctx,
                 )
                 material = _material_of(read)
                 if material.get("ok"):
@@ -681,36 +697,182 @@ class AutonomyLoop:
                     return material
                 return material
             if kind == "query" and value:
-                return await self._search_and_read(project, value, ctx)
-        # Источников нет: ищем по цели проекта. Тема — это её цель и
-        # следующий шаг, а не общие слова.
-        query = _project_query(project)
-        if not query:
-            return {"ok": False, "reason": "нечего читать: у проекта нет цели"}
-        return await self._search_and_read(project, query, ctx)
+                found = await self._search_and_read(project, [value], ctx, rephrase=False)
+                if found.get("ok"):
+                    projects.mark_source_used(self.conn, project_id, value)
+                    return found
+                # Прикреплённый запрос не сработал: он больше не должен
+                # тянуть проект за собой — иначе тот же запрос будет
+                # уходить в поисковик снова и снова.
+                projects.mark_source_used(self.conn, project_id, value)
+        # Источников нет: ищем по теме проекта. Запрос короткий и из
+        # значащих слов — длинная фраза поисковик не ищет.
+        variants = self._query_variants(project)
+        if not variants:
+            return {"ok": False, "reason": "нечего читать: у проекта нет темы"}
+        return await self._search_and_read(project, variants, ctx)
+
+    def _query_variants(self, project: dict[str, Any]) -> list[str]:
+        """Короткие запросы по теме проекта: от темы к деталям."""
+        cfg = self.config.autonomy
+        return build_query_variants(
+            project,
+            stopwords=cfg.search_query_stopwords,
+            terms=cfg.search_query_terms,
+            max_chars=cfg.search_query_max_chars,
+            variants=cfg.search_query_variants,
+        )
 
     async def _search_and_read(
-        self, project: dict[str, Any], query: str, ctx: dict[str, Any]
+        self,
+        project: dict[str, Any],
+        queries: list[str],
+        ctx: dict[str, Any],
+        *,
+        rephrase: bool = True,
     ) -> dict[str, Any]:
-        """Найти страницу по запросу и прочитать её."""
-        found = await self._call_tool("web.search", {"query": query, "limit": 5}, ctx)
-        value = found.get("value") if isinstance(found, dict) else {}
-        items = value.get("items") if isinstance(value, dict) else None
-        url = ""
-        for item in list(items or []):
-            if isinstance(item, dict) and str(item.get("url") or "").startswith("http"):
-                url = str(item["url"])
-                break
-        if not url:
-            return {
-                "ok": False,
-                "reason": f"поиск ничего не дал: {query}",
-            }
-        read = await self._call_tool("web.read_page", {"url": url, "limit": 40}, ctx)
-        material = _material_of(read)
-        if not material.get("ok"):
+        """Найти и прочитать страницу по теме: без повторов запросов и ссылок.
+
+        Запрос, который уже отработал, повторяться не будет — иначе выдача
+        будет той же самой. Адрес, который она уже читала, тоже: по выдаче
+        она идёт дальше, а не топчется на первом результате.
+        """
+        project_id = int(project.get("id") or 0)
+        used_before = projects.used_search_queries(self.conn, project_id)
+        material = await self._try_queries(project, queries, ctx)
+        if material.get("ok"):
             return material
-        return {**material, "query": query}
+        fresh_words = [
+            str(query or "").strip() for query in queries if str(query or "").strip()
+        ]
+        if rephrase and fresh_words and all(query in used_before for query in fresh_words):
+            # Ключевые слова исчерпаны: тему надо назвать иначе.
+            fresh = await self._rephrased_queries(project, sorted(used_before))
+            if fresh:
+                return await self._try_queries(project, fresh, ctx)
+        return material
+
+    async def _try_queries(
+        self, project: dict[str, Any], queries: list[str], ctx: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Перебрать запросы и прочитать первую подходящую страницу."""
+        project_id = int(project.get("id") or 0)
+        cfg = self.config.autonomy
+        used_queries = projects.used_search_queries(self.conn, project_id)
+        read = projects.read_urls(self.conn, project_id)
+        attempts = projects.url_attempts(self.conn, project_id)
+        tried: list[str] = []
+        for query in queries:
+            text = str(query or "").strip()
+            if not text or text in tried:
+                continue
+            tried.append(text)
+            if text in used_queries:
+                # Этот запрос уже отработал: повторять его — снова получить
+                # ту же выдачу и застрять на ней.
+                continue
+            found = await self._call_tool(
+                "web.search",
+                {"query": text, "limit": cfg.search_results_limit},
+                ctx,
+            )
+            if not found.get("ok"):
+                log.info(
+                    "Автономия: поиск не ответил (%s): %s", text, found.get("reason")
+                )
+                # Запрос не отработал — его надо повторить, когда браузер
+                # оживёт, но попытку видно. Дальше не идём: если поисковик
+                # не отвечает, остальные запросы тоже не ответят.
+                projects.remember_search(
+                    self.conn, project_id, text, "", search_ok=False, read_ok=False
+                )
+                break
+            items = found.get("value", {}).get("items") or []
+            opened = False
+            for item in items:
+                url = str(item.get("url") or "") if isinstance(item, dict) else ""
+                if not url.startswith("http"):
+                    continue
+                if url in read:
+                    # Этот адрес она уже читала: ищем дальше по выдаче.
+                    continue
+                if attempts.get(url, 0) >= cfg.search_url_attempts:
+                    continue
+                opened = True
+                page = await self._call_tool(
+                    "web.read_page", {"url": url, "limit": cfg.search_read_limit}, ctx
+                )
+                material = _material_of(page)
+                attempts[url] = attempts.get(url, 0) + 1
+                projects.remember_search(
+                    self.conn,
+                    project_id,
+                    text,
+                    url,
+                    search_ok=True,
+                    read_ok=bool(material.get("ok")),
+                )
+                if material.get("ok"):
+                    return {**material, "query": text}
+            if not opened:
+                # Выдача есть, а взять из неё нечего: запрос запомнен,
+                # чтобы не повторяться.
+                projects.remember_search(
+                    self.conn, project_id, text, "", search_ok=True, read_ok=False
+                )
+        return {
+            "ok": False,
+            "reason": (
+                f"новых источников нет: перебрала {len(tried)} запросов, "
+                "всё уже прочитано"
+            ),
+        }
+
+    async def _rephrased_queries(
+        self, project: dict[str, Any], used: list[str]
+    ) -> list[str]:
+        """Попросить модель назвать тему иначе: ключевые слова исчерпаны."""
+        cfg = self.config.autonomy
+        count = max(0, int(cfg.search_rephrases))
+        if not count:
+            return []
+        title = str(project.get("title") or "").strip()
+        goal = str(project.get("goal") or "").strip()
+        known = ", ".join(used[-8:]) if used else "—"
+        prompt = (
+            f"Проект: «{title}». Цель: {goal}\n"
+            f"Она уже искала по запросам: {known}.\n"
+            f"Назови ещё {count} коротких поисковых запроса (по 2-4 слова) "
+            "по этой теме, чтобы найти материал, который она ещё не читала. "
+            "Только сами запросы, каждый с новой строки, без пояснений."
+        )
+        try:
+            data = await self.router.structured(
+                "autonomy",
+                [
+                    {
+                        "role": "system",
+                        "content": "Отвечай по-русски, только запросы.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                SEARCH_QUERIES_SCHEMA,
+                {"conversation": "autonomy"},
+            )
+        except Exception as exc:  # noqa: BLE001 - без модели просто новых слов нет
+            log.info(
+                "Автономия: новые формулировки запроса не придумались (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            return []
+        raw = data.get("queries") if isinstance(data, dict) else None
+        result: list[str] = []
+        for item in list(raw or []):
+            text = shorten(str(item or ""), cfg.search_query_max_chars)
+            if text and text not in result:
+                result.append(text)
+        return result[:count]
 
     async def _call_tool(
         self, name: str, args: dict[str, Any], ctx: dict[str, Any]
@@ -1586,17 +1748,6 @@ def _material_of(read: dict[str, Any]) -> dict[str, Any]:
     if not title:
         title = (parts[0].splitlines() or [""])[0][:120]
     return {"ok": True, "label": title[:200], "text": text}
-
-
-def _project_query(project: dict[str, Any]) -> str:
-    """Запрос для поиска материала: тема проекта, а не общие слова."""
-    parts = [
-        str(project.get("goal") or "").strip(),
-        str(project.get("next_step") or "").strip(),
-    ]
-    text = " ".join(part for part in parts if part)
-    text = text.replace("«", "").replace("»", "").strip()
-    return text[:200]
 
 
 def _grounded(note: str, material: dict[str, Any], config: Any) -> bool:
