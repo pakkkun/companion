@@ -1729,6 +1729,40 @@ def _register_browser(registry: Registry) -> None:
         }
 
     @registry.tool(
+        "browser.controls",
+        (
+            "Показать поля, кнопки и ссылки страницы с готовыми селекторами: "
+            "чтобы напечатать или нажать, не угадывая разметку"
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "tab": {"type": "integer", "description": "номер вкладки; 0 — последняя"},
+                "limit": {
+                    "type": "integer",
+                    "description": "сколько элементов показать, по умолчанию 40",
+                },
+            },
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def browser_controls(
+        tab: int = 0, limit: int = 40, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        """Интерактивные элементы страницы: что можно нажать и куда печатать.
+
+        Селекторы настоящие: сняты с самой страницы. Угадывать разметку
+        («input[name=q]», «#search_form_input») она не умеет — на DuckDuckGo
+        поле поиска оказалось ``textarea[name=q]``, и четыре попытки подряд
+        промахнулись.
+        """
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        return await tabs.controls(tab=int(tab or 0), limit=limit)
+
+    @registry.tool(
         "browser.focus",
         "Переключить окно браузера на вкладку, чтобы человек её увидел",
         {

@@ -55,6 +55,10 @@ class FakeLocator:
         return self
 
     async def wait_for(self, state: str = "", **_: object) -> None:
+        if self.selector in self.page.missing_selectors:
+            raise TimeoutError(
+                f"Locator.wait_for: Timeout 8000ms exceeded. {self.selector}"
+            )
         self.page.waited.append((self.selector, state))
 
     async def scroll_into_view_if_needed(self, **_: object) -> None:
@@ -80,6 +84,8 @@ class FakePage:
         self.url = url
         self._title = title
         self.cards: list[dict[str, str]] = []
+        # Поля и кнопки страницы: что она может нажать.
+        self.controls: list[dict[str, str]] = []
         self.body = ""
         self.closed = False
         self.front = False
@@ -96,6 +102,8 @@ class FakePage:
         self.waited: list[tuple[str, str]] = []
         self.scrolled: list[str] = []
         self.focused: list[str] = []
+        # Селекторы, которых на странице нет: ждать их — таймаут.
+        self.missing_selectors: list[str] = []
         self.waits: list[int] = []
         self.mouse = FakeMouse(self)
         self.keyboard = FakeKeyboard(self)
@@ -117,6 +125,8 @@ class FakePage:
         return self._title
 
     async def evaluate(self, script: str, arg: object = None) -> object:
+        if "CONTROLS_JS" in script:
+            return list(self.controls)
         if "querySelectorAll" in script:
             return list(self.cards)
         return None
@@ -320,6 +330,30 @@ async def test_act_does_not_type_where_people_write():
     assert page.typed == []
 
 
+async def test_controls_list_real_selectors():
+    """Список полей и кнопок: селекторы настоящие, а не выдуманные."""
+    page = FakePage(url="https://duckduckgo.com/")
+    page.controls = [
+        {"selector": 'textarea[name="q"]', "kind": "field", "tag": "textarea"},
+        {"selector": 'button[type="submit"]', "kind": "button", "tag": "button"},
+    ]
+    manager = TabManager(FakeContext([page]))
+    result = await manager.controls()
+    assert result["ok"] is True
+    assert result["count"] == 2
+    assert result["controls"][0]["selector"] == 'textarea[name="q"]'
+
+
+async def test_act_points_to_controls_when_element_is_missing():
+    """Не нашёлся элемент — отказ говорит, где искать селектор."""
+    page = FakePage(url="https://duckduckgo.com/")
+    page.missing_selectors.append("input[name=q]")
+    manager = TabManager(FakeContext([page]))
+    result = await manager.act(action="click", selector="input[name=q]")
+    assert result["ok"] is False
+    assert "browser.controls" in result["reason"]
+
+
 async def test_act_refuses_unknown_action():
     """Незнакомое действие — отказ, а не догадка."""
     manager = TabManager(FakeContext([FakePage(url="https://example.com/")]))
@@ -346,6 +380,7 @@ def test_browser_tools_are_registered():
         "browser.close",
         "browser.focus",
         "browser.act",
+        "browser.controls",
     ):
         assert registry.get(name) is not None
 

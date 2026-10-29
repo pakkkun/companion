@@ -186,6 +186,8 @@ autonomy:
     - browser.read
     # Виртуальные клики и клавиши в её же браузере: своё окно, чужие не трогаются.
     - browser.act
+    # Список полей и кнопок страницы: только чтение разметки.
+    - browser.controls
     - notes.write
     - machine.observe
     - screen.watch

@@ -28,6 +28,9 @@ SELF_ACTIVITY = (
     # Виртуальные действия в её же окне: прокрутить, нажать, напечатать.
     # Разрешения не нужно — это её браузер, и события идут в страницу.
     "browser.act",
+    # Список полей и кнопок страницы: без него она угадывает разметку и
+    # промахивается (поле поиска DuckDuckGo — это textarea, а не input).
+    "browser.controls",
     "fs.read",
     "notes.write",
     "machine.observe",
@@ -64,6 +67,7 @@ WEIGHTS = {
     "browser.open": 2,
     "browser.read": 2,
     "browser.act": 1,
+    "browser.controls": 1,
     "fs.read": 1,
     "notes.write": 1,
     "machine.observe": 1,
@@ -336,6 +340,7 @@ ACTIVITY_WORDS = {
     "browser.open": "открывала страницу",
     "browser.read": "читала страницу",
     "browser.act": "действовала в браузере",
+    "browser.controls": "смотрела, что есть на странице",
     "notes.write": "записала мысль",
     "machine.observe": "смотрела на машину",
     "observe": "смотрела на машину",

@@ -558,6 +558,23 @@ def test_browser_act_is_reachable_from_the_decision(db, cfg):
     assert args["dy"] > 0
 
 
+def test_browser_controls_is_available_without_permission():
+    """Список полей и кнопок — обычное чтение, разрешения не нужно."""
+    assert "browser.controls" in SELF_ACTIVITY
+
+
+def test_browser_controls_is_reachable_from_the_decision(db, cfg):
+    """Действие «поля» доведено до инструмента: что смотреть — задано."""
+    from companion.autonomy.loop import ACTION_TO_TOOL, DECISION_SCHEMA
+
+    assert ACTION_TO_TOOL["поля"] == "browser.controls"
+    description = str((DECISION_SCHEMA["properties"]["action"] or {}).get("description") or "")
+    assert "поля" in description
+    loop = make_loop(db, cfg)
+    args = loop._args_for("browser.controls", "хочу посмотреть, что на странице")  # noqa: SLF001
+    assert args["limit"] > 0
+
+
 def test_policy_can_narrow_but_not_widen(db, cfg):
     from dataclasses import replace
 

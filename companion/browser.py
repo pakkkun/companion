@@ -206,6 +206,97 @@ async def page_cards(page: Any, selector: str = "", limit: int = 20) -> list[str
     return out[: max(1, min(int(limit), 50))]
 
 
+# Интерактивные элементы страницы: поля, кнопки, ссылки. Нужны, чтобы можно
+# было нажать или напечатать, не угадывая разметку. Селектор строится так, чтобы
+# он сразу подходил: id, потом имя, потом подпись, потом текст кнопки.
+CONTROLS_JS = r"""
+/* CONTROLS_JS */
+() => {
+  const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const quote = (value) => '"' + String(value).replace(/"/g, '\\"') + '"';
+  const visible = (el) => {
+    if (!el.offsetParent && getComputedStyle(el).position !== 'fixed') return false;
+    const style = getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const label = (el) => {
+    if (el.getAttribute('aria-label')) return clean(el.getAttribute('aria-label'));
+    if (el.id) {
+      const lab = document.querySelector('label[for=' + quote(el.id) + ']');
+      if (lab) return clean(lab.innerText || lab.textContent);
+    }
+    const parent = el.closest('label');
+    if (parent) return clean(parent.innerText || parent.textContent).slice(0, 60);
+    return '';
+  };
+  const selectorFor = (el, tag) => {
+    if (el.id) return '#' + el.id;
+    const name = el.getAttribute('name');
+    if (name) return tag + '[name=' + quote(name) + ']';
+    const aria = el.getAttribute('aria-label');
+    if (aria) return tag + '[aria-label=' + quote(aria) + ']';
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder) return tag + '[placeholder=' + quote(placeholder) + ']';
+    const text = clean(el.innerText || el.textContent || el.value || '');
+    if (text && text.length <= 60) return tag + ':has-text(' + quote(text) + ')';
+    return '';
+  };
+  const out = [];
+  const nodes = Array.from(document.querySelectorAll(
+    'input, textarea, select, button, a[href], [role="button"], [role="link"], [contenteditable="true"]'
+  ));
+  for (const el of nodes) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'hidden' || type === 'password') continue;
+    }
+    if (!visible(el)) continue;
+    const selector = selectorFor(el, tag);
+    if (!selector) continue;
+    const kind = tag === 'a' ? 'link'
+      : (tag === 'button' || el.getAttribute('role') === 'button') ? 'button'
+      : (tag === 'input' || tag === 'textarea' || el.getAttribute('contenteditable') === 'true') ? 'field'
+      : 'control';
+    out.push({
+      selector: selector,
+      kind: kind,
+      tag: tag,
+      type: (el.getAttribute('type') || '').toLowerCase(),
+      text: clean(el.innerText || el.textContent || el.value || '').slice(0, 80),
+      placeholder: clean(el.getAttribute('placeholder') || ''),
+      label: label(el),
+      name: clean(el.getAttribute('name') || ''),
+    });
+  }
+  return out;
+}
+"""
+
+
+async def page_controls(page: Any, limit: int = 40) -> list[dict[str, Any]]:
+    """Поля, кнопки и ссылки страницы с готовыми селекторами.
+
+    Без этого модель угадывает разметку («input[name=q]», «#search_form_input»)
+    и ошибается: на DuckDuckGo поле поиска — это ``textarea[name=q]``, а не
+    input. Здесь селекторы настоящие, снятые с самой страницы.
+    """
+    try:
+        found = await page.evaluate(CONTROLS_JS)
+    except Exception as exc:  # noqa: BLE001 - разметка могла поменяться
+        log.debug("Не собрал элементы страницы: %s", exc)
+        return []
+    out: list[dict[str, Any]] = []
+    for item in found or []:
+        if not isinstance(item, dict):
+            continue
+        selector = str(item.get("selector") or "").strip()
+        if not selector:
+            continue
+        out.append({**item, "selector": selector})
+    return out[: max(1, min(int(limit), 120))]
+
+
 async def page_body(page: Any, limit: int = TEXT_LIMIT) -> str:
     """Весь текст страницы — когда структуру разобрать не удалось."""
     try:
@@ -562,6 +653,28 @@ class TabManager:
             "text": text,
         }
 
+    async def controls(self, tab: int = 0, limit: int = 40) -> dict[str, Any]:
+        """Поля, кнопки и ссылки вкладки с готовыми селекторами.
+
+        Нужны, чтобы нажать или напечатать, не угадывая разметку: селекторы
+        сняты с самой страницы, а не придуманы.
+        """
+        page = await self._find(tab)
+        if page is None:
+            return {"ok": False, "reason": "вкладка не найдена"}
+        found = await page_controls(page, limit)
+        number = self._number(page)
+        self._current = number
+        return {
+            "ok": True,
+            "tab": number,
+            "title": await self._title(page),
+            "url": self._url(page),
+            "controls": found,
+            "items": found,
+            "count": len(found),
+        }
+
     async def focus(self, tab: int = 0) -> dict[str, Any]:
         """Переключить окно на вкладку: чтобы человек её увидел."""
         page = await self._find(tab)
@@ -670,7 +783,16 @@ class TabManager:
                     max(0, min(int(milliseconds or 0), 10000))
                 )
         except Exception as exc:  # noqa: BLE001 - страница могла уйти из-под ног
-            return {"ok": False, "reason": f"не вышло: {exc}"}
+            # Если не нашёлся элемент — скажем, где искать. Иначе модель
+            # повторяет тот же неверный селектор: четыре попытки подряд на
+            # «input[name=q]» — это уже не ошибка, а привычка.
+            hint = ""
+            if selector and "Timeout" in str(exc):
+                hint = (
+                    " Позови browser.controls — он покажет настоящие поля и "
+                    "кнопки этой страницы с готовыми селекторами."
+                )
+            return {"ok": False, "reason": f"не вышло: {exc}{hint}"}
         number = self._number(page)
         self._current = number
         return {
@@ -835,6 +957,8 @@ __all__ = [
     "TabManager",
     "ALLOWED_SCHEMES",
     "CARDS_JS",
+    "CONTROLS_JS",
     "page_cards",
     "page_body",
+    "page_controls",
 ]
