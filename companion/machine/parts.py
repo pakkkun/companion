@@ -464,6 +464,14 @@ async def analyze_parts(
     analysis = parse_parts(result.text, max_parts=max_parts)
     if not analysis.parts and not analysis.reason:
         analysis.reason = "модель не дала частей"
+    if not analysis.parts:
+        # Без куска ответа непонятно, чья это вина: модель ответила пустым
+        # списком, обрезала JSON или отказалась. Смотрим сами.
+        log.info(
+            "Кадр по частям не разобрался (%s): %s",
+            analysis.reason or "без причины",
+            str(result.text or "")[:300],
+        )
     return analysis
 
 
