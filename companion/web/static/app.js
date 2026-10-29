@@ -96,9 +96,10 @@ const api = {
 };
 
 /* --- вкладки --- */
-$$(".tab").forEach((btn) =>
+const tabButtons = $$(".tab");
+tabButtons.forEach((btn) =>
   btn.addEventListener("click", () => {
-    $$(".tab").forEach((b) => b.classList.remove("active"));
+    tabButtons.forEach((b) => b.classList.remove("active"));
     $$(".panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $(`#tab-${btn.dataset.tab}`).classList.add("active");
@@ -112,6 +113,26 @@ $$(".tab").forEach((btn) =>
     }
   }),
 );
+
+// Alt + цифра — быстрый переход по вкладкам. Цифры идут по порядку сверху
+// вниз, десятая — на «0»: двенадцать вкладок мышью выбирать каждый раз
+// слишком долго.
+const HOTKEY_DIGITS = "1234567890";
+tabButtons.forEach((btn, index) => {
+  const digit = HOTKEY_DIGITS[index];
+  if (!digit) return;
+  btn.dataset.hotkey = `Alt+${digit}`;
+  btn.title = `${btn.textContent.trim()} (${btn.dataset.hotkey})`;
+});
+document.addEventListener("keydown", (event) => {
+  if (!event.altKey || event.ctrlKey || event.metaKey) return;
+  const index = HOTKEY_DIGITS.indexOf(event.key);
+  if (index < 0) return;
+  const btn = tabButtons[index];
+  if (!btn) return;
+  event.preventDefault();
+  btn.click();
+});
 
 // Восстановить выбранную вкладку из localStorage при загрузке страницы.
 // Сам вызов — в конце файла: к тому моменту REFRESHERS уже объявлен,
@@ -1274,6 +1295,23 @@ function renderImageCard(img) {
 // Образы нужны в двух местах: свой блок наверху и выбор в карточке картинки.
 // Поэтому держим их в одной переменной, а не перезапрашиваем отдельно.
 let profileItems = [];
+// Какой образ открыт в карточке справа. Ноль — пока никто не выбран.
+let selectedProfileId = 0;
+
+// Поиск в панели изображений: одна строка ищет и по образам, и по галерее.
+function imagesQuery() {
+  const el = $("#image-query");
+  return el ? el.value.trim().toLowerCase() : "";
+}
+
+// Подходит ли образ под запрос: по имени, заметке и виду.
+function profileMatches(profile, query) {
+  if (!query) return true;
+  const name = String(profile.display_name || profile.name || "").toLowerCase();
+  const note = String(profile.note || "").toLowerCase();
+  const kind = String(profile.kind_name || profile.kind || "").toLowerCase();
+  return name.includes(query) || note.includes(query) || kind.includes(query);
+}
 
 // Пустой вариант обязателен: без него браузер выбирал первый образ сам, и
 // у каждой картинки светилось «2B (персонаж)» — будто система решила, что
@@ -1308,23 +1346,81 @@ function profileIdByName(name) {
 async function refreshProfiles() {
   const data = await api.get("/api/profiles");
   profileItems = data.items || [];
+  // Выбранный образ мог исчезнуть (удалили) — тогда карточку показывать нечего.
+  if (
+    selectedProfileId &&
+    !profileItems.some((item) => Number(item.id) === selectedProfileId)
+  ) {
+    selectedProfileId = 0;
+  }
   renderProfiles();
 }
 
+// Список образов слева: короткие строки, а не карточки во всю ширину.
+// Детали (заметка, палитра, опоры) живут в карточке справа — по клику.
 function renderProfiles() {
   const list = $("#profile-list");
   if (!list) return;
-  if (!profileItems.length) {
-    list.innerHTML = '<span class="pill">образов пока нет</span>';
+  const query = imagesQuery();
+  const items = profileItems.filter((item) => profileMatches(item, query));
+  const counter = $("#profile-count");
+  if (counter) {
+    counter.textContent = profileItems.length
+      ? items.length === profileItems.length
+        ? String(profileItems.length)
+        : `${items.length} из ${profileItems.length}`
+      : "—";
+  }
+  list.innerHTML = items.length
+    ? items.map(renderProfileItem).join("")
+    : `<span class="meta-line">${
+        profileItems.length ? "под этот запрос образов нет" : "образов пока нет"
+      }</span>`;
+  $$("[data-profile-open]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      selectedProfileId = Number(btn.dataset.profileOpen);
+      renderProfiles();
+    }),
+  );
+  renderProfileDetail();
+}
+
+function renderProfileItem(profile) {
+  const id = Number(profile.id);
+  const refs = profile.references || [];
+  const active = id === selectedProfileId ? " active" : "";
+  return (
+    `<button class="profile-item${active}" data-profile-open="${esc(profile.id)}">` +
+    `<span class="profile-item-name">${esc(profile.display_name || profile.name)}</span>` +
+    `<span class="pill">${esc(profile.kind_name || profile.kind || "персонаж")}</span>` +
+    `<span class="pill">${refs.length} опор</span>` +
+    `</button>`
+  );
+}
+
+// Карточка выбранного образа: описание, заметка, палитра и опорные картинки.
+function renderProfileDetail() {
+  const box = $("#profile-detail");
+  if (!box) return;
+  const profile = profileItems.find((item) => Number(item.id) === selectedProfileId);
+  if (!profile) {
+    box.innerHTML =
+      '<span class="meta-line">Выбери образ слева — здесь его описание, заметка и опорные картинки.</span>';
     return;
   }
-  list.innerHTML = profileItems.map(renderProfileCard).join("");
+  box.innerHTML = renderProfileCard(profile);
+  bindProfileCardActions();
+}
+
+// Действия карточки образа: удалить, убрать опору, переименовать.
+function bindProfileCardActions() {
   $$("[data-profile-delete]").forEach((btn) =>
     btn.addEventListener("click", async () => {
       if (!confirm("Удалить образ? Опорные картинки останутся в памяти.")) return;
       await api.del(`/api/profiles/${btn.dataset.profileDelete}`);
+      selectedProfileId = 0;
       await refreshProfiles();
-      await refreshImages($("#image-query").value.trim());
+      await refreshImages(imagesQuery());
     }),
   );
   $$("[data-profile-ref-del]").forEach((btn) =>
@@ -1333,7 +1429,7 @@ function renderProfiles() {
         `/api/profiles/${btn.dataset.profileRefDel}/references/${btn.dataset.imageId}`,
       );
       await refreshProfiles();
-      await refreshImages($("#image-query").value.trim());
+      await refreshImages(imagesQuery());
     }),
   );
   $$("[data-profile-rename]").forEach((btn) =>
@@ -2086,21 +2182,31 @@ $("#knowledge-modal").addEventListener("click", (event) => {
   if (event.target === $("#knowledge-modal")) $("#knowledge-modal").close();
 });
 
+// Поиск и фильтры галереи. Запрос один и для образов, и для картинок:
+// иначе пришлось бы искать дважды и в двух местах.
 $("#image-search").addEventListener("click", () => {
   imageOffset = 0;
-  refreshImages($("#image-query").value.trim());
+  refreshImagesTab();
 });
 $("#image-all").addEventListener("click", () => {
   imageOffset = 0;
-  refreshImages();
+  $("#image-query").value = "";
+  refreshImagesTab();
 });
 $("#image-pinned-filter").addEventListener("change", () => {
   imageOffset = 0;
-  refreshImages($("#image-query").value.trim());
+  refreshImages(imagesQuery());
 });
 $("#image-importance-filter").addEventListener("change", () => {
   imageOffset = 0;
-  refreshImages($("#image-query").value.trim());
+  refreshImages(imagesQuery());
+});
+// Enter в строке поиска — то же, что кнопка «Найти».
+$("#image-query").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  imageOffset = 0;
+  refreshImagesTab();
 });
 
 // Создание образа: имя, вид и заметка. Имя можно оставить пустым — образ будет
@@ -2116,11 +2222,14 @@ $("#profile-create").addEventListener("click", async () => {
   }
   $("#profile-name").value = "";
   $("#profile-note").value = "";
+  // Новый образ сразу открыт в карточке: иначе он появляется в списке
+  // молча, и непонятно, куда класть его опорные картинки.
+  selectedProfileId = Number(res.id || 0);
   profileStatus(
     `образ «${res.display_name || res.name}» создан — добавь в него картинки-опоры`,
   );
   await refreshProfiles();
-  await refreshImages($("#image-query").value.trim());
+  await refreshImages(imagesQuery());
 });
 
 // Кнопка перезапуска сервиса: запрашивает у сервера запуск нового процесса,

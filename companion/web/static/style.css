@@ -49,6 +49,64 @@ nav {
 }
 .tab:hover { color: var(--text); background: #1c2027; }
 .tab.active { color: var(--text); background: var(--bg); border-color: var(--line); }
+/* Вкладки сгруппированы по смыслу: двенадцать кнопок подряд читались как
+   один длинный список, и нужную найти было невозможно. */
+.nav-group { display: flex; flex-direction: column; gap: 2px; margin-bottom: 12px; }
+.nav-group-name {
+  font-size: 10px; text-transform: uppercase; letter-spacing: .6px;
+  color: #6d7484; padding: 4px 10px 2px;
+}
+.nav-hint {
+  font-size: 10px; color: #6d7484; padding: 8px 10px 2px;
+  border-top: 1px solid var(--line); margin-top: auto;
+}
+
+/* Вкладка «Изображения»: слева список образов, справа карточка и галерея. */
+.images-toolbar {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px;
+}
+.images-toolbar input {
+  flex: 1 1 260px; min-width: 0; background: #12151a; border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px 10px; color: var(--text); font: inherit;
+}
+.images-toolbar select {
+  background: #12151a; border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; color: var(--text); font: inherit;
+}
+.images-toolbar button {
+  background: var(--card); border: 1px solid var(--line); color: var(--text);
+  border-radius: 8px; padding: 8px 14px; cursor: pointer;
+}
+.images-toolbar button:hover { border-color: var(--accent); }
+.images-layout {
+  display: grid; grid-template-columns: minmax(240px, 330px) minmax(0, 1fr);
+  gap: 18px; align-items: start;
+}
+.images-detail { min-width: 0; }
+.profile-list {
+  display: flex; flex-direction: column; gap: 4px; max-height: 60vh; overflow: auto;
+}
+.profile-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+  background: #12151a; border: 1px solid var(--line); border-radius: 8px;
+  color: var(--text); padding: 7px 9px; cursor: pointer; font: inherit;
+}
+.profile-item:hover { border-color: var(--accent); }
+.profile-item.active { background: #1b2230; border-color: var(--accent-dim); }
+.profile-item-name {
+  font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.profile-detail { min-height: 80px; }
+.wide-input {
+  width: 100%; background: #12151a; border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; color: var(--text); font: inherit; margin-bottom: 8px;
+}
+.row.compact { margin-bottom: 8px; }
+.row.compact input { flex: 1 1 140px; }
+@media (max-width: 900px) {
+  .images-layout { grid-template-columns: minmax(0, 1fr); }
+  .profile-list { max-height: 40vh; }
+}
 main {
   grid-column: 2; grid-row: 2;
   padding: 16px 20px 48px; min-width: 0;

@@ -23,18 +23,31 @@
 </header>
 
 <nav>
-  <button class="tab active" data-tab="chat">Чат</button>
-  <button class="tab" data-tab="life">Жизнь</button>
-  <button class="tab" data-tab="projects">Проекты</button>
-  <button class="tab" data-tab="solo">Размышления</button>
-  <button class="tab" data-tab="memory">Память</button>
-  <button class="tab" data-tab="knowledge">Знания</button>
-  <button class="tab" data-tab="images">Изображения</button>
-  <button class="tab" data-tab="emotions">Эмоции</button>
-  <button class="tab" data-tab="activity">Активности</button>
-  <button class="tab" data-tab="machine">Машина</button>
-  <button class="tab" data-tab="tools">Инструменты</button>
-  <button class="tab" data-tab="settings">Настройки</button>
+  <div class="nav-group">
+    <span class="nav-group-name">Общение</span>
+    <button class="tab active" data-tab="chat">Чат</button>
+    <button class="tab" data-tab="life">Жизнь</button>
+    <button class="tab" data-tab="projects">Проекты</button>
+    <button class="tab" data-tab="solo">Размышления</button>
+  </div>
+  <div class="nav-group">
+    <span class="nav-group-name">Память</span>
+    <button class="tab" data-tab="memory">Память</button>
+    <button class="tab" data-tab="knowledge">Знания</button>
+    <button class="tab" data-tab="images">Изображения</button>
+  </div>
+  <div class="nav-group">
+    <span class="nav-group-name">Она сама</span>
+    <button class="tab" data-tab="emotions">Эмоции</button>
+    <button class="tab" data-tab="activity">Активности</button>
+  </div>
+  <div class="nav-group">
+    <span class="nav-group-name">Система</span>
+    <button class="tab" data-tab="machine">Машина</button>
+    <button class="tab" data-tab="tools">Инструменты</button>
+    <button class="tab" data-tab="settings">Настройки</button>
+  </div>
+  <div class="nav-hint">Alt + цифра — переход по вкладкам</div>
 </nav>
 
 <main>
@@ -232,45 +245,62 @@
 
   <!-- ИЗОБРАЖЕНИЯ -->
   <section id="tab-images" class="panel">
-    <h3>Образы</h3>
-    <p class="hint">
-      Образ — это узнаваемый вид, который она хочет помнить: персонаж, локация,
-      постройка, стиль, предмет. CLIP отвечает «тот же ли это персонаж», но не
-      «кто это»: имя образа задаёшь ты — или оно приходит позже, тогда образ
-      живёт безымянным. Чем больше опор, тем надёжнее узнаёт.
-    </p>
-    <div class="row">
-      <input id="profile-name" placeholder="имя образа: «2B», «наш дом» (можно пусто)" />
-      <select id="profile-kind" title="вид образа">
-        <option value="person">персонаж</option>
-        <option value="place">локация</option>
-        <option value="style">стиль</option>
-        <option value="thing">предмет</option>
-      </select>
-      <input id="profile-note" placeholder="заметка: кто это, откуда" />
-      <button id="profile-create">Создать образ</button>
-    </div>
-    <div id="profile-list" class="card"></div>
-    <div class="row">
-      <input id="image-query" placeholder="поиск по картинкам: описание, тег, имя файла…" />
-      <select id="image-pinned-filter">
+    <div class="images-toolbar">
+      <input
+        id="image-query"
+        placeholder="поиск: имя образа, описание, тег или файл…"
+      />
+      <button id="image-search">Найти</button>
+      <button id="image-all">Показать всё</button>
+      <select id="image-pinned-filter" title="закреплённые">
         <option value="">все картинки</option>
         <option value="1">только закреплённые</option>
         <option value="0">только не закреплённые</option>
       </select>
-      <select id="image-importance-filter">
+      <select id="image-importance-filter" title="важность">
         <option value="">все важности</option>
         <option value="0.8">важность ≥ 0.8</option>
         <option value="0.5">важность ≥ 0.5</option>
         <option value="0.3">важность ≥ 0.3</option>
       </select>
-      <button id="image-search">Найти</button>
-      <button id="image-all">Показать всё</button>
       <span class="pill" id="image-count">—</span>
-      <span class="pill" id="image-pagination">—</span>
+    </div>
+
+    <div class="images-layout">
+      <aside class="images-profiles">
+        <h3>Образы <span class="pill" id="profile-count">—</span></h3>
+        <p class="hint">
+          Образ — узнаваемый вид, который она хочет помнить: персонаж, локация,
+          постройка, стиль, предмет. Имя образа задаёшь ты — или оно приходит
+          позже, тогда образ живёт безымянным. Чем больше опор, тем надёжнее
+          узнаёт.
+        </p>
+        <div class="row compact">
+          <input id="profile-name" placeholder="имя образа: «2B», «наш дом» (можно пусто)" />
+          <select id="profile-kind" title="вид образа">
+            <option value="person">персонаж</option>
+            <option value="place">локация</option>
+            <option value="style">стиль</option>
+            <option value="thing">предмет</option>
+          </select>
+          <button id="profile-create">Создать</button>
+        </div>
+        <input
+          id="profile-note"
+          class="wide-input"
+          placeholder="заметка: кто это, откуда"
+        />
+        <div id="profile-list" class="profile-list"></div>
+      </aside>
+
+      <div class="images-detail">
+        <div id="profile-detail" class="card profile-detail"></div>
+        <h3>Галерея</h3>
+        <div id="image-pagination" class="meta-line"></div>
+        <div id="image-grid" class="image-memory"></div>
+      </div>
     </div>
     <div id="profile-status" class="meta-line"></div>
-    <div id="image-grid" class="image-memory"></div>
   </section>
 
   <!-- ЭМОЦИИ -->
