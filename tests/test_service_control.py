@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,35 @@ def clean_exit_state():
 @pytest.fixture()
 def cfg():
     return load_config(REPO_ROOT)
+
+
+def test_banner_print_survives_a_service_without_console(monkeypatch):
+    """Под `pythonw.exe` без перенаправления вывода `sys.stdout` — это `None`.
+
+    Обычный `print` на баннере роняет сервис сразу после старта: процесс
+    доходит до первой строки объявления и тихо умирает.
+    """
+    from companion.__main__ import _say
+
+    monkeypatch.setattr("companion.__main__.sys.stdout", None)
+    _say("Companion v0.1.0: http://127.0.0.1:8770")
+
+
+def test_service_gets_streams_when_there_are_none(monkeypatch):
+    """Без стандартных потоков uvicorn не настраивает логи и сервис не встаёт.
+
+    `pythonw.exe` без перенаправления вывода — именно такой случай: потоков
+    нет вовсе, а uvicorn зовёт `sys.stdout.isatty()`.
+    """
+    from companion.__main__ import _ensure_streams
+
+    monkeypatch.setattr("companion.__main__.sys.stdout", None)
+    monkeypatch.setattr("companion.__main__.sys.stderr", None)
+    _ensure_streams()
+    assert sys.stdout is not None
+    assert sys.stderr is not None
+    sys.stdout.write("")
+    sys.stderr.write("")
 
 
 class _Part:

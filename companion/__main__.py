@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 from datetime import UTC, datetime, timedelta
@@ -23,9 +24,40 @@ from .version import __version__
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
+def _ensure_streams() -> None:
+    """Под `pythonw.exe` стандартных потоков нет — открываем пустые.
+
+    Uvicorn при настройке логов зовёт `sys.stdout.isatty()`: потока нет — и
+    сервис падает с «Unable to configure formatter» ещё до поднятия порта.
+    Поэтому отсутствующие потоки заменяем пустыми файлами.
+    """
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            handle = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - живёт до конца процесса
+            setattr(sys, name, handle)
+
+
+def _say(text: str) -> None:
+    """Написать в консоль, если она есть.
+
+    Сервис часто поднимают через `pythonw.exe` без перенаправления вывода:
+    тогда `sys.stdout` — это `None`, и обычный `print` роняет процесс на
+    первом же сообщении. Поэтому печать безопасная, а в журнал пишем всегда.
+    """
+    stream = sys.stdout
+    if stream is None:
+        logging.getLogger(__name__).info(text)
+        return
+    try:
+        print(text, file=stream, flush=True)
+    except Exception:  # noqa: BLE001 - вывод не должен ронять сервис
+        logging.getLogger(__name__).info(text)
+
+
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    _ensure_streams()
     load_env()
     cfg = load_config()
     setup_logging(
@@ -41,7 +73,7 @@ def _serve(args: argparse.Namespace) -> int:
 
         enable_dpi_awareness()
     except Exception as exc:  # noqa: BLE001 - не критично для старта
-        print(f"DPI-осознанность не включилась: {exc}")
+        _say(f"DPI-осознанность не включилась: {exc}")
 
     host = args.host or cfg.service.host
     port = args.port or cfg.service.port
@@ -51,7 +83,7 @@ def _serve(args: argparse.Namespace) -> int:
 
         prune_screenshots(cfg.paths.screenshots_dir, keep=cfg.paths.screenshots_keep)
     except Exception as exc:  # noqa: BLE001 - уборка не должна мешать старту
-        print(f"Старые снимки не убраны: {exc}")
+        _say(f"Старые снимки не убраны: {exc}")
     # Сверить роли с каталогом шлюза до первого запроса: неизвестный id
     # шлюз отвергает с 400, и зрение «на minimax» может на деле не работать
     # вовсе, пока ошибку не видно в логе.
@@ -60,9 +92,9 @@ def _serve(args: argparse.Namespace) -> int:
 
         asyncio.run(check_catalog(cfg))
     except Exception as exc:  # noqa: BLE001 - сверка не должна мешать старту
-        print(f"Каталог моделей не проверен: {exc}")
-    print(f"Companion v{__version__}: http://{host}:{port}")
-    print(f"Панель: http://{host}:{port}/   Health: http://{host}:{port}/api/health")
+        _say(f"Каталог моделей не проверен: {exc}")
+    _say(f"Companion v{__version__}: http://{host}:{port}")
+    _say(f"Панель: http://{host}:{port}/   Health: http://{host}:{port}/api/health")
     if args.reload:
         # Режим разработки: uvicorn сам поднимает supervisora с перезагрузкой
         # кода. Аккуратный выход из панели в нём не работает — supervisora
@@ -109,7 +141,7 @@ def _serve(args: argparse.Namespace) -> int:
         if wait_for_free_port(host, port, cfg.service.startup_port_wait_seconds):
             spawn_service(cfg.root)
         else:
-            print(f"Порт {host}:{port} не освободился — новый процесс не поднят")
+            _say(f"Порт {host}:{port} не освободился — новый процесс не поднят")
     # Выходим принудительно: жить больше нечего, а оставшиеся потоки могут
     # держать процесс.
     os._exit(0)
