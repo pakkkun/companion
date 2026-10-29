@@ -23,7 +23,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +61,32 @@ ROLE_PRECISE = "vision_precise"
 # Отказ апстрима: насколько замедлиться. Начинаем с двух минут и не торопимся.
 BACKOFF_MIN = 120
 BACKOFF_MAX = 600
+
+
+@dataclass
+class LookOutcome:
+    """Итог одного взгляда: что получилось и почему не получилось.
+
+    Итог принадлежит конкретному вызову. Раньше он лежал в общих полях
+    watcher'а (`last_error`, `last_refused_adult`), и два взгляда, идущие
+    одновременно — живое слежение и прямой вопрос из диалога — затирали друг
+    друга: один сбрасывал флаг отказа, пока другой его читал, и «отказ на
+    откровенный кадр» превращался в «модель не описала кадр».
+    """
+
+    result: VisionResult | None = None
+    error: str = ""
+    refused_adult: bool = False
+    timed_out: bool = False
+
+    @property
+    def ok(self) -> bool:
+        """Есть ли описание кадра."""
+        return self.result is not None and bool(self.result.text)
+
+    @property
+    def text(self) -> str:
+        return self.result.text if self.result is not None else ""
 
 # Слова, которыми модель признаётся, что не разобрала кадр.
 UNCLEAR_MARKERS = (
@@ -141,6 +169,12 @@ class ScreenWatcher:
         # Последний отказ был именно на взрослый кадр: это сигнал «заметила»,
         # даже если детали прочитать не удалось.
         self.last_refused_adult = False
+        # Общее состояние живых полей: взгляды идут одновременно, и без
+        # замка один сбрасывал бы то, что поставил другой.
+        self._state_lock = threading.Lock()
+        # Счётчик отказов апстрима: успешный взгляд возвращает темп только
+        # если с его начала никто не упёрся в лимит.
+        self._backoff_epoch = 0
 
     # --- режим слежения -----------------------------------------------------
 
@@ -240,10 +274,39 @@ class ScreenWatcher:
         text = str(exc).lower()
         if "429" not in text and "rate" not in text and "лимит" not in text:
             return
-        self.backoff_seconds = min(
-            max(self.backoff_seconds * 2, BACKOFF_MIN), BACKOFF_MAX
-        )
-        log.info("Апстрим отказал: взгляд замедляю до %s с", self.backoff_seconds)
+        with self._state_lock:
+            self._backoff_epoch += 1
+            self.backoff_seconds = min(
+                max(self.backoff_seconds * 2, BACKOFF_MIN), BACKOFF_MAX
+            )
+            backoff = self.backoff_seconds
+        log.info("Апстрим отказал: взгляд замедляю до %s с", backoff)
+
+    def _backoff_epoch_now(self) -> int:
+        """Счётчик отказов на сейчас: по нему видно, был ли отказ за время взгляда."""
+        with self._state_lock:
+            return self._backoff_epoch
+
+    def _note_success(self, epoch: int) -> None:
+        """Удачный кадр возвращает темп.
+
+        Но только если с начала этого взгляда никто не упёрся в лимит:
+        иначе успешный взгляд, идущий параллельно с отказом, отменял бы
+        замедление, выставленное отказом.
+        """
+        with self._state_lock:
+            if self._backoff_epoch == epoch:
+                self.backoff_seconds = 0.0
+
+    def _publish_state(self, outcome: LookOutcome) -> None:
+        """Оставить в полях watcher'а последний известный итог.
+
+        Поля остаются для диагностики, но решения по ним больше не
+        принимаются: каждый взгляд смотрит на свой итог.
+        """
+        with self._state_lock:
+            self.last_error = outcome.error
+            self.last_refused_adult = outcome.refused_adult
 
     def _ask(self, *, precise: bool) -> str:
         """Вопрос к модели: коротко и без домыслов.
@@ -349,16 +412,18 @@ class ScreenWatcher:
         ask = self._with_ocr(
             self._ask_with_truth(precise=False, window=title, known=known), ocr_text
         )
-        result = await self._describe_result(shot, role=ROLE_LOOK, precise=False, ask=ask)
-        if result is None or not result.text:
+        outcome = await self._describe_result(shot, role=ROLE_LOOK, precise=False, ask=ask)
+        if not outcome.ok:
             self._forget_old(shots_dir, keep=shot)
             reason = (
                 "все модели зрения отказались"
-                if self.last_refused_adult or self.last_error == "все модели зрения отказались"
+                if outcome.refused_adult
+                or outcome.error == "все модели зрения отказались"
                 else "модель не описала кадр"
             )
             return {"ok": False, "reason": reason}
-        text = result.text
+        result = outcome.result
+        text = outcome.text
         suspects = suspect_names(text, known)
         if suspects:
             # Назвала то, чего нет: она перечитывает кадр с подсказкой.
@@ -372,9 +437,9 @@ class ScreenWatcher:
                 )
                 + self._correction(suspects),
             )
-            if fixed is not None and fixed.text:
-                result = fixed
-                text = result.text
+            if fixed.ok:
+                result = fixed.result
+                text = fixed.text
                 suspects = suspect_names(text, known)
         if self._unclear(text) and bool(self._setting("escalate", True)):
             # Что-то не разобралось: она перечитывает кадр в натуральную
@@ -384,9 +449,9 @@ class ScreenWatcher:
                 precise = await self._describe_result(
                     precise_shot, role=ROLE_PRECISE, precise=True
                 )
-                if precise is not None and precise.text:
-                    result = precise
-                    text = result.text
+                if precise.ok:
+                    result = precise.result
+                    text = precise.text
                     shot = precise_shot
         self._last_digest = digest
         self._last_look = time.monotonic()
@@ -448,10 +513,10 @@ class ScreenWatcher:
         ask = self._with_ocr(
             self._ask_with_truth(precise=False, window=title, known=known), ocr_text
         )
-        result = await self._describe_result(shot, role=ROLE_WATCH, precise=False, ask=ask)
-        if result is None or not result.text:
+        outcome = await self._describe_result(shot, role=ROLE_WATCH, precise=False, ask=ask)
+        if not outcome.ok:
             self._forget_old(shots_dir, keep=shot)
-            if self.last_refused_adult:
+            if outcome.refused_adult:
                 # Отказ — это уже «заметила». Деталей основная модель не дала, но
                 # факт откровенного кадра честнее сохранить с пометкой, чем
                 # делать вид, что ничего не было.
@@ -470,7 +535,8 @@ class ScreenWatcher:
                     "suspects": [],
                 }
             return {"ok": False, "reason": "модель не описала кадр"}
-        text = result.text
+        result = outcome.result
+        text = outcome.text
         suspects = suspect_names(text, known)
         if suspects:
             log.info("Слежение: названы несуществующие имена: %s", ", ".join(suspects))
@@ -481,9 +547,9 @@ class ScreenWatcher:
                 ask=self._ask_with_truth(precise=False, window=title, known=known)
                 + self._correction(suspects),
             )
-            if fixed is not None and fixed.text:
-                result = fixed
-                text = result.text
+            if fixed.ok:
+                result = fixed.result
+                text = fixed.text
                 suspects = suspect_names(text, known)
         self._last_digest = digest
         self._last_look = time.monotonic()
@@ -539,12 +605,17 @@ class ScreenWatcher:
         precise: bool,
         ask: str | None = None,
         max_attempts: int | None = None,
-    ) -> VisionResult | None:
-        """Спросить модель про кадр. Зависшая модель не должна висеть тик."""
+    ) -> LookOutcome:
+        """Спросить модель про кадр. Зависшая модель не должна висеть тик.
+
+        Возвращает итог именно этого взгляда: что ответили, чем закончилось и
+        был ли отказ именно на откровенный кадр. Общие поля watcher'а — только
+        для диагностики.
+        """
         # Наружный предел ожидания — не меньше, чем весь бюджет роли: цепочка
         # успевает попробовать основную модель и запасную, а внешний таймаут
         # не обрывает запасную на полуслове.
-        self.last_refused_adult = False
+        epoch = self._backoff_epoch_now()
         timeout = float(self._setting("look_timeout_seconds", 25) or 25)
         timeout = max(timeout, self._role_budget_seconds(role) + 5.0)
         try:
@@ -565,37 +636,42 @@ class ScreenWatcher:
                 result = VisionResult(text=str(text or "").strip())
         except TimeoutError:
             log.info("Взгляд на экран: модель не ответила за %s с", timeout)
-            self.last_error = "модель не ответила вовремя"
-            return None
+            outcome = LookOutcome(error="модель не ответила вовремя", timed_out=True)
+            self._publish_state(outcome)
+            return outcome
         except VisionRefused as exc:
             # Отказ — не пустота и не ошибка сети: о нём надо сказать честно.
-            self.last_refused_adult = bool(exc.adult)
-            self.last_error = str(exc) or "все модели зрения отказались"
-            log.info("Взгляд на экран: %s", self.last_error)
-            return None
+            detail = str(exc) or "все модели зрения отказались"
+            log.info("Взгляд на экран: %s", detail)
+            outcome = LookOutcome(error=detail, refused_adult=bool(exc.adult))
+            self._publish_state(outcome)
+            return outcome
         except Exception as exc:  # noqa: BLE001 - взгляд не обязан получаться
             # У некоторых ошибок сообщение пустое, и в логе оставалось «не
             # удался: » — по такой строке не понять, что стряслось.
             detail = str(exc) or type(exc).__name__
             log.info("Взгляд на экран не удался: %s", detail)
-            self.last_error = detail
             self._note_failure(exc)
-            return None
+            outcome = LookOutcome(error=detail)
+            self._publish_state(outcome)
+            return outcome
         if not isinstance(result, VisionResult):
             result = VisionResult(text=str(result or "").strip())
         if not result.text:
-            self.last_error = "модель не описала кадр"
-            return None
-        self.last_error = ""
-        self.backoff_seconds = 0.0
-        return result
+            outcome = LookOutcome(error="модель не описала кадр")
+            self._publish_state(outcome)
+            return outcome
+        self._note_success(epoch)
+        outcome = LookOutcome(result=result)
+        self._publish_state(outcome)
+        return outcome
 
     async def _describe(
         self, shot: Path, *, role: str, precise: bool, ask: str | None = None
     ) -> str:
         """Текст описания — для перечитывания кадра с подсказкой."""
-        result = await self._describe_result(shot, role=role, precise=precise, ask=ask)
-        return result.text if result is not None else ""
+        outcome = await self._describe_result(shot, role=role, precise=precise, ask=ask)
+        return outcome.text
 
     def _unclear(self, text: str) -> bool:
         """Призналась ли модель, что не разобрала кадр."""
@@ -625,4 +701,4 @@ class ScreenWatcher:
             log.debug("Старые кадры наблюдения не убраны: %s", exc)
 
 
-__all__ = ["ScreenWatcher", "WATCH_KIND"]
+__all__ = ["LookOutcome", "ScreenWatcher", "WATCH_KIND"]
