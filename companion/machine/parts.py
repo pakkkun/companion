@@ -448,6 +448,7 @@ async def analyze_parts(
     ask: str = "",
     role: str = "vision_parts",
     budget: Any = None,
+    retries: int = 0,
 ) -> PartsAnalysis:
     """Попросить зрение разложить кадр на части.
 
@@ -456,23 +457,32 @@ async def analyze_parts(
 
     ``budget`` — предел времени на разбор: внутри хода диалога разбор не
     должен съесть всё время, иначе человек не дождётся реплики.
+
+    ``retries`` — сколько раз спросить ещё, если модель ответила, а ответ
+    не разобрался: обрыв ответа на середине JSON — это обрыв ответа шлюза,
+    а не отказ модели, и второй раз обычно отвечает нормально.
     """
     if router is None or not data:
         return PartsAnalysis(reason="нечем смотреть")
     prompt = parts_prompt(max_parts=max_parts, ask=ask)
-    try:
-        result = await router.describe_image_result(role, data, prompt, budget=budget)
-    except Exception as exc:  # noqa: BLE001 - отказ или сбой сети: не падать
-        from ..llm.router import VisionRefused
+    attempts = max(1, int(retries or 0) + 1)
+    last_reason = ""
+    for attempt in range(attempts):
+        try:
+            result = await router.describe_image_result(role, data, prompt, budget=budget)
+        except Exception as exc:  # noqa: BLE001 - отказ или сбой сети: не падать
+            from ..llm.router import VisionRefused
 
-        if isinstance(exc, VisionRefused):
-            return PartsAnalysis(reason="все модели зрения отказались")
-        log.info("Кадр по частям не разобрался: %s", exc)
-        return PartsAnalysis(reason=str(exc) or type(exc).__name__)
-    analysis = parse_parts(result.text, max_parts=max_parts)
-    if not analysis.parts and not analysis.reason:
-        analysis.reason = "модель не дала частей"
-    if not analysis.parts:
+            if isinstance(exc, VisionRefused):
+                return PartsAnalysis(reason="все модели зрения отказались")
+            log.info("Кадр по частям не разобрался: %s", exc)
+            return PartsAnalysis(reason=str(exc) or type(exc).__name__)
+        analysis = parse_parts(result.text, max_parts=max_parts)
+        if analysis.parts:
+            return analysis
+        if not analysis.reason:
+            analysis.reason = "модель не дала частей"
+        last_reason = analysis.reason
         # Без куска ответа непонятно, чья это вина: модель ответила пустым
         # списком, обрезала JSON или отказалась. Смотрим сами.
         log.info(
@@ -480,7 +490,13 @@ async def analyze_parts(
             analysis.reason or "без причины",
             str(result.text or "")[:300],
         )
-    return analysis
+        if attempt + 1 < attempts:
+            log.info(
+                "Кадр на части спрошу ещё раз (%d из %d)",
+                attempt + 2,
+                attempts,
+            )
+    return PartsAnalysis(reason=last_reason)
 
 
 def crop_part(

@@ -75,6 +75,21 @@ class FakeRouter:
         return type("Result", (), {"text": self.answer})()
 
 
+class SequenceRouter:
+    """Модель зрения: сперва обрывает ответ, потом отвечает нормально."""
+
+    def __init__(self, answers: list[str]) -> None:
+        self.answers = list(answers)
+        self.calls = 0
+
+    async def describe_image_result(
+        self, role: str, image: bytes, prompt: str, params: Any = None, **_: Any
+    ):
+        self.calls += 1
+        answer = self.answers[min(self.calls - 1, len(self.answers) - 1)]
+        return type("Result", (), {"text": answer})()
+
+
 def test_parts_are_read_from_clean_json():
     answer = json.dumps(
         {
@@ -226,6 +241,30 @@ async def test_analyze_parts_asks_the_vision_role():
     assert len(analysis.parts) == 1
 
 
+async def test_a_broken_answer_is_asked_again():
+    """Обрыв ответа — это обрыв шлюза, а не отказ модели: спросим ещё раз."""
+    good = json.dumps(
+        {
+            "summary": "кадр",
+            "parts": [
+                {"kind": "person", "description": "девочка", "box": [0, 0, 0.5, 0.5]}
+            ],
+        }
+    )
+    router = SequenceRouter(['{"summary": "оборвалось на середин', good])
+    analysis = await analyze_parts(router, _png(), max_parts=4, retries=1)
+    assert analysis.ok
+    assert router.calls == 2
+
+
+async def test_a_broken_answer_is_not_asked_again_without_a_retry():
+    """Без повтора кадр просто теряется: так дешевле, но глупее."""
+    router = SequenceRouter(['{"summary": "оборвалось на середин'])
+    analysis = await analyze_parts(router, _png(), max_parts=4)
+    assert not analysis.ok
+    assert router.calls == 1
+
+
 def test_parts_are_saved_as_separate_images(db, picture_dir):
     """Каждая часть — отдельная картинка, связанная с исходным кадром."""
     data = _png()
@@ -358,3 +397,32 @@ async def test_a_tight_turn_does_not_spend_time_on_parts(db, picture_dir):
     assert "времени" in str(result.get("reason") or "")
     # Зрение не звали: кадр ждёт своего часа.
     assert router.roles == []
+
+
+async def test_the_tool_asks_again_when_the_answer_is_broken(db, picture_dir):
+    """В фоне повтор разрешён: обрезанный ответ — обычное дело у шлюза."""
+    from companion.tools.builtin import register_all
+    from companion.tools.registry import Registry
+
+    good = json.dumps(
+        {
+            "summary": "кадр",
+            "parts": [
+                {"kind": "person", "description": "девочка", "box": [0.0, 0.0, 0.5, 0.5]}
+            ],
+        }
+    )
+    router = SequenceRouter(['{"summary": "оборвалось на середин', good])
+    picture = picture_dir / "art.png"
+    picture.write_bytes(_png())
+    tool = register_all(Registry()).get("image.parts")
+    result = await tool.handler(
+        url=str(picture),
+        conn=db,
+        ctx={
+            "router": router,
+            "policy": {"machine_observation": {"allowed": ["screenshot"]}},
+        },
+    )
+    assert result["ok"] is True
+    assert router.calls == 2

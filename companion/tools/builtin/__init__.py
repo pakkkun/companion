@@ -166,6 +166,11 @@ async def _split_into_parts(
         max_parts=int(getattr(vision, "parts_max", 6) or 6),
         ask=ask,
         budget=parts_budget,
+        # Повтор — только в фоне: внутри хода диалога время дороже кадра,
+        # а в тике автономии повтор почти всегда спасает обрезанный ответ.
+        retries=0
+        if parts_budget is not None
+        else int(getattr(vision, "parts_retries", 1) or 0),
     )
     if not analysis.parts:
         return {"reason": analysis.reason}
