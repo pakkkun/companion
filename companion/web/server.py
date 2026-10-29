@@ -13,8 +13,6 @@ import logging
 import os
 import re
 import sqlite3
-import subprocess
-import sys
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -51,6 +49,13 @@ from ..machine import sensors
 from ..memory import store
 from ..memory.disk import disk_usage
 from ..memory.dream import Dreamer
+from ..service import (
+    EXIT_RESTART,
+    EXIT_STOP,
+    exit_mode,
+    request_exit,
+    shutdown_all,
+)
 from ..solo import recent_thoughts
 from ..tools.builtin import register_all
 from ..tools.gateway import ToolGateway
@@ -648,10 +653,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             # соединении и в лог уходит «Task was destroyed».
             with suppress(asyncio.CancelledError):
                 await probe_task
-            if discord_bot is not None:
-                await discord_bot.stop()
-            await autonomy.stop()
-            conn.close()
+            # Гасим всё живое по очереди: Discord, автономия, OCR, CLIP и
+            # только потом базу. У каждой части свой предел времени — зависший
+            # браузер не должен помешать закрыть базу.
+            stopped = await shutdown_all(
+                state,
+                total_timeout_s=cfg.service.shutdown_timeout_seconds,
+                step_timeout_s=cfg.service.shutdown_step_timeout_seconds,
+            )
+            log.info("Сервис остановлен: %s", ", ".join(stopped) or "ничего не было")
 
     app = FastAPI(title="Companion", version=__version__, lifespan=lifespan)
     # Состояние сервиса — снаружи приложения: иначе его не видно ни из
@@ -1823,60 +1833,22 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "uptime": _human_uptime(uptime),
             "host": cfg.service.host,
             "port": cfg.service.port,
+            # Просьба о выходе уже принята: сервис доживает свои дни.
+            "exit_pending": exit_mode() or "",
         }
 
     @app.post("/api/service/restart")
     async def api_service_restart() -> dict[str, Any]:
-        """Перезапуск сервиса: запускает новый процесс в фоне и завершает текущий.
+        """Перезапуск сервиса: гасим всё живое и поднимаем заново.
 
-        Новый процесс стартует через pythonw.exe (без консольного окна), поэтому
-        после перезапуска сервис продолжает работать в фоне.
+        Новый процесс стартует через pythonw.exe (без окна консоли) и только
+        после того, как старый отпустил порт. Раньше новый процесс поднимался
+        первым, пока старый ещё держал порт: из-за этого оставался второй
+        процесс сервиса, а новый не мог занять порт.
         """
-        root = cfg.root
-        # Ищем pythonw.exe рядом с текущим интерпретатором: venv\Scripts\pythonw.exe.
-        python_exe = Path(sys.executable)
-        pythonw = python_exe.with_name("pythonw.exe")
-        if not pythonw.exists():
-            # Резервный вариант: ищем в venv относительно корня репозитория.
-            candidate = root / ".venv" / "Scripts" / "pythonw.exe"
-            if candidate.exists():
-                pythonw = candidate
-        serve_cmd = [str(pythonw), "-m", "companion", "serve"]
-        log.info("Перезапуск сервиса: %s (cwd=%s)", " ".join(serve_cmd), root)
-        try:
-            # Новый процесс — отдельный, не зависит от текущего.
-            # Popen здесь однократный запуск при перезапуске, а не в цикле —
-            # therefore blocking call is acceptable (noqa: ASYNC220).
-            subprocess.Popen(  # noqa: ASYNC220
-                serve_cmd,
-                cwd=str(root),
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-                if os.name == "nt"
-                else 0,
-                close_fds=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.info("Не удалось запустить новый процесс сервиса: %s", exc)
-            return {"ok": False, "error": str(exc)}
-        # Завершаем текущий процесс gracefully: останавливаем автономию и
-        # закрываем БД, чтобы не потерять несохранённое состояние.
-        await _shutdown_service()
-        os._exit(0)
-
-    async def _shutdown_service() -> None:
-        """Корректная остановка сервиса перед завершением процесса."""
-        autonomy = state.get("autonomy")
-        if autonomy is not None:
-            try:
-                await autonomy.stop()
-            except Exception as exc:  # noqa: BLE001
-                log.info("Автономию не остановили перед остановкой: %s", exc)
-        conn = state.get("conn")
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception as exc:  # noqa: BLE001
-                log.info("БД не закрылась перед остановкой: %s", exc)
+        log.info("Перезапуск сервиса: прошу сервер завершиться и подняться заново")
+        mode = request_exit(EXIT_RESTART, cfg.service.shutdown_timeout_seconds * 3)
+        return {"ok": True, "mode": mode}
 
     @app.post("/api/service/stop")
     async def api_service_stop() -> dict[str, Any]:
@@ -1886,8 +1858,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         start_service.ps1 / start_service.bat / start_service.vbs.
         """
         log.info("Остановка сервера по запросу пользователя")
-        await _shutdown_service()
-        os._exit(0)
+        mode = request_exit(EXIT_STOP, cfg.service.shutdown_timeout_seconds * 3)
+        return {"ok": True, "mode": mode}
 
     def _human_uptime(seconds: float) -> str:
         """Uptime в человеческом виде: «2 ч 15 мин»."""

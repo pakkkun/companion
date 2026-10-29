@@ -64,6 +64,14 @@ class ServiceConfig:
     log_max_chars: int = 200
     # Одинаковые сообщения подряд: каждое N-е в лог, остальные — молча.
     log_repeat_after: int = 100
+    # Общий предел на остановку сервиса: гасим части по очереди, но зависший
+    # браузер не должен помешать закрыть базу и выйти.
+    shutdown_timeout_seconds: float = 20.0
+    # Предел на одну часть при остановке (Discord, автономия, CLIP, OCR).
+    shutdown_step_timeout_seconds: float = 5.0
+    # Сколько ждать свободный порт при старте: сразу после перезапуска старый
+    # процесс ещё может отпускать его.
+    startup_port_wait_seconds: float = 15.0
 
 
 @dataclass(frozen=True)

@@ -77,6 +77,25 @@ def read_text_in_image(path: Path | str) -> str:
         return ""
 
 
+def stop_ocr_worker() -> bool:
+    """Остановить работника OCR. True — если он был и остановлен.
+
+    Работник — отдельный процесс PowerShell: если его не погасить, он
+    переживает сервис и держит движок Windows OCR занятым.
+    """
+    global _ocr_worker
+    worker = _ocr_worker
+    _ocr_worker = None
+    if worker is None:
+        return False
+    try:
+        worker.stop()
+    except Exception as exc:  # noqa: BLE001 - остановка не должна падать
+        log.info("Работник OCR не остановился: %s", exc)
+        return False
+    return True
+
+
 def ocr_status() -> dict[str, Any]:
     """Состояние движка OCR: есть ли он на этой машине и поднят ли сейчас.
 

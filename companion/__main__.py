@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -61,10 +62,56 @@ def _serve(args: argparse.Namespace) -> int:
         print(f"Каталог моделей не проверен: {exc}")
     print(f"Companion v{__version__}: http://{host}:{port}")
     print(f"Панель: http://{host}:{port}/   Health: http://{host}:{port}/api/health")
-    uvicorn.run(
-        "companion.web.server:get_app", factory=True, host=host, port=port, reload=args.reload
+    if args.reload:
+        # Режим разработки: uvicorn сам поднимает supervisora с перезагрузкой
+        # кода. Аккуратный выход из панели в нём не работает — supervisora
+        # нельзя попросить остановиться из процесса-ребёнка.
+        uvicorn.run(
+            "companion.web.server:get_app",
+            factory=True,
+            host=host,
+            port=port,
+            reload=True,
+        )
+        return 0
+
+    from .service import (
+        EXIT_RESTART,
+        cancel_watchdog,
+        exit_mode,
+        set_server,
+        spawn_service,
+        wait_for_free_port,
     )
-    return 0
+
+    config = uvicorn.Config(
+        "companion.web.server:get_app",
+        factory=True,
+        host=host,
+        port=port,
+        # Сколько uvicorn ждёт завершения запросов и гашения приложения,
+        # прежде чем выйти самому.
+        timeout_graceful_shutdown=int(cfg.service.shutdown_timeout_seconds),
+    )
+    server = uvicorn.Server(config)
+    # Сервер нужен, чтобы попросить его остановиться из обработчика запроса.
+    set_server(server)
+    try:
+        server.run()
+    finally:
+        set_server(None)
+        cancel_watchdog()
+    mode = exit_mode()
+    if mode == EXIT_RESTART:
+        # Порт к этому моменту уже отпущен: сервер закончил работу. Ждём
+        # окончательно, чтобы новый процесс не столкнулся со старым.
+        if wait_for_free_port(host, port, cfg.service.startup_port_wait_seconds):
+            spawn_service(cfg.root)
+        else:
+            print(f"Порт {host}:{port} не освободился — новый процесс не поднят")
+    # Выходим принудительно: жить больше нечего, а оставшиеся потоки могут
+    # держать процесс.
+    os._exit(0)
 
 
 def _info(args: argparse.Namespace) -> int:
