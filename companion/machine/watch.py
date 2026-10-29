@@ -465,6 +465,10 @@ class ScreenWatcher:
             "suspects": suspects,
             "vague": result.vague,
             "model": result.alias,
+            # Попытки зрения: кто отвечал, сколько раз и сколько это заняло.
+            # Их видно в статистике роутера и в логе — по ним понятно, что
+            # кадр читали три модели или одна.
+            "attempts": list(result.attempts),
         }
 
     async def known_names(self) -> list[str]:
@@ -564,6 +568,8 @@ class ScreenWatcher:
             "suspects": suspects,
             "vague": result.vague,
             "model": result.alias,
+            # Попытки зрения: кто отвечал, сколько раз и сколько это заняло.
+            "attempts": list(result.attempts),
         }
 
     # --- детали -------------------------------------------------------------

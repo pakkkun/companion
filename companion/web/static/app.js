@@ -1607,6 +1607,15 @@ async function refreshSettings() {
         { label: "роль", key: "role" },
         { label: "модель", get: (r) => r.alias || "—" },
         { label: "заняло", get: (r) => `${(Math.round(r.ms / 100) / 10).toFixed(1)} с` },
+        // Время самой попытки: видно, что апстрим быстрый, а каскад длинный
+        // из-за очереди или запасной модели.
+        {
+          label: "попытка",
+          get: (r) =>
+            r.first_chunk_ms === undefined
+              ? "—"
+              : `${(Math.round(r.first_chunk_ms / 100) / 10).toFixed(1)} с`,
+        },
         { label: "итог", get: (r) => (r.ok ? "ответила" : "не вышло") },
       ])
     : '<span class="pill">вызовов ещё не было</span>';

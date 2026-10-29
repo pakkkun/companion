@@ -354,14 +354,20 @@ class Router:
         # Бесплатный апстрим умеет уходить в медную полосу, и об этом должен знать
         # не только лог, но и вызывающий код.
         self.last_first_chunk_ms: dict[str, float] = {}
+        # Сколько занял весь каскад роли (включая ожидание очереди и запасные
+        # модели). Это метрика нашей задержки, а не апстрима: путать их нельзя.
+        self.last_latency_ms: dict[str, float] = {}
+        # Попытки последнего вызова зрения по роли: кто отвечал, сколько раз и
+        # сколько это заняло. Их видно в `/api/router/stats`.
+        self.last_attempts: dict[str, list[dict[str, Any]]] = {}
         # Какая модель ответила последней по каждой роли: панель показывает это
         # рядом с репликой, чтобы было видно, кто именно говорил её голосом.
         self.last_alias: dict[str, str] = {}
-        # Журнал последних вызовов: роль, какая модель, сколько занял, удался
-        # ли. По нему видно и медленную полосу апстрима, и кто именно ответил
-        # на последнюю реплику — это должно быть видно в панели, а не только
-        # в логе.
-        self._calls: deque[tuple[str, str, float, bool]] = deque(maxlen=30)
+        # Журнал последних вызовов: роль, какая модель, сколько занял весь
+        # каскад, сколько заняла сама попытка, удалась ли. По нему видно и
+        # медленную полосу апстрима, и кто именно ответил на последнюю реплику
+        # — это должно быть видно в панели, а не только в логе.
+        self._calls: deque[tuple[str, str, float, float, bool]] = deque(maxlen=30)
         # Счётчики отказов по типам: видно, что именно ломается — таймаут,
         # квота провайдера, пустой ответ или отказ модели.
         self.failures: dict[str, dict[str, int]] = {}
@@ -432,13 +438,39 @@ class Router:
         self.save_usage()
         return total
 
-    def record_call(self, role: str, elapsed_ms: float, ok: bool, alias: str = "") -> None:
+    def record_call(
+        self,
+        role: str,
+        latency_ms: float,
+        ok: bool,
+        alias: str = "",
+        *,
+        first_chunk_ms: float | None = None,
+        attempts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Записать вызов: сколько занял каскад и сколько — сама попытка.
+
+        `latency_ms` — весь каскад роли: ожидание очереди, основная модель,
+        запасные. Это наша задержка.
+
+        `first_chunk_ms` — реальное время до первого куска **этой** попытки:
+        вот это и есть скорость апстрима. Раньше сюда клали время всего
+        каскада, и «модель вяжет» означало «каскад был длинным» — то есть
+        медленный апстрим прятался за быстрым ответом запасной модели.
+
+        Если `first_chunk_ms` не передан, считаем его равным `latency_ms`:
+        так старые вызовы остаются честными хотя бы наполовину.
+        """
         # «Кто ответил» — только про удачный вызов: провалившаяся модель
         # ничего не сказала, и приписывать ей реплику нельзя.
         if alias and ok:
             self.last_alias[role] = alias
-        self.last_first_chunk_ms[role] = elapsed_ms
-        self._calls.append((role, alias, elapsed_ms, ok))
+        upstream = float(latency_ms) if first_chunk_ms is None else float(first_chunk_ms)
+        self.last_first_chunk_ms[role] = upstream
+        self.last_latency_ms[role] = float(latency_ms)
+        if attempts:
+            self.last_attempts[role] = [dict(attempt) for attempt in attempts]
+        self._calls.append((role, alias, float(latency_ms), upstream, ok))
         counts = self.role_calls.setdefault(role, {"calls": 0, "ok": 0, "failed": 0})
         counts["calls"] += 1
         counts["ok" if ok else "failed"] += 1
@@ -459,17 +491,25 @@ class Router:
         }
 
     def role_stats(self) -> dict[str, Any]:
-        """По каждой роли: кто ответил последним, сколько было вызовов и отказов."""
+        """По каждой роли: кто ответил последним, сколько было вызовов и отказов.
+
+        `first_chunk_ms` — скорость апстрима (время до первого куска самой
+        попытки), `latency_ms` — весь каскад вместе с очередью и запасными
+        моделями. Раньше обе цифры были одной, и медленный апстрим прятался
+        за длинным каскадом.
+        """
         roles: dict[str, Any] = {}
         for role in sorted(set(self.role_calls) | set(self.last_alias)):
             counts = self.role_calls.get(role, {})
             roles[role] = {
                 "last_model": self.last_alias.get(role, ""),
                 "first_chunk_ms": round(self.last_first_chunk_ms.get(role, 0.0)),
+                "latency_ms": round(self.last_latency_ms.get(role, 0.0)),
                 "calls": counts.get("calls", 0),
                 "ok": counts.get("ok", 0),
                 "failed": counts.get("failed", 0),
                 "failures": dict(sorted(self.failures.get(role, {}).items())),
+                "attempts": list(self.last_attempts.get(role, [])),
             }
         return roles
 
@@ -477,8 +517,14 @@ class Router:
         """Последние вызовы моделей, свежие сверху: роль, модель, время, удача."""
         items = list(self._calls)[-max(1, limit):]
         return [
-            {"role": role, "alias": alias, "ms": round(elapsed_ms), "ok": ok}
-            for role, alias, elapsed_ms, ok in reversed(items)
+            {
+                "role": role,
+                "alias": alias,
+                "ms": round(latency_ms),
+                "first_chunk_ms": round(first_chunk_ms),
+                "ok": ok,
+            }
+            for role, alias, latency_ms, first_chunk_ms, ok in reversed(items)
         ]
 
     def alias_for(self, role: str) -> str:
@@ -491,19 +537,33 @@ class Router:
         Смотрим на последний вызов: апстрим либо ушёл в медную полосу, либо
         выкарабкался — и это важно прямо сейчас, а не в среднем за полчаса.
         Неудавшийся вызов тоже считается медленным.
+
+        Сравниваем именно скорость апстрима (время до первого куска самой
+        попытки), а не длину каскада: каскад мог быть длинным из-за очереди
+        или запасной модели, а апстрим при этом отвечал быстро.
         """
         if not self._calls:
             return False
-        _role, _alias, elapsed_ms, ok = self._calls[-1]
+        _role, _alias, _latency_ms, first_chunk_ms, ok = self._calls[-1]
         if not ok:
             return True
-        return elapsed_ms > threshold_ms
+        return first_chunk_ms > threshold_ms
 
     def last_call(self, role: str) -> tuple[float, bool] | None:
-        """Сколько занял последний вызов этой роли и удался ли он."""
-        for name, _alias, elapsed_ms, ok in reversed(self._calls):
+        """Сколько занял последний вызов этой роли и удался ли он.
+
+        Это длина всего каскада: очередь, основная модель, запасные.
+        """
+        for name, _alias, latency_ms, _first_chunk_ms, ok in reversed(self._calls):
             if name == role:
-                return elapsed_ms, ok
+                return latency_ms, ok
+        return None
+
+    def last_upstream_ms(self, role: str) -> float | None:
+        """Сколько заняла последняя попытка этой роли: чистая скорость апстрима."""
+        for name, _alias, _latency_ms, first_chunk_ms, _ok in reversed(self._calls):
+            if name == role:
+                return first_chunk_ms
         return None
 
     # --- Спецификации моделей -------------------------------------------------
@@ -786,6 +846,9 @@ class Router:
             # Место у провайдера держим до конца потока: пока текст идёт,
             # запрос живой, и место должно оставаться занятым.
             async with self.gate.slot(role):
+                # Отсчёт апстрима начинается здесь: до этого мы ждали место в
+                # очереди, и это наша задержка, а не его.
+                attempt_started = time.monotonic()
                 try:
                     first = await _await_first_text(
                         agen,
@@ -805,7 +868,13 @@ class Router:
                     # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
                     self._count_requests(role, client, 0)
                     self.record_failure(role, _failure_kind(exc))
-                    self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
+                    self.record_call(
+                        role,
+                        (time.monotonic() - started) * 1000,
+                        False,
+                        spec.alias,
+                        first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                    )
                     log.warning(
                         "Роль %s: модель %s не подошла (%s)%s",
                         role,
@@ -816,7 +885,13 @@ class Router:
                     continue
 
                 self._count_requests(role, client, 0)
-                self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
+                self.record_call(
+                    role,
+                    (time.monotonic() - started) * 1000,
+                    True,
+                    spec.alias,
+                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                )
                 log.info("Роль %s: ответ через %s", role, spec.id)
                 if on_model is not None:
                     on_model(spec.alias)
@@ -872,8 +947,12 @@ class Router:
                 failed.append(spec)
                 log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
                 continue
+            attempt_started = time.monotonic()
             try:
                 async with self.gate.slot(role):
+                    # Скорость апстрима считаем от отправки запроса, а не от
+                    # входа в каскад: ожидание места в очереди — наша задержка.
+                    attempt_started = time.monotonic()
                     text = await client.complete(messages, _params(spec, role_spec, params))
             except (LLMError, OSError) as exc:
                 last_error = exc
@@ -881,11 +960,23 @@ class Router:
                 # Провал тоже стоит квоты: запрос уже ушёл провайдеру.
                 self._count_requests(role, client, 0)
                 self.record_failure(role, _failure_kind(exc))
-                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
+                self.record_call(
+                    role,
+                    (time.monotonic() - started) * 1000,
+                    False,
+                    spec.alias,
+                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                )
                 log.info("Роль %s: модель %s не ответила (%s)", role, spec.id, exc)
                 continue
             self._count_requests(role, client, 0)
-            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
+            self.record_call(
+                role,
+                (time.monotonic() - started) * 1000,
+                True,
+                spec.alias,
+                first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+            )
             return text
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
@@ -931,8 +1022,12 @@ class Router:
                 failed.append(spec)
                 log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
                 continue
+            attempt_started = time.monotonic()
             try:
                 async with self.gate.slot(role):
+                    # Скорость апстрима считаем от отправки запроса, а не от
+                    # входа в каскад: ожидание места в очереди — наша задержка.
+                    attempt_started = time.monotonic()
                     data = await client.structured(
                         messages, schema, _params(spec, role_spec, params), retries=retries
                     )
@@ -943,11 +1038,23 @@ class Router:
                 # стоил провайдеру ещё одного запроса.
                 self._count_requests(role, client, 0)
                 self.record_failure(role, _failure_kind(exc))
-                self.record_call(role, (time.monotonic() - started) * 1000, False, spec.alias)
+                self.record_call(
+                    role,
+                    (time.monotonic() - started) * 1000,
+                    False,
+                    spec.alias,
+                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                )
                 log.info("Роль %s: модель %s не вернула JSON (%s)", role, spec.id, exc)
                 continue
             self._count_requests(role, client, 0)
-            self.record_call(role, (time.monotonic() - started) * 1000, True, spec.alias)
+            self.record_call(
+                role,
+                (time.monotonic() - started) * 1000,
+                True,
+                spec.alias,
+                first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+            )
             return data
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не вернула валидный JSON: "
@@ -1048,6 +1155,9 @@ class Router:
         last_error: Exception | None = None
         failed: list[ModelSpec] = []
         started = time.monotonic()
+        # Сколько заняла последняя попытка: это скорость апстрима, а не длина
+        # всего каскада.
+        attempt_ms = 0.0
 
         # Пустой ответ рассуждающей модели детерминирован: тот же промпт при
         # том же лимите токенов снова съест лимит размышлениями. Поэтому пустота
@@ -1098,6 +1208,9 @@ class Router:
                 attempt_started = time.monotonic()
                 try:
                     async with self.gate.slot(role):
+                        # Скорость апстрима считаем от отправки запроса, а не от
+                        # входа в каскад: ожидание места в очереди — наша задержка.
+                        attempt_started = time.monotonic()
                         text = await client.complete(messages, _params(spec, role_spec, params))
                 except (LLMError, OSError) as exc:
                     counted = self._count_requests(role, client, counted)
@@ -1112,6 +1225,16 @@ class Router:
                             "error": type(exc).__name__,
                             "seconds": round(time.monotonic() - attempt_started, 1),
                         }
+                    )
+                    # Провал попытки — тоже вызов: иначе в статистике видно
+                    # только удачные ответы, а каскад выглядит короче, чем был.
+                    self.record_call(
+                        role,
+                        (time.monotonic() - started) * 1000,
+                        False,
+                        spec.alias,
+                        first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                        attempts=attempts,
                     )
                     log.info(
                         "Роль %s: модель %s не разглядела картинку (%s), попытка %s/%s",
@@ -1166,7 +1289,12 @@ class Router:
                     empty_models.append(spec.alias)
                     self.record_failure(role, "empty")
                     self.record_call(
-                        role, (time.monotonic() - started) * 1000, False, spec.alias
+                        role,
+                        (time.monotonic() - started) * 1000,
+                        False,
+                        spec.alias,
+                        first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                        attempts=attempts,
                     )
                     log.info(
                         "Роль %s: модель %s вернула пустой ответ (попытка %s/%s)",
@@ -1210,6 +1338,7 @@ class Router:
 
                 vague = is_vague_adult(value)
                 scene_missing = require_scene and "СЦЕНА" not in value.upper()
+                attempt_ms = (time.monotonic() - attempt_started) * 1000
                 result = VisionResult(
                     text=value,
                     alias=spec.alias,
@@ -1245,7 +1374,12 @@ class Router:
                     attempts_left = max(attempts_left, 1)
                     continue
                 self.record_call(
-                    role, (time.monotonic() - started) * 1000, True, spec.alias
+                    role,
+                    (time.monotonic() - started) * 1000,
+                    True,
+                    spec.alias,
+                    first_chunk_ms=attempt_ms,
+                    attempts=attempts,
                 )
                 return result
 
@@ -1254,7 +1388,14 @@ class Router:
             best.attempts = attempts
             # Это запасное общее описание: точная модель не ответила.
             best.degraded = True
-            self.record_call(role, (time.monotonic() - started) * 1000, True, best.alias)
+            self.record_call(
+                role,
+                (time.monotonic() - started) * 1000,
+                True,
+                best.alias,
+                first_chunk_ms=attempt_ms,
+                attempts=attempts,
+            )
             return best
 
         if refusals:

@@ -934,7 +934,14 @@ class Dialogue:
             return False
         last = self.router.last_call("appraisal")
         if last is not None:
-            elapsed_ms, ok = last
+            _latency_ms, ok = last
+            # Модель вяжет — это скорость апстрима, а не длина каскада: каскад
+            # мог быть длинным из-за очереди или запасной модели.
+            # У тестовых и внешних роутеров метрики может не быть — тогда
+            # смотрим на то, что есть.
+            upstream = getattr(self.router, "last_upstream_ms", None)
+            upstream_ms = upstream("appraisal") if callable(upstream) else None
+            elapsed_ms = upstream_ms if upstream_ms is not None else _latency_ms
             if not ok or elapsed_ms > slow_ms:
                 self._appraisal_skip_until = (
                     self._appraisal_turn + int(self.config.emotions.appraisal_skip_turns)

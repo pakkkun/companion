@@ -330,8 +330,25 @@ class AutonomyLoop:
         note = f"увидела в окне «{look.get('window') or ''}»: {text}"
         self.noticer.record(note, kind=WATCH_KIND)
         log.info("Слежение: %s", note[:140])
+        self._log_vision_attempts(look)
         self._remember_look(look)
         await self._react_to_look()
+
+    def _log_vision_attempts(self, look: dict[str, Any]) -> None:
+        """Кто смотрел кадр и сколько это заняло: честная телеметрия зрения.
+
+        Без неё в логе видно только «увидела в окне» — а по нему не понять,
+        что кадр читали три модели или что основная ответила за полминуты.
+        """
+        attempts = look.get("attempts") or []
+        if not attempts:
+            return
+        summary = ", ".join(
+            f"{item.get('alias') or '?'} {item.get('status') or '?'} "
+            f"{item.get('seconds') or 0} с"
+            for item in attempts
+        )
+        log.info("Слежение: зрение — %s", summary)
 
     def _remember_look(self, look: dict[str, Any]) -> None:
         """Увиденное — в базу знаний: чтобы через неделю она помнила, что он играл.
@@ -1341,6 +1358,7 @@ class AutonomyLoop:
             self.noticer.record(note, kind=WATCH_KIND)
             notes = [*notes, note]
             log.info("Она посмотрела на экран: %s", note[:140])
+            self._log_vision_attempts(look)
         return notes
 
     async def _notice(self, around: bool = True) -> dict[str, Any]:
