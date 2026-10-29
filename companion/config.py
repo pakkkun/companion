@@ -621,11 +621,11 @@ class LLMConfig:
     models_file: str = "models.yaml"
     privacy_require_zero_retention: bool = True
     request_timeout_ms: int = 25000
-    max_tool_iterations: int = 3
+    max_tool_iterations: int = 8
     # Общий дедлайн хода: сколько весь ход (мысль, оценка, ответ, инструменты)
     # может длиться. Роли умеют ждать по очереди, и без общего предела ход
     # расползается — человек ждёт реплику минутами, не понимая, что происходит.
-    turn_deadline_seconds: float = 150.0
+    turn_deadline_seconds: float = 240.0
     # Сколько запросов к провайдеру может идти одновременно. Шлюзы душат при
     # параллельных запросах, а человек ждёт один.
     max_concurrency: int = 3
