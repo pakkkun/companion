@@ -28,7 +28,7 @@ if psutil is not None:
         # снимает блокировку на 0.2 с, из-за которой каждый ход диалога
         # ждал замер нагрузки.
         psutil.cpu_percent(interval=None)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - замер CPU не обязателен
         log.debug("Не удалось замерить CPU на старте: %s", exc)
 
 
@@ -42,7 +42,7 @@ def active_window_title() -> str | None:
         hwnd = win32gui.GetForegroundWindow()
         title = win32gui.GetWindowText(hwnd)
         return title.strip() or None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - заголовок окна не обязателен
         log.debug("Не удалось получить заголовок окна: %s", exc)
         return None
 
@@ -61,7 +61,7 @@ def idle_seconds() -> float | None:
             ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
             millis = ctypes.windll.kernel32.GetTickCount() - info.dwTime
             return millis / 1000.0
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - время простоя не обязательно
             log.debug("Не удалось получить время простоя: %s", exc)
             return None
     if psutil is not None:
@@ -69,7 +69,7 @@ def idle_seconds() -> float | None:
             import time
 
             return max(0.0, time.time() - psutil.boot_time())  # грубое приближение
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - приближение не получилось
             return None
     return None
 
@@ -87,7 +87,7 @@ def system_load() -> dict[str, Any]:
         out["ram_percent"] = mem.percent
         out["ram_total_gb"] = round(mem.total / (1024**3), 1)
         out["ram_used_gb"] = round(mem.used / (1024**3), 1)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - нагрузка неизвестна, но не критична
         log.debug("psutil.system failed: %s", exc)
     return out
 
@@ -95,7 +95,7 @@ def system_load() -> dict[str, Any]:
 def disk_free(path: str | None = None) -> dict[str, Any] | None:
     try:
         usage = shutil.disk_usage(path or "C:/" if IS_WINDOWS else ".")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - места на диске не узнали
         return None
     return {
         "free_gb": round(usage.free / (1024**3), 1),
@@ -109,7 +109,7 @@ def battery() -> dict[str, Any] | None:
         return None
     try:
         bat = psutil.sensors_battery()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - батарею не прочитали
         return None
     if bat is None:
         return None
@@ -127,7 +127,7 @@ def watched_processes(names: list[str]) -> list[dict[str, Any]]:
             info = proc.info
             if info.get("name", "").lower() in wanted:
                 out.append({"name": info.get("name"), "pid": info.get("pid")})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - список процессов не получился
         log.debug("Не удалось получить список процессов: %s", exc)
     return out
 

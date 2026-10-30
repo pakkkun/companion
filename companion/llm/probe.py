@@ -84,7 +84,7 @@ async def _check_stream(client: BaseClient, max_tokens: int = 600) -> dict[str, 
             }
             if last["ok"]:
                 return last
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - стрим мог упасть как угодно
             log.debug("stream (%s/%s): %s", attempt, 2, exc)
             last = {"ok": False, "error": type(exc).__name__, "attempts": attempt}
     return last
@@ -136,7 +136,7 @@ async def _check_tool_plan(
                 retries=1,
             )
             valid += 1
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - один неудачный план не отменяет пробу
             log.debug("tool_plan: %s", exc)
     ratio = valid / max(1, attempts)
     return {
@@ -159,7 +159,7 @@ async def _check_systemone(client: BaseClient) -> dict[str, Any]:
             },
         )
         return {"ok": bool(data), "sample": data}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - пример ответа не критичен
         return {"ok": False, "error": type(exc).__name__}
 
 
@@ -383,7 +383,7 @@ async def run_probes(
             # Нет ключа — это не повод бросить остальные: модель просто
             # непригодна, и об этом пишется в её вердикт.
             details = {"ok": False, "error": f"LLMAuthError: {exc}"}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - вердикт пишется в любом случае
             details = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         router.save_probe(
             conn, alias, str(router.spec_for(alias).id), bool(details.get("ok")), details

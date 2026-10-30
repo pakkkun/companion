@@ -247,7 +247,7 @@ class ScreenWatcher:
         except Exception:  # noqa: BLE001 - бюджет роли — украшение, а не причина
             try:
                 return float(self.router.role_timeout_seconds(role))
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - таймаута роли нет
                 return 0.0
 
     def enabled(self) -> bool:

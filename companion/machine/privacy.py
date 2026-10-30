@@ -257,7 +257,7 @@ def visible_windows() -> list[WindowInfo]:
 
     try:
         win32gui.EnumWindows(_collect, None)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - перечисление окон может не сработать
         log.debug("Окна не перечислились: %s", exc)
     return found
 
