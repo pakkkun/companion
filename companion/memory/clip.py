@@ -311,7 +311,7 @@ def _check_interval_seconds() -> float:
         from ..config import load_clip
 
         return max(5.0, float(load_clip().idle_check_seconds))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - без конфига берём значение по умолчанию
         return 60.0
 
 

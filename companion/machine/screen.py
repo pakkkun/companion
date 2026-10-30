@@ -216,7 +216,7 @@ def virtual_screen() -> tuple[int, int, int, int]:
             win32api.GetSystemMetrics(78),  # SM_CXVIRTUALSCREEN
             win32api.GetSystemMetrics(79),  # SM_CYVIRTUALSCREEN
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - размер экрана недоступен
         log.debug("Размер экрана недоступен: %s", exc)
         return (0, 0, 0, 0)
 
@@ -300,7 +300,7 @@ def _capture_native(
         )
     try:
         _write_atomic(image, dest)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - снимок не сохранился
         log.info("Снимок экрана не сохранён: %s", exc)
         return False
     return True
@@ -414,7 +414,7 @@ def _primary_screen_size() -> tuple[int, int]:
             int(win32api.GetSystemMetrics(0)),  # SM_CXSCREEN
             int(win32api.GetSystemMetrics(1)),  # SM_CYSCREEN
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - размер экрана недоступен
         log.debug("Размер основного экрана недоступен: %s", exc)
         return (0, 0)
 
@@ -727,7 +727,7 @@ def list_windows(limit: int = 20) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
         handle = win32gui.EnumWindows
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - без pywin32 окон нет
         return []
 
     def _collect(hwnd: int, _param: Any) -> None:
@@ -746,13 +746,13 @@ def list_windows(limit: int = 20) -> list[dict[str, Any]]:
             return
         try:
             cls = win32gui.GetClassName(hwnd)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - класс окна не прочитался
             cls = ""
         out.append({"title": title, "class": cls, "hwnd": int(hwnd)})
 
     try:
         handle(_collect, None)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - окна не перечислились
         log.debug("Не удалось перечислить окна: %s", exc)
         return []
     return out[:limit]
@@ -766,7 +766,7 @@ def screen_size() -> str:
         import win32api  # type: ignore[import-not-found]
 
         return f"{win32api.GetSystemMetrics(0)}x{win32api.GetSystemMetrics(1)}"
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - без pywin32 размера нет
         return ""
 
 

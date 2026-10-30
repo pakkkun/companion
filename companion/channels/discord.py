@@ -1039,7 +1039,7 @@ class DiscordCompanion:
             return 0
         try:
             return int(get_kv(conn, f"{LAST_ID_KEY}:{channel_id}", "0") or 0)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - номер сообщения не прочитался
             log.debug("Discord: не прочитала номер сообщения: %s", exc)
             return 0
 
@@ -1078,7 +1078,7 @@ class DiscordCompanion:
         try:
             with transaction(conn):
                 set_kv(conn, f"{LAST_ID_KEY}:{channel_id}", str(value))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - номер сообщения не сохранился
             log.debug("Discord: не запомнила номер сообщения: %s", exc)
 
     async def _remember_id(self, channel_id: str, message_id: str) -> None:
@@ -2184,7 +2184,7 @@ class DiscordCompanion:
             return
         try:
             until = float(get_kv(conn, RESTRICTED_UNTIL_KEY, "") or 0)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - ограничение не прочиталось
             log.debug("Discord: не прочитала ограничение: %s", exc)
             return
         if until > time.time():
@@ -2202,7 +2202,7 @@ class DiscordCompanion:
         try:
             with transaction(conn):
                 set_kv(conn, RESTRICTED_UNTIL_KEY, str(int(until)))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - ограничение не сохранилось
             log.debug("Discord: не запомнила ограничение: %s", exc)
 
     async def _restrict_until(self, until: float) -> None:
@@ -2221,7 +2221,7 @@ class DiscordCompanion:
             return
         try:
             channel_id = get_kv(conn, LAST_CHAT_KEY, "") or ""
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - прошлая беседа не прочиталась
             log.debug("Discord: не прочитала прошлую беседу: %s", exc)
             return
         if channel_id:
@@ -2235,7 +2235,7 @@ class DiscordCompanion:
         try:
             with transaction(conn):
                 set_kv(conn, LAST_CHAT_KEY, channel_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - беседа не сохранилась
             log.debug("Discord: не запомнила беседу: %s", exc)
 
     async def _remember_chat(self, channel_id: str) -> None:

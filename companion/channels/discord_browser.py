@@ -900,7 +900,7 @@ class DiscordBrowser:
         try:
             if self._playwright is not None:
                 await self._playwright.stop()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - playwright мог не остановиться
             log.debug("Discord: playwright не остановился: %s", exc)
         self._context = None
         self._playwright = None
@@ -936,7 +936,7 @@ class DiscordBrowser:
             return False
         try:
             return not page.is_closed()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - вкладка могла закрыться
             return False
 
     async def _listener_alive(self, page: Any, channel_id: str) -> bool:
@@ -955,7 +955,7 @@ class DiscordBrowser:
             return
         try:
             await page.bring_to_front()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - окно могло уйти в фон
             log.debug("Discord: не показала вкладку: %s", exc)
 
     async def adopt_pages(self) -> None:
@@ -1001,7 +1001,7 @@ class DiscordBrowser:
         try:
             await page.goto(FRIENDS_URL, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
             await page.wait_for_timeout(800)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - личные сообщения могли не открыться
             log.debug("Discord: не открылись личные сообщения: %s", exc)
             return []
         return await self._dom_list(DMS_JS, page=page)
@@ -1047,7 +1047,7 @@ class DiscordBrowser:
                 wait_until="domcontentloaded",
                 timeout=PAGE_TIMEOUT_MS,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - беседа могла не открыться
             log.debug("Discord: не открыла личку %s: %s", channel_id, exc)
             return ""
         if not await self._wait_composer(self._page, 15000):
@@ -1077,7 +1077,7 @@ class DiscordBrowser:
                     wait_until="domcontentloaded",
                     timeout=PAGE_TIMEOUT_MS,
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - беседа могла не открыться
             log.debug("Discord: не открылась беседа %s: %s", channel_id, exc)
             return False
         await self.watch_chat(page, channel_id)
@@ -1146,7 +1146,7 @@ class DiscordBrowser:
         for page in self._pages():
             try:
                 url = str(page.url or "")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - вкладка могла закрыться
                 continue
             if "discord.com/channels" in url and "/login" not in url:
                 self.logged_in = True
@@ -1302,7 +1302,7 @@ class DiscordBrowser:
                 "() => window.__companionWatch && "
                 f"window.__companionWatch.arm({int(last_seen_id)})"
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - наблюдение не взвелось
             log.debug("Discord: не получилось взвести наблюдение: %s", exc)
 
     def set_last_seen(self, lookup: Any) -> None:
@@ -1323,7 +1323,7 @@ class DiscordBrowser:
             return ("", "")
         try:
             url = page.url
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - страница могла закрыться
             return ("", "")
         marker = "/channels/"
         if marker not in url:
@@ -1353,7 +1353,7 @@ class DiscordBrowser:
         try:
             if page.url != url:
                 await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - канал мог не открыться
             log.debug("Discord: не открылся канал сервера %s: %s", channel_id, exc)
             return False
         try:
@@ -1494,14 +1494,14 @@ class DiscordBrowser:
         try:
             await page.goto(FRIENDS_URL, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
             await page.wait_for_selector(FRIENDS_NAV, timeout=SERVER_PAGE_TIMEOUT_MS)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - список друзей мог не открыться
             log.debug("Discord: не открылся список друзей: %s", exc)
             return None
         await self._click_friends_nav(page)
         await self._click_all_friends_tab(page)
         try:
             await page.wait_for_selector(FRIENDS_ITEM, timeout=SERVER_PAGE_TIMEOUT_MS)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - список друзей не отрисовался
             log.debug("Discord: список друзей не отрисовался: %s", exc)
         await page.wait_for_timeout(600)
         return page
@@ -1527,14 +1527,14 @@ class DiscordBrowser:
         try:
             await page.locator(FRIENDS_NAV).first.click(timeout=8000)
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - пункт «Друзья» мог не нажаться
             log.debug("Discord: не нажала «Друзья»: %s", exc)
         # Запасной путь: пункт меню виден по надписи.
         for label in ("Друзья", "Friends"):
             try:
                 await page.get_by_text(label, exact=True).first.click(timeout=4000)
                 return
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - подпись могла не совпасть
                 continue
 
     async def _click_all_friends_tab(self, page: Any) -> None:
@@ -1547,19 +1547,19 @@ class DiscordBrowser:
                 await page.get_by_role("tab", name=label, exact=True).first.click(timeout=4000)
                 await page.wait_for_timeout(500)
                 return
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - вкладка могла не найтись
                 continue
         for label in ("Все", "All"):
             try:
                 await page.get_by_text(label, exact=True).first.click(timeout=4000)
                 await page.wait_for_timeout(500)
                 return
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - подпись могла не совпасть
                 continue
         try:
             await page.locator('[role="tab"]').nth(1).click(timeout=4000)
             await page.wait_for_timeout(500)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - вкладка не переключилась
             log.debug("Discord: не переключила вкладку друзей: %s", exc)
 
     async def open_friend_dm(self, name: str) -> dict[str, Any]:
@@ -1588,7 +1588,7 @@ class DiscordBrowser:
             return {"ok": False, "reason": reason}
         try:
             await page.locator('[data-companion-friend="1"]').click(timeout=8000)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - друг мог не нажаться
             log.debug("Discord: не нажала на друга: %s", exc)
         if not await self._wait_composer(page, 8000):
             # Запасной путь: беседа открывается и по id пользователя.
@@ -1601,7 +1601,7 @@ class DiscordBrowser:
                     wait_until="domcontentloaded",
                     timeout=PAGE_TIMEOUT_MS,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - беседа могла не открыться
                 log.debug("Discord: не открыла беседу с другом: %s", exc)
                 return {"ok": False, "reason": f"не открылась беседа: {exc}"}
             if not await self._wait_composer(page, 15000):
@@ -1638,7 +1638,7 @@ class DiscordBrowser:
         self._watched[channel_id] = page
         try:
             await page.expose_function("__companionMessage", self._message_handler)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - подписка на беседу не вышла
             log.debug("Discord: не подписалась на беседу: %s", exc)
         # Наблюдение живёт в самой странице и умирает при переходе на другой
         # адрес, поэтому ставим его заново каждый раз: скрипт сам понимает,
@@ -1653,7 +1653,7 @@ class DiscordBrowser:
             return 0
         try:
             return int(self._last_seen(channel_id) or 0)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - номер не прочитался
             log.debug("Discord: не узнала номер прочитанного: %s", exc)
             return 0
 
@@ -1761,7 +1761,7 @@ class DiscordBrowser:
             await page.keyboard.type(" ")
             await page.keyboard.press("Backspace")
             return True
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - индикатор не показался
             log.debug("Discord: не показала «печатает…»: %s", exc)
             return False
 
@@ -2109,7 +2109,7 @@ class DiscordBrowser:
             await page.keyboard.press("Control+A")
             await page.keyboard.press("Delete")
             await page.wait_for_timeout(200)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - поле не очистилось
             log.debug("Discord: не получилось очистить поле ввода: %s", exc)
             return
         left = _clean_field(await self._composer_text(page)).strip()
@@ -2134,7 +2134,7 @@ class DiscordBrowser:
                 )
                 or ""
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - поле не прочиталось
             log.debug("Discord: не прочитала поле ввода: %s", exc)
             return ""
 
@@ -2156,7 +2156,7 @@ class DiscordBrowser:
                 )
                 or ""
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - текст поля не прочитался
             log.debug("Discord: не прочитала видимый текст поля: %s", exc)
             return ""
 
@@ -2177,7 +2177,7 @@ class DiscordBrowser:
                 )
                 or ""
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - последнее сообщение не прочиталось
             log.debug("Discord: не прочитала отправленное сообщение: %s", exc)
             return ""
 
@@ -2273,7 +2273,7 @@ class DiscordBrowser:
                 )
                 or ""
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - текст сообщения не прочитался
             return ""
 
     async def _last_message_id(self, page: Any) -> str:
@@ -2281,7 +2281,7 @@ class DiscordBrowser:
         try:
             last = page.locator(MESSAGE_ITEM).last
             return str(await last.get_attribute("data-list-item-id") or "")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - id последнего сообщения не взялся
             log.debug("Discord: не получилось взять id последнего сообщения: %s", exc)
             return ""
 
@@ -2315,7 +2315,7 @@ class DiscordBrowser:
                 )
                 or ""
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - сообщение не нашлось
             log.debug("Discord: не получилось проверить, есть ли такое сообщение: %s", exc)
             return ""
 
@@ -2340,7 +2340,7 @@ class DiscordBrowser:
                     list_id,
                 )
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - доставку не проверить
             log.debug("Discord: не получилось проверить доставку: %s", exc)
             return False
 
@@ -2351,7 +2351,7 @@ class DiscordBrowser:
             return False
         try:
             return await page.locator(CAPTCHA_FRAME).count() > 0
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - капчу не посчитать
             return False
 
     # --- состояние ------------------------------------------------------------
@@ -2390,12 +2390,12 @@ class DiscordBrowser:
             data["url_error"] = str(exc)[:120]
         try:
             data["title"] = await page.title()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - заголовок не прочитался
             data["title_error"] = str(exc)[:120]
         for name, expr in _PAGE_PROBES.items():
             try:
                 data[name] = await page.evaluate(expr)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - проба не выполнилась
                 data[f"{name}_error"] = str(exc)[:120]
         return data
 

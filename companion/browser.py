@@ -950,7 +950,7 @@ class TabManager:
     def _url(self, page: Any) -> str:
         try:
             return str(page.url or "")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - страница могла закрыться
             return ""
 
     async def _title(self, page: Any) -> str:

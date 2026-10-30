@@ -136,7 +136,7 @@ class FactExtractor:
                 ],
                 FACTS_SCHEMA,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - извлечение фактов не обязательно
             log.info("Извлечение фактов не удалось: %s", type(exc).__name__)
             return []
 
