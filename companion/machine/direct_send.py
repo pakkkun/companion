@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import time
 from dataclasses import dataclass
@@ -31,12 +33,19 @@ log = logging.getLogger(__name__)
 # вне папок картинок.
 DEFAULT_FOLDER = "data/direct"
 
-# Сколько секунд не отправлять экран в ту же беседу повторно.
+# Сколько секунд одинаковый экран не отправляется в ту же беседу второй раз.
+# Важно именно содержимое кадра: другой экран проходит даже сразу после
+# предыдущего.
 DEFAULT_REPEAT_WINDOW = 60.0
 
-# Когда последний раз отправляли в каждую беседу: по этой памяти считается,
-# что повтор не нужен.
-_sent_at: dict[str, float] = {}
+# Подпись, когда модель не дала своей.
+DEFAULT_CAPTION = "вот, как сейчас выглядит экран"
+
+# Сколько максимум можно ждать перед снимком («через 5 секунд»).
+DEFAULT_MAX_DELAY = 30.0
+
+# Что отправляли в каждую беседу: хэш кадра -> когда.
+_sent_hashes: dict[str, dict[str, float]] = {}
 
 
 @dataclass(frozen=True)
@@ -49,8 +58,12 @@ class DirectSendSettings:
     mask: bool = True
     # Папка, где лежит кадр, пока он отправляется.
     folder: str = DEFAULT_FOLDER
-    # Пауза перед повторной отправкой в ту же беседу.
+    # Пауза перед повторной отправкой того же самого кадра в ту же беседу.
     repeat_window_seconds: float = DEFAULT_REPEAT_WINDOW
+    # Подпись по умолчанию, если модель не дала своей.
+    default_caption: str = DEFAULT_CAPTION
+    # Больше этого ждать перед снимком нельзя.
+    max_delay_seconds: float = DEFAULT_MAX_DELAY
 
     def active(self) -> bool:
         """Есть ли чем отправлять."""
@@ -74,11 +87,20 @@ def settings_from_policy(policy: dict[str, Any] | None) -> DirectSendSettings:
         repeat = DEFAULT_REPEAT_WINDOW
     if repeat < 0:
         repeat = 0.0
+    caption = str(raw.get("default_caption") or DEFAULT_CAPTION).strip() or DEFAULT_CAPTION
+    try:
+        max_delay = float(raw.get("max_delay_seconds", DEFAULT_MAX_DELAY))
+    except (TypeError, ValueError):
+        max_delay = DEFAULT_MAX_DELAY
+    if max_delay < 0:
+        max_delay = 0.0
     return DirectSendSettings(
         enabled=bool(raw.get("enabled", False)),
         mask=bool(raw.get("mask", True)),
         folder=folder,
         repeat_window_seconds=repeat,
+        default_caption=caption,
+        max_delay_seconds=max_delay,
     )
 
 
@@ -129,42 +151,70 @@ def screenshot_allowed(policy: dict[str, Any] | None = None) -> bool:
     return "screenshot" in set(observation.get("allowed") or [])
 
 
-def _target_key(friend: str, server: str, channel: str) -> str:
+def _target_key(friend: str, server: str, channel: str, chat_id: str = "") -> str:
     """Ключ беседы: в одну и ту же отправку повторяться незачем."""
     return "|".join(
         [
             str(friend or "").strip().casefold(),
             str(server or "").strip().casefold(),
             str(channel or "").strip().casefold(),
+            str(chat_id or "").strip().casefold(),
         ]
     )
 
 
-def sent_recently(target: str, window: float) -> bool:
-    """Отправляли ли в эту беседу только что."""
+def file_digest(path: Path | str) -> str:
+    """Хэш содержимого файла: по нему один и тот же кадр узнаётся.
+
+    Считается по байтам, а не по имени: имя у каждого снимка своё, а
+    содержимое может быть тем же самым.
+    """
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError as exc:  # noqa: BLE001 - хэш не критичен для отправки
+        log.info("Хэш снимка не посчитан: %s", exc)
+        return ""
+    return digest.hexdigest()
+
+
+def sent_recently(target: str, window: float, digest: str = "") -> bool:
+    """Отправляли ли в эту беседу только что такой-то кадр.
+
+    Сравнивается содержимое кадра, а не время: другой экран пройдёт даже
+    сразу после предыдущего, а вот тот же самый — нет.
+    """
     if window <= 0:
         return False
-    when = _sent_at.get(target)
+    hashes = _sent_hashes.get(target)
+    if not hashes:
+        return False
+    if not digest:
+        # Без хэша сравнивать нечего: считаем, что кадр новый.
+        return False
+    when = hashes.get(digest)
     if when is None:
         return False
     return (time.monotonic() - when) < window
 
 
-def note_sent(target: str, window: float) -> None:
-    """Запомнить: в эту беседу только что отправляли."""
-    if window <= 0:
-        return
+def note_sent(target: str, window: float, digest: str = "") -> None:
+    """Запомнить: в эту беседу только что отправляли такой-то кадр."""
     now = time.monotonic()
-    _sent_at[target] = now
+    hashes = _sent_hashes.setdefault(target, {})
+    if digest:
+        hashes[digest] = now
     # Старое забываем: память не должна расти вечно.
-    for key, when in list(_sent_at.items()):
+    for key, when in list(hashes.items()):
         if now - when > 3600:
-            _sent_at.pop(key, None)
+            hashes.pop(key, None)
 
 
 def reset_state() -> None:
     """Забыть все отправки. Для тестов и перезапуска."""
-    _sent_at.clear()
+    _sent_hashes.clear()
 
 
 def _remove(path: Path) -> None:
@@ -173,6 +223,26 @@ def _remove(path: Path) -> None:
         path.unlink()
     except OSError as exc:  # noqa: BLE001 - чистка не критична
         log.info("Снимок после отправки не убран: %s", exc)
+
+
+def _resolve_area(
+    window: str,
+) -> tuple[tuple[int, int, int, int] | None, str, str]:
+    """Куда снимать: область экрана, название окна и причина отказа.
+
+    Пустое окно — весь виртуальный экран. Название окна ищется по заголовку,
+    как это делает `screen.capture`: тот же список окон, тот же смысл.
+    """
+    want = str(window or "").strip()
+    if not want or want.casefold() in screen.WHOLE_SCREEN_WORDS:
+        return None, "", ""
+    found = screen.find_window(want)
+    if found is None:
+        return None, "", f"окно «{want}» не нашлось"
+    rect = screen.window_rect(found[0])
+    if rect is None:
+        return None, "", f"окно «{found[1]}» не показать нечем"
+    return rect, found[1], ""
 
 
 async def send_screen(
@@ -184,12 +254,22 @@ async def send_screen(
     friend: str = "",
     server: str = "",
     channel: str = "",
+    chat_id: str = "",
+    window: str = "",
+    primary: bool = False,
+    delay_seconds: float = 0.0,
 ) -> dict[str, Any]:
-    """Снять весь экран и отправить его в Discord, не показывая модели.
+    """Снять экран и отправить его в Discord, не показывая модели.
 
     Возвращает только метаданные: что отправлено, куда и какого размера.
     Ни байтов, ни пути к файлу, ни описания содержимого в результате нет —
     иначе содержимое вернулось бы к ней через контекст.
+
+    Цель по умолчанию — текущая беседа (chat_id). Если её нет или это не
+    Discord, снимок уходит в его личку.
+
+    Повтор определяется содержимым кадра: тот же самый экран второй раз не
+    уходит, а другой проходит сразу.
     """
     settings = settings_from_policy(policy)
     if not settings.active():
@@ -204,15 +284,17 @@ async def send_screen(
             "ok": False,
             "reason": "папка для снимков доступна ей: отправлять отсюда нельзя",
         }
-    target = _target_key(friend, server, channel)
-    if sent_recently(target, settings.repeat_window_seconds):
-        return {
-            "ok": True,
-            "sent": False,
-            "detail": "этот экран я уже отправляла только что",
-        }
+    target = _target_key(friend, server, channel, chat_id)
+    region, window_title, error = _resolve_area(window)
+    if error:
+        return {"ok": False, "reason": error}
+    delay = max(0.0, float(delay_seconds or 0.0))
+    delay = min(delay, settings.max_delay_seconds)
+    if delay > 0:
+        # Ждём асинхронно: цикл событий в это время не должен стоять.
+        await asyncio.sleep(delay)
     dest = screen.shot_path(folder, "send")
-    path = screen.capture_screen(dest, mask=settings.mask)
+    path = screen.capture_screen(dest, mask=settings.mask, region=region, primary=primary)
     if path is None:
         return {"ok": False, "reason": "снимок не получился"}
     size = 0
@@ -221,13 +303,24 @@ async def send_screen(
     except OSError:
         size = 0
     width, height = screen.image_size(path)
+    digest = await asyncio.to_thread(file_digest, path)
+    if sent_recently(target, settings.repeat_window_seconds, digest):
+        # Тот же самый кадр уже отправляли: второй раз это дубль у человека.
+        _remove(path)
+        return {
+            "ok": True,
+            "sent": False,
+            "detail": "этот экран я уже отправляла только что",
+        }
+    text = str(caption or "").strip() or settings.default_caption
     try:
         result = await bot.send_file(
             path=str(path),
-            caption=str(caption or ""),
+            caption=text,
             chat=str(friend or ""),
             server=str(server or ""),
             channel=str(channel or ""),
+            chat_id=str(chat_id or ""),
         )
     except Exception as exc:  # noqa: BLE001 - отправка не должна ронять сервис
         log.info("Снимок в Discord не ушёл: %s", exc)
@@ -240,7 +333,7 @@ async def send_screen(
         if isinstance(result, dict):
             reason = str(result.get("reason") or "")
         return {"ok": False, "reason": reason or "не отправилось"}
-    note_sent(target, settings.repeat_window_seconds)
+    note_sent(target, settings.repeat_window_seconds, digest)
     return {
         "ok": True,
         "sent": True,
@@ -248,6 +341,7 @@ async def send_screen(
         "bytes": size,
         "size": f"{width}x{height}" if width else "",
         "masked": settings.mask,
+        "window": window_title,
         "target": str(result.get("source") or ""),
     }
 

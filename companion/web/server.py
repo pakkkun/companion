@@ -1823,6 +1823,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "enabled": direct_send_settings.active(),
                 "mask": direct_send_settings.mask,
                 "folder": direct_send_settings.folder,
+                "repeat_window_seconds": direct_send_settings.repeat_window_seconds,
+                "max_delay_seconds": direct_send_settings.max_delay_seconds,
             },
         }
         return JSONResponse(payload)

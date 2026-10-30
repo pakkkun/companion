@@ -1908,14 +1908,20 @@ class DiscordCompanion:
         chat: str = "",
         server: str = "",
         channel: str = "",
+        chat_id: str = "",
     ) -> dict[str, Any]:
         """Отправить файл: снимок экрана, картинку или документ.
 
         Куда отправлять — в его личку (по умолчанию), в беседу с другом
-        (по имени) или в канал сервера (по названию сервера и канала).
+        (по имени), в канал сервера (по названию сервера и канала) или в
+        конкретную беседу Discord (по chat_id вида «discord:<id>»).
         """
         if self.browser is None:
             return {"ok": False, "reason": "Discord не подключён"}
+        # Перед отправкой окно должно быть живо и открыто: иначе файл
+        # уйдёт в никуда, а человек решит, что снимок отправлен.
+        if not await self.browser.ensure_ready():
+            return {"ok": False, "reason": "окно Discord не готово к отправке"}
         text = str(caption or "").strip()
         blocked = await self._limits_stop()
         if blocked:
@@ -1936,19 +1942,23 @@ class DiscordCompanion:
                 "id": str(message.get("id") or ""),
                 "file": str(message.get("file") or ""),
             }
-        name = str(chat or "").strip()
-        if name:
-            opened = await self.browser.open_friend_dm(name)
-            if not opened.get("ok"):
-                return {
-                    "ok": False,
-                    "reason": str(opened.get("reason") or "не открылась беседа"),
-                }
-            channel_id = str(opened.get("id") or "")
-            source = str(opened.get("friend") or name)
+        direct = self._channel_from_chat_id(chat_id)
+        if direct:
+            channel_id, source = direct
         else:
-            channel_id = self.browser.main_chat
-            source = "его личка"
+            name = str(chat or "").strip()
+            if name:
+                opened = await self.browser.open_friend_dm(name)
+                if not opened.get("ok"):
+                    return {
+                        "ok": False,
+                        "reason": str(opened.get("reason") or "не открылась беседа"),
+                    }
+                channel_id = str(opened.get("id") or "")
+                source = str(opened.get("friend") or name)
+            else:
+                channel_id = self.browser.main_chat
+                source = "его личка"
         if not channel_id:
             return {"ok": False, "reason": "не знаю, в какую беседу писать"}
         try:
@@ -1962,6 +1972,25 @@ class DiscordCompanion:
             "id": str(message.get("id") or ""),
             "file": str(message.get("file") or ""),
         }
+
+    def _channel_from_chat_id(self, chat_id: str) -> tuple[str, str] | None:
+        """Беседа Discord по её идентификатору («discord:<id>»).
+
+        Пустой результат — беседа не в Discord (или её не указали): тогда
+        файл уходит по обычному правилу, в его личку.
+        """
+        raw = str(chat_id or "").strip()
+        if not raw:
+            return None
+        if ":" not in raw:
+            return None
+        prefix, channel_id = raw.split(":", 1)
+        if prefix.strip().casefold() != CHANNEL_NAME:
+            return None
+        channel_id = channel_id.strip()
+        if not channel_id:
+            return None
+        return channel_id, f"{CHANNEL_NAME}:{channel_id}"
 
     # --- друзья: кому написать в личку -------------------------------------------
 

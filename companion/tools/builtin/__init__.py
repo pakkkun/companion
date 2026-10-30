@@ -20,7 +20,7 @@ from urllib.parse import quote_plus
 from ...browser import POSTS_WITH_IMAGES_JS
 from ...config import load_limits
 from ...llm.budget import TurnBudget, current_budget
-from ...machine.screen import PEOPLE_RULES, READ_SCREEN_RULES
+from ...machine.screen import PEOPLE_RULES, READ_SCREEN_RULES, WHOLE_SCREEN_WORDS
 from ...machine.verify import suspect_names
 from ...text import clamp
 from ..registry import ATTACH, READ, WRITE, Registry
@@ -1034,20 +1034,6 @@ USER_AGENT = "companion/0.1 (local ai companion)"
 
 # Правило для чтения снимка экрана живёт в machine.screen: им пользуются и
 # инструмент, и её собственное «посмотреть на экран».
-
-# Слова, которыми просят снять весь рабочий стол, а не одно окно.
-# Такой снимок широкий: модель уменьшает его, мелкий текст рассыпается,
-# и она читает его по-разному от раза к разу.
-WHOLE_SCREEN_WORDS = (
-    "весь экран",
-    "весь рабочий стол",
-    "рабочий стол",
-    "все окна",
-    "всё окно",
-    "экран",
-    "desktop",
-    "screen",
-)
 
 
 def news_feeds() -> dict[str, str]:
@@ -3605,9 +3591,10 @@ def _register_screen(registry: Registry) -> None:
 
     @registry.tool(
         "screen.send",
-        "Отправить снимок всего экрана в Discord, не видя его самого: файл "
-        "уходит в беседу сразу, а ты получаешь только подтверждение. "
-        "Содержимое снимка тебе не показывают — не описывай его и не выдумывай.",
+        "Отправить снимок экрана в Discord, не видя его самого: файл уходит "
+        "в беседу сразу, а ты получаешь только подтверждение. Содержимое "
+        "снимка тебе не показывают — не описывай его и не выдумывай. Если он "
+        "просит снимок — это screen.send, а не screen.look.",
         {
             "type": "object",
             "properties": {
@@ -3627,6 +3614,24 @@ def _register_screen(registry: Registry) -> None:
                     "type": "string",
                     "description": "канал сервера",
                 },
+                "window": {
+                    "type": "string",
+                    "description": (
+                        "окно, которое снять (название или часть названия); "
+                        "пусто или «весь экран» — весь рабочий стол"
+                    ),
+                },
+                "primary": {
+                    "type": "boolean",
+                    "description": "снять только основной монитор (если мониторов два)",
+                },
+                "delay_seconds": {
+                    "type": "number",
+                    "description": (
+                        "сколько секунд подождать перед снимком («через 5 секунд»); "
+                        "предел задан политикой"
+                    ),
+                },
             },
         },
         policy=WRITE,
@@ -3637,6 +3642,9 @@ def _register_screen(registry: Registry) -> None:
         friend: str = "",
         server: str = "",
         channel: str = "",
+        window: str = "",
+        primary: bool = False,
+        delay_seconds: float = 0.0,
         conn: Any = None,
         ctx: Any = None,
         **_: Any,
@@ -3655,6 +3663,11 @@ def _register_screen(registry: Registry) -> None:
             friend=friend,
             server=server,
             channel=channel,
+            # Цель по умолчанию — та беседа, где он сейчас пишет.
+            chat_id=str(context.get("chat_id") or ""),
+            window=window,
+            primary=bool(primary),
+            delay_seconds=float(delay_seconds or 0.0),
         )
 
     @registry.tool(
