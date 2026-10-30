@@ -187,8 +187,12 @@ async def test_the_canvas_can_be_left_alone(db, cfg):
     assert gateway.calls == []
 
 
-async def test_the_tick_can_draw_a_picture(db, cfg):
+async def test_the_tick_can_draw_a_picture(db, cfg, monkeypatch):
     """Решила «рисовать» — значит, на холсте появится картина."""
+    # Дневник свежий: иначе долг «записать мысль» перебивает решение, и до
+    # холста она не дойдёт. Возраст дневника считается по живым данным, а
+    # тест не должен зависеть от того, когда она последний раз писала.
+    monkeypatch.setattr("companion.autonomy.loop.notes_age_hours", lambda: 0.1)
     router = FakeRouter(
         plan={"action": "рисовать", "detail": "закат над морем", "mood": "скука"},
         picture={

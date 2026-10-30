@@ -1,8 +1,7 @@
 """Поиск по памяти: гибрид из трёх сил.
 
-Слово (FTS5) + важность + свежесть. Векторный слой в проекте предусмотрен
-(таблица memory_vectors), но по умолчанию не используется: он требует тяжёлых
-зависимостей, а для одной собеседницы гибрида хватает.
+Слово (FTS5) + важность + свежесть. Сверху — смысловой слой: находки не по
+совпадению слов, а по близости векторов (см. `memory.semantics`).
 """
 
 from __future__ import annotations
@@ -212,6 +211,55 @@ def _always_facts(conn: sqlite3.Connection, tiers: MemoryTiers) -> list[MemoryFr
     return [_fact_fragment(fact, 0.95) for fact in rows]
 
 
+def _semantic_fragments(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit: int,
+    min_similarity: float,
+    tiers: MemoryTiers,
+    channel: str | None,
+    chat_id: str | None,
+) -> list[MemoryFragment]:
+    """Находки по смыслу: то, что близко по вектору, а не по словам.
+
+    Смысловой слой отвечает на вопросы, где слова не совпадают: «что он
+    говорил про работу» находит факт, где слова «работы» нет.
+    """
+    if limit <= 0:
+        return []
+    from .semantics import search as semantic_search
+
+    fragments: list[MemoryFragment] = []
+    for hit in semantic_search(
+        conn,
+        query,
+        limit=limit,
+        min_similarity=min_similarity,
+        channel=channel,
+        chat_id=chat_id,
+    ):
+        if hit.get("kind") == "fact":
+            # Ярусы памяти действуют и здесь: мусор в промпт не попадает.
+            if float(hit.get("importance") or 0.0) < tiers.forget:
+                continue
+            similarity = float(hit.get("similarity") or 0.0)
+            fragments.append(_fact_fragment(hit, round(0.30 + 0.45 * similarity, 3)))
+            continue
+        similarity = float(hit.get("similarity") or 0.0)
+        speaker = "он" if hit.get("role") == "user" else "она"
+        fragments.append(
+            MemoryFragment(
+                kind="message",
+                text=f"{speaker}: {hit['text']}",
+                score=round(0.30 + 0.45 * similarity, 3),
+                ts=str(hit.get("ts", "")),
+                source_id=hit.get("id"),
+            )
+        )
+    return fragments
+
+
 def retrieve(
     conn: sqlite3.Connection,
     query: str,
@@ -229,7 +277,8 @@ def retrieve(
     независимо от запроса, маловажное — только если запрос его нашёл, а мусор
     (ниже порога забывания) не попадает в память вовсе.
     """
-    tiers = tiers or load_memory().tiers()
+    config = load_memory()
+    tiers = tiers or config.tiers()
     fragments: list[MemoryFragment] = []
 
     for row in search_messages(conn, query, limit=limit * 2):
@@ -286,6 +335,20 @@ def retrieve(
     # в журнале не встречается.
     for row in [*search_activities(conn, terms, limit=5), *recent_activities(conn, limit=2)]:
         fragments.append(_activity_fragment(row))
+
+    # Смысловой слой: то, что близко по вектору, а не по словам. Идёт после
+    # словесных находок, чтобы не вытеснять их из промпта.
+    fragments.extend(
+        _semantic_fragments(
+            conn,
+            query,
+            limit=int(config.semantic_limit),
+            min_similarity=float(config.min_similarity),
+            tiers=tiers,
+            channel=channel,
+            chat_id=chat_id,
+        )
+    )
 
     fragments.sort(key=lambda f: f.score, reverse=True)
 

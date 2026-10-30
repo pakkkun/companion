@@ -168,14 +168,6 @@ def test_she_wakes_when_user_returns_to_pc(db, cfg):
     assert ctrl.on_user_return(5.0) == ""  # только что вернулся — не повод
 
 
-def test_curiosity_is_limited_to_once_a_day(db, cfg):
-    ctrl = SleepController(cfg, db)
-    ctrl.state.curiosity_on = datetime.now().date().isoformat()
-    assert ctrl.may_be_curious() is False
-    ctrl.state.curiosity_on = ""
-    assert ctrl.may_be_curious() in (True, False)  # зависит от часа, но не падает
-
-
 def test_sleep_depends_on_his_presence_not_on_the_clock(db, cfg):
     """Ночи в часах нет: решает, рядом ли он.
 

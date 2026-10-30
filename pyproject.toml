@@ -21,7 +21,6 @@ machine = [
 ]
 memory = [
     "sqlite-vec>=0.1.6",
-    "sentence-transformers>=3.0",
 ]
 tools = [
     "playwright>=1.48",

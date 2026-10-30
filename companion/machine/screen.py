@@ -765,32 +765,6 @@ def list_windows(limit: int = 20) -> list[dict[str, Any]]:
     return out[:limit]
 
 
-def clipboard_text(limit: int = 4000) -> str:
-    """Текст из буфера обмена. Пустая строка — если там нет текста."""
-    if not IS_WINDOWS:
-        return ""
-    try:
-        import win32clipboard  # type: ignore[import-not-found]
-    except Exception as exc:  # noqa: BLE001
-        log.debug("Буфер обмена недоступен: %s", exc)
-        return ""
-    for _ in range(3):
-        try:
-            win32clipboard.OpenClipboard()
-            try:
-                import win32con  # type: ignore[import-not-found]
-
-                if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                    return ""
-                text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-            finally:
-                win32clipboard.CloseClipboard()
-            return str(text or "")[:limit]
-        except Exception as exc:  # noqa: BLE001 - буфер мог занять другой процесс
-            log.debug("Буфер обмена занят: %s", exc)
-    return ""
-
-
 def screen_size() -> str:
     """Размер экрана для контекста: «1920x1080»."""
     if not IS_WINDOWS:
@@ -809,7 +783,6 @@ __all__ = [
     "active_window_region",
     "capture_scale",
     "capture_screen",
-    "clipboard_text",
     "find_window",
     "foreground_window",
     "image_size",

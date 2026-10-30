@@ -331,13 +331,19 @@ CREATE TABLE IF NOT EXISTS model_probe (
 );
 
 -- ---------------------------------------------------------------------------
--- Векторная память (подключается опционально через sqlite-vec, Ф2)
+-- Векторная память: эмбеддинги реплик и фактов.
+--
+-- Ключ записи — vec_key = record_id * 2 + offset (0 — реплика, 1 — факт):
+-- идентификаторы в messages и facts пересекаются, одного id мало.
+-- Индекс по kind создаётся миграцией: у старых баз таблица была с другой
+-- формой, и CREATE INDEX в схеме на них падал бы.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS memory_vectors (
-    id       INTEGER PRIMARY KEY,     -- = messages.id или facts.id
-    kind     TEXT NOT NULL,           -- message | fact
-    dim      INTEGER NOT NULL,
-    vector   BLOB NOT NULL,
+    vec_key   INTEGER PRIMARY KEY,   -- record_id * 2 + offset
+    record_id INTEGER NOT NULL,      -- id в messages или facts
+    kind      TEXT NOT NULL,         -- message | fact
+    dim       INTEGER NOT NULL,
+    model     TEXT NOT NULL DEFAULT '',  -- каким провайдером посчитан вектор
+    vector    BLOB NOT NULL,         -- float32[dim], нормализованный
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_memory_vectors_kind ON memory_vectors(kind, id);

@@ -85,6 +85,20 @@ CREATE TABLE IF NOT EXISTS image_palettes (
 );
 """
 
+# Вектора памяти: та же форма, что в schema.sql, но отдельной строкой — ею
+# пользуется миграция для баз, созданных до появления нового ключа.
+_MEMORY_VECTORS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_vectors (
+    vec_key   INTEGER PRIMARY KEY,
+    record_id INTEGER NOT NULL,
+    kind      TEXT NOT NULL,
+    dim       INTEGER NOT NULL,
+    model     TEXT NOT NULL DEFAULT '',
+    vector    BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     """Открыть БД с настройками, нужными для одного процесса-сервиса."""
@@ -101,7 +115,39 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 15000")
+    load_vec_extension(conn)
     return conn
+
+
+def load_vec_extension(conn: sqlite3.Connection) -> bool:
+    """Загрузить расширение sqlite-vec, если оно установлено.
+
+    Оно нужно только для быстрого векторного поиска по памяти. Если его нет
+    или загрузка не удалась, смысловой слой работает на Python-косинусе, так
+    что отсутствие расширения не должно ронять сервис.
+    """
+    try:
+        import sqlite_vec
+    except ImportError:
+        log.debug("sqlite-vec не установлен — векторный поиск будет медленнее")
+        return False
+    try:
+        conn.enable_load_extension(True)
+    except (AttributeError, sqlite3.NotSupportedError):
+        # Сборка sqlite без поддержки расширений: векторный поиск останется
+        # на Python-косинусе.
+        return False
+    try:
+        sqlite_vec.load(conn)
+    except Exception as exc:  # noqa: BLE001 - расширение необязательно
+        log.debug("sqlite-vec не загрузился: %s", exc)
+        return False
+    finally:
+        try:
+            conn.enable_load_extension(False)
+        except (AttributeError, sqlite3.NotSupportedError):
+            pass
+    return True
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -169,7 +215,41 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # Палитра — второй признак образа (локация, стиль, предмет).
         conn.executescript(_PALETTE_SCHEMA)
         log.info("База обновлена: добавлены палитры картинок")
+    _migrate_memory_vectors(conn)
     _migrate_image_dedup(conn)
+
+
+def _migrate_memory_vectors(conn: sqlite3.Connection) -> None:
+    """Привести таблицу векторов памяти к новой форме.
+
+    Раньше ключом был id, а у реплик и фактов эти id пересекаются: два разных
+    по смыслу текста делили одну строку. Теперь ключ — record_id * 2 + offset,
+    и вектор помнит, каким провайдером посчитан: при смене провайдера старые
+    векторы нельзя смешивать с новыми.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(memory_vectors)")}
+    if not columns:
+        conn.executescript(_MEMORY_VECTORS_SCHEMA)
+    elif "vec_key" not in columns:
+        conn.execute("ALTER TABLE memory_vectors RENAME TO memory_vectors_legacy")
+        conn.executescript(_MEMORY_VECTORS_SCHEMA)
+        try:
+            conn.execute(
+                "INSERT INTO memory_vectors"
+                "(vec_key, record_id, kind, dim, model, vector, created_at) "
+                "SELECT id * 2 + CASE kind WHEN 'fact' THEN 1 ELSE 0 END, "
+                "id, kind, dim, '', vector, created_at FROM memory_vectors_legacy"
+            )
+        except sqlite3.OperationalError as exc:
+            log.warning("Старые векторы памяти не перенеслись: %s", exc)
+        conn.execute("DROP TABLE memory_vectors_legacy")
+        log.info("База обновлена: вектора памяти переведены на новый ключ")
+    elif "model" not in columns:
+        conn.execute("ALTER TABLE memory_vectors ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_vectors_kind "
+        "ON memory_vectors(kind, vec_key)"
+    )
 
 
 def _merge_attachment(conn: sqlite3.Connection, keeper: int, duplicate: int) -> None:

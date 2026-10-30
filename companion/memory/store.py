@@ -9,12 +9,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from ..config import load_memory
 from ..db.db import record_message
+
+log = logging.getLogger(__name__)
 
 # Слова, которые делают реплику важной для памяти
 _SIGNAL_WORDS = (
@@ -126,7 +130,7 @@ def save_message(
     importance = estimate_importance(text, role)
     payload = dict(meta or {})
     payload["importance"] = importance
-    return record_message(
+    message_id = record_message(
         conn,
         channel=channel,
         chat_id=chat_id,
@@ -138,6 +142,25 @@ def save_message(
         mood_intensity=intensity,
         meta=payload,
     )
+    if load_memory().semantic_index_messages:
+        _index_record(conn, "message", message_id, text)
+    return message_id
+
+
+def _index_record(conn: sqlite3.Connection, kind: str, record_id: int, text: str) -> None:
+    """Положить запись в смысловой индекс.
+
+    Индекс — ускоритель поиска: если он не считается, запись всё равно должна
+    состояться. Поэтому ошибка здесь только в журнал.
+    """
+    if record_id <= 0:
+        return
+    try:
+        from .semantics import index_text
+
+        index_text(conn, kind, record_id, text)
+    except Exception as exc:  # noqa: BLE001 - индекс не должен ломать запись
+        log.debug("Запись в смысловой индекс не попала: %s", exc)
 
 
 def mark_probe(conn: sqlite3.Connection, ids: list[int]) -> int:
@@ -284,7 +307,9 @@ def add_fact(
             str(source or ""),
         ),
     )
-    return int(cur.lastrowid or 0)
+    fact_id = int(cur.lastrowid or 0)
+    _index_record(conn, "fact", fact_id, text)
+    return fact_id
 
 
 def set_profile(conn: sqlite3.Connection, key: str, value: str) -> None:

@@ -12,7 +12,6 @@ import logging
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from datetime import time as dt_time
 from enum import StrEnum
 from typing import Any
 
@@ -24,7 +23,6 @@ STATE_KEY = "autonomy:lifecycle"
 class Phase(StrEnum):
     AWAKE = "бодрствует"      # идёт разговор
     IDLE = "свободна"         # ждёт, но активна: играет, читает, думает
-    DORMANT = "дремлет"       # почти не тратит, только реагирует
     ASLEEP = "спит"           # спит по часам или по своему решению
 
 
@@ -136,17 +134,6 @@ class SleepController:
         if silent_hours >= float(self.config.sleep.idle_hours_before_sleep):
             return True, f"тишина {int(silent_hours)} ч"
         return False, ""
-
-    def may_be_curious(self) -> bool:
-        """Раз в сутки она может проснуться сама — но не раньше заданного часа."""
-        today = datetime.now().date().isoformat()
-        if self.state.curiosity_on == today:
-            return False
-        try:
-            gate = dt_time.fromisoformat(str(self.config.sleep.curiosity_after))
-        except ValueError:
-            gate = dt_time(9, 0)
-        return datetime.now().time() >= gate
 
     def spend_curiosity(self) -> None:
         self.state.curiosity_on = datetime.now().date().isoformat()

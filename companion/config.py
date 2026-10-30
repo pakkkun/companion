@@ -465,6 +465,17 @@ class MemoryConfig:
     # не нужно.
     image_palette_backfill_limit: int = 50
 
+    # Смысловой слой памяти: поиск не по совпадению слов, а по смыслу.
+    # Эмбеддинги считает лёгкий хеш-провайдер (слова и символьные n-граммы):
+    # тяжёлые модели в проекте не нужны — локально ничего не переводится.
+    semantic_enabled: bool = True
+    semantic_dim: int = 1024
+    # Сколько смысловых находок подмешивать в промпт.
+    semantic_limit: int = 6
+    # Реплики в индекс не кладём по умолчанию: их много, а факты — то, что
+    # она помнит и что действительно ищет.
+    semantic_index_messages: bool = False
+
     def tiers(self) -> MemoryTiers:
         return MemoryTiers(
             forget=self.forget_threshold,
@@ -1255,8 +1266,6 @@ class SleepConfig:
     idle_hours_before_sleep: float = 8.0
     wake_on_message: bool = True
     wake_on_user_return: bool = True
-    curiosity_per_day: int = 1
-    curiosity_after: str = "09:00"
 
 
 @dataclass(frozen=True)

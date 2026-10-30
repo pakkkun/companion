@@ -601,6 +601,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except Exception as exc:  # noqa: BLE001 - гамма не должна мешать старту
             log.info("Палитры при старте не досчитались: %s", exc)
 
+        # Смысловой индекс памяти: досчитать то, чего в нём ещё нет.
+        # Считается быстро (хеш-провайдер, без моделей), поэтому ждать нечего.
+        try:
+            from ..memory.semantics import ensure_index
+
+            report = ensure_index(conn)
+            if report.get("indexed"):
+                log.info(
+                    "Смысловой индекс памяти: досчитано %d записей", report["indexed"]
+                )
+        except Exception as exc:  # noqa: BLE001 - индекс не должен мешать старту
+            log.info("Смысловой индекс при старте не построился: %s", exc)
+
         router = Router(cfg)
         router.load_probes(conn)
         # Счётчики расхода квоты живут в БД: перезапуск сервиса не должен
