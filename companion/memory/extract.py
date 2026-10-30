@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from ..config import load_memory
+from ..db.db import run_db
 from .store import add_fact, record_activity
 
 log = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ class FactExtractor:
         transcript = "\n".join(
             f"{'Он' if item['role'] == 'user' else 'Она'}: {item['text']}" for item in messages
         )
-        known = _known_facts(conn)
+        known = await run_db(_known_facts, conn)
         try:
             data = await self.router.structured(
                 "autonomy",
@@ -152,10 +153,18 @@ class FactExtractor:
                 # Мусор: в памяти ему не место.
                 log.debug("Факт отброшен: важность ниже порога забывания — %s", text[:60])
                 continue
-            fact_id = add_fact(conn, text, subject=subject, importance=importance)
+            fact_id = await run_db(
+                add_fact, conn, text, subject=subject, importance=importance
+            )
             saved.append({"id": fact_id, "text": text, "subject": subject})
         if saved:
-            record_activity(conn, "notes", target="facts", result=f"запомнила {len(saved)}")
+            await run_db(
+                record_activity,
+                conn,
+                "notes",
+                target="facts",
+                result=f"запомнила {len(saved)}",
+            )
         return saved
 
 

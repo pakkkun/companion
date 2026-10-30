@@ -97,6 +97,8 @@ class FakeDialogue:
     def __init__(self, events: list[tuple[str, dict]] | None = None) -> None:
         self.events = events or [("done", {"text": "Привет"})]
         self.calls: list[tuple[str, str, str]] = []
+        # Кого она остановила и где: «стоп» должен гасить ход.
+        self.stops: list[tuple[str, str]] = []
         # Что пришло к ней «о позыве»: контекст до тега.
         self.mentions: list[str] = []
         # Кто написал: по этому видно, может ли она решить промолчать.
@@ -124,6 +126,11 @@ class FakeDialogue:
         for kind, data in self.events:
             await stream.emit(kind, **data)
         return stream
+
+    def stop(self, channel: str, chat_id: str) -> bool:
+        """Остановить ход: как у живого диалога."""
+        self.stops.append((channel, chat_id))
+        return True
 
 
 class FakeBrowser:
@@ -836,10 +843,10 @@ async def test_older_message_is_skipped(db):
     """Всё, что не новее последнего прочитанного, — уже виденная переписка."""
     dialogue = DialogueWithMemory(db)
     bot = make_bot(dialogue, browser=FakeBrowser(), allowed_user_names=("notzer0puck",))
-    bot._remember_id("42", "1561790000000000009")
-    assert bot._already_seen("42", "1561790000000000008")
-    assert not bot._already_seen("42", "1561790000000000010")
-    assert not bot._already_seen("43", "1561790000000000008")
+    await bot._remember_id("42", "1561790000000000009")
+    assert await bot._seen_message("42", "1561790000000000008")
+    assert not await bot._seen_message("42", "1561790000000000010")
+    assert not await bot._seen_message("43", "1561790000000000008")
 
 
 def test_allowed_names_check():
@@ -980,7 +987,7 @@ async def test_restriction_survives_restart(db):
     """После перезапуска она не должна снова ломиться в закрытый аккаунт."""
     dialogue = DialogueWithMemory(db)
     bot = make_bot(dialogue)
-    bot._restrict_until(time.time() + 3600)
+    await bot._restrict_until(time.time() + 3600)
     # Перезапуск сервиса: новый канал, та же база.
     fresh = make_bot(dialogue)
     fresh._restore_restriction()
@@ -992,7 +999,7 @@ async def test_restriction_survives_restart(db):
 async def test_manual_check_ignores_the_wait():
     """Ручная проверка связи не ждёт: человек сам просит попробовать."""
     bot = make_bot()
-    bot._restrict_until(time.time() + 3600)
+    await bot._restrict_until(time.time() + 3600)
     assert await bot._send("42", "привет") is False
     assert await bot._send("42", "привет", force=True) is True
 
@@ -1085,6 +1092,18 @@ async def test_stop_word_does_not_call_model():
     await bot._handle_event("MESSAGE_CREATE", incoming("стоп"))
     assert dialogue.calls == []
     assert bot.api.sent == [("42", "Остановилась.")]
+
+
+@pytest.mark.asyncio()
+async def test_stop_word_interrupts_the_running_turn():
+    """«Стоп» гасит текущий ход и не ждёт тишины в канале."""
+    dialogue = FakeDialogue()
+    bot = make_bot(dialogue)
+    bot.bundle_wait_seconds = 30.0
+    await bot._handle_event("MESSAGE_CREATE", incoming("стоп"))
+    # Ход остановлен сразу, без ожидания паузы перед ответом.
+    assert dialogue.stops == [("discord", "discord:42")]
+    assert dialogue.calls == []
 
 
 # --- сообщения подряд ------------------------------------------------------------

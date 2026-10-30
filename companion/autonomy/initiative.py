@@ -26,6 +26,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from ..db.db import fetch_all_async
 from ..memory.store import record_activity, save_message
 from ..text import clamp
 from ..tools.builtin import activity_result_limit
@@ -309,9 +310,10 @@ class Initiator:
         activity = self._last_activity() or {}
         facts = [
             row["text"]
-            for row in self.conn.execute(
-                "SELECT text FROM facts WHERE pinned = 1 ORDER BY importance DESC LIMIT 3"
-            ).fetchall()
+            for row in await fetch_all_async(
+                self.conn,
+                "SELECT text FROM facts WHERE pinned = 1 ORDER BY importance DESC LIMIT 3",
+            )
         ]
         prompt = (
             f"Причина, по которой ты пишешь первой: {reason}.\n"

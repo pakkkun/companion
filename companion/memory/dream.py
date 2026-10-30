@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.clock import db_ts
+from ..db.db import execute_async, fetch_one_async, run_db
 from .disk import warn_if_heavy
 
 log = logging.getLogger(__name__)
@@ -27,19 +29,20 @@ class Dreamer:
     async def run_once(self, *, force: bool = False) -> dict[str, Any]:
         """Собрать сводку за сегодня. Повторный запуск в тот же день ничего не делает."""
         today = datetime.now().date().isoformat()
-        exists = self.conn.execute("SELECT 1 FROM episodes WHERE day = ?", (today,)).fetchone()
+        exists = await fetch_one_async(self.conn, "SELECT 1 FROM episodes WHERE day = ?", (today,))
         if exists and not force:
             return {"ok": True, "skipped": True, "reason": "сегодня уже спала"}
 
-        stats = self._day_stats()
-        mood = self._day_mood()
+        stats = await run_db(self._day_stats)
+        mood = await run_db(self._day_mood)
         if not stats["messages"] and not stats["activities"]:
             # Дня не было: подводить нечего. Пустая сводка в промпте — это шум,
             # а не память.
             return {"ok": True, "skipped": True, "reason": "нечего подводить"}
         summary = await self._summarize(stats, mood)
 
-        self.conn.execute(
+        await execute_async(
+            self.conn,
             "INSERT OR REPLACE INTO episodes(day, summary, mood_delta, topics) VALUES (?, ?, ?, ?)",
             (today, summary, mood, ", ".join(stats["topics"][:6])),
         )
@@ -47,38 +50,40 @@ class Dreamer:
         # остаётся мысль о том, как прошёл день. Без неё её внутренняя жизнь
         # начинается только с ответа ему.
         await self._leave_thought(summary)
-        self._decay_importance()
+        await run_db(self._decay_importance)
         # Уборка файлов и копия базы имеют смысл только на живой базе: с чужой
         # (тестовой, временной) сон решит, что все картинки — сироты, и унесёт
         # их в мусорку, а настоящая база об этом не узнает.
-        cleanup_ok = self._cleanup_allowed()
+        cleanup_ok = await run_db(self._cleanup_allowed)
         if not cleanup_ok:
             log.info("Уборка файлов пропущена: база не та, что настроена")
-        images_forgotten = self._decay_images() if cleanup_ok else 0
-        self._prune_old()
-        forgotten = self._forget_low()
-        corrections = self._purge_corrections()
-        retracted = self._purge_retracted()
+        images_forgotten = await run_db(self._decay_images) if cleanup_ok else 0
+        await run_db(self._prune_old)
+        forgotten = await run_db(self._forget_low)
+        corrections = await run_db(self._purge_corrections)
+        retracted = await run_db(self._purge_retracted)
         housekeeping = (
-            self._housekeeping()
+            await run_db(self._housekeeping)
             if cleanup_ok
             else {"orphans": 0, "missing": 0, "links": 0, "messages": 0}
         )
         # Уборка по возрасту: журнал вызовов, мусор и загрузки.
-        audit_rows = self._prune_audit()
-        pruned_files = self._prune_files()
+        audit_rows = await run_db(self._prune_audit)
+        pruned_files = await run_db(self._prune_files)
         # Уборка по возрасту: таблицы, которые растут сами.
-        pruned_tables = self._prune_tables()
+        pruned_tables = await run_db(self._prune_tables)
         # Ночная копия базы и уборка старых снимков: сон — единственный момент,
         # когда никто не работает с базой.
-        backup = self._backup() if cleanup_ok else ""
-        shots = self._prune_screenshots() if cleanup_ok else 0
-        audit = self._audit_memory()
+        backup = await run_db(self._backup) if cleanup_ok else ""
+        shots = await run_db(self._prune_screenshots) if cleanup_ok else 0
+        audit = await run_db(self._audit_memory)
         knowledge = await self._organize_knowledge()
         # Сколько места она занимает: лишнее убрано, но если всё равно много —
         # пусть человек знает.
-        usage = warn_if_heavy(
-            self.config.paths.data_dir, limit_gb=self.config.paths.disk_limit_gb
+        usage = await asyncio.to_thread(
+            warn_if_heavy,
+            self.config.paths.data_dir,
+            limit_gb=self.config.paths.disk_limit_gb,
         )
         disk_note = (
             f", места {usage['total_gb']:.1f} ГБ"
@@ -87,7 +92,9 @@ class Dreamer:
 
         from ..memory.store import record_activity
 
-        record_activity(self.conn, "self", target="sleep", result="поспала и собрала день")
+        await run_db(
+            record_activity, self.conn, "self", target="sleep", result="поспала и собрала день"
+        )
         log.info(
             "Сон: сводка за %s готова (%d реплик), мусора убрано: %d, "
             "картинок забыто: %d, пометок убрано: %d, "

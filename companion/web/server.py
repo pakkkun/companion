@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -41,7 +42,7 @@ from ..core.bus import DialogueStream
 from ..core.failures import is_technical_failure
 from ..core.persona import persona_summary
 from ..core.session import SessionRegistry
-from ..db.db import connect, init_db, set_kv
+from ..db.db import connect, fetch_all_async, fetch_one_async, init_db, run_db, set_kv
 from ..dialogue import Dialogue
 from ..llm.probe import aliases_to_probe, run_probes
 from ..llm.router import Router
@@ -86,6 +87,49 @@ def _panel_version() -> str:
         except OSError:
             continue
     return str(stamp)
+
+
+async def _panel_version_async() -> str:
+    """Отпечаток панели: чтение файлов — вне цикла событий."""
+    return await asyncio.to_thread(_panel_version)
+
+
+class _PageCache:
+    """Кэш HTML-страниц панели.
+
+    Страницы открывают часто, а меняют редко: читать файл с диска на каждый
+    запрос — лишняя работа. Кэш помнит текст и время изменения файла: файл
+    перечитывается только тогда, когда он действительно изменился.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pages: dict[str, tuple[float, str]] = {}
+
+    def read(self, path: Path) -> str:
+        """Текст страницы. Читается с диска, только если файл изменился."""
+        key = str(path)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        with self._lock:
+            cached = self._pages.get(key)
+            if cached is not None and cached[0] == mtime:
+                return cached[1]
+        text = path.read_text(encoding="utf-8")
+        with self._lock:
+            self._pages[key] = (mtime, text)
+        return text
+
+
+# Кэш страниц один на сервис: файлы статики общие для всех запросов.
+_PAGES = _PageCache()
+
+
+async def _file_ready(path: Path) -> bool:
+    """Есть ли такой файл. Проверка диска — тоже блокирующий вызов."""
+    return await asyncio.to_thread(path.exists) and await asyncio.to_thread(path.is_file)
 
 
 def _canvas_saved(cfg: AppConfig) -> str:
@@ -488,7 +532,7 @@ async def _probe_loop(conn: sqlite3.Connection, router: Router) -> None:
     while True:
         try:
             due = True
-            row = conn.execute("SELECT MAX(probed_at) AS ts FROM model_probe").fetchone()
+            row = await fetch_one_async(conn, "SELECT MAX(probed_at) AS ts FROM model_probe")
             last = str(row["ts"]) if row and row["ts"] else ""
             if last:
                 try:
@@ -780,7 +824,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="картинка недоступна")
         if resolved.suffix.lower() not in attachment_files.IMAGE_SUFFIXES:
             raise HTTPException(status_code=404, detail="картинка недоступна")
-        if not resolved.exists() or not resolved.is_file():
+        if not await _file_ready(resolved):
             raise HTTPException(status_code=404, detail="картинка недоступна")
         return FileResponse(resolved, headers=_NO_CACHE)
 
@@ -910,8 +954,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dialogue: Dialogue = state["dialogue"]
         conn: sqlite3.Connection = state["conn"]
         chat_id = _normalize_chat_id(channel, chat_id)
-        state_emotion = dialogue.emotions.load(conn)
-        bundle = dialogue.build_context(channel, chat_id, state_emotion, "")
+        state_emotion = await run_db(dialogue.emotions.load, conn)
+        bundle = await run_db(
+            dialogue.build_context, channel, chat_id, state_emotion, ""
+        )
         return {
             "channel": channel,
             "chat_id": chat_id,
@@ -928,7 +974,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         gateway: ToolGateway = state["gateway"]
         lifecycle: SleepController = state["lifecycle"]
         registry: SessionRegistry = dialogue.sessions
-        emotion = dialogue.emotions.load(conn)
+        emotion = await run_db(dialogue.emotions.load, conn)
 
         chain = []
         try:
@@ -947,9 +993,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "describe": emotion.describe(),
                 "labels": list(dialogue.emotions.config.decay_tau_minutes.keys())[:12],
             },
-            "counters": store.counts(conn),
-            "disk": disk_usage(
-                cfg.paths.data_dir, limit_gb=cfg.paths.disk_limit_gb
+            "counters": await run_db(store.counts, conn),
+            "disk": await asyncio.to_thread(
+                disk_usage,
+                cfg.paths.data_dir,
+                limit_gb=cfg.paths.disk_limit_gb,
             ),
             "sessions": [s.to_dict() for s in registry.all()],
             "models": {
@@ -975,11 +1023,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.get("/api/memory")
     async def api_memory(q: str = "") -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
-        search = store.list_facts(conn, limit=200)
+        search = await run_db(store.list_facts, conn, limit=200)
         from ..memory.images import list_images
         from ..memory.retrieve import retrieve
 
-        found = [fragment.to_dict() for fragment in retrieve(conn, q, limit=15)] if q else []
+        found = (
+            [fragment.to_dict() for fragment in await run_db(retrieve, conn, q, limit=15)]
+            if q
+            else []
+        )
         # Ярус виден сразу: видно, что она помнит всегда, что лежит на
         # полке и что попадёт под нож при уборке.
         tiers = state["config"].memory.tiers()
@@ -987,13 +1039,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             fact["tier"] = tiers.tier(float(fact.get("importance") or 0.0))
         return {
             "query": q,
-            "counts": store.counts(conn),
+            "counts": await run_db(store.counts, conn),
             "facts": search,
-            "profile": store.list_profile(conn),
-            "images": list_images(conn, q, limit=40),
+            "profile": await run_db(store.list_profile, conn),
+            "images": await run_db(list_images, conn, q, limit=40),
             "found": found,
             "recent": [
-                dict(row) for row in store.recent_messages_anywhere(conn, limit=20)
+                dict(row)
+                for row in await run_db(store.recent_messages_anywhere, conn, limit=20)
             ],
         }
 
@@ -1016,12 +1069,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         )
 
         conn: sqlite3.Connection = state["conn"]
-        categories = list_categories(conn)
+        categories = await run_db(list_categories, conn)
         if category:
-            found = find_category(conn, category)
+            found = await run_db(find_category, conn, category)
             records = (
-                list_records(
-                    conn, category_id=int(found["id"]), limit=int(limit),
+                await run_db(
+                    list_records,
+                    conn,
+                    category_id=int(found["id"]),
+                    limit=int(limit),
                     offset=int(offset),
                 )
                 if found
@@ -1029,19 +1085,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             )
             total = len(records)
         elif q:
-            records = search_records(
-                conn, q, limit=int(limit), offset=int(offset)
+            records = await run_db(
+                search_records, conn, q, limit=int(limit), offset=int(offset)
             )
             total = len(records)
         else:
-            records = list_records(
-                conn, limit=int(limit), offset=int(offset),
+            records = await run_db(
+                list_records,
+                conn,
+                limit=int(limit),
+                offset=int(offset),
                 source=source,
                 min_confidence=min_confidence,
             )
-            total = int(
-                conn.execute("SELECT COUNT(*) AS c FROM knowledge").fetchone()["c"]
-            )
+            count = await fetch_one_async(conn, "SELECT COUNT(*) AS c FROM knowledge")
+            total = int(count["c"] if count else 0)
         return {
             "query": q,
             "category": category,
@@ -1061,7 +1119,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.knowledge import list_records
 
         conn: sqlite3.Connection = state["conn"]
-        records = list_records(conn, limit=200)
+        records = await run_db(list_records, conn, limit=200)
         record = next((r for r in records if int(r["id"]) == int(record_id)), None)
         if record is None:
             return {"ok": False, "error": "нет такой записи"}
@@ -1078,7 +1136,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.knowledge import delete_record
 
         conn: sqlite3.Connection = state["conn"]
-        if not delete_record(conn, record_id):
+        if not await run_db(delete_record, conn, record_id):
             return {"ok": False, "error": "нет такой записи"}
         return {"ok": True, "deleted": record_id}
 
@@ -1088,8 +1146,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.knowledge import list_categories, list_records
 
         conn: sqlite3.Connection = state["conn"]
-        categories = list_categories(conn)
-        records = list_records(conn, limit=10000)
+        categories = await run_db(list_categories, conn)
+        records = await run_db(list_records, conn, limit=10000)
         return {
             "ok": True,
             "categories": categories,
@@ -1112,39 +1170,51 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         records = body.get("records") or []
         imported = 0
         updated = 0
-        for cat in categories:
-            ensure_category(
-                conn, str(cat.get("name") or ""), parent=str(cat.get("parent") or "")
-            )
-        for rec in records:
-            title = str(rec.get("title") or "").strip()
-            text = str(rec.get("text") or "").strip()
-            if not title and not text:
-                continue
-            category = None
-            cat_path = str(rec.get("category_path") or "")
-            if cat_path:
-                cat = ensure_category(conn, cat_path)
-                category = int(cat["id"]) if cat else None
-            result = write_record(
-                conn,
-                title=title,
-                text=text,
-                category_id=category,
-                source=str(rec.get("source") or ""),
-                confidence=float(rec.get("confidence") or 0.6),
-            )
-            if result.get("updated"):
-                updated += 1
-            else:
-                imported += 1
+
+        def _import_all() -> tuple[int, int]:
+            """Импорт целиком в потоке БД: записей бывает много."""
+            added = 0
+            changed = 0
+            for cat in categories:
+                ensure_category(
+                    conn, str(cat.get("name") or ""), parent=str(cat.get("parent") or "")
+                )
+            for rec in records:
+                title = str(rec.get("title") or "").strip()
+                text = str(rec.get("text") or "").strip()
+                if not title and not text:
+                    continue
+                category = None
+                cat_path = str(rec.get("category_path") or "")
+                if cat_path:
+                    cat = ensure_category(conn, cat_path)
+                    category = int(cat["id"]) if cat else None
+                result = write_record(
+                    conn,
+                    title=title,
+                    text=text,
+                    category_id=category,
+                    source=str(rec.get("source") or ""),
+                    confidence=float(rec.get("confidence") or 0.6),
+                )
+                if result.get("updated"):
+                    changed += 1
+                else:
+                    added += 1
+            return added, changed
+
+        imported, updated = await run_db(_import_all)
         return {"ok": True, "imported": imported, "updated": updated}
 
     @app.post("/api/facts")
     async def api_add_fact(request: FactRequest) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
-        fact_id = store.add_fact(
-            conn, request.text, subject=request.subject, importance=request.importance
+        fact_id = await run_db(
+            store.add_fact,
+            conn,
+            request.text,
+            subject=request.subject,
+            importance=request.importance,
         )
         return {"ok": True, "id": fact_id}
 
@@ -1152,10 +1222,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_delete_fact(fact_id: int) -> dict[str, Any]:
         """Перекрыть факт: остаётся в базе, но в памяти его больше нет."""
         conn: sqlite3.Connection = state["conn"]
-        row = conn.execute("SELECT id FROM facts WHERE id = ?", (fact_id,)).fetchone()
+        row = await fetch_one_async(conn, "SELECT id FROM facts WHERE id = ?", (fact_id,))
         if row is None:
             return {"ok": False, "error": "нет такого факта"}
-        if not store.retract_fact(conn, fact_id):
+        if not await run_db(store.retract_fact, conn, fact_id):
             return {"ok": False, "error": "факт уже перекрыт"}
         return {"ok": True, "retracted": fact_id}
 
@@ -1167,7 +1237,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         помечается источником «manual».
         """
         conn: sqlite3.Connection = state["conn"]
-        result = store.edit_fact(
+        result = await run_db(
+            store.edit_fact,
             conn,
             fact_id,
             text=request.text,
@@ -1182,7 +1253,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_purge_fact(fact_id: int) -> dict[str, Any]:
         """Удалить факт насовсем: из базы и из памяти."""
         conn: sqlite3.Connection = state["conn"]
-        if not store.purge_fact(conn, fact_id):
+        if not await run_db(store.purge_fact, conn, fact_id):
             return {"ok": False, "error": "нет такого факта"}
         return {"ok": True, "purged": fact_id}
 
@@ -1190,7 +1261,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_pin_fact(fact_id: int, request: PinRequest) -> dict[str, Any]:
         """Закрепить факт: он всегда перед глазами, независимо от важности."""
         conn: sqlite3.Connection = state["conn"]
-        if not store.pin_fact(conn, fact_id, request.pinned):
+        if not await run_db(store.pin_fact, conn, fact_id, request.pinned):
             return {"ok": False, "error": "нет такого факта"}
         return {"ok": True, "pinned": fact_id, "value": request.pinned}
 
@@ -1202,7 +1273,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.images import set_image_importance
 
         conn: sqlite3.Connection = state["conn"]
-        row = set_image_importance(
+        row = await run_db(
+            set_image_importance,
             conn,
             image_id,
             importance=request.importance,
@@ -1223,7 +1295,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.images import forget_image
 
         conn: sqlite3.Connection = state["conn"]
-        if not forget_image(conn, image_id, str(cfg.memory.image_trash_dir)):
+        if not await run_db(forget_image, conn, image_id, str(cfg.memory.image_trash_dir)):
             return {"ok": False, "error": "нет такой картинки"}
         return {"ok": True, "forgotten": image_id}
 
@@ -1242,8 +1314,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn: sqlite3.Connection = state["conn"]
         # Фильтр по важности необязателен: без него показываем всё, а не роняем
         # страницу на float(None).
-        images = list_images(conn, q, limit=max(1, min(200, int(limit))),
-                             min_importance=min_importance or 0.0)
+        images = await run_db(
+            list_images,
+            conn,
+            q,
+            limit=max(1, min(200, int(limit))),
+            min_importance=min_importance or 0.0,
+        )
         # Фильтр по pinned и пагуинация на стороне кода (list_images не
         # поддерживает offset/pinned, а картинок обычно немного).
         if pinned:
@@ -1257,7 +1334,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
-        store.set_profile(conn, request.key, request.value)
+        await run_db(store.set_profile, conn, request.key, request.value)
         return {"ok": True}
 
     # --- образы ---------------------------------------------------------------
@@ -1273,7 +1350,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import list_profiles
 
         conn: sqlite3.Connection = state["conn"]
-        items = list_profiles(conn)
+        items = await run_db(list_profiles, conn)
         return {"ok": True, "items": items, "count": len(items)}
 
     @app.post("/api/profiles")
@@ -1282,7 +1359,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import create_profile
 
         conn: sqlite3.Connection = state["conn"]
-        result = create_profile(conn, request.name, request.note, request.kind)
+        result = await run_db(create_profile, conn, request.name, request.note, request.kind)
         if not result.get("ok"):
             return {"ok": False, "error": result.get("reason", "не получилось")}
         return {"ok": True, **result}
@@ -1295,7 +1372,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import update_profile
 
         conn: sqlite3.Connection = state["conn"]
-        result = update_profile(
+        result = await run_db(
+            update_profile,
             conn,
             profile_id,
             name=request.name,
@@ -1314,7 +1392,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import set_references
 
         conn: sqlite3.Connection = state["conn"]
-        result = set_references(conn, profile_id, list(request.image_ids or []))
+        result = await run_db(set_references, conn, profile_id, list(request.image_ids or []))
         if not result.get("ok"):
             return {"ok": False, "error": result.get("reason", "не получилось")}
         return {"ok": True, **result}
@@ -1325,7 +1403,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import delete_profile
 
         conn: sqlite3.Connection = state["conn"]
-        if not delete_profile(conn, profile_id):
+        if not await run_db(delete_profile, conn, profile_id):
             return {"ok": False, "error": "нет такого образа"}
         return {"ok": True, "deleted": profile_id}
 
@@ -1342,7 +1420,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import add_reference
 
         conn: sqlite3.Connection = state["conn"]
-        result = add_reference(conn, profile_id, request.image_id)
+        result = await run_db(add_reference, conn, profile_id, request.image_id)
         if not result.get("ok"):
             return {"ok": False, "error": result.get("reason", "не получилось")}
         return {"ok": True, **result}
@@ -1355,7 +1433,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..memory.profiles import remove_reference
 
         conn: sqlite3.Connection = state["conn"]
-        if not remove_reference(conn, profile_id, image_id):
+        if not await run_db(remove_reference, conn, profile_id, image_id):
             return {"ok": False, "error": "этой картинки в образе нет"}
         return {"ok": True, "profile_id": profile_id, "image_id": image_id}
 
@@ -1371,10 +1449,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conn: sqlite3.Connection = state["conn"]
         profile_id = None
         if request.profile:
-            profile_id = _resolve_profile(conn, request.profile)
+            profile_id = await run_db(_resolve_profile, conn, request.profile)
             if profile_id is None:
                 return {"ok": False, "error": f"образа «{request.profile}» нет"}
-        return check_image(conn, request.image_id, profile_id)
+        return await run_db(check_image, conn, request.image_id, profile_id)
 
     # --- эмоции --------------------------------------------------------------
 
@@ -1384,15 +1462,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dialogue: Dialogue = state["dialogue"]
         history = [
             payload
-            for row in conn.execute(
-                "SELECT payload FROM machine_observations WHERE kind='emotion' ORDER BY id DESC LIMIT 120"
-            ).fetchall()
+            for row in await fetch_all_async(
+                conn,
+                "SELECT payload FROM machine_observations WHERE kind='emotion' ORDER BY id DESC LIMIT 120",
+            )
             for payload in (json.loads(row["payload"]),)
             if not is_technical_failure(payload.get("context"))
         ]
         history.reverse()
         return {
-            "current": dialogue.emotions.load(conn).as_dict(),
+            "current": (await run_db(dialogue.emotions.load, conn)).as_dict(),
             "baseline": cfg.emotions.baseline,
             "tau": cfg.emotions.decay_tau_minutes,
             "sigmoid": cfg.emotions.sigmoid,
@@ -1411,8 +1490,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_activity() -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
         return {
-            "activities": store.list_activities(conn, limit=60),
-            "projects": list_projects(conn),
+            "activities": await run_db(store.list_activities, conn, limit=60),
+            "projects": await run_db(list_projects, conn),
         }
 
     # --- её собственная жизнь ------------------------------------------------
@@ -1424,14 +1503,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         autonomy: AutonomyLoop = state["autonomy"]
         dreamer: Dreamer = state["dreamer"]
         initiator: Initiator = state["initiator"]
-        snapshot = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
+        snapshot = await asyncio.to_thread(
+            sensors.snapshot, cfg.tool_policy.get("machine_observation") or {}
+        )
         idle = float(snapshot.get("idle_seconds") or 0.0)
         # Рядом ли он: пока он за компьютером, «ночь» не причина.
         around = idle < float(cfg.autonomy.presence_away_seconds)
         woke = lifecycle.on_user_return(idle)
         may_write, write_reason = initiator.may_write(lifecycle.state.phase, around=around)
         dialogue: Dialogue = state["dialogue"]
-        mood = dialogue.emotions.load(state["conn"])
+        mood = await run_db(dialogue.emotions.load, state["conn"])
         duty = autonomy.duty()
         return {
             "state": lifecycle.state.as_dict(),
@@ -1479,7 +1560,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # Картинки отдаём отдельным списком: панель не должна выковыривать путь
         # из текста регуляркой и показывать служебную пометку как реплику.
         rows = []
-        for row in store.recent_messages(conn, channel, chat_id, limit=limit):
+        rows = await run_db(store.recent_messages, conn, channel, chat_id, limit=limit)
+        for row in rows:
             item = dict(row)
             item["images"] = _image_paths(item.get("text"))
             rows.append(item)
@@ -1517,9 +1599,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def api_projects() -> dict[str, Any]:
         """Её проекты и след того, что она по ним делала."""
         conn: sqlite3.Connection = state["conn"]
-        activities = store.list_activities(conn, limit=120, kind="self")
+        activities = await run_db(store.list_activities, conn, limit=120, kind="self")
         return {
-            "projects": list_projects(conn),
+            "projects": await run_db(list_projects, conn),
             "activities": activities,
             "explain": (
                 "Проекты — это то, что она делает сама между разговорами: "
@@ -1533,7 +1615,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..autonomy.projects import create_project
 
         conn: sqlite3.Connection = state["conn"]
-        return create_project(conn, title, goal)
+        return await run_db(create_project, conn, title, goal)
 
     @app.post("/api/projects/{project_id}/plan")
     async def api_project_plan(
@@ -1542,7 +1624,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         from ..autonomy.projects import set_next_step
 
         conn: sqlite3.Connection = state["conn"]
-        row = set_next_step(conn, project_id, request.next_step)
+        row = await run_db(set_next_step, conn, project_id, request.next_step)
         if row is None:
             return {"ok": False, "error": "нет такого проекта"}
         return {"ok": True, "project": row}
@@ -1551,13 +1633,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/machine")
     async def api_machine() -> dict[str, Any]:
-        data = sensors.snapshot(cfg.tool_policy.get("machine_observation") or {})
+        data = await asyncio.to_thread(sensors.snapshot, cfg.tool_policy.get("machine_observation") or {})
         conn: sqlite3.Connection = state["conn"]
         recent = [
             dict(row)
-            for row in conn.execute(
-                "SELECT ts, payload FROM machine_observations WHERE kind='machine' ORDER BY id DESC LIMIT 20"
-            ).fetchall()
+            for row in await fetch_all_async(
+                conn,
+                "SELECT ts, payload FROM machine_observations WHERE kind='machine' ORDER BY id DESC LIMIT 20",
+            )
         ]
         return {"snapshot": data, "history": recent}
 
@@ -1568,7 +1651,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """Её одиночный чат: мысли, которые она оставила себе."""
         conn: sqlite3.Connection = state["conn"]
         count = limit or cfg.solo.panel_limit
-        return {"thoughts": recent_thoughts(conn, limit=max(1, int(count)))}
+        return {"thoughts": await run_db(recent_thoughts, conn, limit=max(1, int(count)))}
 
     @app.post("/api/solo/think")
     async def api_solo_think(topic: str = "", look: bool = False) -> dict[str, Any]:
@@ -1603,9 +1686,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         превращаться в способ прочитать что угодно на диске.
         """
         conn: sqlite3.Connection = state["conn"]
-        row = conn.execute(
-            "SELECT image FROM solo_thoughts WHERE id = ?", (int(thought_id),)
-        ).fetchone()
+        row = await fetch_one_async(
+            conn, "SELECT image FROM solo_thoughts WHERE id = ?", (int(thought_id),)
+        )
         if row is None or not row["image"]:
             raise HTTPException(status_code=404, detail="у этой мысли нет снимка")
         path = Path(row["image"])
@@ -1616,7 +1699,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             root = (cfg.paths.data_dir / "screenshots").resolve()
         except OSError as exc:
             raise HTTPException(status_code=404, detail="снимок недоступен") from exc
-        if root not in resolved.parents or not resolved.exists():
+        if root not in resolved.parents or not await _file_ready(resolved):
             raise HTTPException(status_code=404, detail="снимок недоступен")
         return FileResponse(resolved, media_type="image/png")
 
@@ -1687,8 +1770,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         conn: sqlite3.Connection = state["conn"]
         return {
-            "similar_threshold": get_similar_threshold(conn),
-            "character_threshold": get_character_threshold(conn),
+            "similar_threshold": await run_db(get_similar_threshold, conn),
+            "character_threshold": await run_db(get_character_threshold, conn),
             "loaded": clip.loaded(),
             "idle_seconds": round(clip.idle_seconds()),
             "idle_unload_minutes": float(cfg.clip.idle_unload_minutes),
@@ -1720,16 +1803,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not isinstance(body, dict):
             body = {}
         if "similar_threshold" in body:
-            set_similar_threshold(conn, float(body["similar_threshold"]))
+            await run_db(set_similar_threshold, conn, float(body["similar_threshold"]))
         if "character_threshold" in body:
-            set_character_threshold(conn, float(body["character_threshold"]))
+            await run_db(set_character_threshold, conn, float(body["character_threshold"]))
         unloaded = False
         if bool(body.get("unload")):
             unloaded = clip.unload()
         return {
             "ok": True,
-            "similar_threshold": get_similar_threshold(conn),
-            "character_threshold": get_character_threshold(conn),
+            "similar_threshold": await run_db(get_similar_threshold, conn),
+            "character_threshold": await run_db(get_character_threshold, conn),
             "unloaded": unloaded,
             "loaded": clip.loaded(),
         }
@@ -1742,16 +1825,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         подтверждает факт, а что осталось на её словах.
         """
         conn: sqlite3.Connection = state["conn"]
-        row = conn.execute(
+        row = await fetch_one_async(
+            conn,
             "SELECT id, ts, text, subject, importance, source, pinned FROM facts WHERE id = ?",
             (int(fact_id),),
-        ).fetchone()
+        )
         if row is None:
             return {"ok": False, "error": "нет такого факта"}
         from ..memory.evidence import collect
 
         fact = dict(row)
-        evidence = collect(conn, [fact]).get(int(fact_id))
+        evidence = (await run_db(collect, conn, [fact])).get(int(fact_id))
         return {
             "ok": True,
             "fact": fact,
@@ -1770,7 +1854,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """
         wanted = min(max(1, int(lines)), cfg.service.log_tail_max_lines)
         log_file = cfg.paths.logs_dir / "companion.log"
-        if not log_file.exists():
+        if not await asyncio.to_thread(log_file.exists):
             return {"lines": []}
         tail = await asyncio.to_thread(tail_lines, log_file, wanted)
         return {"lines": tail}
@@ -1789,7 +1873,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         db_ok = True
         if conn is not None:
             try:
-                counters = store.counts(conn)
+                counters = await run_db(store.counts, conn)
             except Exception as exc:  # noqa: BLE001 - диагностика не должна падать
                 db_ok = False
                 log.warning("Счётчики в БД не прочитались: %s", exc)
@@ -1922,14 +2006,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # Панель не должна остаться на старой версии: после обновления
         # браузер обязан спросить сервер, а не отдать старый файл из кэша.
         # Версия в ссылках на скрипты и стили — по времени их изменения.
-        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        html = html.replace("__PANEL_VERSION__", _panel_version())
+        html = await asyncio.to_thread(_PAGES.read, STATIC_DIR / "index.html")
+        html = html.replace("__PANEL_VERSION__", await _panel_version_async())
         return HTMLResponse(html, headers=_NO_CACHE)
 
     @app.get("/static/{filename}")
     async def static_file(filename: str) -> FileResponse:
         path = (STATIC_DIR / filename).resolve()
-        if not path.is_file() or STATIC_DIR.resolve() not in path.parents:
+        if not await asyncio.to_thread(path.is_file):
+            raise HTTPException(status_code=404, detail="not found")
+        if STATIC_DIR.resolve() not in path.parents:
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(path, headers=_NO_CACHE)
 
@@ -1942,13 +2028,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """
         cfg = load_config()
         width, height = cfg.canvas_size
-        html = (STATIC_DIR / "canvas.template.html").read_text(encoding="utf-8")
+        html = await asyncio.to_thread(_PAGES.read, STATIC_DIR / "canvas.template.html")
         html = html.replace("__CANVAS_WIDTH__", str(width)).replace(
             "__CANVAS_HEIGHT__", str(height)
         )
         # Последний рисунок подставляется в страницу: после перезагрузки
         # холст не пустой, а тот, который она нарисовала.
-        html = html.replace("__SAVED_STROKES__", _canvas_saved(cfg))
+        html = html.replace("__SAVED_STROKES__", await asyncio.to_thread(_canvas_saved, cfg))
         return HTMLResponse(html, headers=_NO_CACHE)
 
     @app.get("/her")
@@ -1960,10 +2046,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         она записала, — и ссылка на холст.
         """
         conn: sqlite3.Connection = state["conn"]
-        html = (STATIC_DIR / "her.template.html").read_text(encoding="utf-8")
-        html = html.replace("__ACTIVITY__", _her_activity(conn))
-        html = html.replace("__PROJECTS__", _her_projects(conn))
-        html = html.replace("__KNOWLEDGE__", _her_knowledge(conn))
+        html = await asyncio.to_thread(_PAGES.read, STATIC_DIR / "her.template.html")
+        html = html.replace("__ACTIVITY__", await run_db(_her_activity, conn))
+        html = html.replace("__PROJECTS__", await run_db(_her_projects, conn))
+        html = html.replace("__KNOWLEDGE__", await run_db(_her_knowledge, conn))
         return HTMLResponse(html, headers=_NO_CACHE)
 
     return app

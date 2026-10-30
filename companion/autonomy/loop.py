@@ -16,7 +16,15 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from ..db.db import get_kv, set_kv
+from ..db.db import (
+    fetch_all_async,
+    fetch_one_async,
+    get_kv,
+    get_kv_async,
+    run_db,
+    set_kv,
+    set_kv_async,
+)
 from ..emotions.core import EmotionCore
 from ..emotions.life import apply_life_event, save_state
 from ..emotions.scars import remember_scar
@@ -468,9 +476,10 @@ class AutonomyLoop:
         """Маленькая модель решает, чем заняться. План — обычный JSON по схеме."""
         recent = [
             row["target"]
-            for row in self.conn.execute(
-                "SELECT target FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 8"
-            ).fetchall()
+            for row in await fetch_all_async(
+                self.conn,
+                "SELECT target FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 8",
+            )
         ]
         mood, intensity = self._mood()
         prompt = (
@@ -1045,10 +1054,10 @@ class AutonomyLoop:
         # Ключ привязан к началу тишины: следующее отсутствие — новые шаги,
         # а не «этот шаг уже прожит в прошлый раз».
         key = f"autonomy:absence:{int(ctx.since)}:{number}"
-        if get_kv(self.conn, key, ""):
+        if await get_kv_async(self.conn, key, ""):
             return
         verdict = await judge_absence(self.router, ctx, name=self.config.persona.name)
-        set_kv(self.conn, key, str(time.time()))
+        await set_kv_async(self.conn, key, str(time.time()))
         self._live_absence(ctx, verdict)
 
     def _live_absence(self, ctx: AbsenceContext, verdict: dict[str, object]) -> None:
@@ -1352,12 +1361,12 @@ class AutonomyLoop:
         from ..memory.knowledge import list_records, organize
 
         try:
-            if not list_records(self.conn, limit=1):
+            if not await run_db(list_records, self.conn, limit=1):
                 return
-            last = float(get_kv(self.conn, "knowledge:last_tidy", "0") or 0)
+            last = float(await get_kv_async(self.conn, "knowledge:last_tidy", "0") or 0)
             if time.time() - last < float(self.config.knowledge.tidy_every_minutes) * 60:
                 return
-            set_kv(self.conn, "knowledge:last_tidy", str(time.time()))
+            await set_kv_async(self.conn, "knowledge:last_tidy", str(time.time()))
             # Картинки, которые появились до CLIP, остаются без отпечатка.
             # Досчитываем понемногу здесь: это фоновая работа, а не ответ.
             from ..memory.images import embed_missing_images, remember_missing_palettes
@@ -1720,7 +1729,7 @@ class AutonomyLoop:
         if not self.config.solo.enabled:
             return {"thought": False, "reason": "одиночный чат выключен"}
         gap = float(self.config.solo.self_think_minutes) * 60.0
-        last = get_kv(self.conn, SELF_THINK_KEY, "")
+        last = await get_kv_async(self.conn, SELF_THINK_KEY, "")
         if last and not force:
             try:
                 since = time.time() - float(last)
@@ -1737,7 +1746,7 @@ class AutonomyLoop:
             return {"thought": False, "reason": "модель не ответила"}
         if not result.get("ok"):
             return {"thought": False, "reason": str(result.get("reason") or "не получилось")}
-        set_kv(self.conn, SELF_THINK_KEY, str(time.time()))
+        await set_kv_async(self.conn, SELF_THINK_KEY, str(time.time()))
         log.info("Автономия: подумала про себя — %s", str(result.get("thought", ""))[:120])
         return {"thought": True, **result}
 
@@ -1986,9 +1995,9 @@ class AutonomyLoop:
         now = datetime.now().time()
         if now < target:
             return
-        already = self.conn.execute(
-            "SELECT 1 FROM episodes WHERE day = ?", (datetime.now().date().isoformat(),)
-        ).fetchone()
+        already = await fetch_one_async(
+            self.conn, "SELECT 1 FROM episodes WHERE day = ?", (datetime.now().date().isoformat(),)
+        )
         if already:
             return
         await self.dreamer.run_once()

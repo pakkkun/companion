@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..db.db import fetch_all_async
 from .audit import similarity
 
 log = logging.getLogger(__name__)
@@ -213,11 +214,12 @@ async def build_from_db(
     from ..db.db import connect, init_db
     from .extract import FactExtractor
 
-    rows = conn.execute(
+    rows = await fetch_all_async(
+        conn,
         "SELECT role, text FROM messages WHERE role = 'user' AND text != '' "
         "ORDER BY id DESC LIMIT ?",
         (int(messages),),
-    ).fetchall()
+    )
     chat = [{"role": row["role"], "text": row["text"]} for row in reversed(rows)]
 
     with tempfile.TemporaryDirectory() as tmp:

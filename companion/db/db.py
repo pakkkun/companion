@@ -1,18 +1,30 @@
 """Слой доступа к БД: подключение, инициализация схемы, транзакции.
 
 Одна база — один файл в data/. WAL-режим, чтобы чтение не блокировало запись.
+
+Запросы из async-кода идут через `run_db` и его обёртки: sqlite3 блокирует
+поток до конца запроса, а цикл событий не должен стоять из-за чтения памяти.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import itertools
 import logging
 import sqlite3
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
+
+# БД обслуживает один поток: sqlite3 не терпит, когда одним соединением
+# одновременно пользуются два потока (особенно когда один держит транзакцию).
+# Один поток это запрещает — и заодно не даёт запросу встать в очередь.
+_db_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db")
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_VERSION = 1
@@ -376,6 +388,60 @@ def set_kv(conn: sqlite3.Connection, key: str, value: str) -> None:
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         (key, value),
     )
+
+
+# --- То же самое, но вне цикла событий ------------------------------------------
+
+
+async def run_db(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Выполнить блокирующий вызов к БД в отдельном потоке.
+
+    sqlite3 ждёт диск и блокирует поток до конца запроса. Если такой вызов
+    сделать прямо в async-функции, цикл событий встанет на всё время запроса:
+    панель замрёт, а Discord перестанет читать сообщения. Поэтому любой
+    блокирующий вызов к БД из async-кода идёт сюда.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_db_executor, functools.partial(func, *args, **kwargs))
+
+
+async def fetch_all_async(
+    conn: sqlite3.Connection, sql: str, params: tuple | dict = ()
+) -> list[sqlite3.Row]:
+    """Все строки запроса — без остановки цикла событий."""
+    return await run_db(fetch_all, conn, sql, params)
+
+
+async def fetch_one_async(
+    conn: sqlite3.Connection, sql: str, params: tuple | dict = ()
+) -> sqlite3.Row | None:
+    """Одна строка запроса — без остановки цикла событий."""
+    return await run_db(fetch_one, conn, sql, params)
+
+
+async def execute_async(
+    conn: sqlite3.Connection, sql: str, params: tuple | dict = ()
+) -> int:
+    """Выполнить запрос и вернуть его lastrowid. None — если он пуст."""
+    return await run_db(_execute, conn, sql, params)
+
+
+def _execute(conn: sqlite3.Connection, sql: str, params: tuple | dict = ()) -> int:
+    """Выполнить запрос и отдать lastrowid (внутреннее, для потока БД)."""
+    cur = conn.execute(sql, params)
+    return int(cur.lastrowid or 0)
+
+
+async def get_kv_async(
+    conn: sqlite3.Connection, key: str, default: str | None = None
+) -> str | None:
+    """Значение из служебной таблицы — без остановки цикла событий."""
+    return await run_db(get_kv, conn, key, default)
+
+
+async def set_kv_async(conn: sqlite3.Connection, key: str, value: str) -> None:
+    """Записать значение в служебную таблицу — без остановки цикла событий."""
+    await run_db(set_kv, conn, key, value)
 
 
 def record_message(

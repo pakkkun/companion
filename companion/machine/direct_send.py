@@ -225,7 +225,7 @@ def _remove(path: Path) -> None:
         log.info("Снимок после отправки не убран: %s", exc)
 
 
-def _resolve_area(
+async def _resolve_area(
     window: str,
 ) -> tuple[tuple[int, int, int, int] | None, str, str]:
     """Куда снимать: область экрана, название окна и причина отказа.
@@ -236,10 +236,10 @@ def _resolve_area(
     want = str(window or "").strip()
     if not want or want.casefold() in screen.WHOLE_SCREEN_WORDS:
         return None, "", ""
-    found = screen.find_window(want)
+    found = await asyncio.to_thread(screen.find_window, want)
     if found is None:
         return None, "", f"окно «{want}» не нашлось"
-    rect = screen.window_rect(found[0])
+    rect = await asyncio.to_thread(screen.window_rect, found[0])
     if rect is None:
         return None, "", f"окно «{found[1]}» не показать нечем"
     return rect, found[1], ""
@@ -285,7 +285,7 @@ async def send_screen(
             "reason": "папка для снимков доступна ей: отправлять отсюда нельзя",
         }
     target = _target_key(friend, server, channel, chat_id)
-    region, window_title, error = _resolve_area(window)
+    region, window_title, error = await _resolve_area(window)
     if error:
         return {"ok": False, "reason": error}
     delay = max(0.0, float(delay_seconds or 0.0))
@@ -294,19 +294,21 @@ async def send_screen(
         # Ждём асинхронно: цикл событий в это время не должен стоять.
         await asyncio.sleep(delay)
     dest = screen.shot_path(folder, "send")
-    path = screen.capture_screen(dest, mask=settings.mask, region=region, primary=primary)
+    path = await asyncio.to_thread(
+        screen.capture_screen, dest, mask=settings.mask, region=region, primary=primary
+    )
     if path is None:
         return {"ok": False, "reason": "снимок не получился"}
     size = 0
     try:
-        size = path.stat().st_size
+        size = (await asyncio.to_thread(path.stat)).st_size
     except OSError:
         size = 0
-    width, height = screen.image_size(path)
+    width, height = await asyncio.to_thread(screen.image_size, path)
     digest = await asyncio.to_thread(file_digest, path)
     if sent_recently(target, settings.repeat_window_seconds, digest):
         # Тот же самый кадр уже отправляли: второй раз это дубль у человека.
-        _remove(path)
+        await asyncio.to_thread(_remove, path)
         return {
             "ok": True,
             "sent": False,
@@ -327,7 +329,7 @@ async def send_screen(
         result = {"ok": False, "reason": str(exc) or type(exc).__name__}
     finally:
         # Файл удаляется всегда: незакрытый снимок на диске — лишний риск.
-        _remove(path)
+        await asyncio.to_thread(_remove, path)
     if not isinstance(result, dict) or not result.get("ok"):
         reason = ""
         if isinstance(result, dict):

@@ -17,6 +17,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from ..db.db import run_db
 from .images import record_images
 
 log = logging.getLogger(__name__)
@@ -437,7 +438,7 @@ async def organize(
     """
     if router is None:
         return {"ok": False, "reason": "нет модели"}
-    base = digest(conn, limit=limit)
+    base = await run_db(digest, conn, limit=limit)
     if not base.strip():
         return {"ok": True, "reason": "база пуста"}
     prompt = (
@@ -472,6 +473,15 @@ async def organize(
         log.info("Разбор базы знаний не удался: %s", exc)
         return {"ok": False, "reason": str(exc)}
 
+    return await run_db(_apply_organize, conn, data)
+
+
+def _apply_organize(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
+    """Применить разбор модели к базе знаний.
+
+    Всё это — записи и переносы: их много, и каждый пишет в базу. Поэтому
+    разбор целиком уходит в поток БД, а цикл событий не стоит.
+    """
     counts = {"updated": 0, "moved": 0, "deleted": 0, "categories": 0}
     # Одинаковые вкладки — мусор: сливаем их до разбора, чтобы модель не
     # перекладывала записи между двумя папками с одним именем.

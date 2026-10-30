@@ -33,7 +33,7 @@ from .core.prompt_builder import (
     describe_absence,
 )
 from .core.session import SessionRegistry
-from .db.db import transaction
+from .db.db import get_kv_async, run_db, set_kv_async, transaction
 from .emotions.appraisal import Appraiser
 from .emotions.core import EMOTIONS, EmotionCore, detects_resolution
 from .emotions.expression import (
@@ -239,6 +239,9 @@ TOOL_SCHEMA_HINT = (
 # JSON. Пользователю такое видеть нельзя, а выполнять такой вызов мы не умеем.
 NATIVE_TOOL_MARKERS = re.compile(r"\]<\][‌‍]?minimax[‌‍]?\[(?:<|>)", re.I)
 
+# Что она говорит, когда её остановили: коротко и без драмы.
+STOP_REPLY = "Остановилась."
+
 
 def _json_objects(text: str) -> list[dict[str, Any]]:
     """Все JSON-объекты в тексте, от большего к меньшему.
@@ -300,6 +303,14 @@ class Dialogue:
         self._tool_rounds = max(
             1, int(getattr(config.llm, "max_tool_iterations", 0) or MAX_TOOL_ROUNDS)
         )
+        # Замок на беседу: два хода в одной беседе не должны наезжать друг на
+        # друга — иначе модель отвечает на второе сообщение, забыв первое.
+        self._chat_locks: dict[str, asyncio.Lock] = {}
+        # Текущий ход каждой беседы: его можно прервать словом «стоп».
+        self._turn_tasks: dict[str, asyncio.Task[Any]] = {}
+        # Беседы, ход в которых остановили по команде: по этому признаку
+        # отмена отличается от обрыва связи.
+        self._stopped: set[str] = set()
 
     # --- контекст ------------------------------------------------------------
 
@@ -758,7 +769,7 @@ class Dialogue:
 
     # --- одиночный чат --------------------------------------------------------
 
-    def _start_thinking(self, channel: str, chat_id: str, user_text: str) -> Any:
+    async def _start_thinking(self, channel: str, chat_id: str, user_text: str) -> Any:
         """Подумать о сообщении — параллельно оценке эмоции.
 
         Мысль — тоже вызов модели, поэтому запускаем её вместе с оценкой и
@@ -771,7 +782,7 @@ class Dialogue:
             return asyncio.create_task(
                 self.solo.think(
                     topic=f"Он написал: {user_text}",
-                    context=self._digest_lines(channel, chat_id),
+                    context=await run_db(self._digest_lines, channel, chat_id),
                     source="message",
                     channel=channel,
                     chat_id=chat_id,
@@ -966,21 +977,19 @@ class Dialogue:
 
     async def maybe_extract_facts(self, channel: str, chat_id: str) -> list[dict[str, Any]]:
         """Раз в N ходов вычитываем последние реплики и достаём факты о человеке."""
-        from .db.db import get_kv, set_kv
-
         counter_key = f"facts:counter:{channel}:{chat_id}"
-        raw = get_kv(self.conn, counter_key, "0")
+        raw = await get_kv_async(self.conn, counter_key, "0")
         try:
             counter = int(raw or 0)
         except ValueError:
             counter = 0
         counter += 1
-        set_kv(self.conn, counter_key, str(counter))
+        await set_kv_async(self.conn, counter_key, str(counter))
 
         every = max(1, int(self.config.memory.fact_extract_every))
         if counter % every:
             return []
-        rows = recent_messages(self.conn, channel, chat_id, limit=12)
+        rows = await run_db(recent_messages, self.conn, channel, chat_id, limit=12)
         payload = [{"role": row["role"], "text": row["text"]} for row in rows]
         saved = await self.extractor.extract(self.conn, payload)
         if saved:
@@ -988,7 +997,8 @@ class Dialogue:
             from .memory.images import link_recent_images_to_facts
 
             try:
-                link_recent_images_to_facts(
+                await run_db(
+                    link_recent_images_to_facts,
                     self.conn,
                     channel=channel,
                     chat_id=chat_id,
@@ -1159,7 +1169,7 @@ class Dialogue:
         if not wants_screenshot(user_text):
             return False
         ctx = self._tool_context(channel, chat_id)
-        request = self._user_request(channel, chat_id)
+        request = await run_db(self._user_request, channel, chat_id)
         # Снимок уходит в Discord мимо модели: содержимое она не видит, а
         # файл после отправки удаляется.
         sent = await self.gateway.execute(
@@ -1178,7 +1188,7 @@ class Dialogue:
             )
             return False
         text = "вот, как сейчас выглядит экран"
-        self._remember_reply(channel, chat_id, text, state)
+        await run_db(self._remember_reply, channel, chat_id, text, state)
         # Подпись ушла вместе с файлом: отдельной репликой её повторять незачем.
         await stream.finish(text="", emotion=state.as_dict())
         log.info("Модель молчала, но снимок экрана отправлен по его просьбе")
@@ -1250,6 +1260,89 @@ class Dialogue:
         if not user_text and not picture:
             await stream.fail("пустое сообщение")
             return stream
+        # «Стоп» — это команда остановить текущий ход. Её ловим до замка:
+        # остановка не должна ждать конца того, что она останавливает.
+        if self._is_stop_command(user_text):
+            stopped = self.stop(channel, chat_id)
+            await stream.finish(text=STOP_REPLY if stopped else "Останавливаюсь.")
+            return stream
+        key = f"{channel}:{chat_id}"
+        lock = self._chat_lock(key)
+        # Один ход в беседе за раз: два одновременных хода перемешивают
+        # историю и отвечают не на то сообщение.
+        async with lock:
+            task = asyncio.create_task(
+                self._run_turn(
+                    channel,
+                    chat_id,
+                    user_text,
+                    stream,
+                    mention=mention,
+                    author_id=author_id,
+                    picture=picture,
+                    may_silence=may_silence,
+                    owner=owner,
+                ),
+                name=f"turn-{key}",
+            )
+            self._turn_tasks[key] = task
+            try:
+                return await task
+            except asyncio.CancelledError:
+                if key in self._stopped:
+                    # Это остановка по команде, а не обрыв связи: человек
+                    # должен увидеть, что его остановили, а не пустоту.
+                    self._stopped.discard(key)
+                    await stream.fail(STOP_REPLY)
+                    return stream
+                raise
+            finally:
+                self._turn_tasks.pop(key, None)
+
+    def _chat_lock(self, key: str) -> asyncio.Lock:
+        """Замок беседы: один на беседу, а не на весь сервис."""
+        lock = self._chat_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[key] = lock
+        return lock
+
+    def _is_stop_command(self, text: str) -> bool:
+        """Слово остановки — ровно то, что им названо в конфиге."""
+        word = str(getattr(self.config.tools, "stop_word", "") or "").strip().casefold()
+        if not word:
+            return False
+        return text.strip().casefold() == word
+
+    def stop(self, channel: str, chat_id: str) -> bool:
+        """Остановить текущий ход в беседе. True — ход шёл и его остановили.
+
+        Работает из любого канала: веб, Discord, Telegram — ход один и тот же,
+        и останавливает его тоже один и тот же код.
+        """
+        key = f"{channel}:{chat_id}"
+        task = self._turn_tasks.get(key)
+        if task is None or task.done():
+            return False
+        self._stopped.add(key)
+        task.cancel()
+        log.info("Диалог: ход в %s остановлен по команде", key)
+        return True
+
+    async def _run_turn(
+        self,
+        channel: str,
+        chat_id: str,
+        user_text: str,
+        stream: DialogueStream,
+        *,
+        mention: str = "",
+        author_id: str = "",
+        picture: dict[str, Any] | None = None,
+        may_silence: bool = False,
+        owner: bool = True,
+    ) -> DialogueStream:
+        """Тело хода: от оценки эмоции до реплики."""
         # Общий дедлайн хода: мысль, оценка, ответ и инструменты внутри него
         # делят одно время. Человек ждёт реплику, а не каждый её кусок.
         budget = TurnBudget.seconds(
@@ -1258,7 +1351,7 @@ class Dialogue:
         with use_budget(budget):
             # Мысль начинается вместе с оценкой эмоции: обе зовут модель, и ждать
             # их по очереди — значит удвоить паузу перед ответом.
-            think_task = self._start_thinking(channel, chat_id, user_text)
+            think_task = await self._start_thinking(channel, chat_id, user_text)
             try:
                 return await self._turn(
                     channel,
@@ -1323,6 +1416,49 @@ class Dialogue:
             )
         return (mark if image else note), note, image
 
+    def _save_user_message(
+        self,
+        channel: str,
+        chat_id: str,
+        history_text: str,
+        plans: list[Any],
+        owner: bool,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Сохранить его реплику и её картинки одной транзакцией.
+
+        Всё это — запись в базу, поэтому она целиком уходит в поток БД:
+        ход не должен стоять на диске, пока пишется история.
+        """
+        with transaction(self.conn):
+            user_message_id = save_message(
+                self.conn,
+                channel=channel,
+                chat_id=chat_id,
+                role="user",
+                text=history_text,
+                # Чьи это слова: только его слова разрешают ей печатать и
+                # нажимать, а чужие — никогда.
+                meta={"owner": bool(owner)},
+            )
+            # Картинки запоминаем вместе с репликой: в описании, тегах и с
+            # числом показов. По нему видно, повторная это картинка или новая.
+            image_rows: list[dict[str, Any]] = []
+            if plans:
+                from .memory import images as image_memory
+
+                try:
+                    image_rows = image_memory.store_pictures(
+                        self.conn,
+                        plans,
+                        source=channel,
+                        channel=channel,
+                        chat_id=chat_id,
+                        message_id=user_message_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
+                    log.info("Картинку не запомнила: %s", exc)
+        return user_message_id, image_rows
+
     async def _turn(
         self,
         channel: str,
@@ -1340,8 +1476,11 @@ class Dialogue:
         """Тело хода: от оценки эмоции до реплики."""
         self._appraisal_turn += 1
 
-        session = self.sessions.register_turn(
-            channel, chat_id, datetime.now().isoformat(timespec="seconds")
+        session = await run_db(
+            self.sessions.register_turn,
+            channel,
+            chat_id,
+            datetime.now().isoformat(timespec="seconds"),
         )
         conversation = session.conversation or f"{channel}:{chat_id}"
 
@@ -1353,7 +1492,7 @@ class Dialogue:
 
         # Сколько он молчал до этой реплики. Меряем до сохранения: иначе
         # последняя метка — его же слово, и пауза всегда выходит нулевой.
-        silence_seconds = self._silence_before_turn()
+        silence_seconds = await run_db(self._silence_before_turn)
 
         image_rows: list[dict[str, Any]] = []
         plans: list[Any] = []
@@ -1364,7 +1503,8 @@ class Dialogue:
                 # Отпечатки CLIP считаются ДО транзакции: это единственное
                 # дорогое место во всей операции, а транзакция держит запись
                 # всей базы. Считаем в отдельном потоке, чтобы ход не стоял.
-                plans = image_memory.plan_pictures(
+                plans = await run_db(
+                    image_memory.plan_pictures,
                     self.conn,
                     list(picture.get("items") or []),
                     importance=self.config.memory.image_importance,
@@ -1373,44 +1513,27 @@ class Dialogue:
             except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
                 log.info("Отпечатки картинок не посчитались: %s", exc)
                 plans = []
-        with transaction(self.conn):
-            user_message_id = save_message(
-                self.conn,
-                channel=channel,
-                chat_id=chat_id,
-                role="user",
-                text=history_text,
-                # Чьи это слова: только его слова разрешают ей печатать и
-                # нажимать, а чужие — никогда.
-                meta={"owner": bool(owner)},
-            )
-            # Картинки запоминаем вместе с репликой: в описании, тегах и с
-            # числом показов. По нему видно, повторная это картинка или новая.
-            if plans:
-                from .memory import images as image_memory
-
-                try:
-                    image_rows = image_memory.store_pictures(
-                        self.conn,
-                        plans,
-                        source=channel,
-                        channel=channel,
-                        chat_id=chat_id,
-                        message_id=user_message_id,
-                    )
-                except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
-                    log.info("Картинку не запомнила: %s", exc)
+        user_message_id, image_rows = await run_db(
+            self._save_user_message,
+            channel,
+            chat_id,
+            history_text,
+            plans,
+            bool(owner),
+        )
 
         # 1. оценка события и сдвиг состояния
-        state = self.emotions.load(self.conn)
+        state = await run_db(self.emotions.load, self.conn)
         appraisal = await self.appraiser.evaluate(
             model_text,
-            context=self._appraisal_context(channel, chat_id),
+            context=await run_db(self._appraisal_context, channel, chat_id),
             state_hint=state.describe(),
             use_model=self._use_appraisal_model(),
         )
         # Старая рана болит сильнее: та же тема — та же обида.
-        appraisal = apply_scars(appraisal, active_scars(self.conn, model_text))
+        appraisal = apply_scars(
+            appraisal, await run_db(active_scars, self.conn, model_text)
+        )
         if image_rows:
             from .memory.images import apply_image_emotion
 
@@ -1442,7 +1565,8 @@ class Dialogue:
         # поэтому возвращение — отдельное событие её жизни.
         if self._came_back(silence_seconds, state):
             hours = silence_seconds / 3600.0
-            state = apply_life_event(
+            state = await run_db(
+                apply_life_event,
                 self.emotions,
                 self.conn,
                 state,
@@ -1452,9 +1576,10 @@ class Dialogue:
             )
         # Её собственная жизнь: три «ага» подряд её задевают — по характеру
         # («Бесит: когда отвечают "ага", "угу", "ладно"»). Один раз — нет.
-        streak = short_reply_streak(self.conn, channel, chat_id)
+        streak = await run_db(short_reply_streak, self.conn, channel, chat_id)
         if streak >= 2:
-            state = apply_life_event(
+            state = await run_db(
+                apply_life_event,
                 self.emotions,
                 self.conn,
                 state,
@@ -1466,7 +1591,8 @@ class Dialogue:
         # Его потеря — грусть, о которой она знает по его словам, а не по
         # настроению модели: чужую потерю переживают вместе.
         if mentions_loss(model_text):
-            state = apply_life_event(
+            state = await run_db(
+                apply_life_event,
                 self.emotions,
                 self.conn,
                 state,
@@ -1478,16 +1604,20 @@ class Dialogue:
         if appraisal.significance >= SCAR_THRESHOLD and appraisal.label in HURT_LABELS:
             topic = detect_topic(model_text)
             if topic:
-                remember_scar(
+                await run_db(
+                    remember_scar,
                     self.conn,
                     topic,
                     appraisal.label,
                     appraisal.significance,
                     appraisal.reason,
                 )
-        self.emotions.save(self.conn, state)
-        self.emotions.log(
-            self.conn, state, context=clamp(user_text, self.config.limits.emotion_context)
+        await run_db(self.emotions.save, self.conn, state)
+        await run_db(
+            self.emotions.log,
+            self.conn,
+            state,
+            context=clamp(user_text, self.config.limits.emotion_context),
         )
         await stream.emit(
             "state",
@@ -1497,10 +1627,13 @@ class Dialogue:
 
         # 2. контекст и промпт
         # Что он чувствует и как с ним обращаться: это читается, а не выдумывается.
-        empathy.remember_preferences(self.conn, user_text)
+        await run_db(empathy.remember_preferences, self.conn, user_text)
         his_line = empathy.his_state_line(appraisal.his_label, appraisal.his_intensity)
-        prefs_line = empathy.preferences_line(empathy.load_preferences(self.conn))
-        context = self.build_context(
+        prefs_line = empathy.preferences_line(
+            await run_db(empathy.load_preferences, self.conn)
+        )
+        context = await run_db(
+            self.build_context,
             channel,
             chat_id,
             state,
@@ -1604,7 +1737,7 @@ class Dialogue:
                 args,
                 channel=channel,
                 # Его слова — разрешение на действие.
-                user_request=self._user_request(channel, chat_id),
+                user_request=await run_db(self._user_request, channel, chat_id),
                 ctx=self._tool_context(channel, chat_id),
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
@@ -1619,8 +1752,10 @@ class Dialogue:
                 state = self.emotions.release_rumination(
                     state, reason="действие выполнено", now=now
                 )
-                self.emotions.save(self.conn, state)
-                self.emotions.log(self.conn, state, context="действие выполнено")
+                await run_db(self.emotions.save, self.conn, state)
+                await run_db(
+                    self.emotions.log, self.conn, state, context="действие выполнено"
+                )
             if name == "emotions.read" and isinstance(result.value, dict) and result.value.get("ok"):
                 # Прочитанные чужие чувства её слегка задевают: не сильно, но задевают.
                 dominant = result.value.get("dominant") or {}
@@ -1635,8 +1770,13 @@ class Dialogue:
                         f"прочитала, что {dominant.get('who', 'человек')} чувствует {label}",
                         now,
                     )
-                    self.emotions.save(self.conn, state)
-                    self.emotions.log(self.conn, state, context="прочитала чужие чувства")
+                    await run_db(self.emotions.save, self.conn, state)
+                    await run_db(
+                        self.emotions.log,
+                        self.conn,
+                        state,
+                        context="прочитала чужие чувства",
+                    )
             if name == "memory.retract" and isinstance(result.value, dict) and result.value.get("ok"):
                 # Узнать, что её прежнее знание было ложным, — тоже событие: стыдно,
                 # что держалась за неправду, и легче, что правда на месте.
@@ -1650,8 +1790,10 @@ class Dialogue:
                     "выяснилось, что её память держалась за ложный факт",
                     now,
                 )
-                self.emotions.save(self.conn, state)
-                self.emotions.log(self.conn, state, context="перекрыла ложный факт")
+                await run_db(self.emotions.save, self.conn, state)
+                await run_db(
+                    self.emotions.log, self.conn, state, context="перекрыла ложный факт"
+                )
             # Что она видит после действия: новости целиком, а не обрывок.
             # Раньше здесь обрезалось до 400 знаков, и заголовок новости
             # обрывался на середине — модель потом говорила о нём наугад.
@@ -1723,7 +1865,8 @@ class Dialogue:
         # 4. выражение: убираем повторы, режем длину
         recent = [
             row["text"]
-            for row in recent_messages(
+            for row in await run_db(
+                recent_messages,
                 self.conn,
                 channel,
                 chat_id,
@@ -1742,13 +1885,13 @@ class Dialogue:
         # 4а. Ответ, почти такой же, как только что: не отправляем второй раз.
         # Бывает: человек написал несколько сообщений подряд, она отвечает на
         # каждое — и второй ответ повторяет первый. Человеку это лишнее.
-        if _duplicate_reply(self.conn, channel, chat_id, text):
+        if await run_db(_duplicate_reply, self.conn, channel, chat_id, text):
             log.info("Ответ повторяет предыдущий — второй раз не отправляю")
             await stream.finish(text="", emotion=state.as_dict())
             return stream
 
         # 5. сохраняем её реплику вместе с состоянием в момент произнесения
-        self._remember_reply(channel, chat_id, text, state)
+        await run_db(self._remember_reply, channel, chat_id, text, state)
         await stream.finish(text=text, emotion=state.as_dict(), model=self._turn_model)
 
         # факты достаём после ответа: диалог не должен ждать модельную обработку

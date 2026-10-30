@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from datetime import datetime
@@ -365,17 +366,19 @@ class SoloChat:
             return {"ok": False, "reason": "снимки экрана запрещены политикой"}
         region: tuple[int, int, int, int] | None = None
         window_title = ""
-        active = active_window_region()
+        active = await asyncio.to_thread(active_window_region)
         if active is not None:
             region, window_title = active
         denied = privacy.refusal_reason(region=region, title=window_title)
         if denied:
             # Личное окно: даже наедине с собой она туда не смотрит.
             return {"ok": False, "reason": denied}
-        path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
+        path = await asyncio.to_thread(
+            capture_screen, shot_path(SCREENSHOT_DIR, "shot"), region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
-        image = path.read_bytes()
+        image = await asyncio.to_thread(path.read_bytes)
         ask = question or (
             "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
             "что видно в них и на что это похоже."

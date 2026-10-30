@@ -7,6 +7,7 @@ Discord, её файлы и наблюдение. Действия с досту
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import random
@@ -19,6 +20,7 @@ from urllib.parse import quote_plus
 
 from ...browser import POSTS_WITH_IMAGES_JS
 from ...config import load_limits
+from ...db.db import fetch_all_async, fetch_one_async, run_db
 from ...llm.budget import TurnBudget, current_budget
 from ...machine.screen import PEOPLE_RULES, READ_SCREEN_RULES, WHOLE_SCREEN_WORDS
 from ...machine.verify import suspect_names
@@ -265,8 +267,17 @@ def _register_memory(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...memory.store import add_fact, record_activity
 
-        fact_id = add_fact(conn, text, subject=subject, importance=max(0.0, min(1.0, importance)))
-        record_activity(conn, "notes", target="memory", result=clamp(text, activity_result_limit()), note="запомнила сама")
+        fact_id = await run_db(
+            add_fact, conn, text, subject=subject, importance=max(0.0, min(1.0, importance))
+        )
+        await run_db(
+            record_activity,
+            conn,
+            "notes",
+            target="memory",
+            result=clamp(text, activity_result_limit()),
+            note="запомнила сама",
+        )
         return {"fact_id": fact_id, "saved": text, "importance": importance}
 
     @registry.tool(
@@ -287,7 +298,7 @@ def _register_memory(registry: Registry) -> None:
     ) -> list[dict[str, Any]]:
         from ...memory.retrieve import retrieve
 
-        fragments = retrieve(conn, query, limit=int(limit))
+        fragments = await run_db(retrieve, conn, query, limit=int(limit))
         return [fragment.to_dict() for fragment in fragments]
 
     @registry.tool(
@@ -319,15 +330,21 @@ def _register_memory(registry: Registry) -> None:
         if not lesson:
             return {"ok": False, "error": "пустой урок"}
         # Урок держится всегда: это правило, а не деталь момента.
-        fact_id = add_fact(
+        fact_id = await run_db(
+            add_fact,
             conn,
             lesson,
             subject=subject or "relationship",
             importance=0.7,
             source="lesson",
         )
-        record_activity(
-            conn, "notes", target="memory", result=lesson[:200], note="урок на будущее"
+        await run_db(
+            record_activity,
+            conn,
+            "notes",
+            target="memory",
+            result=lesson[:200],
+            note="урок на будущее",
         )
         return {"ok": True, "fact_id": fact_id, "text": lesson}
 
@@ -507,14 +524,15 @@ def _register_memory(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...memory.store import pin_fact, record_activity
 
-        row = conn.execute(
-            "SELECT id, text FROM facts WHERE id = ? AND retracted = 0", (int(fact_id),)
-        ).fetchone()
+        row = await fetch_one_async(
+            conn, "SELECT id, text FROM facts WHERE id = ? AND retracted = 0", (int(fact_id),)
+        )
         if row is None:
             return {"ok": False, "error": "нет такого факта"}
-        if not pin_fact(conn, int(fact_id), bool(pinned)):
+        if not await run_db(pin_fact, conn, int(fact_id), bool(pinned)):
             return {"ok": False, "error": "не вышло закрепить"}
-        record_activity(
+        await run_db(
+            record_activity,
             conn,
             "notes",
             target="facts",
@@ -542,10 +560,11 @@ def _register_memory(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...memory.store import record_activity, retract_fact
 
-        row = conn.execute(
+        row = await fetch_one_async(
+            conn,
             "SELECT id, text, importance, pinned, superseded_by, retracted FROM facts WHERE id = ?",
             (int(fact_id),),
-        ).fetchone()
+        )
         if row is None:
             return {"ok": False, "error": "нет такого факта"}
         if row["retracted"] or row["superseded_by"]:
@@ -555,9 +574,14 @@ def _register_memory(registry: Registry) -> None:
         # Пометку «перекрыт» отдельной записью больше не делаем: такие
         # пометки копились в памяти, и она сама их пересказывала. Теперь
         # достаточно самого факта с флагом retracted.
-        retract_fact(conn, int(fact_id))
-        record_activity(
-            conn, "notes", target="facts", result=f"перекрыла факт #{row['id']}", note="перекрыла сама"
+        await run_db(retract_fact, conn, int(fact_id))
+        await run_db(
+            record_activity,
+            conn,
+            "notes",
+            target="facts",
+            result=f"перекрыла факт #{row['id']}",
+            note="перекрыла сама",
         )
         return {
             "ok": True,
@@ -616,7 +640,7 @@ def _register_images(registry: Registry) -> None:
     ) -> list[dict[str, Any]]:
         from ...memory.images import list_images
 
-        return list_images(conn, query, limit=max(1, min(20, int(limit))))
+        return await run_db(list_images, conn, query, limit=max(1, min(20, int(limit))))
 
     @registry.tool(
         "image.similar",
@@ -639,7 +663,9 @@ def _register_images(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...memory.images import similar_images
 
-        found = similar_images(conn, int(image_id), limit=max(1, min(10, int(limit))))
+        found = await run_db(
+            similar_images, conn, int(image_id), limit=max(1, min(10, int(limit)))
+        )
         if not found:
             return {"ok": True, "items": [], "reason": "ничего похожего не нашлось"}
         return {"ok": True, "items": found}
@@ -664,23 +690,24 @@ def _register_images(registry: Registry) -> None:
         from ...memory.images import hamming_distance
         from ..channels.attachments import read_saved_image
 
-        row = conn.execute(
-            "SELECT phash, path FROM attachments WHERE id = ?", (int(image_id),)
-        ).fetchone()
+        row = await fetch_one_async(
+            conn, "SELECT phash, path FROM attachments WHERE id = ?", (int(image_id),)
+        )
         if not row or not row["phash"]:
             return {"ok": True, "items": [], "reason": "у этой картинки нет отпечатка pHash"}
         target = str(row["phash"])
         max_dist = 5
-        candidates = conn.execute(
+        candidates = await fetch_all_async(
+            conn,
             "SELECT id, phash, description, path FROM attachments "
             "WHERE phash != '' AND phash IS NOT NULL AND id != ?",
             (int(image_id),),
-        ).fetchall()
+        )
         found = []
         for cand in candidates:
             dist = hamming_distance(target, str(cand["phash"] or ""))
             if dist <= max_dist:
-                payload = read_saved_image(str(cand["path"] or ""))
+                payload = await asyncio.to_thread(read_saved_image, str(cand["path"] or ""))
                 found.append(
                     {
                         "id": int(cand["id"]),
@@ -2084,8 +2111,8 @@ def _register_canvas(registry: Registry) -> None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         target = root / "data" / "her" / f"canvas-{stamp}-{stem[:40]}.png"
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(bytes(data))
+            await asyncio.to_thread(target.parent.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(target.write_bytes, bytes(data))
         except OSError as exc:
             return {"ok": False, "reason": f"не сохранилось: {exc}"}
         relative = str(target.relative_to(root)) if str(target).startswith(str(root)) else str(target)
@@ -2596,20 +2623,21 @@ def _register_notes(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...autonomy.projects import add_source, list_projects, rotate
 
-        target = project_id or (rotate(conn) or {}).get("id", 0)
+        rotated = await run_db(rotate, conn) or {}
+        target = project_id or rotated.get("id", 0)
         if not target:
-            active = list_projects(conn, only_active=True)
+            active = await run_db(list_projects, conn, only_active=True)
             target = active[0]["id"] if active else 0
         if not target:
             return {"ok": False, "reason": "нет проектов"}
-        result = add_source(conn, target, kind, value, note=note)
+        result = await run_db(add_source, conn, target, kind, value, note=note)
         if not result:
             return {"ok": False, "reason": "нет такого проекта"}
         if not result.get("ok"):
             return result
-        row = conn.execute(
-            "SELECT title FROM projects WHERE id = ?", (int(target),)
-        ).fetchone()
+        row = await fetch_one_async(
+            conn, "SELECT title FROM projects WHERE id = ?", (int(target),)
+        )
         return {**result, "title": str(row["title"] or "") if row else ""}
 
     @registry.tool(
@@ -2718,7 +2746,8 @@ def _register_notes(registry: Registry) -> None:
         path = save_image(data, name)
         if not path:
             return {"ok": False, "reason": "картинку не сохранила"}
-        remembered = image_memory.remember_pictures(
+        remembered = await run_db(
+            image_memory.remember_pictures,
             conn,
             [
                 {
@@ -2732,12 +2761,12 @@ def _register_notes(registry: Registry) -> None:
         )
         image_id = int(remembered[0]["id"]) if remembered else 0
         if image_id:
-            image_memory.link_image(conn, image_id, "project", int(target), note)
+            await run_db(image_memory.link_image, conn, image_id, "project", int(target), note)
         # Картинка — тоже материал: после неё запись о проекте засчитывается.
-        record_evidence(conn, int(target), "projects.attach", description[:200])
-        row = conn.execute(
-            "SELECT title FROM projects WHERE id = ?", (int(target),)
-        ).fetchone()
+        await run_db(record_evidence, conn, int(target), "projects.attach", description[:200])
+        row = await fetch_one_async(
+            conn, "SELECT title FROM projects WHERE id = ?", (int(target),)
+        )
         return {
             "ok": True,
             "project_id": int(target),
@@ -2797,9 +2826,10 @@ def _register_notes(registry: Registry) -> None:
             return {"ok": False, "reason": "модель недоступна"}
         # Журнал её собственных дел: мысль должна быть о том, что правда было.
         # Без этого она сочиняет прошлое («вчера вечером ты был занят»).
-        journal_rows = conn.execute(
-            "SELECT target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 12"
-        ).fetchall()
+        journal_rows = await fetch_all_async(
+            conn,
+            "SELECT target, result FROM activities WHERE kind='self' ORDER BY id DESC LIMIT 12",
+        )
         journal = "\n".join(
             f"- {ACTIVITY_WORDS.get(row['target'], row['target'])}: {clamp(str(row['result']), activity_result_limit())}"
             for row in journal_rows
@@ -2807,14 +2837,14 @@ def _register_notes(registry: Registry) -> None:
         # Её проекты: что она сама завела и над чем работает.
         from ...autonomy.projects import list_projects
 
-        projects = list_projects(conn, only_active=True)[:6]
+        projects = (await run_db(list_projects, conn, only_active=True))[:6]
         project_lines = "\n".join(
             f"- «{item['title']}»: {item.get('goal') or 'цель не названа'}" for item in projects
         ) or "проектов пока нет"
         # Что она сама подметила: её база знаний.
         from ...memory.knowledge import list_records
 
-        notes_rows = list_records(conn, limit=6)
+        notes_rows = await run_db(list_records, conn, limit=6)
         knowledge_lines = "\n".join(
             f"- {item['title']}" for item in notes_rows
         ) or "пока ничего"
@@ -3217,17 +3247,19 @@ def _register_screen(registry: Registry) -> None:
         router = context.get("router")
         if router is None:
             return {"ok": False, "reason": "нечем смотреть"}
-        origin_x, origin_y, virtual_width, virtual_height = virtual_screen()
+        origin_x, origin_y, virtual_width, virtual_height = await asyncio.to_thread(
+            virtual_screen
+        )
         region: tuple[int, int, int, int] | None = None
         window_title = ""
         wide = False
         want = window.strip()
         if want and want.casefold() not in WHOLE_SCREEN_WORDS:
-            found = find_window(want)
+            found = await asyncio.to_thread(find_window, want)
             if found is None:
                 return {"ok": False, "reason": f"окно «{want}» не нашлось"}
             hwnd, window_title = found
-            rect = window_rect(hwnd)
+            rect = await asyncio.to_thread(window_rect, hwnd)
             if rect is None:
                 return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
             region = rect
@@ -3240,7 +3272,7 @@ def _register_screen(registry: Registry) -> None:
                 # Без явного окна берём то, в котором он сейчас работает:
                 # снимок всего рабочего стола (два монитора в ряд) модель
                 # уменьшает до своего размера, и мелкий текст рассыпается.
-                active = active_window_region()
+                active = await asyncio.to_thread(active_window_region)
                 if active is not None:
                     region, window_title = active
                 else:
@@ -3249,7 +3281,9 @@ def _register_screen(registry: Registry) -> None:
         if denied:
             # Личное окно: туда не смотрим, даже по прямой просьбе.
             return {"ok": False, "reason": denied}
-        path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
+        path = await asyncio.to_thread(
+            capture_screen, shot_path(SCREENSHOT_DIR, "shot"), region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         ask = question or (
@@ -3270,7 +3304,7 @@ def _register_screen(registry: Registry) -> None:
         # Текст с экрана читает движок OCR: он не понимает картинку, но буквы
         # достаёт одинаково. Слова от него — настоящие, а всё, чего в списке
         # нет, модель не видела.
-        ocr_text = read_text_in_image(path)
+        ocr_text = await asyncio.to_thread(read_text_in_image, path)
         if ocr_text:
             ask += (
                 "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
@@ -3315,8 +3349,9 @@ def _register_screen(registry: Registry) -> None:
             )
         from ...llm.router import VisionRefused
 
+        frame = await asyncio.to_thread(path.read_bytes)
         try:
-            description = await router.describe_image("vision", path.read_bytes(), ask)
+            description = await router.describe_image("vision", frame, ask)
         except VisionRefused:
             # Честный отказ: не выдаём его за описание и не делаем вид, что
             # кадр пуст. Она скажет, что не разглядела.
@@ -3348,7 +3383,7 @@ def _register_screen(registry: Registry) -> None:
                 "если не уверена в слове — так и напиши «не уверена»."
             )
             try:
-                fixed = await router.describe_image("vision", path.read_bytes(), hint)
+                fixed = await router.describe_image("vision", frame, hint)
             except Exception as exc:  # noqa: BLE001 - останется первый ответ
                 log.info("Перечитать кадр с подсказкой не вышло: %s", exc)
                 fixed = ""
@@ -3372,7 +3407,7 @@ def _register_screen(registry: Registry) -> None:
             # Личные окна в список не попадают: их названия — тоже личное.
             "windows": [
                 str(item.get("title") or "")
-                for item in list_windows(limit=12)
+                for item in await asyncio.to_thread(list_windows, limit=12)
                 if not privacy.is_private_title(str(item.get("title") or ""))
             ],
         }
@@ -3381,7 +3416,7 @@ def _register_screen(registry: Registry) -> None:
         parts = await _split_into_parts(
             router,
             conn,
-            path.read_bytes(),
+            frame,
             ask=question,
             source="screen.look",
             source_path=str(path),
@@ -3438,22 +3473,24 @@ def _register_screen(registry: Registry) -> None:
         window_title = ""
         want = str(window or "").strip()
         if want and want.casefold() not in WHOLE_SCREEN_WORDS:
-            found = find_window(want)
+            found = await asyncio.to_thread(find_window, want)
             if found is None:
                 return {"ok": False, "reason": f"окно «{want}» не нашлось"}
             hwnd, window_title = found
-            region = window_rect(hwnd)
+            region = await asyncio.to_thread(window_rect, hwnd)
             if region is None:
                 return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
         else:
-            active = active_window_region()
+            active = await asyncio.to_thread(active_window_region)
             if active is not None:
                 region, window_title = active
 
         denied = privacy.refusal_reason(region=region, title=window_title)
         if denied:
             return {"ok": False, "reason": denied}
-        path = capture_screen(shot_path(SCREENSHOT_DIR, "scene"), region=region)
+        path = await asyncio.to_thread(
+            capture_screen, shot_path(SCREENSHOT_DIR, "scene"), region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         ask = (
@@ -3473,7 +3510,7 @@ def _register_screen(registry: Registry) -> None:
         if window_title:
             ask += f"\n\nЭто снимок окна «{window_title}»."
         try:
-            data = path.read_bytes()
+            data = await asyncio.to_thread(path.read_bytes)
             if hasattr(router, "describe_image_result"):
                 result = await router.describe_image_result(
                     "vision_precise", data, ask, require_scene=True
@@ -3558,17 +3595,17 @@ def _register_screen(registry: Registry) -> None:
             # «Весь экран» — это не имя окна: значит, снимок всего рабочего стола.
             want = ""
         if want:
-            found = find_window(want)
+            found = await asyncio.to_thread(find_window, want)
             if found is None:
                 return {"ok": False, "reason": f"окно «{want}» не нашлось"}
             _, title = found
-            rect = window_rect(found[0])
+            rect = await asyncio.to_thread(window_rect, found[0])
             if rect is None:
                 return {"ok": False, "reason": f"окно «{title}» не показать нечем"}
             region = rect
         elif int(width) > 0 and int(height) > 0:
             # Обрезка: кусок экрана в его пикселях.
-            left, top, screen_w, screen_h = virtual_screen()
+            left, top, screen_w, screen_h = await asyncio.to_thread(virtual_screen)
             x0 = max(int(x), left)
             y0 = max(int(y), top)
             x1 = min(int(x) + int(width), left + screen_w)
@@ -3579,7 +3616,9 @@ def _register_screen(registry: Registry) -> None:
         denied = privacy.refusal_reason(region=region, title=title)
         if denied:
             return {"ok": False, "reason": denied}
-        path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
+        path = await asyncio.to_thread(
+            capture_screen, shot_path(SCREENSHOT_DIR, "shot"), region=region
+        )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
         result: dict[str, Any] = {"ok": True, "image": str(path)}
@@ -3821,7 +3860,7 @@ def _register_screen(registry: Registry) -> None:
 
         windows = [
             item
-            for item in list_windows(limit=20)
+            for item in await asyncio.to_thread(list_windows, limit=20)
             if not privacy.is_private_title(str(item.get("title") or ""))
         ]
         return {
@@ -3871,10 +3910,10 @@ def _register_control(registry: Registry) -> None:
         denied = _control_denied("apps.focus", ctx)
         if denied:
             return {"ok": False, "reason": denied}
-        result = focus_window(title)
+        result = await asyncio.to_thread(focus_window, title)
         if not result.get("ok"):
             return result
-        result["active_window"] = active_window_title()
+        result["active_window"] = await asyncio.to_thread(active_window_title)
         return result
 
     @registry.tool(
@@ -3922,7 +3961,7 @@ def _register_control(registry: Registry) -> None:
                 "reason": f"«{app}» не в списке разрешённых",
                 "allowed": allowed,
             }
-        return launch_app(name, launch_commands(policy))
+        return await asyncio.to_thread(launch_app, name, launch_commands(policy))
 
     @registry.tool(
         "input.type",
@@ -3956,15 +3995,15 @@ def _register_control(registry: Registry) -> None:
         if window:
             # Окно указано — печатаем только в него. Не переключились: печатать
             # нельзя, иначе текст уйдёт туда, куда человек не ждёт.
-            focused = focus_window(window)
+            focused = await asyncio.to_thread(focus_window, window)
             if not focused.get("ok"):
                 return {
                     "ok": False,
                     "reason": focused.get("reason") or "не переключилась",
-                    "active_window": active_window_title(),
+                    "active_window": await asyncio.to_thread(active_window_title),
                 }
-        result = type_text(text)
-        result["active_window"] = active_window_title()
+        result = await asyncio.to_thread(type_text, text)
+        result["active_window"] = await asyncio.to_thread(active_window_title)
         return result
 
     @registry.tool(
@@ -4014,8 +4053,10 @@ def _register_control(registry: Registry) -> None:
         denied = _control_denied("input.click", ctx)
         if denied:
             return {"ok": False, "reason": denied}
-        result = click(int(x), int(y), button=button, window=window, space=space)
-        result["active_window"] = active_window_title()
+        result = await asyncio.to_thread(
+            click, int(x), int(y), button=button, window=window, space=space
+        )
+        result["active_window"] = await asyncio.to_thread(active_window_title)
         return result
 
     @registry.tool(
@@ -4039,8 +4080,8 @@ def _register_control(registry: Registry) -> None:
         denied = _control_denied("input.key", ctx)
         if denied:
             return {"ok": False, "reason": denied}
-        result = press_key(key)
-        result["active_window"] = active_window_title()
+        result = await asyncio.to_thread(press_key, key)
+        result["active_window"] = await asyncio.to_thread(active_window_title)
         return result
 
 

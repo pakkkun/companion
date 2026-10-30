@@ -20,8 +20,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..config import AppConfig
-from ..db.db import get_kv, set_kv, transaction
-from ..dialogue import Dialogue
+from ..db.db import get_kv, run_db, set_kv, transaction
+from ..dialogue import STOP_REPLY, Dialogue
 from ..memory import store
 from .attachments import (
     Attachment,
@@ -518,11 +518,11 @@ class DiscordCompanion:
             last_message_id = str(channel.get("last_message_id") or "")
             if not channel_id or not last_message_id:
                 continue
-            known = self._last_seen_id(channel_id)
+            known = await self._seen_id(channel_id)
             if known <= 0:
                 # Эту беседу она ещё не читала: всё, что там есть, — просто
                 # история, а не новости.
-                self._remember_id(channel_id, last_message_id)
+                await self._remember_id(channel_id, last_message_id)
                 continue
             try:
                 if int(last_message_id) <= known:
@@ -547,7 +547,7 @@ class DiscordCompanion:
             guild_id = str(channel.get("guild_id") or "")
             if guild_id:
                 self._channel_guild[channel_id] = guild_id
-            known = self._last_seen_id(channel_id)
+            known = await self._seen_id(channel_id)
             if known <= 0:
                 # Канал, который она ещё не читала: всё, что там было, — это
                 # история. Но призыв, случившийся только что, пропускать нельзя.
@@ -607,7 +607,7 @@ class DiscordCompanion:
         )
         # Канал, который она видит впервые, — это история целиком. Призыв,
         # случившийся совсем недавно, — уже к ней.
-        first_sight = self._last_seen_id(channel_id) <= 0
+        first_sight = await self._seen_id(channel_id) <= 0
         # Контекст накапливается по ходу: что было до тега — это часть пачки.
         context: list[dict[str, Any]] = []
         for message in ordered:
@@ -620,10 +620,10 @@ class DiscordCompanion:
             attachments = from_message(message)
             mentioned = self._is_mention(text)
             is_own = bool(self._user_id) and author_id == self._user_id
-            if message_id and not self._already_seen(channel_id, message_id):
+            if message_id and not await self._seen_message(channel_id, message_id):
                 # Считали: что бы это ни было, повторно не переберём. Свои
                 # сообщения тоже — иначе опрос всё время перечитывал бы их.
-                self._remember_id(channel_id, message_id)
+                await self._remember_id(channel_id, message_id)
                 if (text or attachments) and not is_own and not author.get("bot"):
                     if mentioned and first_sight and not self._is_recent(
                         message, grace_seconds
@@ -859,11 +859,11 @@ class DiscordCompanion:
             # читает сама, когда захочет, и отвечает там сама.
             log.info("Discord: сообщение из серверного канала (%s) — в чат не несу", channel_id)
             return
-        if self._already_seen(channel_id, str(data.get("id") or "")):
+        if await self._seen_message(channel_id, str(data.get("id") or "")):
             return
         # Запоминаем ДО обработки: если отправка сорвётся, она всё равно уже
         # прочитала это сообщение, и перезапуск не должен начать переписку заново.
-        self._remember_id(channel_id, str(data.get("id") or ""))
+        await self._remember_id(channel_id, str(data.get("id") or ""))
         await self._process_incoming(
             channel_id,
             text,
@@ -906,10 +906,10 @@ class DiscordCompanion:
         if not mentioned and not in_context and not self._is_allowed_name(author):
             log.info("Discord: сообщение от постороннего (%s) — пропускаю", author or "?")
             return
-        if self._already_seen(channel_id, str(data.get("id") or "")):
+        if await self._seen_message(channel_id, str(data.get("id") or "")):
             return
         # Как и в шлюзе: прочитано — значит прочитано, даже если ответ не ушёл.
-        self._remember_id(channel_id, str(data.get("id") or ""))
+        await self._remember_id(channel_id, str(data.get("id") or ""))
         if has_media and not attachments:
             # В окне видно картинку, но адрес ещё не подставился. API знает
             # настоящее вложение; без этого сообщение с одной картинкой
@@ -1055,7 +1055,15 @@ class DiscordCompanion:
             return False
         return value > 0 and value <= self._last_seen_id(channel_id)
 
-    def _remember_id(self, channel_id: str, message_id: str) -> None:
+    async def _seen_id(self, channel_id: str) -> int:
+        """Номер последнего прочитанного сообщения. Чтение базы — вне цикла."""
+        return await run_db(self._last_seen_id, channel_id)
+
+    async def _seen_message(self, channel_id: str, message_id: str) -> bool:
+        """Видела ли она это сообщение. Чтение базы — вне цикла."""
+        return await run_db(self._already_seen, channel_id, message_id)
+
+    def _remember_id_sync(self, channel_id: str, message_id: str) -> None:
         """Запомнить, что это сообщение она уже прочитала."""
         try:
             value = int(message_id)
@@ -1071,6 +1079,10 @@ class DiscordCompanion:
                 set_kv(conn, f"{LAST_ID_KEY}:{channel_id}", str(value))
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не запомнила номер сообщения: %s", exc)
+
+    async def _remember_id(self, channel_id: str, message_id: str) -> None:
+        """Запомнить прочитанное сообщение. Запись идёт в поток БД."""
+        await run_db(self._remember_id_sync, channel_id, message_id)
 
     async def _process_incoming(
         self,
@@ -1097,8 +1109,13 @@ class DiscordCompanion:
         о какой картинке речь.
         """
         self._last_chat = (channel_id, time.time())
-        self._remember_chat(channel_id)
+        await self._remember_chat(channel_id)
         log.info("Discord: новое сообщение, канал %s", channel_id)
+        # «Стоп» ловим сразу, не дожидаясь тишины: иначе остановка пришла бы
+        # после того, как ход и так закончился, и ничего бы не остановила.
+        if self._is_stop(text):
+            await self._stop_turn(channel_id)
+            return
         self._incoming.setdefault(channel_id, []).append(text)
         # Чьи это слова: по этому флагу они разрешают печатать и нажимать.
         self._incoming_owner.setdefault(channel_id, []).append(bool(owner))
@@ -1252,6 +1269,25 @@ class DiscordCompanion:
             channel_id, texts, mention, author_id, picture=picture, owner=owner
         )
 
+    def _is_stop(self, text: str) -> bool:
+        """Слово остановки — ровно то, что им названо в конфиге."""
+        word = (getattr(self.config.tools, "stop_word", "") or "").strip().casefold()
+        if not word:
+            return False
+        return str(text or "").strip().casefold() == word
+
+    async def _stop_turn(self, channel_id: str) -> None:
+        """Остановить её текущий ход в этой беседе."""
+        dialogue = getattr(self, "dialogue", None)
+        stopped = False
+        if dialogue is not None and hasattr(dialogue, "stop"):
+            stopped = bool(dialogue.stop(CHANNEL_NAME, self.chat_id(channel_id)))
+        await self._send(channel_id, STOP_REPLY, chat_id=self.chat_id(channel_id))
+        log.info(
+            "Discord: %s",
+            "ход остановлен" if stopped else "останавливать было нечего",
+        )
+
     async def _answer(
         self,
         channel_id: str,
@@ -1263,10 +1299,6 @@ class DiscordCompanion:
     ) -> None:
         """Диалог, ответ, доставка."""
         text = "\n".join(texts)
-        stop_word = (getattr(self.config.tools, "stop_word", "") or "").strip().lower()
-        if stop_word and any(item.strip().lower() == stop_word for item in texts):
-            await self._send(channel_id, "Остановилась.", chat_id=self.chat_id(channel_id))
-            return
 
         typing = asyncio.create_task(self._typing_loop(channel_id))
         try:
@@ -1472,8 +1504,10 @@ class DiscordCompanion:
                 "Discord: отправка отложена — Discord ограничил аккаунт, ждём ещё %d мин",
                 wait,
             )
-            reply_id = self._last_reply_id(chat_id)
-            self._mark_not_delivered(chat_id, "Discord ограничил отправку, ждём", reply_id)
+            reply_id = await self._reply_id(chat_id)
+            await self._mark_not_delivered(
+                chat_id, "Discord ограничил отправку, ждём", reply_id
+            )
             self._queue_pending(channel_id, text, chat_id, reply_id)
             return False
         if force and self._restricted_until > time.time():
@@ -1504,8 +1538,8 @@ class DiscordCompanion:
                 # выгляделала бы отправленной.
                 reason = browser_reason or "писать нечем"
                 log.warning("Discord: %s — сообщение не доставлено", reason)
-                reply_id = self._last_reply_id(chat_id)
-                self._mark_not_delivered(chat_id, reason, reply_id)
+                reply_id = await self._reply_id(chat_id)
+                await self._mark_not_delivered(chat_id, reason, reply_id)
                 self._queue_pending(channel_id, text, chat_id, reply_id)
                 return False
 
@@ -1523,7 +1557,7 @@ class DiscordCompanion:
                     break
                 except DiscordPrivateMessagesRestricted as exc:
                     log.error("Discord: %s", exc)
-                    self._restrict_until(time.time() + RESTRICTED_COOLDOWN_SECONDS)
+                    await self._restrict_until(time.time() + RESTRICTED_COOLDOWN_SECONDS)
                     reason = "Discord ограничил отправку личных сообщений"
                     break
                 except DiscordApiError as exc:
@@ -1532,8 +1566,8 @@ class DiscordCompanion:
                     break
 
             if reason:
-                reply_id = self._last_reply_id(chat_id)
-                self._mark_not_delivered(chat_id, reason, reply_id)
+                reply_id = await self._reply_id(chat_id)
+                await self._mark_not_delivered(chat_id, reason, reply_id)
                 self._queue_pending(channel_id, text, chat_id, reply_id)
                 return False
             return True
@@ -1598,7 +1632,7 @@ class DiscordCompanion:
             return False
         self._pending.pop(0)
         log.info("Discord: отправила то, что раньше не дошло")
-        self._mark_delivered(item["chat_id"], item.get("message_id"))
+        await self._mark_delivered(item["chat_id"], item.get("message_id"))
         return True
 
     async def _wait_send_slot(self) -> None:
@@ -1647,28 +1681,30 @@ class DiscordCompanion:
         except DiscordBrowserCaptcha as exc:
             # Проверку решает человек в окне: кодом это не обойти и не нужно.
             log.error("Discord: %s — реши её в открытом окне", exc)
-            self._mark_not_delivered(chat_id, "требуется подтверждение в окне браузера")
+            await self._mark_not_delivered(
+                chat_id, "требуется подтверждение в окне браузера"
+            )
             return ""
         except DiscordMessageNotDelivered as exc:
             # Аккаунт ограничен: сообщение показано, но не отправлено. Ждём
             # долго и не стучимся — частые попытки Discord считает за спам.
             log.error("Discord: %s", exc)
-            self._restrict_until(time.time() + NOT_DELIVERED_COOLDOWN_SECONDS)
-            self._mark_not_delivered(chat_id, "Discord ограничил аккаунт, ждёт")
+            await self._restrict_until(time.time() + NOT_DELIVERED_COOLDOWN_SECONDS)
+            await self._mark_not_delivered(chat_id, "Discord ограничил аккаунт, ждёт")
             return ""
         except DiscordBrowserError as exc:
             log.error("Discord: окно браузера не справилось: %s", exc)
-            self._mark_not_delivered(chat_id, f"окно браузера: {exc}")
+            await self._mark_not_delivered(chat_id, f"окно браузера: {exc}")
             return ""
         except Exception as exc:  # noqa: BLE001 - окно могли закрыть посреди набора
             log.error("Discord: не отправила: %s", exc)
-            self._mark_not_delivered(chat_id, "окно браузера не справилось")
+            await self._mark_not_delivered(chat_id, "окно браузера не справилось")
             return ""
         message_id = str(message.get("id") or "")
         log.info("Discord: отправила через окно браузера (сообщение %s)", message_id or "—")
         return message_id
 
-    def _mark_not_delivered(
+    def _mark_not_delivered_sync(
         self, chat_id: str | None, reason: str, message_id: int | None = None
     ) -> None:
         """Отметить в памяти, что реплика не дошла: молчать об этом нельзя."""
@@ -1685,7 +1721,13 @@ class DiscordCompanion:
         except Exception as exc:  # noqa: BLE001 - пометка не должна ронять канал
             log.warning("Discord: не смогла отметить недоставленное (%s): %s", type(exc).__name__, exc)
 
-    def _mark_delivered(self, chat_id: str | None, message_id: int | None = None) -> None:
+    async def _mark_not_delivered(
+        self, chat_id: str | None, reason: str, message_id: int | None = None
+    ) -> None:
+        """Пометка о недоставке. Запись идёт в поток БД."""
+        await run_db(self._mark_not_delivered_sync, chat_id, reason, message_id)
+
+    def _mark_delivered_sync(self, chat_id: str | None, message_id: int | None = None) -> None:
         """Реплика всё-таки ушла — пометка о недоставленности лишняя."""
         if not chat_id:
             return
@@ -1697,6 +1739,10 @@ class DiscordCompanion:
                 store.mark_delivered(conn, CHANNEL_NAME, chat_id, message_id=message_id)
         except Exception as exc:  # noqa: BLE001 - пометка не должна ронять канал
             log.warning("Discord: не смогла снять пометку о доставке (%s)", type(exc).__name__)
+
+    async def _mark_delivered(self, chat_id: str | None, message_id: int | None = None) -> None:
+        """Снять пометку о недоставке. Запись идёт в поток БД."""
+        await run_db(self._mark_delivered_sync, chat_id, message_id)
 
     def _last_reply_id(self, chat_id: str | None) -> int | None:
         """Id последней её реплики в беседе: пометка должна попасть именно в неё.
@@ -1719,6 +1765,10 @@ class DiscordCompanion:
             log.debug("Discord: не нашла id реплики (%s): %s", type(exc).__name__, exc)
             return None
         return int(row["id"]) if row else None
+
+    async def _reply_id(self, chat_id: str | None) -> int | None:
+        """Id последней её реплики. Чтение базы — вне цикла событий."""
+        return await run_db(self._last_reply_id, chat_id)
 
     async def deliver(self, chat_id: str, text: str, force: bool = False) -> bool:
         """Отправить реплику в беседу Discord.
@@ -2031,7 +2081,7 @@ class DiscordCompanion:
             channel_id = str(picked.get("id") or "")
             if await self.browser.open_chat(channel_id):
                 title = str(picked.get("name") or name)
-                self._remember_chat(channel_id)
+                await self._remember_chat(channel_id)
                 log.info("Discord: переключилась на беседу %s", title)
                 return {"ok": True, "chat": title}
             return {"ok": False, "reason": "не открылась беседа"}
@@ -2132,9 +2182,8 @@ class DiscordCompanion:
                 time.strftime("%H:%M", time.localtime(until)),
             )
 
-    def _restrict_until(self, until: float) -> None:
+    def _restrict_until_sync(self, until: float) -> None:
         """Запомнить, до какого времени Discord не спрашиваем."""
-        self._restricted_until = until
         conn = getattr(self.dialogue, "conn", None)
         if conn is None:
             return
@@ -2143,6 +2192,11 @@ class DiscordCompanion:
                 set_kv(conn, RESTRICTED_UNTIL_KEY, str(int(until)))
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не запомнила ограничение: %s", exc)
+
+    async def _restrict_until(self, until: float) -> None:
+        """Ограничение Discord: помним его и в памяти, и в базе."""
+        self._restricted_until = until
+        await run_db(self._restrict_until_sync, until)
 
     def _restore_last_chat(self) -> None:
         """После перезапуска канал не должен забывать, где шёл разговор.
@@ -2161,7 +2215,7 @@ class DiscordCompanion:
         if channel_id:
             self._last_chat = (channel_id, 0.0)
 
-    def _remember_chat(self, channel_id: str) -> None:
+    def _remember_chat_sync(self, channel_id: str) -> None:
         """Запомнить беседу: после перезапуска канал продолжит с того же места."""
         conn = getattr(self.dialogue, "conn", None)
         if conn is None:
@@ -2171,5 +2225,9 @@ class DiscordCompanion:
                 set_kv(conn, LAST_CHAT_KEY, channel_id)
         except Exception as exc:  # noqa: BLE001
             log.debug("Discord: не запомнила беседу: %s", exc)
+
+    async def _remember_chat(self, channel_id: str) -> None:
+        """Запомнить беседу. Запись идёт в поток БД."""
+        await run_db(self._remember_chat_sync, channel_id)
 
 __all__ = ["DiscordCompanion", "split_message", "MESSAGE_LIMIT"]

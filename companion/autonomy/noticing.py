@@ -19,6 +19,7 @@ import sqlite3
 from datetime import datetime
 from typing import Any
 
+from ..db.db import fetch_all_async
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND
 from ..text import clamp
@@ -256,10 +257,11 @@ class Noticer:
         """Решить, что делать с увиденным. Молчание — тоже решение."""
         facts = [
             str(row["text"])
-            for row in self.conn.execute(
+            for row in await fetch_all_async(
+                self.conn,
                 "SELECT text FROM facts WHERE subject = 'user' AND superseded_by IS NULL "
-                "AND retracted = 0 ORDER BY id DESC LIMIT 8"
-            ).fetchall()
+                "AND retracted = 0 ORDER BY id DESC LIMIT 8",
+            )
         ]
         lines = "\n".join(
             f"- {_when(note.get('age'))}: {note['text']}" for note in notes

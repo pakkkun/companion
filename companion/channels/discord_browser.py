@@ -873,7 +873,7 @@ class DiscordBrowser:
             return False
         from playwright.async_api import async_playwright
 
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.profile_dir.mkdir, parents=True, exist_ok=True)
         self._playwright = await async_playwright().start()
         self._context = await self._playwright.chromium.launch_persistent_context(
             str(self.profile_dir),
