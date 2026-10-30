@@ -7,11 +7,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+import sqlite3
+from typing import TYPE_CHECKING, Any
 
 from ..config import load_memory
 from ..db.db import run_db
 from .store import add_fact, record_activity
+
+if TYPE_CHECKING:
+    from ..llm.router import Router
 
 log = logging.getLogger(__name__)
 
@@ -97,10 +101,12 @@ RUBRIC = """Что записывать: устойчивые факты о нё
 
 
 class FactExtractor:
-    def __init__(self, router) -> None:  # noqa: ANN001 - Router
+    def __init__(self, router: Router) -> None:
         self.router = router
 
-    async def extract(self, conn, messages: list[dict[str, str]]) -> list[dict[str, Any]]:  # noqa: ANN001
+    async def extract(
+        self, conn: sqlite3.Connection, messages: list[dict[str, str]]
+    ) -> list[dict[str, Any]]:
         """Возвращает сохранённые факты. Ошибка модели не должна ломать диалог."""
         if not messages:
             return []
@@ -174,7 +180,7 @@ def _is_transient(text: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_MARKERS)
 
 
-def _known_facts(conn, limit: int = 15) -> str:
+def _known_facts(conn: sqlite3.Connection, limit: int = 15) -> str:
     """Что она уже знает: чтобы не записывать одно и то же второй раз."""
     rows = conn.execute(
         "SELECT text FROM facts WHERE superseded_by IS NULL AND retracted = 0 "

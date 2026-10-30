@@ -63,7 +63,7 @@ class _Failing:
     def __init__(self, error: Exception) -> None:
         self.error = error
 
-    async def complete(self, messages, params=None):  # noqa: ANN001, ARG002
+    async def complete(self, messages, params=None):
         raise self.error
 
 
@@ -74,14 +74,14 @@ class _Text:
         self.text = text
         self.last_served_by = ""
 
-    async def complete(self, messages, params=None):  # noqa: ANN001, ARG002
+    async def complete(self, messages, params=None):
         return self.text
 
 
 def _wire(monkeypatch, client) -> None:
     monkeypatch.setattr(
         "companion.llm.router.build_client",
-        lambda spec, key, timeout: client,  # noqa: ARG005
+        lambda spec, key, timeout: client,
     )
 
 

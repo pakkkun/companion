@@ -9,12 +9,15 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..config import load_limits
 from ..empathy import PERSON_LABELS, detect_his_state
 from ..text import clamp
 from .core import EMOTIONS, heuristic_deltas
+
+if TYPE_CHECKING:
+    from ..llm.router import Router
 
 log = logging.getLogger(__name__)
 
@@ -130,7 +133,7 @@ def _user_signal(text: str) -> tuple[float, float]:
 class Appraiser:
     """Оценивает реплику пользователя. Модель — основной путь, эвристика — запасной."""
 
-    def __init__(self, router) -> None:  # noqa: ANN001 - Router
+    def __init__(self, router: Router) -> None:
         self.router = router
 
     async def evaluate(

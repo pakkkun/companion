@@ -83,7 +83,7 @@ def test_a_turn_from_another_process_is_not_lost(tmp_path, monkeypatch):
         original_read = SessionRegistry._read
         delay = threading.Event()
 
-        def slow_read(self, channel, chat_id):  # noqa: ANN001, ANN202
+        def slow_read(self, channel, chat_id):
             data = original_read(self, channel, chat_id)
             if threading.current_thread().name == "first-turn":
                 delay.set()

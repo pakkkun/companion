@@ -42,7 +42,7 @@ def test_schema_created(db: sqlite3.Connection):
     names = {
         row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
-    assert EXPECTED_TABLES <= names
+    assert names >= EXPECTED_TABLES
 
 
 def test_message_roundtrip_keeps_state(db: sqlite3.Connection):
@@ -71,13 +71,12 @@ def test_fts_index_follows_messages(db: sqlite3.Connection):
 
 
 def test_transaction_rolls_back(db: sqlite3.Connection):
-    with pytest.raises(RuntimeError):
-        with transaction(db):
-            db.execute(
-                "INSERT INTO messages(ts, channel, chat_id, role, text) "
-                "VALUES (datetime('now'), 'web', 'local', 'user', 'не должно сохраниться')"
-            )
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), transaction(db):
+        db.execute(
+            "INSERT INTO messages(ts, channel, chat_id, role, text) "
+            "VALUES (datetime('now'), 'web', 'local', 'user', 'не должно сохраниться')"
+        )
+        raise RuntimeError("boom")
     count = db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
     assert count == 0
 
@@ -100,13 +99,12 @@ def test_nested_transaction_keeps_outer_changes(db: sqlite3.Connection):
             "INSERT INTO messages(ts, channel, chat_id, role, text) "
             "VALUES (datetime('now'), 'web', 'local', 'user', 'внешнее')"
         )
-        with pytest.raises(RuntimeError):
-            with transaction(db):
-                db.execute(
-                    "INSERT INTO messages(ts, channel, chat_id, role, text) "
-                    "VALUES (datetime('now'), 'web', 'local', 'user', 'внутреннее')"
-                )
-                raise RuntimeError("внутренний блок упал")
+        with pytest.raises(RuntimeError), transaction(db):
+            db.execute(
+                "INSERT INTO messages(ts, channel, chat_id, role, text) "
+                "VALUES (datetime('now'), 'web', 'local', 'user', 'внутреннее')"
+            )
+            raise RuntimeError("внутренний блок упал")
     texts = [row["text"] for row in db.execute("SELECT text FROM messages")]
     assert texts == ["внешнее"]
 
@@ -122,10 +120,10 @@ class _BrokenCommit:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def __getattr__(self, name: str):  # noqa: ANN401 - прокси к соединению
+    def __getattr__(self, name: str):  # прокси к соединению - прокси к соединению
         return getattr(self._conn, name)
 
-    def execute(self, sql: str, *args, **kwargs):  # noqa: ANN002, ANN003
+    def execute(self, sql: str, *args, **kwargs):
         if str(sql).strip().upper().startswith("COMMIT"):
             raise sqlite3.OperationalError("commit не прошёл")
         return self._conn.execute(sql, *args, **kwargs)
@@ -134,12 +132,11 @@ class _BrokenCommit:
 def test_failed_commit_rolls_back(db: sqlite3.Connection):
     """Ошибка COMMIT откатывает изменения и не оставляет транзакцию открытой."""
     broken = _BrokenCommit(db)
-    with pytest.raises(sqlite3.OperationalError):
-        with transaction(broken):
-            db.execute(
-                "INSERT INTO messages(ts, channel, chat_id, role, text) "
-                "VALUES (datetime('now'), 'web', 'local', 'user', 'не должно сохраниться')"
-            )
+    with pytest.raises(sqlite3.OperationalError), transaction(broken):
+        db.execute(
+            "INSERT INTO messages(ts, channel, chat_id, role, text) "
+            "VALUES (datetime('now'), 'web', 'local', 'user', 'не должно сохраниться')"
+        )
     count = db.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
     assert count == 0
     assert not db.in_transaction

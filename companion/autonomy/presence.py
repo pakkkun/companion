@@ -10,9 +10,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..machine import sensors
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
 
 log = logging.getLogger(__name__)
 
@@ -20,7 +23,7 @@ log = logging.getLogger(__name__)
 AWAY_SECONDS = 900.0
 
 
-def presence(config, *, away_seconds: float = AWAY_SECONDS) -> dict[str, Any]:  # noqa: ANN001
+def presence(config: AppConfig, *, away_seconds: float = AWAY_SECONDS) -> dict[str, Any]:
     """Срез: сидит ли он сейчас за компьютером.
 
     Если сенсоры молчат, считаем, что он рядом: лишняя реплика лучше тишины.

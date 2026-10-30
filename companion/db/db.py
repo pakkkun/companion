@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import itertools
 import logging
@@ -143,10 +144,8 @@ def load_vec_extension(conn: sqlite3.Connection) -> bool:
         log.debug("sqlite-vec не загрузился: %s", exc)
         return False
     finally:
-        try:
+        with contextlib.suppress(AttributeError, sqlite3.NotSupportedError):
             conn.enable_load_extension(False)
-        except (AttributeError, sqlite3.NotSupportedError):
-            pass
     return True
 
 

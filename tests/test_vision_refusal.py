@@ -49,7 +49,7 @@ class FakeClient:
         self.last_served_by = served_by
         self.calls = calls if calls is not None else []
 
-    async def complete(self, messages, params=None):  # noqa: ANN001
+    async def complete(self, messages, params=None):
         self.calls.append({"alias": self.spec.alias, "messages": messages, "params": params or {}})
         if len(self.answers) > 1:
             return self.answers.pop(0)
@@ -57,7 +57,7 @@ class FakeClient:
 
 
 def _wire(monkeypatch, clients: dict[str, FakeClient]) -> None:
-    def build(spec, key, timeout):  # noqa: ANN001, ARG001
+    def build(spec, key, timeout):
         return clients[spec.alias]
 
     monkeypatch.setattr("companion.llm.router.build_client", build)

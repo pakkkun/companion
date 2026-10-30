@@ -11,17 +11,21 @@ import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..core.clock import db_ts
 from ..db.db import execute_async, fetch_one_async, run_db
 from .disk import warn_if_heavy
 
+if TYPE_CHECKING:
+    from ..config import AppConfig
+    from ..llm.router import Router
+
 log = logging.getLogger(__name__)
 
 
 class Dreamer:
-    def __init__(self, config, conn: sqlite3.Connection, router) -> None:  # noqa: ANN001
+    def __init__(self, config: AppConfig, conn: sqlite3.Connection, router: Router) -> None:
         self.config = config
         self.conn = conn
         self.router = router

@@ -37,7 +37,7 @@ class _Router:
     def __init__(self) -> None:
         self.prompts: list[str] = []
 
-    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
+    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:
         self.prompts.append(prompt)
         return "окно"
 
@@ -50,7 +50,7 @@ def _patch_capture(monkeypatch, tmp_path):
     shot.write_bytes(b"\x89PNG\r\n\x1a\n")
     seen: dict[str, object] = {}
 
-    def _capture(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена снимка
+    def _capture(dest, **kwargs):  # подмена снимка - подмена снимка
         seen.update(kwargs)
         seen["dest"] = dest
         return shot

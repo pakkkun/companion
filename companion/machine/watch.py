@@ -103,7 +103,7 @@ UNCLEAR_MARKERS = (
 )
 
 
-def watch_mode(conn: Any) -> dict[str, Any]:  # noqa: ANN401 - sqlite3.Connection
+def watch_mode(conn: Any) -> dict[str, Any]:  # sqlite3.Connection
     """Включён ли режим слежения, до какого времени и за каким окном."""
     if conn is None:
         return {"on": False, "until": 0.0, "window": ""}
@@ -124,7 +124,7 @@ def watch_mode(conn: Any) -> dict[str, Any]:  # noqa: ANN401 - sqlite3.Connectio
 
 
 def set_watch_mode(
-    conn: Any,  # noqa: ANN401 - sqlite3.Connection
+    conn: Any,  # sqlite3.Connection
     on: bool,
     minutes: float = 30.0,
     window: str = "",
@@ -154,7 +154,7 @@ def set_watch_mode(
 class ScreenWatcher:
     """Она смотрит на его экран — но только когда картинка изменилась."""
 
-    def __init__(self, config: Any, router: Any, conn: Any = None) -> None:  # noqa: ANN401
+    def __init__(self, config: Any, router: Any, conn: Any = None) -> None:
         self.config = config
         self.router = router
         self.conn = conn
@@ -215,10 +215,10 @@ class ScreenWatcher:
 
     # --- правила ------------------------------------------------------------
 
-    def _vision_config(self) -> Any:  # noqa: ANN401
+    def _vision_config(self) -> Any:
         return getattr(self.config, "vision", None)
 
-    def _setting(self, name: str, default: Any) -> Any:  # noqa: ANN401
+    def _setting(self, name: str, default: Any) -> Any:
         vision = self._vision_config()
         if vision is None:
             return default
@@ -719,7 +719,7 @@ class ScreenWatcher:
                     old.unlink(missing_ok=True)
                 except OSError:
                     continue
-        except OSError as exc:  # noqa: BLE001 - чистка не критична
+        except OSError as exc:  # чистка не критична
             log.debug("Старые кадры наблюдения не убраны: %s", exc)
 
 

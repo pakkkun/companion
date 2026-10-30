@@ -66,7 +66,7 @@ class _Router:
         self.error = error
         self.calls: list[tuple[str, list, dict]] = []
 
-    async def structured(self, role, messages, schema):  # noqa: ANN001
+    async def structured(self, role, messages, schema):
         self.calls.append((role, messages, schema))
         if self.error is not None:
             raise self.error

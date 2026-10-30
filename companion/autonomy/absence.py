@@ -15,6 +15,10 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..llm.router import Router
 
 log = logging.getLogger(__name__)
 
@@ -220,7 +224,7 @@ def read_absence(
 
 
 async def judge_absence(
-    router,  # noqa: ANN001 - Router
+    router: Router,
     ctx: AbsenceContext,
     *,
     name: str = "",

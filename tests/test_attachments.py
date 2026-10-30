@@ -25,7 +25,7 @@ class FakeRouter:
         self.seen: list[bytes] = []
         self.roles: list[str] = []
 
-    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
+    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:
         self.seen.append(image)
         self.roles.append(role)
         return self.answer
@@ -219,7 +219,7 @@ async def test_picture_is_described_in_words(monkeypatch, tmp_path):
     """Картинка превращается в текст: он остаётся в истории разговора."""
     monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
 
-    async def fake_fetch(url, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_fetch(url, **kwargs):
         return PNG, "image/png"
 
     monkeypatch.setattr(att, "fetch_image", fake_fetch)
@@ -248,7 +248,7 @@ async def test_picture_comes_to_the_model_itself(monkeypatch, tmp_path):
     """Картинка уходит в модель целиком: она смотрит сама, а не читает пересказ."""
     monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
 
-    async def fake_fetch(url, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_fetch(url, **kwargs):
         return PNG, "image/png"
 
     monkeypatch.setattr(att, "fetch_image", fake_fetch)
@@ -298,7 +298,7 @@ async def test_silent_model_leaves_no_invention(monkeypatch, tmp_path):
     """Модель молчит — значит, описывать нечего. Выдумывать нельзя."""
     monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
 
-    async def fake_fetch(url, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_fetch(url, **kwargs):
         return PNG, "image/png"
 
     monkeypatch.setattr(att, "fetch_image", fake_fetch)
@@ -356,7 +356,7 @@ async def test_image_look_tool_describes_the_picture(monkeypatch, tmp_path):
 
     monkeypatch.setattr(att, "ATTACHMENT_DIR", str(tmp_path / "attachments"))
 
-    async def fake_fetch(url, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_fetch(url, **kwargs):
         return PNG, "image/png"
 
     monkeypatch.setattr(att, "fetch_image", fake_fetch)

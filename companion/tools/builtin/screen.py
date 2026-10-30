@@ -129,7 +129,232 @@ def _named_block(text: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+async def _screen_pick_region(want: str) -> dict[str, Any]:
+    """Область снимка: окно по имени, активное окно или весь экран.
+
+    Возвращает либо {"error": причина}, либо область, заголовок окна и признак
+    широкого снимка.
+    """
+    from ...machine.screen import active_window_region, find_window, window_rect
+
+    region: tuple[int, int, int, int] | None = None
+    window_title = ""
+    wide = False
+    if want and want.casefold() not in WHOLE_SCREEN_WORDS:
+        found = await asyncio.to_thread(find_window, want)
+        if found is None:
+            return {"error": f"окно «{want}» не нашлось"}
+        hwnd, window_title = found
+        rect = await asyncio.to_thread(window_rect, hwnd)
+        if rect is None:
+            return {"error": f"окно «{window_title}» не показать нечем"}
+        region = rect
+    elif want:
+        # Попросили весь экран — так и делаем, но помечаем снимок
+        # как ненадёжный для чтения текста.
+        wide = True
+    else:
+        # Без явного окна берём то, в котором он сейчас работает:
+        # снимок всего рабочего стола (два монитора в ряд) модель
+        # уменьшает до своего размера, и мелкий текст рассыпается.
+        active = await asyncio.to_thread(active_window_region)
+        if active is not None:
+            region, window_title = active
+        else:
+            wide = True
+    return {"region": region, "title": window_title, "wide": wide}
+
+
+async def _screen_pick_scene_region(want: str) -> dict[str, Any]:
+    """Область снимка для сцены: окно по имени или активное окно.
+
+    «Весь экран» здесь как пустое окно: сцена снимает то, что перед глазами.
+    """
+    from ...machine.screen import active_window_region, find_window, window_rect
+
+    region: tuple[int, int, int, int] | None = None
+    window_title = ""
+    if want and want.casefold() not in WHOLE_SCREEN_WORDS:
+        found = await asyncio.to_thread(find_window, want)
+        if found is None:
+            return {"error": f"окно «{want}» не нашлось"}
+        hwnd, window_title = found
+        region = await asyncio.to_thread(window_rect, hwnd)
+        if region is None:
+            return {"error": f"окно «{window_title}» не показать нечем"}
+    else:
+        active = await asyncio.to_thread(active_window_region)
+        if active is not None:
+            region, window_title = active
+    return {"region": region, "title": window_title, "wide": False}
+
+
+def _screen_ask(
+    question: str,
+    *,
+    masked: bool,
+    window_title: str,
+    wide: bool,
+    ocr_text: str,
+) -> str:
+    """Вопрос к модели о кадре: правила честности, OCR и подсказки."""
+    ask = question or (
+        "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
+        "что видно в них и на что это похоже."
+    )
+    # Правило честности — всегда, даже когда вопрос задала она сама:
+    # размытый текст модель додумывает, а потом говорит это как правду.
+    # Про людей — тоже всегда: без одежды описание кадра молчит о том,
+    # что персонаж почти голый.
+    ask = f"{ask}\n\n{READ_SCREEN_RULES}\n\n{PEOPLE_RULES}"
+    if masked:
+        ask += (
+            "\n\nЧасть кадра закрыта чёрным: там личное окно, его содержимое "
+            "тебе не показывают. Про этот кусок ничего не говори и не "
+            "выдумывай, что там было."
+        )
+    # Текст с экрана читает движок OCR: он не понимает картинку, но буквы
+    # достаёт одинаково. Слова от него — настоящие, а всё, чего в списке
+    # нет, модель не видела.
+    if ocr_text:
+        ask += (
+            "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
+            "экрана буквально):\n"
+            f"{ocr_text[:1200]}\n"
+            "Слова отсюда написаны точно как на экране — на них опирайся. "
+            "Движок мог пропустить мелкое или одиночное: если ты отчётливо "
+            "видишь слово, которого в списке нет, напиши его, но добавь, что "
+            "не уверена. Выдумывать то, чего нет ни в списке, ни на экране, "
+            "нельзя."
+        )
+    if window_title:
+        # Чтобы названные ею точки совпали с тем, куда кликает инструмент.
+        ask += (
+            f"\n\nЭто снимок окна «{window_title}» в натуральную величину. "
+            "Точки на нём считаются от левого верхнего угла этого окна."
+        )
+    if wide:
+        ask += (
+            "\n\nЭто широкий снимок всего рабочего стола, а модель уменьшает "
+            "его перед разбором. Мелкий текст на нём может быть нечитаем — "
+            "пиши «неразборчиво» и не называй имён, которых не читаешь."
+        )
+    return ask
+
+
+def _screen_meta(
+    origin_x: int,
+    origin_y: int,
+    virtual_width: int,
+    virtual_height: int,
+    region: tuple[int, int, int, int] | None,
+    window_title: str,
+) -> dict[str, Any]:
+    """Данные о снимке: размеры экрана, масштаб и координаты окна."""
+    from ...machine.screen import capture_scale
+
+    screen: dict[str, Any] = {
+        "width": virtual_width,
+        "height": virtual_height,
+        "left": origin_x,
+        "top": origin_y,
+        # Во сколько раз снимок меньше экрана: по этим координатам можно
+        # потом нажать настоящую кнопку.
+        "scale": round(capture_scale(), 3),
+    }
+    if window_title:
+        # Снимок окна: координаты в нём — от левого верхнего угла окна.
+        screen["window"] = window_title
+        screen["origin"] = [region[0], region[1]] if region else []
+        screen["size"] = [region[2], region[3]] if region else []
+        screen["note"] = (
+            "Снимок только этого окна, в натуральную величину. Точки на нём "
+            "считаются от левого верхнего угла окна: нажимай через "
+            f"input.click с window=«{window_title}» — так надёжнее."
+        )
+    return screen
+
+
+async def _screen_describe(
+    router: Any, frame: bytes, ask: str
+) -> tuple[str, str]:
+    """Описание кадра моделью. Второе значение — причина отказа."""
+    from ...llm.router import VisionRefused
+
+    try:
+        description = await router.describe_image("vision", frame, ask)
+    except VisionRefused:
+        # Честный отказ: не выдаём его за описание и не делаем вид, что
+        # кадр пуст. Она скажет, что не разглядела.
+        return "", "все модели зрения отказались"
+    except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
+        return "", str(exc) or type(exc).__name__
+    return (description or "").strip(), ""
+
+
+async def _screen_verify(
+    router: Any, frame: bytes, ask: str, text: str, known: list[str]
+) -> tuple[str, list[str]]:
+    """Сверка прочитанного: названные серверы и каналы сверяются с настоящими.
+
+    Не совпало — модель перечитывает кадр с подсказкой.
+    """
+    suspects = suspect_names(text, known) if known else []
+    if not suspects:
+        return text, suspects
+    listed = ", ".join(f"«{name}»" for name in suspects[:5])
+    hint = (
+        f"{ask}\n\nТы назвала {listed} — таких здесь нет. Настоящие названия: "
+        f"{'; '.join(known[:12])}. Перечитай кадр и скажи без этих названий; "
+        "если не уверена в слове — так и напиши «не уверена»."
+    )
+    try:
+        fixed = await router.describe_image("vision", frame, hint)
+    except Exception as exc:  # noqa: BLE001 - останется первый ответ
+        log.info("Перечитать кадр с подсказкой не вышло: %s", exc)
+        fixed = ""
+    if fixed:
+        text = str(fixed).strip()
+        suspects = suspect_names(text, known)
+    return text, suspects
+
+
+async def _screen_scene_describe(
+    router: Any, path: Any, ask: str
+) -> tuple[str, str]:
+    """Описание и сцена по кадру. Второе значение — причина отказа."""
+    from ...llm.router import VisionRefused
+
+    try:
+        data = await asyncio.to_thread(path.read_bytes)
+        if hasattr(router, "describe_image_result"):
+            result = await router.describe_image_result(
+                "vision_precise", data, ask, require_scene=True
+            )
+            text = result.text
+        else:
+            text = await router.describe_image("vision_precise", data, ask)
+    except VisionRefused:
+        return "", "все модели зрения отказались"
+    except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
+        return "", str(exc) or type(exc).__name__
+    return str(text or "").strip(), ""
+
+
 def _register_screen(registry: Registry) -> None:
+    """Экран и окна: слежение, взгляд, сцена, снимок, отправка, картинки."""
+    _register_screen_watch(registry)
+    _register_screen_look(registry)
+    _register_screen_scene(registry)
+    _register_screen_capture(registry)
+    _register_screen_send(registry)
+    _register_screen_images(registry)
+    _register_screen_windows(registry)
+
+
+def _register_screen_watch(registry: Registry) -> None:
+    """Режим слежения за экраном."""
+
     @registry.tool(
         "screen.watch",
         "Включить или выключить режим слежения за экраном: снимок каждые "
@@ -193,6 +418,10 @@ def _register_screen(registry: Registry) -> None:
         )
         return current
 
+
+def _register_screen_look(registry: Registry) -> None:
+    """Взгляд на экран: снимок, чтение текста и описание."""
+
     @registry.tool(
         "screen.look",
         "Посмотреть на экран своими глазами и сказать, что там происходит",
@@ -223,15 +452,11 @@ def _register_screen(registry: Registry) -> None:
     ) -> dict[str, Any]:
         from ...machine import privacy
         from ...machine.screen import (
-            active_window_region,
-            capture_scale,
             capture_screen,
-            find_window,
             list_windows,
             read_text_in_image,
             shot_path,
             virtual_screen,
-            window_rect,
         )
         from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
@@ -244,33 +469,12 @@ def _register_screen(registry: Registry) -> None:
         origin_x, origin_y, virtual_width, virtual_height = await asyncio.to_thread(
             virtual_screen
         )
-        region: tuple[int, int, int, int] | None = None
-        window_title = ""
-        wide = False
-        want = window.strip()
-        if want and want.casefold() not in WHOLE_SCREEN_WORDS:
-            found = await asyncio.to_thread(find_window, want)
-            if found is None:
-                return {"ok": False, "reason": f"окно «{want}» не нашлось"}
-            hwnd, window_title = found
-            rect = await asyncio.to_thread(window_rect, hwnd)
-            if rect is None:
-                return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
-            region = rect
-        else:
-            if want:
-                # Попросили весь экран — так и делаем, но помечаем снимок
-                # как ненадёжный для чтения текста.
-                wide = True
-            else:
-                # Без явного окна берём то, в котором он сейчас работает:
-                # снимок всего рабочего стола (два монитора в ряд) модель
-                # уменьшает до своего размера, и мелкий текст рассыпается.
-                active = await asyncio.to_thread(active_window_region)
-                if active is not None:
-                    region, window_title = active
-                else:
-                    wide = True
+        picked = await _screen_pick_region(window.strip())
+        if picked.get("error"):
+            return {"ok": False, "reason": picked["error"]}
+        region = picked["region"]
+        window_title = picked["title"]
+        wide = bool(picked["wide"])
         denied = privacy.refusal_reason(region=region, title=window_title)
         if denied:
             # Личное окно: туда не смотрим, даже по прямой просьбе.
@@ -280,110 +484,40 @@ def _register_screen(registry: Registry) -> None:
         )
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
-        ask = question or (
-            "Что сейчас происходит на экране? Опиши коротко: какие программы открыты, "
-            "что видно в них и на что это похоже."
-        )
-        # Правило честности — всегда, даже когда вопрос задала она сама:
-        # размытый текст модель додумывает, а потом говорит это как правду.
-        # Про людей — тоже всегда: без одежды описание кадра молчит о том,
-        # что персонаж почти голый.
-        ask = f"{ask}\n\n{READ_SCREEN_RULES}\n\n{PEOPLE_RULES}"
-        if privacy.last_masked():
-            ask += (
-                "\n\nЧасть кадра закрыта чёрным: там личное окно, его содержимое "
-                "тебе не показывают. Про этот кусок ничего не говори и не "
-                "выдумывай, что там было."
-            )
+        masked = privacy.last_masked()
         # Текст с экрана читает движок OCR: он не понимает картинку, но буквы
         # достаёт одинаково. Слова от него — настоящие, а всё, чего в списке
         # нет, модель не видела.
         ocr_text = await asyncio.to_thread(read_text_in_image, path)
-        if ocr_text:
-            ask += (
-                "\n\nТекст на картинке, прочитанный движком OCR (буквы сняты с "
-                "экрана буквально):\n"
-                f"{ocr_text[:1200]}\n"
-                "Слова отсюда написаны точно как на экране — на них опирайся. "
-                "Движок мог пропустить мелкое или одиночное: если ты отчётливо "
-                "видишь слово, которого в списке нет, напиши его, но добавь, что "
-                "не уверена. Выдумывать то, чего нет ни в списке, ни на экране, "
-                "нельзя."
-            )
-        if window_title:
-            # Чтобы названные ею точки совпали с тем, куда кликает инструмент.
-            ask += (
-                f"\n\nЭто снимок окна «{window_title}» в натуральную величину. "
-                "Точки на нём считаются от левого верхнего угла этого окна."
-            )
-        if wide:
-            ask += (
-                "\n\nЭто широкий снимок всего рабочего стола, а модель уменьшает "
-                "его перед разбором. Мелкий текст на нём может быть нечитаем — "
-                "пиши «неразборчиво» и не называй имён, которых не читаешь."
-            )
-        screen = {
-            "width": virtual_width,
-            "height": virtual_height,
-            "left": origin_x,
-            "top": origin_y,
-            # Во сколько раз снимок меньше экрана: по этим координатам можно
-            # потом нажать настоящую кнопку.
-            "scale": round(capture_scale(), 3),
-        }
-        if window_title:
-            # Снимок окна: координаты в нём — от левого верхнего угла окна.
-            screen["window"] = window_title
-            screen["origin"] = [region[0], region[1]] if region else []
-            screen["size"] = [region[2], region[3]] if region else []
-            screen["note"] = (
-                "Снимок только этого окна, в натуральную величину. Точки на нём "
-                "считаются от левого верхнего угла окна: нажимай через "
-                f"input.click с window=«{window_title}» — так надёжнее."
-            )
-        from ...llm.router import VisionRefused
-
+        ask = _screen_ask(
+            question,
+            masked=masked,
+            window_title=window_title,
+            wide=wide,
+            ocr_text=ocr_text,
+        )
+        screen = _screen_meta(
+            origin_x,
+            origin_y,
+            virtual_width,
+            virtual_height,
+            region,
+            window_title,
+        )
         frame = await asyncio.to_thread(path.read_bytes)
-        try:
-            description = await router.describe_image("vision", frame, ask)
-        except VisionRefused:
-            # Честный отказ: не выдаём его за описание и не делаем вид, что
-            # кадр пуст. Она скажет, что не разглядела.
+        text, reason = await _screen_describe(router, frame, ask)
+        if reason:
             return {
                 "ok": False,
                 "image": str(path),
                 "description": "",
                 "screen": screen,
-                "reason": "все модели зрения отказались",
+                "reason": reason,
             }
-        except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
-            return {
-                "ok": False,
-                "image": str(path),
-                "description": "",
-                "screen": screen,
-                "reason": str(exc) or type(exc).__name__,
-            }
-        text = (description or "").strip()
         # Сверка прочитанного: названные серверы и каналы сверяются с
         # настоящими. Не совпало — модель перечитывает кадр с подсказкой.
         known = await _known_screen_names(ctx)
-        suspects = suspect_names(text, known) if known else []
-        if suspects:
-            listed = ", ".join(f"«{name}»" for name in suspects[:5])
-            hint = (
-                f"{ask}\n\nТы назвала {listed} — таких здесь нет. Настоящие названия: "
-                f"{'; '.join(known[:12])}. Перечитай кадр и скажи без этих названий; "
-                "если не уверена в слове — так и напиши «не уверена»."
-            )
-            try:
-                fixed = await router.describe_image("vision", frame, hint)
-            except Exception as exc:  # noqa: BLE001 - останется первый ответ
-                log.info("Перечитать кадр с подсказкой не вышло: %s", exc)
-                fixed = ""
-            if fixed:
-                text = str(fixed).strip()
-                suspects = suspect_names(text, known)
+        text, suspects = await _screen_verify(router, frame, ask, text, known)
         result: dict[str, Any] = {
             "ok": True,
             "image": str(path),
@@ -421,6 +555,10 @@ def _register_screen(registry: Registry) -> None:
                 result["parts_summary"] = parts["summary"]
         return result
 
+
+def _register_screen_scene(registry: Registry) -> None:
+    """Сцена по кадру: точное описание и вымышленный рассказ."""
+
     @registry.tool(
         "screen.scene",
         (
@@ -445,15 +583,8 @@ def _register_screen(registry: Registry) -> None:
     async def screen_scene(
         window: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        from ...llm.router import VisionRefused
         from ...machine import privacy
-        from ...machine.screen import (
-            active_window_region,
-            capture_screen,
-            find_window,
-            shot_path,
-            window_rect,
-        )
+        from ...machine.screen import capture_screen, shot_path
         from ...solo import SCREENSHOT_DIR, screenshot_allowed_in
 
         context = ctx or {}
@@ -463,21 +594,12 @@ def _register_screen(registry: Registry) -> None:
         if router is None:
             return {"ok": False, "reason": "нечем смотреть"}
 
-        region: tuple[int, int, int, int] | None = None
-        window_title = ""
         want = str(window or "").strip()
-        if want and want.casefold() not in WHOLE_SCREEN_WORDS:
-            found = await asyncio.to_thread(find_window, want)
-            if found is None:
-                return {"ok": False, "reason": f"окно «{want}» не нашлось"}
-            hwnd, window_title = found
-            region = await asyncio.to_thread(window_rect, hwnd)
-            if region is None:
-                return {"ok": False, "reason": f"окно «{window_title}» не показать нечем"}
-        else:
-            active = await asyncio.to_thread(active_window_region)
-            if active is not None:
-                region, window_title = active
+        picked = await _screen_pick_scene_region(want)
+        if picked.get("error"):
+            return {"ok": False, "reason": picked["error"]}
+        region = picked["region"]
+        window_title = picked["title"]
 
         denied = privacy.refusal_reason(region=region, title=window_title)
         if denied:
@@ -503,29 +625,14 @@ def _register_screen(registry: Registry) -> None:
             )
         if window_title:
             ask += f"\n\nЭто снимок окна «{window_title}»."
-        try:
-            data = await asyncio.to_thread(path.read_bytes)
-            if hasattr(router, "describe_image_result"):
-                result = await router.describe_image_result(
-                    "vision_precise", data, ask, require_scene=True
-                )
-                text = result.text
-            else:
-                text = await router.describe_image("vision_precise", data, ask)
-        except VisionRefused:
+        text, reason = await _screen_scene_describe(router, path, ask)
+        if reason:
             return {
                 "ok": False,
                 "image": str(path),
-                "reason": "все модели зрения отказались",
-            }
-        except Exception as exc:  # noqa: BLE001 - снимок есть, описания нет
-            return {
-                "ok": False,
-                "image": str(path),
-                "reason": str(exc) or type(exc).__name__,
+                "reason": reason,
             }
 
-        text = str(text or "").strip()
         description = _named_block(text, "ОПИСАНИЕ") or text
         scene = _named_block(text, "СЦЕНА")
         return {
@@ -537,6 +644,10 @@ def _register_screen(registry: Registry) -> None:
             # Сцену нельзя путать с увиденным: она вымышлена.
             "scene_is_fiction": True,
         }
+
+
+def _register_screen_capture(registry: Registry) -> None:
+    """Снимок экрана в файл: окно или кусок рабочего стола."""
 
     @registry.tool(
         "screen.capture",
@@ -622,6 +733,10 @@ def _register_screen(registry: Registry) -> None:
             result["window"] = title
         return result
 
+
+def _register_screen_send(registry: Registry) -> None:
+    """Отправка снимка экрана в Discord."""
+
     @registry.tool(
         "screen.send",
         "Отправить снимок экрана в Discord, не видя его самого: файл уходит "
@@ -703,6 +818,16 @@ def _register_screen(registry: Registry) -> None:
             delay_seconds=float(delay_seconds or 0.0),
         )
 
+
+def _register_screen_images(registry: Registry) -> None:
+    """Работа с картинками: разбор на части и взгляд на изображение."""
+    _register_screen_parts(registry)
+    _register_image_look(registry)
+
+
+def _register_screen_parts(registry: Registry) -> None:
+    """Разбор картинки на части."""
+
     @registry.tool(
         "image.parts",
         "Разложить картинку на части: персонаж, место, стиль, предмет, "
@@ -767,6 +892,10 @@ def _register_screen(registry: Registry) -> None:
             "parts": parts.get("parts") or [],
             "skipped": parts.get("skipped") or [],
         }
+
+
+def _register_image_look(registry: Registry) -> None:
+    """Взгляд на картинку: описание и разбор на части."""
 
     @registry.tool(
         "image.look",
@@ -841,6 +970,10 @@ def _register_screen(registry: Registry) -> None:
             if parts.get("summary"):
                 result["parts_summary"] = parts["summary"]
         return result
+
+
+def _register_screen_windows(registry: Registry) -> None:
+    """Список открытых окон компьютера."""
 
     @registry.tool(
         "apps.windows",

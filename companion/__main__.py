@@ -11,11 +11,13 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from .config import load_config, load_env
+from .config import AppConfig, load_config, load_env
 from .core.clock import db_ts
 from .logging_setup import setup_logging
 from .version import __version__
@@ -173,25 +175,31 @@ def _info(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="companion", description="ИИ-компаньон")
-    parser.add_argument("--version", action="version", version=__version__)
-    sub = parser.add_subparsers(dest="command")
-
+def _add_serve_command(sub: Any) -> None:
+    """Команда serve: поднять веб-приложение."""
     p_serve = sub.add_parser("serve", help="запустить веб-приложение")
     p_serve.add_argument("--host")
     p_serve.add_argument("--port", type=int)
     p_serve.add_argument("--reload", action="store_true", help="автоперезагрузка для разработки")
     p_serve.set_defaults(func=_serve)
 
+
+def _add_info_command(sub: Any) -> None:
+    """Команда info: показать загруженную конфигурацию."""
     p_info = sub.add_parser("info", help="показать загруженную конфигурацию")
     p_info.set_defaults(func=_info)
 
+
+def _add_backup_command(sub: Any) -> None:
+    """Команда backup: копия базы вместе с журналом."""
     p_backup = sub.add_parser("backup", help="копия базы (с журналом, целиком)")
     p_backup.add_argument("--list", action="store_true", help="показать, что есть")
     p_backup.add_argument("--keep", type=int, default=7, help="сколько копий хранить")
     p_backup.set_defaults(func=_backup)
 
+
+def _add_memory_check_command(sub: Any) -> None:
+    """Команда memory-check: перечитать её словами и сравнить с памятью."""
     p_check = sub.add_parser(
         "memory-check", help="учебник по его словам: перечитать и сравнить с памятью"
     )
@@ -200,15 +208,24 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--messages", type=int, default=60, help="сколько его реплик взять")
     p_check.set_defaults(func=_memory_check)
 
+
+def _add_probe_command(sub: Any) -> None:
+    """Команда probe: проверить, что модели реально умеют."""
     p_probe = sub.add_parser("probe", help="проверить, что модели реально умеют")
     p_probe.add_argument("--role", help="ограничить пробу одной ролью")
     p_probe.add_argument("--alias", help="проверить конкретную модель из models.yaml")
     p_probe.set_defaults(func=_probe)
 
+
+def _add_reset_command(sub: Any) -> None:
+    """Команда reset: очистить память, факты и биографию."""
     p_reset = sub.add_parser("reset", help="очистить память, факты и биографию")
     p_reset.add_argument("--yes", action="store_true", help="без этого вопроса не будет")
     p_reset.set_defaults(func=_reset)
 
+
+def _add_cleanup_command(sub: Any) -> None:
+    """Команда cleanup: убрать по возрасту журнал, мусор и загрузки."""
     p_cleanup = sub.add_parser(
         "cleanup", help="убрать по возрасту: журнал вызовов, мусор и загрузки"
     )
@@ -219,6 +236,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_cleanup.set_defaults(func=_cleanup)
 
+
+def _add_profile_command(sub: Any) -> None:
+    """Команда profile: образы — завести, наполнить опорами, проверить."""
     p_profile = sub.add_parser(
         "profile", help="образы: завести, наполнить опорами, проверить"
     )
@@ -259,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
     p_profile_check.add_argument("--file", required=True, help="путь к картинке")
     p_profile_check.set_defaults(func=_profile_check)
 
+
+def _add_audit_command(sub: Any) -> None:
+    """Команда memory-audit: разбор накопленной памяти."""
     p_audit = sub.add_parser(
         "memory-audit", help="разобрать накопленную память: дубли, важность, «кто», выдумки"
     )
@@ -275,6 +298,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_audit.set_defaults(func=_memory_audit)
 
+
+def _add_quality_command(sub: Any) -> None:
+    """Команда quality: прогон «день» и регресс личности."""
     p_quality = sub.add_parser(
         "quality", help="проверки качества: прогон «день» и регресс личности"
     )
@@ -298,6 +324,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_quality_regression.set_defaults(func=_quality_regression)
 
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Разбор командной строки: все подкоманды и их ключи."""
+    parser = argparse.ArgumentParser(prog="companion", description="ИИ-компаньон")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command")
+
+    _add_serve_command(sub)
+    _add_info_command(sub)
+    _add_backup_command(sub)
+    _add_memory_check_command(sub)
+    _add_probe_command(sub)
+    _add_reset_command(sub)
+    _add_cleanup_command(sub)
+    _add_profile_command(sub)
+    _add_audit_command(sub)
+    _add_quality_command(sub)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
@@ -305,28 +353,17 @@ def main(argv: list[str] | None = None) -> int:
     return int(args.func(args) or 0)
 
 
-def _profile_add(args: argparse.Namespace) -> int:
-    """Завёлся новый образ: положить в него картинки-опоры."""
-    import asyncio
+def _collect_profile_files(args: argparse.Namespace) -> list[Path] | None:
+    """Собрать картинки-опоры из папок и отдельных файлов.
 
-    from .db.db import connect, init_db
-    from .memory.profiles import create_profile, get_profile, import_references
-
-    load_env()
-    cfg = load_config()
-    setup_logging(
-        cfg.service.log_level,
-        cfg.paths.logs_dir,
-        cfg.service.log_max_chars,
-        cfg.service.log_repeat_after,
-    )
-
+    None — опоры не собраны (причина уже напечатана).
+    """
     files: list[Path] = []
     for folder in args.dir or []:
         root = Path(folder)
         if not root.is_dir():
             print(f"Папки нет: {root}")
-            return 1
+            return None
         found = sorted(
             path
             for path in root.iterdir()
@@ -339,49 +376,83 @@ def _profile_add(args: argparse.Namespace) -> int:
         path = Path(item)
         if not path.is_file():
             print(f"Файла нет: {path}")
-            return 1
+            return None
         files.append(path)
     if not files:
         print("Нечего добавлять: ни одной картинки.")
+        return None
+    return files
+
+
+def _resolve_profile_id(conn: sqlite3.Connection, args: argparse.Namespace) -> int | None:
+    """Найти образ или создать его.
+
+    Образ с таким именем уже есть — дополняем его, а не плодим копии.
+    None — образ не создался (причина уже напечатана).
+    """
+    from .memory.profiles import create_profile
+
+    name = str(args.name or "").strip()
+    if name:
+        existing = conn.execute(
+            "SELECT id FROM character_profiles WHERE name = ?", (name,)
+        ).fetchone()
+        if existing is not None:
+            profile_id = int(existing["id"])
+            print(f"Образ «{name}» уже есть (#{profile_id}) — добавляю опоры в него.")
+            return profile_id
+    created = create_profile(conn, name, str(args.note or ""), str(args.kind or "person"))
+    if not created.get("ok"):
+        print(f"Образ не создался: {created.get('reason', 'неизвестно')}")
+        return None
+    return int(created["id"])
+
+
+def _describe_profile_images(cfg: AppConfig, files: list[Path]) -> dict[str, str]:
+    """Описать картинки моделью зрения, чтобы в памяти были слова."""
+    import asyncio
+
+    from .channels.attachments import DESCRIBE_ASK
+    from .llm.router import Router
+
+    descriptions: dict[str, str] = {}
+    router = Router(cfg)
+    for path in files:
+        text = asyncio.run(router.describe_image("vision_describe", path.read_bytes(), DESCRIBE_ASK))
+        if text:
+            descriptions[str(path)] = text.strip()
+    print(f"Описано картинок: {len(descriptions)} из {len(files)}")
+    return descriptions
+
+
+def _profile_add(args: argparse.Namespace) -> int:
+    """Завёлся новый образ: положить в него картинки-опоры."""
+    from .db.db import connect, init_db
+    from .memory.profiles import get_profile, import_references
+
+    load_env()
+    cfg = load_config()
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
+
+    files = _collect_profile_files(args)
+    if files is None:
         return 1
 
     conn = connect(cfg.paths.db_file)
     init_db(conn)
     try:
-        name = str(args.name or "").strip()
-        profile_id = 0
-        if name:
-            existing = conn.execute(
-                "SELECT id FROM character_profiles WHERE name = ?", (name,)
-            ).fetchone()
-            if existing is not None:
-                # Образ с таким именем уже есть: дополняем его, а не плодим копии.
-                profile_id = int(existing["id"])
-                print(f"Образ «{name}» уже есть (#{profile_id}) — добавляю опоры в него.")
-            else:
-                created = create_profile(conn, name, str(args.note or ""), str(args.kind or "person"))
-                if not created.get("ok"):
-                    print(f"Образ не создался: {created.get('reason', 'неизвестно')}")
-                    return 1
-                profile_id = int(created["id"])
-        else:
-            created = create_profile(conn, "", str(args.note or ""), str(args.kind or "person"))
-            if not created.get("ok"):
-                print(f"Образ не создался: {created.get('reason', 'неизвестно')}")
-                return 1
-            profile_id = int(created["id"])
+        profile_id = _resolve_profile_id(conn, args)
+        if profile_id is None:
+            return 1
 
         descriptions: dict[str, str] = {}
         if args.describe:
-            from .channels.attachments import DESCRIBE_ASK
-            from .llm.router import Router
-
-            router = Router(cfg)
-            for path in files:
-                text = asyncio.run(router.describe_image("vision_describe", path.read_bytes(), DESCRIBE_ASK))
-                if text:
-                    descriptions[str(path)] = text.strip()
-            print(f"Описано картинок: {len(descriptions)} из {len(files)}")
+            descriptions = _describe_profile_images(cfg, files)
 
         result = import_references(
             conn, profile_id, files, descriptions=descriptions
@@ -592,13 +663,13 @@ def _cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
-def _count_rows_older_than(conn, table: str, days: int) -> int:  # noqa: ANN001
+def _count_rows_older_than(conn: sqlite3.Connection, table: str, days: int) -> int:
     """Сколько записей в таблице старше срока: для `--dry-run` ничего не трогаем."""
     if days <= 0 or table not in ("activities", "machine_observations"):
         return 0
     cutoff = db_ts(datetime.now(UTC) - timedelta(days=days))
     row = conn.execute(
-        f"SELECT COUNT(*) AS c FROM {table} WHERE ts < ?",  # noqa: S608
+        f"SELECT COUNT(*) AS c FROM {table} WHERE ts < ?",
         (cutoff,),
     ).fetchone()
     return int(row["c"] if row else 0)
@@ -682,23 +753,154 @@ def _memory_check(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _purge_old_corrections(cfg: AppConfig, conn: sqlite3.Connection) -> None:
+    """Убрать старые пометки «перекрыт»: это не факты, а записи о работе с памятью.
+
+    Раньше они копились и она сама их пересказывала.
+    """
+    from .memory.dream import Dreamer
+
+    dreamer = Dreamer(cfg, conn, router=None)
+    corrections = dreamer._purge_corrections()
+    if corrections:
+        print(f"Убрано старых пометок о перекрытии: {corrections}")
+
+
+def _lexical_duplicate_groups(facts: list[dict]) -> list[tuple[int, list[int]]]:
+    """Дубли по словам: одинаковые слова — одинаковый факт."""
+    from .memory.audit import pick_keeper, plan
+
+    dupe_plan = plan(facts)
+    groups: list[tuple[int, list[int]]] = []
+    for group in dupe_plan["groups"]:
+        keeper = pick_keeper(facts, group)
+        groups.append((keeper, [int(item) for item in group if int(item) != keeper]))
+    print(f"Дублей по словам: {sum(len(dups) for _, dups in groups)}")
+    return groups
+
+
+def _make_auditor(cfg: AppConfig, conn: sqlite3.Connection, tiers: Any) -> Any:
+    """Модель-аудитор: с теми же пробами и счётчиками, что у живого сервиса."""
+    from .llm.router import Router
+    from .memory.audit import MemoryAuditor
+
+    router = Router(cfg)
+    router.load_probes(conn)
+    router.bind_usage(conn)
+    return MemoryAuditor(router, tiers)
+
+
+def _collect_audit_evidence(
+    conn: sqlite3.Connection, survivors: list[dict], no_evidence: bool
+) -> dict | None:
+    """Свидетельства: его собственные слова и то, что открывалось у него на экране.
+
+    Без них модель судит о фактах по одному тексту — и выдумки проходят
+    как правда.
+    """
+    if no_evidence:
+        return None
+    from .memory.evidence import collect as collect_evidence
+
+    evidence = collect_evidence(conn, survivors)
+    unproven = [fid for fid, ev in evidence.items() if not ev.grounded]
+    print(f"Свидетельств собрано для {len(evidence)} фактов, без опоры: {len(unproven)}")
+    for fact_id in sorted(unproven):
+        text = next((str(f["text"]) for f in survivors if int(f["id"]) == fact_id), "")
+        print(f"  без опоры #{fact_id}: {text[:120]}")
+    return evidence
+
+
+def _merge_duplicate_groups(
+    auditor: Any,
+    survivors: list[dict],
+    groups: list[tuple[int, list[int]]],
+    human_groups: list[tuple[int, list[int]]] | None,
+) -> list[tuple[int, list[int]]]:
+    """Смысловые дубли: слова разные, смысл один — их видно только глазами.
+
+    Если человек задал слияния сам, модель тут не нужна.
+    """
+    import asyncio
+
+    if human_groups is None:
+        semantic = asyncio.run(auditor.find_duplicates(survivors))
+        for group in semantic:
+            keeper = int(group["keeper"])
+            duplicates = [int(item) for item in group["duplicates"]]
+            if not duplicates:
+                continue
+            groups.append((keeper, duplicates))
+            print(f"  смысловой дубль: оставляем #{keeper}, убираем {duplicates}")
+    else:
+        for keeper, duplicates in human_groups:
+            groups.append((keeper, duplicates))
+            print(f"  слияние вручную: оставляем #{keeper}, убираем {duplicates}")
+    return groups
+
+
+def _print_audit_plan(
+    survivors: list[dict],
+    decisions: dict[int, dict],
+    final_groups: list[tuple[int, list[int]]],
+) -> None:
+    """Показать план разбора: что убрать и что оставить."""
+    from .memory.audit import final_text
+
+    print("\nПлан (ничего не применено):")
+    for fact in survivors:
+        decision = decisions.get(int(fact["id"]))
+        if not decision:
+            continue
+        mark = "удалить" if decision["action"] == "drop" else "оставить"
+        line = (
+            f"  #{fact['id']} {mark} важность {decision['importance']:.2f} "
+            f"кто={decision['subject']} — {decision['reason']}"
+        )
+        print(line)
+        new_text = final_text(str(fact["text"]), decision)
+        if new_text != str(fact["text"]):
+            print(f"      было: {fact['text']}")
+            print(f"      стало: {new_text}")
+    for keeper, dups in final_groups:
+        for fact_id in dups:
+            print(f"  #{fact_id} удалить — дубль (остаётся #{keeper})")
+
+
+def _confirm_audit(yes: bool) -> bool:
+    """Спросить разрешение: разбор удаляет факты, и отменить его потом нельзя."""
+    if yes:
+        return True
+    print("\nЭто удалит лишние, выдуманные и ошибочные факты, остальные переоценит.")
+    answer = input("Точно? (yes/no) ").strip().lower()
+    if answer not in {"yes", "y", "да"}:
+        print("Не трогаю.")
+        return False
+    return True
+
+
+def _print_audit_report(report: dict) -> None:
+    """Итог разбора: что осталось, что убрано и почему."""
+    print("\nГотово.")
+    print(f"  оставлено : {report['kept']}")
+    print(f"  удалено   : {report['dropped']}")
+    print(f"  переоценено: {report['rescaled']}")
+    print(f"  исправлено: {report['rewritten']}")
+    for fact_id, reason in sorted(report["reasons"].items()):
+        print(f"  #{fact_id}: {reason}")
+
+
 def _memory_audit(args: argparse.Namespace) -> int:
     """Разбор накопленной памяти: дубли, важность, «кто», выдумки."""
     import asyncio
 
     from .db.db import connect, init_db
-    from .llm.router import Router
     from .memory.audit import (
         AUDIT_BATCH,
         EVIDENCE_BATCH,
-        MemoryAuditor,
         apply_decisions,
-        final_text,
-        pick_keeper,
-        plan,
         reconcile_duplicates,
     )
-    from .memory.evidence import collect as collect_evidence
     from .memory.store import list_facts
 
     load_env()
@@ -715,12 +917,7 @@ def _memory_audit(args: argparse.Namespace) -> int:
     try:
         # Сначала убираем старые пометки «перекрыт»: это не факты, а записи
         # о работе с памятью. Раньше они копились и она сама их пересказывала.
-        from .memory.dream import Dreamer
-
-        dreamer = Dreamer(cfg, conn, router=None)
-        corrections = dreamer._purge_corrections()
-        if corrections:
-            print(f"Убрано старых пометок о перекрытии: {corrections}")
+        _purge_old_corrections(cfg, conn)
 
         facts = list_facts(conn, limit=2000)
         tiers = cfg.memory.tiers()
@@ -731,35 +928,15 @@ def _memory_audit(args: argparse.Namespace) -> int:
 
         # Дубли: сначала очевидные (слова совпадают), потом смысловые (слова
         # разные, смысл один — их видно только глазами).
-        dupe_plan = plan(facts)
-        lexical_groups = dupe_plan["groups"]
-        groups: list[tuple[int, list[int]]] = []
-        for group in lexical_groups:
-            keeper = pick_keeper(facts, group)
-            groups.append((keeper, [int(item) for item in group if int(item) != keeper]))
-        print(f"Дублей по словам: {sum(len(dups) for _, dups in groups)}")
-
+        groups = _lexical_duplicate_groups(facts)
         survivors = [
             f
             for f in facts
             if not any(int(f["id"]) in dups for _, dups in groups)
         ]
-        router = Router(cfg)
-        router.load_probes(conn)
-        router.bind_usage(conn)
-        auditor = MemoryAuditor(router, tiers)
+        auditor = _make_auditor(cfg, conn, tiers)
 
-        # Свидетельства: его собственные слова и то, что открывалось у него на
-        # экране. Без них модель судит о фактах по одному тексту — и выдумки
-        # проходят как правда.
-        evidence = None
-        if not args.no_evidence:
-            evidence = collect_evidence(conn, survivors)
-            unproven = [fid for fid, ev in evidence.items() if not ev.grounded]
-            print(f"Свидетельств собрано для {len(evidence)} фактов, без опоры: {len(unproven)}")
-            for fact_id in sorted(unproven):
-                text = next((str(f["text"]) for f in survivors if int(f["id"]) == fact_id), "")
-                print(f"  без опоры #{fact_id}: {text[:120]}")
+        evidence = _collect_audit_evidence(conn, survivors, args.no_evidence)
 
         decisions = asyncio.run(
             auditor.audit(
@@ -770,22 +947,8 @@ def _memory_audit(args: argparse.Namespace) -> int:
         )
         print(f"Решений получено: {len(decisions)} из {len(survivors)}")
 
-        # Смысловые дубли: слова разные, смысл один — их видно только глазами.
-        # Если человек задал слияния сам, модель тут не нужна.
         decisions, human_groups = _apply_overrides(decisions, args.override)
-        if human_groups is None:
-            semantic = asyncio.run(auditor.find_duplicates(survivors))
-            for group in semantic:
-                keeper = int(group["keeper"])
-                duplicates = [int(item) for item in group["duplicates"]]
-                if not duplicates:
-                    continue
-                groups.append((keeper, duplicates))
-                print(f"  смысловой дубль: оставляем #{keeper}, убираем {duplicates}")
-        else:
-            for keeper, duplicates in human_groups:
-                groups.append((keeper, duplicates))
-                print(f"  слияние вручную: оставляем #{keeper}, убираем {duplicates}")
+        groups = _merge_duplicate_groups(auditor, survivors, groups, human_groups)
 
         # Кто останется в группе дублей: модель могла собираться удалить
         # хранителя — тогда остаётся следующий, и знание не пропадает.
@@ -794,32 +957,11 @@ def _memory_audit(args: argparse.Namespace) -> int:
         )
 
         if args.dry_run:
-            print("\nПлан (ничего не применено):")
-            for fact in survivors:
-                decision = decisions.get(int(fact["id"]))
-                if not decision:
-                    continue
-                mark = "удалить" if decision["action"] == "drop" else "оставить"
-                line = (
-                    f"  #{fact['id']} {mark} важность {decision['importance']:.2f} "
-                    f"кто={decision['subject']} — {decision['reason']}"
-                )
-                print(line)
-                new_text = final_text(str(fact["text"]), decision)
-                if new_text != str(fact["text"]):
-                    print(f"      было: {fact['text']}")
-                    print(f"      стало: {new_text}")
-            for keeper, dups in final_groups:
-                for fact_id in dups:
-                    print(f"  #{fact_id} удалить — дубль (остаётся #{keeper})")
+            _print_audit_plan(survivors, decisions, final_groups)
             return 0
 
-        if not args.yes:
-            print("\nЭто удалит лишние, выдуманные и ошибочные факты, остальные переоценит.")
-            answer = input("Точно? (yes/no) ").strip().lower()
-            if answer not in {"yes", "y", "да"}:
-                print("Не трогаю.")
-                return 1
+        if not _confirm_audit(args.yes):
+            return 1
 
         report = apply_decisions(
             conn,
@@ -828,13 +970,7 @@ def _memory_audit(args: argparse.Namespace) -> int:
             duplicates=final_groups,
             tiers=tiers,
         )
-        print("\nГотово.")
-        print(f"  оставлено : {report['kept']}")
-        print(f"  удалено   : {report['dropped']}")
-        print(f"  переоценено: {report['rescaled']}")
-        print(f"  исправлено: {report['rewritten']}")
-        for fact_id, reason in sorted(report["reasons"].items()):
-            print(f"  #{fact_id}: {reason}")
+        _print_audit_report(report)
         _save_audit_report(conn, report)
         return 0
     finally:
@@ -894,7 +1030,7 @@ def _apply_overrides(
     return decisions, groups
 
 
-def _save_audit_report(conn, report: dict) -> None:
+def _save_audit_report(conn: sqlite3.Connection, report: dict) -> None:
     """Оставить разбор в базе: что и почему убрали."""
     import json
     from datetime import UTC, datetime

@@ -166,7 +166,7 @@ def picture_prompt(
 
 
 async def plan_picture(
-    router: Any,  # noqa: ANN401 - роутер с structured()
+    router: Any,  # роутер с structured()
     *,
     width: int,
     height: int,

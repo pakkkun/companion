@@ -117,7 +117,7 @@ def test_a_private_window_covering_the_frame_is_refused_by_geometry(monkeypatch)
 
 def test_private_windows_are_hidden_from_the_window_list(monkeypatch):
     """Название личного окна — тоже личное: в списке его быть не должно."""
-    import companion.machine.verify as verify
+    from companion.machine import verify
 
     settings = _settings()
     privacy.apply_settings(settings)
@@ -147,7 +147,7 @@ def test_the_capture_masks_private_windows(monkeypatch, tmp_path):
         lambda: [_window("Discord", (10, 10, 20, 20), "discord.exe")],
     )
 
-    def _native(dest, **_kwargs):  # noqa: ANN001, ANN202 - подмена снимка
+    def _native(dest, **_kwargs):  # подмена снимка - подмена снимка
         Image.new("RGB", (100, 50), (255, 255, 255)).save(dest)
         return True
 
@@ -175,7 +175,7 @@ def test_a_capture_that_cannot_be_masked_is_thrown_away(monkeypatch, tmp_path):
         lambda: [_window("Discord", (0, 0, 100, 50), "discord.exe")],
     )
 
-    def _native(dest, **_kwargs):  # noqa: ANN001, ANN202 - подмена снимка
+    def _native(dest, **_kwargs):  # подмена снимка - подмена снимка
         dest.write_bytes(b"not a picture")
         return True
 
@@ -205,7 +205,7 @@ def test_a_capture_without_dpi_awareness_is_thrown_away(monkeypatch, tmp_path):
         lambda: [_window("Discord", (0, 0, 100, 50), "discord.exe")],
     )
 
-    def _native(dest, **_kwargs):  # noqa: ANN001, ANN202 - подмена снимка
+    def _native(dest, **_kwargs):  # подмена снимка - подмена снимка
         Image.new("RGB", (100, 50), (255, 255, 255)).save(dest)
         return True
 
@@ -232,7 +232,7 @@ async def test_screen_look_refuses_a_private_window(db, cfg, monkeypatch):
         lambda: ((0, 0, 800, 600), "#болото | Гоев ковчег - Discord"),
     )
 
-    def _capture(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202 - снимка быть не должно
+    def _capture(*_args, **_kwargs):  # снимка быть не должно - снимка быть не должно
         raise AssertionError("снимок личного окна брать нельзя")
 
     monkeypatch.setattr(screen_module, "capture_screen", _capture)

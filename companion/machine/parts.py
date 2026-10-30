@@ -301,6 +301,42 @@ def _as_float(value: Any) -> float | None:
         return None
 
 
+def _box_from_dict(raw: dict[str, Any]) -> list[Any] | None:
+    """Границы из словаря: углы либо левый верхний угол с размером."""
+    picked = None
+    for keys in (("x0", "y0", "x1", "y1"), ("left", "top", "right", "bottom")):
+        if all(key in raw for key in keys):
+            picked = [raw[key] for key in keys]
+            break
+    if picked is None and all(key in raw for key in ("left", "top", "width", "height")):
+        left = _as_float(raw["left"])
+        top = _as_float(raw["top"])
+        width = _as_float(raw["width"])
+        height = _as_float(raw["height"])
+        if None in (left, top, width, height):
+            return None
+        picked = [left, top, left + float(width), top + float(height)]
+    return picked
+
+
+def _box_values(raw: Any) -> list[float] | None:
+    """Числа границ из любого вида ответа модели; None — разобрать нельзя."""
+    if isinstance(raw, (list, tuple)):
+        numbers = [_as_float(item) for item in raw]
+        if len(numbers) < 4 or any(item is None for item in numbers[:4]):
+            return None
+        return [float(item) for item in numbers[:4]]
+    if isinstance(raw, dict):
+        picked = _box_from_dict(raw)
+        if picked is None:
+            return None
+        numbers = [_as_float(item) for item in picked]
+        if any(item is None for item in numbers):
+            return None
+        return [float(item) for item in numbers]
+    return None
+
+
 def normalize_box(raw: Any) -> tuple[float, float, float, float] | None:
     """Привести границы части к долям кадра: (x0, y0, x1, y1).
 
@@ -309,33 +345,8 @@ def normalize_box(raw: Any) -> tuple[float, float, float, float] | None:
     доля не бывает больше единицы, а вот «до 1000» — обычный формат
     координат для картинок.
     """
-    values: list[float] = []
-    if isinstance(raw, (list, tuple)):
-        numbers = [_as_float(item) for item in raw]
-        if len(numbers) < 4 or any(item is None for item in numbers[:4]):
-            return None
-        values = [float(item) for item in numbers[:4]]
-    elif isinstance(raw, dict):
-        picked = None
-        for keys in (("x0", "y0", "x1", "y1"), ("left", "top", "right", "bottom")):
-            if all(key in raw for key in keys):
-                picked = [raw[key] for key in keys]
-                break
-        if picked is None and all(key in raw for key in ("left", "top", "width", "height")):
-            left = _as_float(raw["left"])
-            top = _as_float(raw["top"])
-            width = _as_float(raw["width"])
-            height = _as_float(raw["height"])
-            if None in (left, top, width, height):
-                return None
-            picked = [left, top, left + float(width), top + float(height)]
-        if picked is None:
-            return None
-        numbers = [_as_float(item) for item in picked]
-        if any(item is None for item in numbers):
-            return None
-        values = [float(item) for item in numbers]
-    else:
+    values = _box_values(raw)
+    if values is None:
         return None
 
     if max(values) > 1.0:

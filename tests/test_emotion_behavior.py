@@ -98,9 +98,13 @@ def test_after_a_hurt_she_does_not_write_first(db, cfg):
 
 
 def test_a_faint_hurt_does_not_silence_her(db, cfg):
+    """Слабая обида — не повод для молчания."""
     _set_mood(db, "обида", 0.2)
-    allowed, _ = _initiator(db, cfg).may_write(Phase.IDLE.value, around=True)
-    assert allowed or not allowed  # повода может не быть — это не молчание от обиды
+    allowed, reason = _initiator(db, cfg).may_write(
+        Phase.IDLE.value, around=True, reason="он вернулся за компьютер"
+    )
+    assert allowed
+    assert "обида" not in reason
 
 
 def test_after_warmth_she_has_a_real_reason_to_write(db, cfg):

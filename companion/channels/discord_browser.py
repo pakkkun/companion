@@ -1456,11 +1456,10 @@ class DiscordBrowser:
             # Читать надо там, где висит беседа с тегом: в другой вкладке
             # переписки может не быть вовсе.
             page = watched
-        elif guild_id and channel_id:
+        elif guild_id and channel_id and await self.open_server_channel(guild_id, channel_id):
             # Серверный канал: своей вкладки у него нет, открываем и читаем
             # там, а в личной переписке ничего не трогаем.
-            if await self.open_server_channel(guild_id, channel_id):
-                page = await self.free_page()
+            page = await self.free_page()
         if page is None:
             page = await self.free_page()
         if page is None:
@@ -1787,7 +1786,7 @@ class DiscordBrowser:
                 return await self._send(page, "", channel_id, chunks, dedupe=dedupe)
             except DiscordBrowserError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 # Окно могли закрыть посреди набора. Это не «ошибка отправки»,
                 # а «писать нечем» — так и и говорим, иначе панель решит,
                 # будто реплика ушла.
@@ -1809,7 +1808,7 @@ class DiscordBrowser:
                 return await self._send(page, guild_id, channel_id, chunks, dedupe=dedupe)
             except DiscordBrowserError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._note_window_gone(exc)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
 
@@ -1834,7 +1833,7 @@ class DiscordBrowser:
                 return await self._send(page, "", channel_id, chunks)
             except DiscordBrowserError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._note_window_gone(exc)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
 
@@ -1861,7 +1860,7 @@ class DiscordBrowser:
                 return await self._send_file(page, guild_id, channel_id, target, caption)
             except DiscordBrowserError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._note_window_gone(exc)
                 log.error("Discord: не отправила файл: %s", exc, exc_info=True)
                 raise DiscordBrowserError(f"окно браузера не справилось: {exc}") from exc
@@ -1880,7 +1879,7 @@ class DiscordBrowser:
         # Вложение должно появиться в поле ввода и догрузиться.
         try:
             await page.wait_for_function(ATTACH_READY_JS, arg=name, timeout=30000)
-        except Exception as exc:  # noqa: BLE001 - не дождались
+        except Exception as exc:  # не дождались
             raise DiscordBrowserError("файл не прикрепился") from exc
         text = str(caption or "").strip()
         if text:
@@ -1917,7 +1916,7 @@ class DiscordBrowser:
                 await self.watch_chat(page, channel_id)
         try:
             await page.wait_for_selector(COMPOSER, timeout=30000)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if await self._captcha_visible(page):
                 raise DiscordBrowserCaptcha("Discord показал проверку в окне браузера") from exc
             if self._note_window_gone(exc):

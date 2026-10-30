@@ -11,7 +11,7 @@ import re
 import zlib
 from dataclasses import dataclass
 
-from ..config import ExpressionConfig
+from ..config import ExpressionConfig, LatencyConfig
 from ..emotions.core import EmotionState
 
 # Настройки по умолчанию: тот же характер, что и до появления секции
@@ -31,7 +31,7 @@ class Expression:
 def compute_delay(
     state: EmotionState,
     user_text: str,
-    latency_cfg,
+    latency_cfg: LatencyConfig,
     expr_cfg: ExpressionConfig | None = None,
 ) -> int:
     """Задержка «печатает...».

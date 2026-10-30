@@ -469,7 +469,7 @@ class RestrictedApi(FakeApi):
 class DialogueWithMemory(FakeDialogue):
     """Диалог, у которого есть настоящая память — как у живого сервиса."""
 
-    def __init__(self, conn, events=None) -> None:  # noqa: ANN001
+    def __init__(self, conn, events=None) -> None:
         super().__init__(events)
         self.conn = conn
 
@@ -564,7 +564,7 @@ async def test_picture_without_words_reaches_the_dialogue(monkeypatch):
     """
     seen: list[list] = []
 
-    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_describe(router, items, **kwargs):
         seen.append(list(items))
         return [fake_picture()]
 
@@ -598,7 +598,7 @@ async def test_picture_without_address_is_taken_from_api(monkeypatch):
     """
     seen: list[list] = []
 
-    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_describe(router, items, **kwargs):
         seen.append(list(items))
         return [fake_picture()]
 
@@ -682,7 +682,7 @@ async def test_picture_comes_to_the_dialogue_with_the_picture(monkeypatch):
     модель, — короткая пометка и сама картинка.
     """
 
-    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_describe(router, items, **kwargs):
         return [fake_picture()]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
@@ -708,7 +708,7 @@ async def test_picture_comes_to_the_dialogue_with_the_picture(monkeypatch):
 async def test_silent_picture_model_does_not_stop_the_dialogue(monkeypatch):
     """Если модель не разглядела картинку — разговор всё равно идёт."""
 
-    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_describe(router, items, **kwargs):
         return [
             {
                 "label": "image.png",
@@ -756,7 +756,7 @@ async def test_picture_from_api_poll_is_not_dropped(monkeypatch):
     сообщение выглядит пустым и теряется.
     """
 
-    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_describe(router, items, **kwargs):
         return [fake_picture()]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)
@@ -1425,7 +1425,7 @@ async def test_picture_above_the_mention_reaches_her(db, monkeypatch):
     слову «вложение».
     """
 
-    async def fake_describe(router, items, **kwargs):  # noqa: ANN001, ANN202
+    async def fake_describe(router, items, **kwargs):
         return [fake_picture()]
 
     monkeypatch.setattr("companion.channels.discord.describe_attachments", fake_describe)

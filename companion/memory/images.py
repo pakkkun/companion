@@ -280,6 +280,97 @@ def record_images(
     return out
 
 
+def _write_record_frame(record_id: int, data: bytes, suffix: str) -> Path | None:
+    """Сохранить кадр на диск: один файл на запись, старый формат убираем."""
+    folder = Path(ATTACHMENT_DIR)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"watch-{int(record_id)}{suffix}"
+        # Кадр мог сохраниться в другом формате — старый файл иначе останется
+        # сиротой и будет занимать место вечно.
+        for old in folder.glob(f"watch-{int(record_id)}.*"):
+            if old.suffix.lower() != suffix:
+                old.unlink(missing_ok=True)
+        path.write_bytes(data)
+    except OSError as exc:
+        log.info("Кадр к записи #%s не сохранился: %s", record_id, exc)
+        return None
+    return path
+
+
+def _embed_frame_vector(payload: bytes, record_id: int) -> list[float] | None:
+    """Отпечаток CLIP для кадра; не посчитался — значит None."""
+    try:
+        return clip.embed_image(payload)
+    except Exception as exc:  # noqa: BLE001 - отпечаток не важнее кадра
+        log.info("Отпечаток кадра #%s не посчитался: %s", record_id, exc)
+        return None
+
+
+def _update_record_frame(
+    conn: sqlite3.Connection,
+    image_id: int,
+    *,
+    path: Path,
+    kind: str,
+    digest: str,
+    size: int,
+    text: str,
+    tags: list[str],
+    phash_val: str,
+) -> None:
+    """Обновить карточку существующего кадра: файл свежий, карточка та же."""
+    conn.execute(
+        "UPDATE attachments SET path = ?, filename = ?, mime = ?, sha256 = ?, "
+        "size = ?, description = ?, tags = ?, last_seen_ts = datetime('now'), "
+        "seen_count = seen_count + 1, phash = ? WHERE id = ?",
+        (
+            str(path),
+            path.name,
+            kind,
+            digest,
+            size,
+            text,
+            json.dumps(tags, ensure_ascii=False),
+            phash_val,
+            image_id,
+        ),
+    )
+
+
+def _insert_record_frame(
+    conn: sqlite3.Connection,
+    *,
+    path: Path,
+    kind: str,
+    digest: str,
+    size: int,
+    text: str,
+    tags: list[str],
+    source: str,
+    phash_val: str,
+) -> int:
+    """Создать карточку кадра и вернуть её id."""
+    cur = conn.execute(
+        "INSERT INTO attachments(ts, path, filename, mime, sha256, size, description, "
+        "tags, source, importance, last_seen_ts, phash) "
+        "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)",
+        (
+            str(path),
+            path.name,
+            kind,
+            digest,
+            size,
+            text,
+            json.dumps(tags, ensure_ascii=False),
+            str(source or "watch"),
+            DEFAULT_IMPORTANCE,
+            phash_val,
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
 def remember_record_frame(
     conn: sqlite3.Connection,
     record_id: int,
@@ -302,18 +393,8 @@ def remember_record_frame(
     if not kind:
         return None
     suffix = _SUFFIX_BY_KIND.get(kind, ".png")
-    folder = Path(ATTACHMENT_DIR)
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"watch-{int(record_id)}{suffix}"
-        # Кадр мог сохраниться в другом формате — старый файл иначе останется
-        # сиротой и будет занимать место вечно.
-        for old in folder.glob(f"watch-{int(record_id)}.*"):
-            if old.suffix.lower() != suffix:
-                old.unlink(missing_ok=True)
-        path.write_bytes(data)
-    except OSError as exc:
-        log.info("Кадр к записи #%s не сохранился: %s", record_id, exc)
+    path = _write_record_frame(int(record_id), data, suffix)
+    if path is None:
         return None
 
     digest = hashlib.sha256(data).hexdigest()
@@ -335,51 +416,36 @@ def remember_record_frame(
     stale = row is None or str(row["sha256"] or "") != digest
     vector: list[float] | None = None
     if stale and payload:
-        try:
-            vector = clip.embed_image(payload)
-        except Exception as exc:  # noqa: BLE001 - отпечаток не важнее кадра
-            log.info("Отпечаток кадра #%s не посчитался: %s", record_id, exc)
+        vector = _embed_frame_vector(payload, int(record_id))
     if row is not None:
         image_id = int(row["id"])
-        conn.execute(
-            "UPDATE attachments SET path = ?, filename = ?, mime = ?, sha256 = ?, "
-            "size = ?, description = ?, tags = ?, last_seen_ts = datetime('now'), "
-            "seen_count = seen_count + 1, phash = ? WHERE id = ?",
-            (
-                str(path),
-                path.name,
-                kind,
-                digest,
-                len(data),
-                text,
-                json.dumps(tags, ensure_ascii=False),
-                phash_val,
-                image_id,
-            ),
+        _update_record_frame(
+            conn,
+            image_id,
+            path=path,
+            kind=kind,
+            digest=digest,
+            size=len(data),
+            text=text,
+            tags=tags,
+            phash_val=phash_val,
         )
         # Кадр сменился — старый отпечаток описывал бы прежнюю картинку.
         if vector:
             vectors.save(conn, image_id, vector)
             _link_similar(conn, image_id, vector)
     else:
-        cur = conn.execute(
-            "INSERT INTO attachments(ts, path, filename, mime, sha256, size, description, "
-            "tags, source, importance, last_seen_ts, phash) "
-            "VALUES (datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)",
-            (
-                str(path),
-                path.name,
-                kind,
-                digest,
-                len(data),
-                text,
-                json.dumps(tags, ensure_ascii=False),
-                str(source or "watch"),
-                DEFAULT_IMPORTANCE,
-                phash_val,
-            ),
+        image_id = _insert_record_frame(
+            conn,
+            path=path,
+            kind=kind,
+            digest=digest,
+            size=len(data),
+            text=text,
+            tags=tags,
+            source=source,
+            phash_val=phash_val,
         )
-        image_id = int(cur.lastrowid or 0)
         link_image(conn, image_id, "knowledge", int(record_id), note=text[:200])
         # Отпечаток нужен только у первого кадра записи: окно и сцена те же,
         # а каждый новый кадр считается заново только ради смены сцены.
@@ -479,7 +545,7 @@ def _image_to_gray_8x8(data: bytes) -> list[int] | None:
         with Image.open(io.BytesIO(data)) as img:
             small = img.convert("L").resize((8, 8))
             return list(small.getdata())
-    except Exception:
+    except Exception:  # noqa: BLE001 - битая картинка просто не читается
         return None
 
 
@@ -514,7 +580,7 @@ def dhash(data: bytes) -> str | None:
         with Image.open(io.BytesIO(data)) as img:
             small = img.convert("L").resize((9, 8))
             pixels = list(small.getdata())
-    except Exception:
+    except Exception:  # noqa: BLE001 - битая картинка просто не читается
         return None
     bits = 0
     for row in range(8):
@@ -1202,35 +1268,13 @@ def reconcile_attachments(
     Возвращает: сколько сирот убрали, сколько битых ссылок нашли и сколько
     проходов пропустили из-за предохранителей.
     """
-    known: set[str] = set()
-    for row in conn.execute("SELECT path FROM attachments WHERE path != ''").fetchall():
-        try:
-            known.add(str(absolute_path(str(row["path"])).resolve()).lower())
-        except OSError:
-            continue
+    known = _known_attachment_paths(conn)
     if not known:
         # База ничего не знает о картинках: файлы ей не принадлежат, а унести
         # их всё равно можно. Так тестовый прогон однажды унёс весь архив.
         log.warning("Сверка картинок пропущена: база не знает ни одного файла")
         return {"orphans": 0, "missing": 0, "skipped": 1}
-    candidates: list[Path] = []
-    root = absolute_path(ATTACHMENT_DIR)
-    if root.is_dir():
-        now = time.time()
-        for item in sorted(root.iterdir()):
-            if not item.is_file():
-                continue
-            try:
-                resolved = str(item.resolve()).lower()
-                age_minutes = (now - item.stat().st_mtime) / 60.0
-            except OSError:
-                continue
-            if resolved in known:
-                continue
-            # Свежий файл мог ещё не попасть в базу: не спешим.
-            if age_minutes < float(grace_minutes):
-                continue
-            candidates.append(item)
+    candidates = _orphan_candidates(known, float(grace_minutes))
     orphans = 0
     skipped = 0
     if len(candidates) > int(max_orphans):
@@ -1247,11 +1291,52 @@ def reconcile_attachments(
                 # Без записи в логе не видно, куда делись файлы: уборка
                 # обязана оставлять след.
                 log.info("Сирота убрана в мусорку: %s", item.name)
+    missing = _count_missing_files(conn)
+    return {"orphans": orphans, "missing": missing, "skipped": skipped}
+
+
+def _known_attachment_paths(conn: sqlite3.Connection) -> set[str]:
+    """Пути файлов, о которых база знает (в нижнем регистре, как на диске)."""
+    known: set[str] = set()
+    for row in conn.execute("SELECT path FROM attachments WHERE path != ''").fetchall():
+        try:
+            known.add(str(absolute_path(str(row["path"])).resolve()).lower())
+        except OSError:
+            continue
+    return known
+
+
+def _orphan_candidates(known: set[str], grace_minutes: float) -> list[Path]:
+    """Файлы в папке вложений, которых нет в базе и которые уже не свежие."""
+    candidates: list[Path] = []
+    root = absolute_path(ATTACHMENT_DIR)
+    if not root.is_dir():
+        return candidates
+    now = time.time()
+    for item in sorted(root.iterdir()):
+        if not item.is_file():
+            continue
+        try:
+            resolved = str(item.resolve()).lower()
+            age_minutes = (now - item.stat().st_mtime) / 60.0
+        except OSError:
+            continue
+        if resolved in known:
+            continue
+        # Свежий файл мог ещё не попасть в базу: не спешим.
+        if age_minutes < float(grace_minutes):
+            continue
+        candidates.append(item)
+    return candidates
+
+
+def _count_missing_files(conn: sqlite3.Connection) -> int:
+    """Сколько записей ссылается на файл, которого уже нет."""
     missing = 0
     for row in conn.execute("SELECT id, path FROM attachments WHERE path != ''").fetchall():
         if not absolute_path(str(row["path"])).exists():
             missing += 1
-    return {"orphans": orphans, "missing": missing, "skipped": skipped}
+    return missing
 
 
 def prune_dangling_links(conn: sqlite3.Connection) -> int:

@@ -436,10 +436,14 @@ def search(
         row = _load_record(conn, key)
         if row is None:
             continue
-        if row.get("kind") == "message" and channel and chat_id:
-            # личные переписки не подмешиваются в другие каналы
-            if row.get("channel") != channel or row.get("chat_id") != chat_id:
-                continue
+        # личные переписки не подмешиваются в другие каналы
+        if (
+            row.get("kind") == "message"
+            and channel
+            and chat_id
+            and (row.get("channel") != channel or row.get("chat_id") != chat_id)
+        ):
+            continue
         row["similarity"] = round(float(score), 4)
         hits.append(row)
     return hits

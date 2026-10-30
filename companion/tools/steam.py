@@ -20,9 +20,14 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:
+    # Тип возврата известен только для проверки: сам конфиг грузится лениво,
+    # чтобы не тянуть yaml при каждом импорте инструмента.
+    from ..config import SteamConfig
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +66,7 @@ CACHE_SECONDS = 60.0
 
 
 @lru_cache(maxsize=1)
-def steam_config():  # noqa: ANN201 - SteamConfig из config.py
+def steam_config() -> SteamConfig:
     from ..config import load_config
 
     return load_config().steam
@@ -309,7 +314,7 @@ def open_client(url: str) -> dict[str, Any]:
     if not url.startswith("steam://"):
         return {"ok": False, "reason": "это не ссылка Steam"}
     try:
-        os.startfile(url)  # type: ignore[attr-defined]  # noqa: S606 - только steam://
+        os.startfile(url)  # type: ignore[attr-defined]  # только steam://
     except OSError as exc:
         return {"ok": False, "reason": f"Steam не принял ссылку: {exc}"}
     return {"ok": True, "opened": url}

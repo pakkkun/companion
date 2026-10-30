@@ -77,7 +77,7 @@ def test_the_prompt_carries_the_truth_about_time(db):
     from companion.solo import SoloChat
 
     class _Router:
-        async def structured(self, role, messages, schema=None, params=None):  # noqa: ANN001
+        async def structured(self, role, messages, schema=None, params=None):
             return {}
 
     solo = SoloChat(load_config(REPO_ROOT), db, _Router())
@@ -94,7 +94,7 @@ async def test_a_thought_with_a_fake_period_is_rewritten(db):
         def __init__(self) -> None:
             self.rewrites = 0
 
-        async def structured(self, role, messages, schema=None, params=None):  # noqa: ANN001
+        async def structured(self, role, messages, schema=None, params=None):
             return {
                 "thought": "Я вторую неделю обещаю себе внести хоть что-то в базу знаний.",
                 "verdict": "skip",
@@ -102,7 +102,7 @@ async def test_a_thought_with_a_fake_period_is_rewritten(db):
                 "topic": "база знаний",
             }
 
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             self.rewrites += 1
             return "Проект заведён сегодня, и я обещаю себе внести в него хоть что-то."
 
@@ -121,7 +121,7 @@ async def test_a_thought_that_keeps_the_fake_period_is_not_saved(db):
     from companion.solo import SoloChat
 
     class _Router:
-        async def structured(self, role, messages, schema=None, params=None):  # noqa: ANN001
+        async def structured(self, role, messages, schema=None, params=None):
             return {
                 "thought": "Вторую неделю в базе по его играм пусто.",
                 "verdict": "skip",
@@ -129,7 +129,7 @@ async def test_a_thought_that_keeps_the_fake_period_is_not_saved(db):
                 "topic": "база знаний",
             }
 
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             return "Вторую неделю в базе по его играм пусто."
 
     solo = SoloChat(load_config(REPO_ROOT), db, _Router())

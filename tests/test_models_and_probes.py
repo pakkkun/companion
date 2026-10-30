@@ -224,17 +224,17 @@ def test_probe_stops_early_when_stream_is_dead(cfg, monkeypatch):
     Без этого одна мёртвая модель держала ночную проверку минутами, и живые
     ждали своей очереди.
     """
-    import companion.llm.probe as probe
+    from companion.llm import probe
 
-    async def reachable(client):  # noqa: ARG001
+    async def reachable(client):
         return True, 120.0
 
-    async def stream_dead(client, max_tokens=600):  # noqa: ARG001
+    async def stream_dead(client, max_tokens=600):
         return {"ok": False, "note": "поток без текста"}
 
     called: list[str] = []
 
-    async def json_check(*args, **kwargs):  # noqa: ARG001
+    async def json_check(*args, **kwargs):
         called.append("json")
         return {"ok": True}
 
@@ -332,7 +332,7 @@ class _NamedRouter:
         self.seen: list[str] = []
 
     async def stream(self, role, messages, params=None, *, personal=True, require_vision=False,
-                     on_model=None, first_chunk_timeout_ms=None):  # noqa: ARG002
+                     on_model=None, first_chunk_timeout_ms=None):
         if on_model is not None:
             on_model(self.alias)
         yield "привет"

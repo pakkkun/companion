@@ -68,7 +68,7 @@ def offline_news(monkeypatch):
         def raise_for_status(self) -> None:
             return None
 
-    async def _get(self, url, **kwargs):  # noqa: ANN001, ANN202 - подмена сети
+    async def _get(self, url, **kwargs):  # подмена сети - подмена сети
         return _Response()
 
     monkeypatch.setattr(httpx.AsyncClient, "get", _get)
@@ -81,11 +81,11 @@ class FakeRouter:
         self.plan = plan or {"action": "читать", "detail": "новости", "mood": "скука"}
         self.calls: list[tuple[str, str]] = []
 
-    async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema, params=None):
         self.calls.append(("structured", role))
         return self.plan
 
-    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+    async def complete(self, role: str, messages, params=None):
         self.calls.append(("complete", role))
         return "день был обычный"
 
@@ -102,7 +102,7 @@ class ProjectRouter(FakeRouter):
         self.note = note
         self.next_step = next_step
 
-    async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema, params=None):
         self.calls.append(("structured", role))
         if "note" in (schema.get("properties") or {}):
             return {"note": self.note, "next_step": self.next_step}
@@ -545,7 +545,7 @@ def test_browser_act_is_reachable_from_the_decision(db, cfg):
     description = str((DECISION_SCHEMA["properties"]["action"] or {}).get("description") or "")
     assert "прокрутить" in description
     loop = make_loop(db, cfg)
-    args = loop._args_for("browser.act", "хочу прочитать дальше")  # noqa: SLF001
+    args = loop._args_for("browser.act", "хочу прочитать дальше")
     assert args["action"] == "scroll"
     assert args["dy"] > 0
 
@@ -563,7 +563,7 @@ def test_browser_controls_is_reachable_from_the_decision(db, cfg):
     description = str((DECISION_SCHEMA["properties"]["action"] or {}).get("description") or "")
     assert "поля" in description
     loop = make_loop(db, cfg)
-    args = loop._args_for("browser.controls", "хочу посмотреть, что на странице")  # noqa: SLF001
+    args = loop._args_for("browser.controls", "хочу посмотреть, что на странице")
     assert args["limit"] > 0
 
 
@@ -626,7 +626,7 @@ def test_an_empty_allowance_means_nothing_is_allowed(db, cfg):
 # --- тик автономии --------------------------------------------------------------
 
 
-def make_loop(db, cfg, router=None):  # noqa: ANN001
+def make_loop(db, cfg, router=None):
     gateway = make_gateway(db)
     ctrl = SleepController(cfg, db)
     return AutonomyLoop(cfg, db, router or FakeRouter(), gateway, ctrl)
@@ -712,7 +712,7 @@ async def test_she_can_decide_to_do_nothing(db, cfg):
 
 async def test_model_failure_falls_back_to_random_activity(db, cfg):
     class BrokenRouter(FakeRouter):
-        async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+        async def structured(self, role, messages, schema, params=None):
             raise TimeoutError("модель молчит")
 
     loop = make_loop(db, cfg, BrokenRouter())
@@ -879,7 +879,7 @@ async def test_diary_thought_is_about_real_deeds(db, cfg, tmp_path, monkeypatch)
         def __init__(self) -> None:
             self.messages: list[dict] = []
 
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             self.messages = messages
             return "думаю о своём проекте и о том, что читала"
 
@@ -914,7 +914,7 @@ async def test_reflect_prompt_is_about_her(db, cfg, tmp_path, monkeypatch):
         def __init__(self) -> None:
             self.messages: list[dict] = []
 
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             self.messages = messages
             return "думаю о своём проекте: он стоит, а я всё не начну"
 
@@ -947,7 +947,7 @@ async def test_the_diary_refuses_an_unsupported_period(db, cfg, tmp_path, monkey
     class StubbornRouter:
         """Модель, которая упорно повторяет неподтверждённый срок."""
 
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             return (
                 "Проект «Выбор в играх» у меня стоит третью неделю, и я всё "
                 "не начинаю его разбирать как следует."

@@ -22,10 +22,13 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..config import MemoryTiers
 from .evidence import Evidence, content_words
+
+if TYPE_CHECKING:
+    from ..llm.router import Router
 
 log = logging.getLogger(__name__)
 
@@ -320,7 +323,7 @@ def subject_of(value: Any) -> str:
 class MemoryAuditor:
     """Разбор накопившейся памяти."""
 
-    def __init__(self, router, tiers: MemoryTiers) -> None:  # noqa: ANN001 - Router
+    def __init__(self, router: Router, tiers: MemoryTiers) -> None:
         self.router = router
         self.tiers = tiers
 
@@ -747,7 +750,7 @@ def nightly_pass(
     conn: sqlite3.Connection,
     facts: list[dict[str, Any]],
     *,
-    tiers: Any = None,  # noqa: ANN401 - MemoryTiers
+    tiers: Any = None,  # MemoryTiers
 ) -> dict[str, Any]:
     """Ночная уборка памяти: без модели и без его слов.
 
@@ -837,7 +840,7 @@ def _is_protected(fact: dict[str, Any]) -> bool:
     return str(fact.get("source") or "").strip().lower() in PROTECTED_SOURCES
 
 
-def _restore_grounded(conn: sqlite3.Connection, *, tiers: Any = None) -> int:  # noqa: ANN401
+def _restore_grounded(conn: sqlite3.Connection, *, tiers: Any = None) -> int:
     """Вернуть в память факты, перекрытые ночной уборкой и уже подтверждённые.
 
     Перекрытие человеком не трогаем: это его решение, и «возвращать» такой
@@ -850,7 +853,7 @@ def _restore_grounded(conn: sqlite3.Connection, *, tiers: Any = None) -> int:  #
             "SELECT id, subject, text, source, confidence, importance, pinned "
             "FROM facts WHERE retracted = 1 AND retracted_by = 'nightly'"
         ).fetchall()
-    except sqlite3.Error:  # noqa: BLE001 - таблицы может не быть вовсе
+    except sqlite3.Error:  # таблицы может не быть вовсе
         return 0
     if not rows:
         return 0

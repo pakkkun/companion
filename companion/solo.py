@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .config import AppConfig
 from .core.chronology import Timeline, build_timeline, timeline_text, unsupported_period
 from .text import clamp
 
@@ -54,7 +55,7 @@ THOUGHT_SCHEMA: dict[str, Any] = {
 SCREENSHOT_DIR = Path("data/screenshots")
 
 
-def screenshot_allowed(config) -> bool:  # noqa: ANN001 - AppConfig
+def screenshot_allowed(config: AppConfig) -> bool:
     """Разрешён ли снимок экрана политикой.
 
     Политика — единственное место, где решается, можно ли смотреть на экран.
@@ -70,7 +71,7 @@ def screenshot_allowed_in(policy: dict[str, Any] | None) -> bool:
     return "screenshot" in allowed
 
 
-async def repair_period(router, thought: str, claim: str, timeline: Timeline) -> str:
+async def repair_period(router: Any, thought: str, claim: str, timeline: Timeline) -> str:
     """Переписать мысль без срока, которого нет в данных.
 
     Общая функция: и мысль в одиночном чате, и запись в дневник проходят
@@ -161,7 +162,7 @@ def thought_texts(conn: sqlite3.Connection, limit: int = 3) -> list[str]:
 class SoloChat:
     """Её одиночный чат: мысли, решения и то, что она видела на экране."""
 
-    def __init__(self, config, conn: sqlite3.Connection, router) -> None:  # noqa: ANN001
+    def __init__(self, config: AppConfig, conn: sqlite3.Connection, router: Any) -> None:
         self.config = config
         self.conn = conn
         self.router = router

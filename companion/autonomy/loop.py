@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import random
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..db.db import (
     fetch_all_async,
@@ -57,6 +58,13 @@ from .presence import presence
 from .projects import list_projects
 from .queries import build_query_variants, shorten
 from .sleep import Phase, SleepController
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
+    from ..llm.router import Router
+    from ..memory.dream import Dreamer
+    from ..tools.gateway import ToolGateway
+    from .initiative import Initiator
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +137,21 @@ ACTION_TO_TOOL = {
     "спать": "",
 }
 
+# Действия с неизменными аргументами: сама она ничего не решает.
+_STATIC_TOOL_ARGS: dict[str, dict[str, Any]] = {
+    "web.read_news": {"limit": 5},
+    "web.read_twitter": {"limit": 5},
+    "browser.read": {"limit": 10},
+    # Сама по себе она в своём окне просто листает: длинная страница
+    # читается по кускам, и без прокрутки дальше не заглянуть.
+    "browser.act": {"action": "scroll", "dy": 600},
+    # Смотрит, что на странице: поля, кнопки, ссылки.
+    "browser.controls": {"limit": 20},
+    "discord.servers": {},
+    "discord.friends": {},
+    "discord.chats": {},
+}
+
 # Заметка по проекту: что она поняла из материала и что будет дальше.
 PROJECT_NOTE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -164,13 +187,13 @@ class AutonomyLoop:
 
     def __init__(
         self,
-        config,  # noqa: ANN001 - AppConfig
+        config: AppConfig,
         conn: sqlite3.Connection,
-        router,  # noqa: ANN001 - Router
-        gateway,  # noqa: ANN001 - ToolGateway
+        router: Router,
+        gateway: ToolGateway,
         lifecycle: SleepController,
-        dreamer=None,  # noqa: ANN001 - Dreamer | None
-        initiator=None,  # noqa: ANN001 - Initiator | None
+        dreamer: Dreamer | None = None,
+        initiator: Initiator | None = None,
     ) -> None:
         self.config = config
         self.conn = conn
@@ -281,10 +304,10 @@ class AutonomyLoop:
             if not task:
                 continue
             task.cancel()
-            try:
+            # Отменённая задача может завершиться любой ошибкой — её здесь
+            # ждём только ради корректного закрытия, поэтому глушим всё.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: B014
-                pass
         self._task = None
         self._watch_task = None
 
@@ -1598,67 +1621,82 @@ class AutonomyLoop:
         created: list[str] = []
         strengthened: list[str] = []
         for item in named:
-            if not int(item.get("worth") or 0):
-                continue
-            try:
-                confidence = float(item.get("confidence") or 0.0)
-            except (TypeError, ValueError):
-                confidence = 0.0
-            if confidence < min_confidence:
-                continue
-            name = str(item.get("name") or "").strip()
-            if portraits.generic_name(name, stopwords):
-                continue
-            kind = str(item.get("kind") or "").strip()
-            if kind not in portraits.PROFILE_KINDS:
-                kind = str((item.get("part") or {}).get("kind") or "person")
-            note = str(item.get("note") or "").strip()[:400]
-            part = item.get("part") or {}
-            image_id = int(part.get("image_id") or 0)
-            if not image_id:
-                continue
-            existing_id = self._profile_id_by_name(name)
-            if not existing_id and portraits.created_today(self.conn) >= limit:
-                # Дневной лимит новых образов исчерпан. Уже заведённый образ
-                # укреплять можно: это не новая запись, а его опоры.
-                log.info("Автономия: дневной лимит образов исчерпан — «%s» ждёт", name)
-                continue
-            profile = await do_activity(
-                "image.profile_create",
-                self.gateway,
-                self.conn,
-                args={"name": name, "kind": kind, "note": note},
-                ctx=ctx,
+            await self._save_one_portrait(
+                item, ctx, min_confidence, stopwords, limit, created, strengthened
             )
-            value = profile.get("value") or {}
-            profile_id = int(value.get("id") or 0)
-            if not profile_id:
-                # Образ с таким именем уже есть или имя не прошло: если
-                # профиль найден, его опоры просто укрепляются.
-                profile_id = self._profile_id_by_name(name)
-            if not profile_id:
-                continue
-            added = await do_activity(
-                "image.profile_add",
-                self.gateway,
-                self.conn,
-                args={"profile": str(profile_id), "image_id": image_id},
-                ctx=ctx,
-            )
-            added_value = added.get("value") or {}
-            if not added.get("ok") or not added_value.get("ok"):
-                log.info(
-                    "Автономия: кусок не лёг в образ «%s» — %s",
-                    name,
-                    added_value.get("reason") or added.get("reason"),
-                )
-                continue
-            if value.get("ok"):
-                portraits.note_created(self.conn)
-                created.append(name)
-            else:
-                strengthened.append(name)
         return created, strengthened
+
+    async def _save_one_portrait(
+        self,
+        item: dict[str, Any],
+        ctx: dict[str, Any],
+        min_confidence: float,
+        stopwords: tuple[str, ...],
+        limit: int,
+        created: list[str],
+        strengthened: list[str],
+    ) -> None:
+        """Один образ: проверить, завести и положить в него кусок кадра."""
+        if not int(item.get("worth") or 0):
+            return
+        try:
+            confidence = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if confidence < min_confidence:
+            return
+        name = str(item.get("name") or "").strip()
+        if portraits.generic_name(name, stopwords):
+            return
+        kind = str(item.get("kind") or "").strip()
+        if kind not in portraits.PROFILE_KINDS:
+            kind = str((item.get("part") or {}).get("kind") or "person")
+        note = str(item.get("note") or "").strip()[:400]
+        part = item.get("part") or {}
+        image_id = int(part.get("image_id") or 0)
+        if not image_id:
+            return
+        existing_id = self._profile_id_by_name(name)
+        if not existing_id and portraits.created_today(self.conn) >= limit:
+            # Дневной лимит новых образов исчерпан. Уже заведённый образ
+            # укреплять можно: это не новая запись, а его опоры.
+            log.info("Автономия: дневной лимит образов исчерпан — «%s» ждёт", name)
+            return
+        profile = await do_activity(
+            "image.profile_create",
+            self.gateway,
+            self.conn,
+            args={"name": name, "kind": kind, "note": note},
+            ctx=ctx,
+        )
+        value = profile.get("value") or {}
+        profile_id = int(value.get("id") or 0)
+        if not profile_id:
+            # Образ с таким именем уже есть или имя не прошло: если
+            # профиль найден, его опоры просто укрепляются.
+            profile_id = self._profile_id_by_name(name)
+        if not profile_id:
+            return
+        added = await do_activity(
+            "image.profile_add",
+            self.gateway,
+            self.conn,
+            args={"profile": str(profile_id), "image_id": image_id},
+            ctx=ctx,
+        )
+        added_value = added.get("value") or {}
+        if not added.get("ok") or not added_value.get("ok"):
+            log.info(
+                "Автономия: кусок не лёг в образ «%s» — %s",
+                name,
+                added_value.get("reason") or added.get("reason"),
+            )
+            return
+        if value.get("ok"):
+            portraits.note_created(self.conn)
+            created.append(name)
+        else:
+            strengthened.append(name)
 
     def _profile_id_by_name(self, name: str) -> int:
         """Найти образ по имени: так укрепляется уже заведённый."""
@@ -1949,101 +1987,117 @@ class AutonomyLoop:
         seen = "; ".join(note["text"] for note in notes)
 
         if reaction == "запомнить":
-            # Откуда она это узнала: прочитала на экране или решила сама.
-            # Разница всплывёт в разговоре: «я видела» вместо «он сказал».
-            source = (
-                "screen"
-                if any(note.get("kind") == WATCH_KIND for note in notes)
-                else "self"
-            )
-            saved = self.noticer.remember(str(decision.get("fact") or ""), source=source)
-            if not saved.get("ok"):
-                return {
-                    "acted": False,
-                    "kind": "запомнить",
-                    "reason": str(saved.get("reason") or "не запомнила"),
-                }
-            log.info("Она запомнила: %s (%s)", saved["text"], seen)
-            return {
-                "acted": True,
-                "kind": "запомнить",
-                "reason": saved["text"],
-                "fact_id": saved["fact_id"],
-            }
-
+            return self._notice_remember(decision, notes, seen)
         if reaction == "сказать":
-            text = str(decision.get("message") or "").strip()
-            if not text:
-                return {"acted": False, "kind": "сказать", "reason": "нечего сказать"}
-            if not around:
-                # Его нет рядом: говорить в пустоту — не «жизнь». Увиденное
-                # разобрано и без этого.
-                return {"acted": False, "kind": "промолчать", "reason": "он отошёл"}
-            if self.initiator is None:
-                return {"acted": False, "kind": "сказать", "reason": "нечем писать"}
-            channel, chat_id = self._initiative_target()
-            result = await self.initiator.speak(
-                f"увидела: {seen}", text, channel=channel, chat_id=chat_id, around=around
+            return await self._notice_speak(decision, seen, around=around)
+        if reaction == "сделать":
+            return await self._notice_act(decision, seen)
+        return {"acted": False, "kind": "промолчать", "reason": "промолчала"}
+
+    def _notice_remember(
+        self, decision: dict[str, Any], notes: list[dict[str, Any]], seen: str
+    ) -> dict[str, Any]:
+        """Запомнить увиденное."""
+        # Откуда она это узнала: прочитала на экране или решила сама.
+        # Разница всплывёт в разговоре: «я видела» вместо «он сказал».
+        source = (
+            "screen" if any(note.get("kind") == WATCH_KIND for note in notes) else "self"
+        )
+        saved = self.noticer.remember(str(decision.get("fact") or ""), source=source)
+        if not saved.get("ok"):
+            return {
+                "acted": False,
+                "kind": "запомнить",
+                "reason": str(saved.get("reason") or "не запомнила"),
+            }
+        log.info("Она запомнила: %s (%s)", saved["text"], seen)
+        return {
+            "acted": True,
+            "kind": "запомнить",
+            "reason": saved["text"],
+            "fact_id": saved["fact_id"],
+        }
+
+    async def _notice_speak(
+        self, decision: dict[str, Any], seen: str, *, around: bool
+    ) -> dict[str, Any]:
+        """Сказать ему про увиденное."""
+        text = str(decision.get("message") or "").strip()
+        if not text:
+            return {"acted": False, "kind": "сказать", "reason": "нечего сказать"}
+        if not around:
+            # Его нет рядом: говорить в пустоту — не «жизнь». Увиденное
+            # разобрано и без этого.
+            return {"acted": False, "kind": "промолчать", "reason": "он отошёл"}
+        if self.initiator is None:
+            return {"acted": False, "kind": "сказать", "reason": "нечем писать"}
+        channel, chat_id = self._initiative_target()
+        result = await self.initiator.speak(
+            f"увидела: {seen}", text, channel=channel, chat_id=chat_id, around=around
+        )
+        if not result.get("wrote"):
+            return {
+                "acted": False,
+                "kind": "сказать",
+                "reason": str(result.get("reason") or "не написала"),
+            }
+        await self._deliver_initiative(result, channel, chat_id)
+        log.info("Она сказала про увиденное: %s", seen)
+        return {
+            "acted": True,
+            "kind": "сказать",
+            "reason": seen,
+            "text": result.get("text", ""),
+        }
+
+    async def _notice_act(self, decision: dict[str, Any], seen: str) -> dict[str, Any]:
+        """Сделать что-то по увиденному."""
+        action = str(decision.get("action") or "").strip().lower()
+        detail = str(decision.get("detail") or "")[:PLAN_DETAIL_LIMIT]
+        tool = ACTION_TO_TOOL.get(action, "")
+        if not tool or tool not in self.allowed:
+            return {"acted": False, "kind": "сделать", "reason": "не поняла, что делать"}
+        args = self._args_for(tool, detail)
+        if tool == "projects.progress":
+            # Даже по инициативе проект двигается через сессию:
+            # сначала материал, потом заметка.
+            target = next(
+                (
+                    item
+                    for item in list_projects(self.conn, only_active=True)
+                    if int(item.get("id") or 0) == int(args.get("project_id") or 0)
+                ),
+                None,
             )
-            if not result.get("wrote"):
+            if target is None:
                 return {
                     "acted": False,
-                    "kind": "сказать",
-                    "reason": str(result.get("reason") or "не написала"),
-                }
-            await self._deliver_initiative(result, channel, chat_id)
-            log.info("Она сказала про увиденное: %s", seen)
-            return {"acted": True, "kind": "сказать", "reason": seen, "text": result.get("text", "")}
-
-        if reaction == "сделать":
-            action = str(decision.get("action") or "").strip().lower()
-            detail = str(decision.get("detail") or "")[:PLAN_DETAIL_LIMIT]
-            tool = ACTION_TO_TOOL.get(action, "")
-            if not tool or tool not in self.allowed:
-                return {"acted": False, "kind": "сделать", "reason": "не поняла, что делать"}
-            args = self._args_for(tool, detail)
-            if tool == "projects.progress":
-                # Даже по инициативе проект двигается через сессию:
-                # сначала материал, потом заметка.
-                target = next(
-                    (
-                        item
-                        for item in list_projects(self.conn, only_active=True)
-                        if int(item.get("id") or 0) == int(args.get("project_id") or 0)
-                    ),
-                    None,
-                )
-                if target is None:
-                    return {
-                        "acted": False,
-                        "kind": "сделать",
-                        "reason": "проект не найден",
-                    }
-                session = await self._work_on_project(target)
-                return {
-                    "acted": bool(session.get("ok")),
                     "kind": "сделать",
-                    "reason": str(session.get("reason") or seen),
-                    "tool": tool,
-                    "result": session,
+                    "reason": "проект не найден",
                 }
-            tool_result = await do_activity(
-                tool,
-                self.gateway,
-                self.conn,
-                args=args,
-                ctx=self._tool_ctx(),
-            )
-            self._remember_action(tool_result)
+            session = await self._work_on_project(target)
             return {
-                "acted": bool(tool_result.get("ok")),
+                "acted": bool(session.get("ok")),
                 "kind": "сделать",
-                "reason": seen,
+                "reason": str(session.get("reason") or seen),
                 "tool": tool,
-                "result": tool_result,
+                "result": session,
             }
-
-        return {"acted": False, "kind": "промолчать", "reason": "промолчала"}
+        tool_result = await do_activity(
+            tool,
+            self.gateway,
+            self.conn,
+            args=args,
+            ctx=self._tool_ctx(),
+        )
+        self._remember_action(tool_result)
+        return {
+            "acted": bool(tool_result.get("ok")),
+            "kind": "сделать",
+            "reason": seen,
+            "tool": tool,
+            "result": tool_result,
+        }
 
     async def _maybe_dream(self) -> None:
         """Раз в сутки, в своё время, она собирает день в сводку."""
@@ -2069,10 +2123,9 @@ class AutonomyLoop:
         self, tool: str, detail: str, project_id: int = 0, next_step: str = ""
     ) -> dict[str, Any]:
         """Аргументы для выбранного действия. Тема интереса — из её планов, не из выдумок."""
-        if tool == "web.read_news":
-            return {"limit": 5}
-        if tool == "web.read_twitter":
-            return {"limit": 5}
+        static = _STATIC_TOOL_ARGS.get(tool)
+        if static is not None:
+            return dict(static)
         if tool == "web.find_books":
             return {"query": detail.strip() or random.choice(READ_TOPICS), "limit": 3}
         if tool == "browser.open":
@@ -2080,21 +2133,6 @@ class AutonomyLoop:
             # одну из своих страниц (список в конфиге).
             address = detail.strip()
             return {"url": address} if address.startswith(("http://", "https://")) else {}
-        if tool == "browser.read":
-            return {"limit": 10}
-        if tool == "browser.act":
-            # Сама по себе она в своём окне просто листает: длинная страница
-            # читается по кускам, и без прокрутки дальше не заглянуть.
-            return {"action": "scroll", "dy": 600}
-        if tool == "browser.controls":
-            # Смотрит, что на странице: поля, кнопки, ссылки.
-            return {"limit": 20}
-        if tool == "discord.servers":
-            return {}
-        if tool == "discord.friends":
-            return {}
-        if tool == "discord.chats":
-            return {}
         if tool == "discord.open_chat":
             # Имя беседы — из её плана, если она его назвала.
             return {"chat": detail.strip()}
@@ -2104,57 +2142,63 @@ class AutonomyLoop:
         if tool == "screen.watch":
             # Следить за экраном она может и сама: «следить_за_экраном» —
             # её собственное желание посмотреть, чем он занят.
-            state = "выключить" if "выкл" in detail.lower() or "стоп" in detail.lower() else "включить"
-            return {"state": state}
+            stopped = "выкл" in detail.lower() or "стоп" in detail.lower()
+            return {"state": "выключить" if stopped else "включить"}
         if tool == "canvas.look":
             # Вопрос — из её плана: что именно она хочет разглядеть на холсте.
             return {"question": detail.strip() or "Что сейчас на холсте?"}
         if tool == "image.parts":
-            # Разбирать можно только то, что она видела: берём самый свежий
-            # кадр из её памяти.
-            frames = portraits.fresh_frames(
-                self.conn,
-                minutes=int(getattr(self.config.autonomy, "portrait_look_minutes", 20) or 20),
-            )
-            if not frames:
-                return {}
-            return {
-                "url": str(frames[0].get("path") or ""),
-                "question": "кто и что здесь изображено: персонажи, место, предметы",
-            }
+            return self._args_image_parts()
         if tool == "projects.progress":
-            # Если долг назвал конкретный проект, работаем именно с ним:
-            # иначе заметка расскажет об одном, а шаг будет сделан в другом.
-            target = None
-            if project_id:
-                target = next(
-                    (
-                        item
-                        for item in list_projects(self.conn, only_active=True)
-                        if int(item.get("id") or 0) == project_id
-                    ),
-                    None,
-                )
-            if target is None:
-                # Без долга она выбирает сама — но не тот проект, к которому
-                # только что подступалась: иначе получается круг.
-                target = projects.choose_project(
-                    self.conn,
-                    cooldown_minutes=float(
-                        self.config.autonomy.project_work_cooldown_minutes
-                    ),
-                )
-            if target is None:
-                # Все проекты недавно тронуты: это не работа, а отметка о
-                # присутствии. Пусть займётся чем-то другим.
-                return {}
-            note = detail.strip() or f"поработала над «{(target or {}).get('title', 'своим')}»"
-            return {
-                "project_id": (target or {}).get("id", 0),
-                "note": note,
-                "next_step": next_step.strip(),
-            }
+            return self._args_project_progress(detail, project_id, next_step)
         return {}
+
+    def _args_image_parts(self) -> dict[str, Any]:
+        """Разбирать можно только то, что она видела: самый свежий кадр из памяти."""
+        frames = portraits.fresh_frames(
+            self.conn,
+            minutes=int(getattr(self.config.autonomy, "portrait_look_minutes", 20) or 20),
+        )
+        if not frames:
+            return {}
+        return {
+            "url": str(frames[0].get("path") or ""),
+            "question": "кто и что здесь изображено: персонажи, место, предметы",
+        }
+
+    def _args_project_progress(
+        self, detail: str, project_id: int, next_step: str
+    ) -> dict[str, Any]:
+        """Проект для работы: тот, что назвал долг, или выбранный ею самой."""
+        # Если долг назвал конкретный проект, работаем именно с ним:
+        # иначе заметка расскажет об одном, а шаг будет сделан в другом.
+        target = None
+        if project_id:
+            target = next(
+                (
+                    item
+                    for item in list_projects(self.conn, only_active=True)
+                    if int(item.get("id") or 0) == project_id
+                ),
+                None,
+            )
+        if target is None:
+            # Без долга она выбирает сама — но не тот проект, к которому
+            # только что подступалась: иначе получается круг.
+            target = projects.choose_project(
+                self.conn,
+                cooldown_minutes=float(self.config.autonomy.project_work_cooldown_minutes),
+            )
+        if target is None:
+            # Все проекты недавно тронуты: это не работа, а отметка о
+            # присутствии. Пусть займётся чем-то другим.
+            return {}
+        note = detail.strip() or f"поработала над «{(target or {}).get('title', 'своим')}»"
+        return {
+            "project_id": (target or {}).get("id", 0),
+            "note": note,
+            "next_step": next_step.strip(),
+        }
 
 
 def _material_of(read: dict[str, Any]) -> dict[str, Any]:

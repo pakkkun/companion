@@ -132,7 +132,7 @@ def test_the_vision_attempts_reach_the_statistics(monkeypatch, cfg):
             self.spec = spec
             self.answers = list(answers)
 
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             calls.append({"alias": self.spec.alias})
             if len(self.answers) > 1:
                 return self.answers.pop(0)
@@ -142,7 +142,7 @@ def test_the_vision_attempts_reach_the_statistics(monkeypatch, cfg):
         def __init__(self, spec) -> None:
             self.spec = spec
 
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             calls.append({"alias": self.spec.alias})
             raise LLMTimeout("модель не ответила")
 
@@ -151,7 +151,7 @@ def test_the_vision_attempts_reach_the_statistics(monkeypatch, cfg):
         "llm-vl": _Client(router.spec_for("llm-vl"), ["СЦЕНА: он рисует"]),
     }
 
-    def build(spec, key, timeout):  # noqa: ANN001, ARG001
+    def build(spec, key, timeout):
         return clients[spec.alias]
 
     monkeypatch.setattr("companion.llm.router.build_client", build)
@@ -195,7 +195,7 @@ def test_the_dialogue_survives_a_router_without_the_metric(cfg):
         def last_call(self, role: str) -> tuple[float, bool] | None:
             return (45_000.0, True)
 
-        def in_slow_lane(self, threshold_ms: int) -> bool:  # noqa: ARG002
+        def in_slow_lane(self, threshold_ms: int) -> bool:
             return False
 
     dialogue = Dialogue.__new__(Dialogue)
@@ -231,7 +231,7 @@ class _WatchConfig:
 class _AttemptsRouter:
     """Модель зрения, которая честно рассказывает о своих попытках."""
 
-    async def describe_image_result(  # noqa: ANN001
+    async def describe_image_result(
         self, role: str, image: bytes, prompt: str, *, max_attempts=None
     ) -> VisionResult:
         return VisionResult(
@@ -250,7 +250,7 @@ def shots(tmp_path: Path, monkeypatch) -> Path:
     folder = tmp_path / "shots"
     folder.mkdir(parents=True, exist_ok=True)
 
-    def fake_capture(dest, *, max_width=0, primary=False, region=None):  # noqa: ANN001
+    def fake_capture(dest, *, max_width=0, primary=False, region=None):
         dest = Path(dest)
         dest.write_bytes(PNG)
         return dest

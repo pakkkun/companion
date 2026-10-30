@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
+from ...browser import ActOptions
 from ..registry import READ, WRITE, Registry
 from .common import _tabs
 
@@ -40,6 +41,14 @@ def _register_browser(registry: Registry) -> None:
     и закрыть вкладку умеет любой браузер. Под X, новости или что-то ещё
     ничего дописывать не приходится.
     """
+    _register_browser_tabs(registry)
+    _register_browser_read(registry)
+    _register_browser_window(registry)
+    _register_browser_act(registry)
+
+
+def _register_browser_tabs(registry: Registry) -> None:
+    """Список вкладок и открытие страницы."""
 
     @registry.tool(
         "browser.tabs",
@@ -93,6 +102,10 @@ def _register_browser(registry: Registry) -> None:
         # Без номера вкладки — в рабочую: новая вкладка в Chromium становится
         # активной, и окно выводится на экран. Рабочая вкладка тихая.
         return await tabs.open_in_scratch(target)
+
+
+def _register_browser_read(registry: Registry) -> None:
+    """Чтение вкладки: заголовок, карточки и текст страницы."""
 
     @registry.tool(
         "browser.read",
@@ -155,6 +168,10 @@ def _register_browser(registry: Registry) -> None:
             "text": str(data.get("text") or "")[:400],
             "hint": _selector_hint(str(selector or "")),
         }
+
+
+def _register_browser_window(registry: Registry) -> None:
+    """Окно браузера: поля и кнопки, фокус и закрытие вкладки."""
 
     @registry.tool(
         "browser.controls",
@@ -227,6 +244,9 @@ def _register_browser(registry: Registry) -> None:
         return await tabs.close(tab=int(tab or 0))
 
 
+def _register_browser_act(registry: Registry) -> None:
+    """Виртуальные действия в её браузере: клики, печать, клавиши, прокрутка."""
+
     @registry.tool(
         "browser.act",
         (
@@ -282,14 +302,8 @@ def _register_browser(registry: Registry) -> None:
         selector: str = "",
         text: str = "",
         key: str = "",
-        x: float | None = None,
-        y: float | None = None,
-        button: str = "left",
-        dx: float = 0,
-        dy: float = 0,
-        milliseconds: int = 500,
         ctx: Any = None,
-        **_: Any,
+        **options: Any,
     ) -> dict[str, Any]:
         """Клики и клавиши в её собственном окне.
 
@@ -306,18 +320,23 @@ def _register_browser(registry: Registry) -> None:
         timeout_ms = int(policy.get("act_timeout_ms") or 8000)
         max_text = int(policy.get("act_max_text") or 2000)
         payload = str(text or "")[:max_text]
+        # Координаты, кнопка мыши, прокрутка и ожидание — отдельные поля схемы,
+        # но держать их в сигнатуре нельзя: аргументов получается больше
+        # десяти. Значения по умолчанию те же, что были у параметров.
         return await tabs.act(
             action=action,
             tab=int(tab or 0),
             selector=selector,
             text=payload,
             key=key,
-            x=x,
-            y=y,
-            button=button,
-            dx=dx,
-            dy=dy,
-            milliseconds=milliseconds,
+            options=ActOptions(
+                x=options.get("x"),
+                y=options.get("y"),
+                button=options.get("button", "left"),
+                dx=options.get("dx", 0),
+                dy=options.get("dy", 0),
+                milliseconds=options.get("milliseconds", 500),
+            ),
             timeout_ms=timeout_ms,
             no_typing_hosts=list(policy.get("act_no_typing_hosts") or []),
         )

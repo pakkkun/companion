@@ -217,7 +217,7 @@ async def test_english_reply_is_retried_in_russian(db: sqlite3.Connection, cfg):
     """«Need to look at screen…» — не её голос: просим ответить по-русски."""
     dialogue = Dialogue(cfg, db, _DeadRouter())
 
-    async def fake_stream(messages, conversation, stream, **kwargs):  # noqa: ARG001
+    async def fake_stream(messages, conversation, stream, **kwargs):
         return "Хорошо, сейчас посмотрю экран и скажу, что вижу."
 
     dialogue._stream_text = fake_stream
@@ -235,7 +235,7 @@ async def test_english_reply_never_slips_through(db: sqlite3.Connection, cfg):
     """Если модель снова ответила по-английски — отправляем русскую фразу."""
     dialogue = Dialogue(cfg, db, _DeadRouter())
 
-    async def fake_stream(messages, conversation, stream, **kwargs):  # noqa: ARG001
+    async def fake_stream(messages, conversation, stream, **kwargs):
         return "Need to look at screen and find the button."
 
     dialogue._stream_text = fake_stream

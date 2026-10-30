@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import logging.handlers
 import sys
@@ -121,10 +122,8 @@ def setup_logging(
     console.addFilter(shortener)
     console.addFilter(RepeatCollapse(repeat_after))
     # На Windows-консоли кириллица ломается при cp866, поэтому насильно UTF-8
-    try:
+    with contextlib.suppress(AttributeError, ValueError):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, ValueError):
-        pass
     root.addHandler(console)
 
     if logs_dir is not None:

@@ -290,56 +290,87 @@ class OpenAICompatClient(BaseClient):
                 ) as resp:
                     await self._raise_for_status(resp)
                     async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
+                        done, pieces = self._handle_line(line, state, on_chunk)
+                        if done:
                             break
-                        try:
-                            chunk = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        state.chunks += 1
-                        if on_chunk is not None:
-                            on_chunk()
-                        if chunk.get("usage"):
-                            state.usage = str(chunk.get("usage"))
-                        for key in chunk:
-                            state.shapes.add(f"chunk:{key}")
-                        for choice in chunk.get("choices") or []:
-                            reason = str(choice.get("finish_reason") or "")
-                            if reason:
-                                state.finish = reason
-                            delta = choice.get("delta") or {}
-                            for key in delta:
-                                state.shapes.add(f"delta:{key}")
-                            piece = delta.get("content")
-                            if piece:
-                                state.pieces += 1
-                                yield piece
-                            elif delta.get("tool_calls"):
-                                # Модель позвала инструмент в родном формате: текста
-                                # в ответе нет, и каскад решит, что модель молчит.
-                                state.tools_seen = True
-                            if delta.get("reasoning_content"):
-                                state.thinking += 1
+                        for piece in pieces:
+                            yield piece
             except httpx.HTTPError as exc:
                 raise _transport_failure(exc, self.spec.id) from exc
-        if not state.pieces:
-            # Текста нет, а поток был: модель отвечала размышлениями, звала
-            # инструмент или молча оборвалась. Без этой записи каскад выглядит
-            # как «модель сломана», и мы не понимаем, что на самом деле пришло.
-            log.warning(
-                "Модель %s вернула поток без текста (finish=%s, tool_calls=%s, "
-                "кусков=%d, размышлений=%d, поля=%s, usage=%s)",
-                self.spec.id,
-                state.finish or "?",
-                state.tools_seen,
-                state.chunks,
-                state.thinking,
-                ",".join(sorted(state.shapes)),
-                state.usage[-120:],
-            )
+        self._warn_empty_stream(state)
+
+    def _handle_line(
+        self,
+        line: str,
+        state: _StreamState,
+        on_chunk: Callable[[], None] | None,
+    ) -> tuple[bool, list[str]]:
+        """Разобрать одну строку потока.
+
+        Возвращает (поток окончен, куски текста). Строка может быть мусором,
+        служебной отметкой или куском ответа — решение принимается здесь.
+        """
+        if not line or not line.startswith("data:"):
+            return False, []
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return True, []
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            return False, []
+        state.chunks += 1
+        if on_chunk is not None:
+            on_chunk()
+        if chunk.get("usage"):
+            state.usage = str(chunk.get("usage"))
+        for key in chunk:
+            state.shapes.add(f"chunk:{key}")
+        pieces: list[str] = []
+        for choice in chunk.get("choices") or []:
+            piece = self._handle_choice(choice, state)
+            if piece:
+                pieces.append(piece)
+        return False, pieces
+
+    def _handle_choice(self, choice: dict[str, Any], state: _StreamState) -> str:
+        """Разобрать один choice потока: вернуть кусок текста, если он есть."""
+        reason = str(choice.get("finish_reason") or "")
+        if reason:
+            state.finish = reason
+        delta = choice.get("delta") or {}
+        for key in delta:
+            state.shapes.add(f"delta:{key}")
+        piece = delta.get("content")
+        if piece:
+            state.pieces += 1
+            return str(piece)
+        if delta.get("tool_calls"):
+            # Модель позвала инструмент в родном формате: текста
+            # в ответе нет, и каскад решит, что модель молчит.
+            state.tools_seen = True
+        if delta.get("reasoning_content"):
+            state.thinking += 1
+        return ""
+
+    def _warn_empty_stream(self, state: _StreamState) -> None:
+        """Поток был, а текста нет — записать, что на самом деле пришло."""
+        if state.pieces:
+            return
+        # Текста нет, а поток был: модель отвечала размышлениями, звала
+        # инструмент или молча оборвалась. Без этой записи каскад выглядит
+        # как «модель сломана», и мы не понимаем, что на самом деле пришло.
+        log.warning(
+            "Модель %s вернула поток без текста (finish=%s, tool_calls=%s, "
+            "кусков=%d, размышлений=%d, поля=%s, usage=%s)",
+            self.spec.id,
+            state.finish or "?",
+            state.tools_seen,
+            state.chunks,
+            state.thinking,
+            ",".join(sorted(state.shapes)),
+            state.usage[-120:],
+        )
 
     async def complete(
         self, messages: list[dict[str, Any]], params: dict[str, Any] | None = None

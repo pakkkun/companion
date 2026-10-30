@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from companion.browser import CARDS_JS, TabManager, page_cards
+from companion.browser import CARDS_JS, ActOptions, TabManager, page_cards
 from companion.config import load_config
 from companion.tools.builtin import _register_browser, browser_pages
 from companion.tools.registry import Registry
@@ -305,7 +305,9 @@ async def test_act_clicks_by_coordinates():
     """Без селектора клик идёт по координатам окна."""
     page = FakePage(url="https://example.com/")
     manager = TabManager(FakeContext([page]))
-    result = await manager.act(action="click", x=120, y=240)
+    result = await manager.act(
+        action="click", options=ActOptions(x=120, y=240)
+    )
     assert result["ok"] is True
     assert page.mouse_calls == [(120.0, 240.0, "left", 1)]
 

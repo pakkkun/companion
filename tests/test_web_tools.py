@@ -26,7 +26,7 @@ class _Resp:
                 f"HTTP {self.status_code}", request=httpx.Request("GET", "http://x"), response=None
             )
 
-    def json(self):  # noqa: ANN201
+    def json(self):
         import json
 
         return json.loads(self.text)
@@ -53,7 +53,7 @@ def fake_http(monkeypatch):
     """Перехватывает оба GET-запроса инструментов и запоминает заголовки."""
     calls: list[dict] = []
 
-    async def fake_get(self, url, **kwargs):  # noqa: ANN001
+    async def fake_get(self, url, **kwargs):
         """Асинхронный геттер: инструменты делают await client.get(...).
 
         Возвращаем себя, а не корутину: вызывающий код всё равно делает await.
@@ -221,7 +221,7 @@ def _books_client(monkeypatch, payload: str) -> list[dict]:
     """Каталог книг без сети: видно, каким запросом искали."""
     calls: list[dict] = []
 
-    async def fake_get(self, url, **kwargs):  # noqa: ANN001
+    async def fake_get(self, url, **kwargs):
         calls.append({"url": url, "params": kwargs.get("params") or {}})
         return _Resp(payload)
 

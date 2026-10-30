@@ -87,7 +87,7 @@ class SequenceRouter:
         return str(behavior)
 
 
-async def _wait_until(predicate, limit_s: float = 2.0) -> bool:  # noqa: ANN001
+async def _wait_until(predicate, limit_s: float = 2.0) -> bool:
     """Дождаться условия: иначе тест зависит от порядка планировщика."""
     deadline = time.monotonic() + limit_s
     while time.monotonic() < deadline:

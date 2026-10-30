@@ -51,7 +51,7 @@ class VisionWorker:
             log.info("Работник OCR не найден: %s", self._script)
             return False
         try:
-            self._process = subprocess.Popen(  # noqa: S603 - свой скрипт
+            self._process = subprocess.Popen(  # свой скрипт
                 [
                     "powershell",
                     "-NoProfile",

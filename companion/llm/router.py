@@ -333,6 +333,45 @@ def _is_substituted(served_by: str, spec: ModelSpec) -> bool:
 
 
 @dataclass
+class _StreamRun:
+    """Состояние каскада потока: кто отвело плохо и чем закончилось.
+
+    Отдельная структура нужна потому, что попытка одной модели живёт в
+    отдельном методе: без неё ошибка и список отвалившихся моделей не
+    вернулись бы назад в каскад.
+    """
+
+    started: float = 0.0
+    last_error: Exception | None = None
+    failed: list[ModelSpec] = field(default_factory=list)
+    # True — модель ответила и поток отдан; каскад на этом закончен.
+    done: bool = False
+
+
+@dataclass
+class _VisionAttempt:
+    """Параметры попыток одной модели зрения.
+
+    Их было тринадцать, и метод с ними переставал читаться: часть условий
+    относилась к роли, часть — к конкретной модели. Собраны в одну структуру,
+    чтобы каскад зрения читался как список шагов, а не как простыня аргументов.
+    """
+
+    role: str
+    role_spec: dict[str, Any]
+    messages: list[dict[str, Any]]
+    params: dict[str, Any] | None
+    client: Any
+    limit: int
+    last_spec: bool
+    index: int
+    require_scene: bool
+    escalate_empty: bool
+    budget: TurnBudget | None
+    cascade: _VisionCascade
+
+
+@dataclass
 class _VisionCascade:
     """Состояние каскада зрения: что пробовали, что нашли и почему нет.
 
@@ -711,12 +750,15 @@ class Router:
             if model_spec.cost_hint and not allow_cost:
                 log.info("Роль %s: пропускаю '%s' — платная модель", role, alias)
                 continue
-            if personal and self._personal_requires_zero_retention:
-                if not model_spec.is_personal_safe:
-                    # Уровень отладки: панель спрашивает каскад каждые несколько
-                    # секунд, и на INFO это превращается в поток одинаковых строк.
-                    log.debug("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
-                    continue
+            if (
+                personal
+                and self._personal_requires_zero_retention
+                and not model_spec.is_personal_safe
+            ):
+                # Уровень отладки: панель спрашивает каскад каждые несколько
+                # секунд, и на INFO это превращается в поток одинаковых строк.
+                log.debug("Роль %s: пропускаю '%s' — не zero_retention", role, alias)
+                continue
             allowed.append(model_spec)
             probe = self.probes.get(alias)
             if (
@@ -817,9 +859,7 @@ class Router:
             chain = [spec for spec in chain if spec.supports_vision]
             if not chain:
                 raise LLMError(f"Для роли '{role}' нет модели со зрением")
-        last_error: Exception | None = None
-        failed: list[ModelSpec] = []
-        started = time.monotonic()
+        run = _StreamRun(started=time.monotonic())
 
         for index, spec in enumerate(chain):
             # Дедлайн хода проверяется перед каждой попыткой: иначе каскад
@@ -838,8 +878,8 @@ class Router:
                 client = build_client(spec, _api_key(spec), timeout_ms)
             except LLMError as exc:
                 # У модели нет ключа — она просто не годится: идём дальше.
-                last_error = exc
-                failed.append(spec)
+                run.last_error = exc
+                run.failed.append(spec)
                 log.warning(
                     "Роль %s: модель %s пропущена (%s)%s",
                     role,
@@ -848,85 +888,132 @@ class Router:
                     ", пробуем следующую" if index < len(chain) - 1 else "",
                 )
                 continue
-            first_timeout = _first_chunk_timeout(spec, role_spec)
-            if first_chunk_timeout_ms:
-                first_timeout = max(0.1, int(first_chunk_timeout_ms) / 1000)
-            if budget is not None:
-                first_timeout = max(0.05, budget.clamp(first_timeout))
-            # Пока модель думает, поводок другой: размышления в потоке — это
-            # жизнь, а не тишина. Если роль не задала своё число, ведём себя
-            # как раньше — один поводок на всё.
-            thinking_timeout = _thinking_chunk_timeout(role_spec)
-            if first_chunk_timeout_ms and thinking_timeout <= first_timeout:
-                thinking_timeout = first_timeout
+            first_timeout, thinking_timeout = self._stream_timeouts(
+                spec, role_spec, first_chunk_timeout_ms, budget
+            )
             ticks = ChunkCounter()
 
             agen = client.stream_chat(
                 messages, _params(spec, role_spec, params), on_chunk=ticks.bump
             )
-            # Место у провайдера держим до конца потока: пока текст идёт,
-            # запрос живой, и место должно оставаться занятым.
-            async with self.gate.slot(role):
-                # Отсчёт апстрима начинается здесь: до этого мы ждали место в
-                # очереди, и это наша задержка, а не его.
-                attempt_started = time.monotonic()
-                try:
-                    first = await _await_first_text(
-                        agen,
-                        silent_s=first_timeout,
-                        thinking_s=thinking_timeout or first_timeout,
-                        ticks=ticks,
-                    )
-                    if not first:
-                        raise LLMError("Модель вернула пустой первый чанк")
-                except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
-                    # Поток не отдал текст — закрываем его, иначе соединение с
-                    # моделью висит до сборщика мусора.
-                    with suppress(Exception):
-                        await agen.aclose()
-                    last_error = exc
-                    failed.append(spec)
-                    # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
-                    self._count_requests(role, client, 0)
-                    self.record_failure(role, _failure_kind(exc))
-                    self.record_call(
-                        role,
-                        (time.monotonic() - started) * 1000,
-                        False,
-                        spec.alias,
-                        first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
-                    )
-                    log.warning(
-                        "Роль %s: модель %s не подошла (%s)%s",
-                        role,
-                        spec.id,
-                        type(exc).__name__,
-                        ", пробуем следующую" if index < len(chain) - 1 else "",
-                    )
-                    continue
+            async for piece in self._stream_model(
+                role,
+                spec,
+                client,
+                agen,
+                run,
+                ticks,
+                first_timeout,
+                thinking_timeout,
+                on_model,
+            ):
+                yield piece
+            if run.done:
+                # Модель ответила — каскад закончен.
+                return
+            log.warning(
+                "Роль %s: модель %s не подошла (%s)%s",
+                role,
+                spec.id,
+                type(run.last_error).__name__ if run.last_error is not None else "?",
+                ", пробуем следующую" if index < len(chain) - 1 else "",
+            )
 
+        raise LLMUnavailable(
+            f"Ни одна модель роли '{role}' не ответила: "
+            f"{run.last_error}{_failure_hint(run.failed)}"
+        )
+
+    def _stream_timeouts(
+        self,
+        spec: ModelSpec,
+        role_spec: dict[str, Any],
+        first_chunk_timeout_ms: int | None,
+        budget: TurnBudget | None,
+    ) -> tuple[float, float]:
+        """Поводки потока: на первый кусок и на размышления."""
+        first_timeout = _first_chunk_timeout(spec, role_spec)
+        if first_chunk_timeout_ms:
+            first_timeout = max(0.1, int(first_chunk_timeout_ms) / 1000)
+        if budget is not None:
+            first_timeout = max(0.05, budget.clamp(first_timeout))
+        # Пока модель думает, поводок другой: размышления в потоке — это
+        # жизнь, а не тишина. Если роль не задала своё число, ведём себя
+        # как раньше — один поводок на всё.
+        thinking_timeout = _thinking_chunk_timeout(role_spec)
+        if first_chunk_timeout_ms and thinking_timeout <= first_timeout:
+            thinking_timeout = first_timeout
+        return first_timeout, thinking_timeout
+
+    async def _stream_model(
+        self,
+        role: str,
+        spec: ModelSpec,
+        client: Any,
+        agen: AsyncIterator[str],
+        run: _StreamRun,
+        ticks: ChunkCounter,
+        first_timeout: float,
+        thinking_timeout: float,
+        on_model: Callable[[str], None] | None,
+    ) -> AsyncIterator[str]:
+        """Одна попытка каскада: первый кусок и дальше весь поток.
+
+        Пустой поток или ошибка — не конец каскада: модель отмечается в run,
+        и вызывающий пробует следующую.
+        """
+        # Место у провайдера держим до конца потока: пока текст идёт,
+        # запрос живой, и место должно оставаться занятым.
+        async with self.gate.slot(role):
+            # Отсчёт апстрима начинается здесь: до этого мы ждали место в
+            # очереди, и это наша задержка, а не его.
+            attempt_started = time.monotonic()
+            try:
+                first = await _await_first_text(
+                    agen,
+                    silent_s=first_timeout,
+                    thinking_s=thinking_timeout or first_timeout,
+                    ticks=ticks,
+                )
+                if not first:
+                    raise LLMError("Модель вернула пустой первый чанк")
+            except (TimeoutError, StopAsyncIteration, LLMError, OSError) as exc:
+                # Поток не отдал текст — закрываем его, иначе соединение с
+                # моделью висит до сборщика мусора.
+                with suppress(Exception):
+                    await agen.aclose()
+                run.last_error = exc
+                run.failed.append(spec)
+                # Неудачный запрос тоже ушёл провайдеру: он съел квоту.
                 self._count_requests(role, client, 0)
+                self.record_failure(role, _failure_kind(exc))
                 self.record_call(
                     role,
-                    (time.monotonic() - started) * 1000,
-                    True,
+                    (time.monotonic() - run.started) * 1000,
+                    False,
                     spec.alias,
                     first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
                 )
-                log.info("Роль %s: ответ через %s", role, spec.id)
-                if on_model is not None:
-                    on_model(spec.alias)
-                yield first
-                try:
-                    async for chunk in agen:
-                        yield chunk
-                finally:
-                    await agen.aclose()
                 return
 
-        raise LLMUnavailable(
-            f"Ни одна модель роли '{role}' не ответила: {last_error}{_failure_hint(failed)}"
-        )
+            self._count_requests(role, client, 0)
+            self.record_call(
+                role,
+                (time.monotonic() - run.started) * 1000,
+                True,
+                spec.alias,
+                first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+            )
+            log.info("Роль %s: ответ через %s", role, spec.id)
+            if on_model is not None:
+                on_model(spec.alias)
+            yield first
+            try:
+                async for chunk in agen:
+                    yield chunk
+            finally:
+                await agen.aclose()
+        run.done = True
 
     async def complete(
         self,
@@ -1178,19 +1265,21 @@ class Router:
                 continue
 
             outcome, result = await self._vision_try_model(
-                spec=spec,
-                role=role,
-                role_spec=role_spec,
-                messages=messages,
-                params=params,
-                client=client,
-                limit=limit,
-                last_spec=last_spec,
-                index=index,
-                require_scene=require_scene,
-                escalate_empty=escalate_empty,
-                budget=budget,
-                cascade=cascade,
+                spec,
+                _VisionAttempt(
+                    role=role,
+                    role_spec=role_spec,
+                    messages=messages,
+                    params=params,
+                    client=client,
+                    limit=limit,
+                    last_spec=last_spec,
+                    index=index,
+                    require_scene=require_scene,
+                    escalate_empty=escalate_empty,
+                    budget=budget,
+                    cascade=cascade,
+                ),
             )
             if outcome == "result" and result is not None:
                 return result
@@ -1238,26 +1327,18 @@ class Router:
 
     async def _vision_try_model(
         self,
-        *,
         spec: ModelSpec,
-        role: str,
-        role_spec: dict[str, Any],
-        messages: list[dict[str, Any]],
-        params: dict[str, Any] | None,
-        client: Any,
-        limit: int,
-        last_spec: bool,
-        index: int,
-        require_scene: bool,
-        escalate_empty: bool,
-        budget: TurnBudget | None,
-        cascade: _VisionCascade,
+        attempt: _VisionAttempt,
     ) -> tuple[str, VisionResult | None]:
         """Попытки одной модели: описание, отказ, пустота или ошибка.
 
         Итог: ("result", описание) — ответ найден, ("next_model", None) —
         перейти к следующей модели, ("retry", None) — повторить эту же.
         """
+        role = attempt.role
+        role_spec = attempt.role_spec
+        cascade = attempt.cascade
+        limit = attempt.limit
         # Ответ без сцены — повод спросить ещё раз, но это не повод
         # повторять зависшую модель: поэтому у роли отдельный запас на
         # сцену (scene_retries), а не общий счётчик попыток.
@@ -1270,9 +1351,9 @@ class Router:
         while attempts_left > 0:
             attempt_no += 1
             attempts_left -= 1
-            if budget is not None:
-                budget.check()
-                budget.note_attempt()
+            if attempt.budget is not None:
+                attempt.budget.check()
+                attempt.budget.note_attempt()
             # Лимит роли — тоже перед каждой попыткой: повтор «на сцену»
             # не должен проскакивать мимо исчерпанного лимита.
             self._check_budget(role)
@@ -1282,139 +1363,61 @@ class Router:
                     # Скорость апстрима считаем от отправки запроса, а не от
                     # входа в каскад: ожидание места в очереди — наша задержка.
                     attempt_started = time.monotonic()
-                    text = await client.complete(messages, _params(spec, role_spec, params))
+                    text = await attempt.client.complete(
+                        attempt.messages, _params(spec, role_spec, attempt.params)
+                    )
             except (LLMError, OSError) as exc:
-                counted = self._count_requests(role, client, counted)
-                self.record_failure(role, _failure_kind(exc))
-                cascade.last_error = exc
-                cascade.failed.append(spec)
-                cascade.attempts.append(
-                    {
-                        "alias": spec.alias,
-                        "attempt": attempt_no,
-                        "status": "error",
-                        "error": type(exc).__name__,
-                        "seconds": round(time.monotonic() - attempt_started, 1),
-                    }
-                )
-                # Провал попытки — тоже вызов: иначе в статистике видно
-                # только удачные ответы, а каскад выглядит короче, чем был.
-                self.record_call(
-                    role,
-                    (time.monotonic() - cascade.started) * 1000,
-                    False,
-                    spec.alias,
-                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
-                    attempts=cascade.attempts,
-                )
-                log.info(
-                    "Роль %s: модель %s не разглядела картинку (%s), попытка %s/%s",
-                    role,
-                    spec.id,
-                    exc,
-                    attempt_no,
-                    limit,
+                counted = self._count_requests(role, attempt.client, counted)
+                self._vision_note_error(
+                    attempt, spec, attempt_no, attempt_started, exc
                 )
                 continue
 
-            counted = self._count_requests(role, client, counted)
-            served_by = str(getattr(client, "last_served_by", "") or "")
+            counted = self._count_requests(role, attempt.client, counted)
+            served_by = str(getattr(attempt.client, "last_served_by", "") or "")
             if _is_substituted(served_by, spec):
                 # Шлюз умеет тихо отдать другую модель и назвать её
                 # запрошенным именем. Для зрения это важнее, чем для
                 # диалога: чужой отказ иначе запишется как отказ основной модели.
-                cascade.last_error = LLMUnavailable(
-                    f"{spec.id}: шлюз подменил модель на {served_by}"
-                )
-                cascade.failed.append(spec)
-                self.record_failure(role, "substituted")
-                cascade.attempts.append(
-                    {
-                        "alias": spec.alias,
-                        "attempt": attempt_no,
-                        "status": "substituted",
-                        "served_by": served_by,
-                        "seconds": round(time.monotonic() - attempt_started, 1),
-                    }
-                )
-                log.warning(
-                    "Роль %s: просили %s, шлюз ответил %s", role, spec.id, served_by
+                self._vision_note_substituted(
+                    attempt, spec, attempt_no, attempt_started, served_by
                 )
                 # Подмена обычно означает, что модели нет в каталоге и
                 # шлюз подставит её же снова — сразу идём к запасной.
-                if not last_spec:
+                if not attempt.last_spec:
                     return "next_model", None
                 continue
 
             value = (text or "").strip()
             if not value:
-                cascade.attempts.append(
-                    {
-                        "alias": spec.alias,
-                        "attempt": attempt_no,
-                        "status": "empty",
-                        "served_by": served_by,
-                        "seconds": round(time.monotonic() - attempt_started, 1),
-                    }
-                )
-                cascade.empty_models.append(spec.alias)
-                self.record_failure(role, "empty")
-                self.record_call(
-                    role,
-                    (time.monotonic() - cascade.started) * 1000,
-                    False,
-                    spec.alias,
-                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
-                    attempts=cascade.attempts,
-                )
-                log.info(
-                    "Роль %s: модель %s вернула пустой ответ (попытка %s/%s)",
-                    role,
-                    spec.id,
-                    attempt_no,
-                    limit,
+                self._vision_note_empty(
+                    attempt, spec, attempt_no, attempt_started, served_by
                 )
                 # Сразу к запасной модели: повторять модель, у которой
                 # лимит токенов ушёл на размышления, — это ещё минута
                 # молчания ради того же пустого ответа.
-                if escalate_empty and not last_spec:
+                if attempt.escalate_empty and not attempt.last_spec:
                     return "next_model", None
                 continue
 
             if is_refusal(value):
-                cascade.refusals.append(value)
-                self.record_failure(role, "refusal")
-                cascade.attempts.append(
-                    {
-                        "alias": spec.alias,
-                        "attempt": attempt_no,
-                        "status": "refusal",
-                        "chars": len(value),
-                        "served_by": served_by,
-                        "seconds": round(time.monotonic() - attempt_started, 1),
-                    }
-                )
-                log.info(
-                    "Роль %s: модель %s отказалась (попытка %s/%s)",
-                    role,
-                    spec.id,
-                    attempt_no,
-                    limit,
+                self._vision_note_refusal(
+                    attempt, spec, attempt_no, attempt_started, served_by, value
                 )
                 # Отказ на откровенном кадре детерминирован: не тратим
                 # попытки, сразу отдаём тот же кадр следующей модели.
-                if role_spec.get("escalate_on_refusal") and not last_spec:
+                if role_spec.get("escalate_on_refusal") and not attempt.last_spec:
                     return "next_model", None
                 continue
 
             vague = is_vague_adult(value)
-            scene_missing = require_scene and "СЦЕНА" not in value.upper()
+            scene_missing = attempt.require_scene and "СЦЕНА" not in value.upper()
             cascade.attempt_ms = (time.monotonic() - attempt_started) * 1000
             result = VisionResult(
                 text=value,
                 alias=spec.alias,
                 vague=vague,
-                degraded=vague and index > 0,
+                degraded=vague and attempt.index > 0,
                 scene_missing=scene_missing,
                 attempts=cascade.attempts,
             )
@@ -1432,7 +1435,7 @@ class Router:
             )
             # Слабое описание откровенного кадра — повод отдать тот же
             # кадр точной модели, но не повод терять то, что уже есть.
-            if vague and role_spec.get("escalate_on_vague") and not last_spec:
+            if vague and role_spec.get("escalate_on_vague") and not attempt.last_spec:
                 cascade.candidates.append(result)
                 return "next_model", None
             if scene_missing and (attempt_no < limit or attempt_no <= scene_retries):
@@ -1454,6 +1457,145 @@ class Router:
             )
             return "result", result
         return "next_model", None
+
+    def _vision_note_error(
+        self,
+        attempt: _VisionAttempt,
+        spec: ModelSpec,
+        attempt_no: int,
+        attempt_started: float,
+        exc: Exception,
+    ) -> None:
+        """Попытка упала: отметить это в каскаде и в статистике."""
+        role = attempt.role
+        cascade = attempt.cascade
+        self.record_failure(role, _failure_kind(exc))
+        cascade.last_error = exc
+        cascade.failed.append(spec)
+        cascade.attempts.append(
+            {
+                "alias": spec.alias,
+                "attempt": attempt_no,
+                "status": "error",
+                "error": type(exc).__name__,
+                "seconds": round(time.monotonic() - attempt_started, 1),
+            }
+        )
+        # Провал попытки — тоже вызов: иначе в статистике видно
+        # только удачные ответы, а каскад выглядит короче, чем был.
+        self.record_call(
+            role,
+            (time.monotonic() - cascade.started) * 1000,
+            False,
+            spec.alias,
+            first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+            attempts=cascade.attempts,
+        )
+        log.info(
+            "Роль %s: модель %s не разглядела картинку (%s), попытка %s/%s",
+            role,
+            spec.id,
+            exc,
+            attempt_no,
+            attempt.limit,
+        )
+
+    def _vision_note_substituted(
+        self,
+        attempt: _VisionAttempt,
+        spec: ModelSpec,
+        attempt_no: int,
+        attempt_started: float,
+        served_by: str,
+    ) -> None:
+        """Шлюз ответил другой моделью — это не ответ на наш запрос."""
+        role = attempt.role
+        cascade = attempt.cascade
+        cascade.last_error = LLMUnavailable(
+            f"{spec.id}: шлюз подменил модель на {served_by}"
+        )
+        cascade.failed.append(spec)
+        self.record_failure(role, "substituted")
+        cascade.attempts.append(
+            {
+                "alias": spec.alias,
+                "attempt": attempt_no,
+                "status": "substituted",
+                "served_by": served_by,
+                "seconds": round(time.monotonic() - attempt_started, 1),
+            }
+        )
+        log.warning("Роль %s: просили %s, шлюз ответил %s", role, spec.id, served_by)
+
+    def _vision_note_empty(
+        self,
+        attempt: _VisionAttempt,
+        spec: ModelSpec,
+        attempt_no: int,
+        attempt_started: float,
+        served_by: str,
+    ) -> None:
+        """Модель ответила пустотой: лимит ушёл на размышления."""
+        role = attempt.role
+        cascade = attempt.cascade
+        cascade.attempts.append(
+            {
+                "alias": spec.alias,
+                "attempt": attempt_no,
+                "status": "empty",
+                "served_by": served_by,
+                "seconds": round(time.monotonic() - attempt_started, 1),
+            }
+        )
+        cascade.empty_models.append(spec.alias)
+        self.record_failure(role, "empty")
+        self.record_call(
+            role,
+            (time.monotonic() - cascade.started) * 1000,
+            False,
+            spec.alias,
+            first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+            attempts=cascade.attempts,
+        )
+        log.info(
+            "Роль %s: модель %s вернула пустой ответ (попытка %s/%s)",
+            role,
+            spec.id,
+            attempt_no,
+            attempt.limit,
+        )
+
+    def _vision_note_refusal(
+        self,
+        attempt: _VisionAttempt,
+        spec: ModelSpec,
+        attempt_no: int,
+        attempt_started: float,
+        served_by: str,
+        value: str,
+    ) -> None:
+        """Модель отказалась описывать кадр: это не описание."""
+        role = attempt.role
+        cascade = attempt.cascade
+        cascade.refusals.append(value)
+        self.record_failure(role, "refusal")
+        cascade.attempts.append(
+            {
+                "alias": spec.alias,
+                "attempt": attempt_no,
+                "status": "refusal",
+                "chars": len(value),
+                "served_by": served_by,
+                "seconds": round(time.monotonic() - attempt_started, 1),
+            }
+        )
+        log.info(
+            "Роль %s: модель %s отказалась (попытка %s/%s)",
+            role,
+            spec.id,
+            attempt_no,
+            attempt.limit,
+        )
 
     def _vision_finish(self, role: str, cascade: _VisionCascade) -> VisionResult:
         """Итог каскада: лучшее описание, отказ или честная ошибка."""

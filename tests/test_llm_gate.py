@@ -191,11 +191,11 @@ async def test_a_request_through_the_router_takes_and_releases_a_place():
     router = Router(cfg)
 
     class _Client:
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             assert router.gate.stats()["active"] == 1
             return "ответ"
 
-    router.chain = lambda role, personal=True: []  # noqa: ARG005
+    router.chain = lambda role, personal=True: []
     from companion.llm.client import ModelSpec
 
     spec = ModelSpec(
@@ -207,7 +207,7 @@ async def test_a_request_through_the_router_takes_and_releases_a_place():
         {},
         api_key_default="test-key",
     )
-    router.chain = lambda role, personal=True: [spec]  # noqa: ARG005
+    router.chain = lambda role, personal=True: [spec]
     import companion.llm.router as router_module
 
     original = router_module.build_client

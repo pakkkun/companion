@@ -44,7 +44,7 @@ def he_is_around(monkeypatch):
     )
 
 
-def fake_snapshot(monkeypatch, *, title="", idle=0.0, processes=()):  # noqa: ANN001
+def fake_snapshot(monkeypatch, *, title="", idle=0.0, processes=()):
     """Подмена сенсоров: тесты не должны зависеть от того, что происходит на машине."""
     snapshot = {
         "active_window": title,
@@ -57,7 +57,7 @@ def fake_snapshot(monkeypatch, *, title="", idle=0.0, processes=()):  # noqa: AN
     return snapshot
 
 
-def make_noticer(db, cfg, router=None) -> Noticer:  # noqa: ANN001
+def make_noticer(db, cfg, router=None) -> Noticer:
     return Noticer(cfg, db, router or object())
 
 
@@ -208,18 +208,18 @@ class ReactionRouter:
         self.plan = plan
         self.calls: list[str] = []
 
-    async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema, params=None):
         self.calls.append(str(messages[-1]["content"]))
         return self.plan
 
 
-def make_loop(db, cfg, router):  # noqa: ANN001
+def make_loop(db, cfg, router):
     gateway = ToolGateway(register_all(Registry()), load_config(REPO_ROOT).tool_policy, db)
     initiator = Initiator(cfg, db, router)
     return AutonomyLoop(cfg, db, router, gateway, SleepController(cfg, db), initiator=initiator)
 
 
-def seed_observation(db, text="он открыл Visual Studio Code"):  # noqa: ANN001
+def seed_observation(db, text="он открыл Visual Studio Code"):
     db.execute(
         "INSERT INTO machine_observations(ts, kind, payload) "
         "VALUES (datetime('now'), 'machine', ?)",
@@ -294,7 +294,7 @@ async def test_noticing_can_be_switched_off(db, cfg):
 # --- взгляд на экран -------------------------------------------------------------
 
 
-def seed_screen_look(db, text="увидела в окне «Clip Studio»: холст пустой"):  # noqa: ANN001
+def seed_screen_look(db, text="увидела в окне «Clip Studio»: холст пустой"):
     """Наблюдение от её собственного взгляда на экран."""
     db.execute(
         "INSERT INTO machine_observations(ts, kind, payload) "

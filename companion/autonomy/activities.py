@@ -10,11 +10,14 @@ import ast
 import sqlite3
 import time
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..config import load_limits
 from ..memory.store import record_activity
 from ..text import clamp
+
+if TYPE_CHECKING:
+    from ..tools.gateway import ToolGateway
 
 # Что доступно без разрешения пользователя (совпадает с tools_policy.yaml)
 SELF_ACTIVITY = (
@@ -181,7 +184,7 @@ def summarize_result(value: Any, limit: int | None = None) -> str:
 
 async def do_activity(
     kind: str,
-    gateway,  # noqa: ANN001 - ToolGateway
+    gateway: ToolGateway,
     conn: sqlite3.Connection,
     *,
     args: dict[str, Any] | None = None,

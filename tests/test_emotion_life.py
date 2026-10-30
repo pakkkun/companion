@@ -183,19 +183,19 @@ def test_return_replaces_the_silence_reason(core, db):
 class _CalmRouter:
     """Модель, которая на его реплику отвечает рядовой оценкой."""
 
-    def last_call(self, role: str):  # noqa: ANN201 - как у настоящего роутера
+    def last_call(self, role: str):  # как у настоящего роутера - как у настоящего роутера
         return None
 
-    def chain(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+    def chain(self, *args, **kwargs):
         return []
 
-    def in_slow_lane(self, threshold_ms: int) -> bool:  # noqa: ARG002
+    def in_slow_lane(self, threshold_ms: int) -> bool:
         return False
 
-    async def stream(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+    async def stream(self, *args, **kwargs):
         yield "Тут я."
 
-    async def structured(self, role: str, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+    async def structured(self, role: str, *args, **kwargs):
         if role == "thinking":
             return {"thought": "он вернулся", "verdict": "answer", "place": ""}
         return {

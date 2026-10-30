@@ -120,7 +120,7 @@ def test_capture_screen_uses_the_native_path(monkeypatch, tmp_path):
     """
     calls: list[dict[str, object]] = []
 
-    def _native(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена нативного снимка
+    def _native(dest, **kwargs):  # подмена нативного снимка - подмена нативного снимка
         calls.append({"dest": dest, **kwargs})
         dest.write_bytes(b"\x89PNG\r\n\x1a\n")
         return True
@@ -149,7 +149,7 @@ def test_capture_screen_falls_back_to_powershell(monkeypatch, tmp_path):
         screen_module, "_capture_native", lambda dest, **kwargs: order.append("native") or False
     )
 
-    def _powershell(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена скрипта
+    def _powershell(dest, **kwargs):  # подмена скрипта - подмена скрипта
         order.append("powershell")
         dest.write_bytes(b"\x89PNG\r\n\x1a\n")
         return True
@@ -180,7 +180,7 @@ def test_native_capture_writes_the_file_atomically(monkeypatch, tmp_path):
         width = 100
         height = 50
 
-        def save(self, path, **kwargs):  # noqa: ANN001, ANN202 - подмена сохранения
+        def save(self, path, **kwargs):  # подмена сохранения - подмена сохранения
             Path(path).write_bytes(b"png")
             assert Path(path).name != dest.name, "писать надо во временный файл"
 
@@ -199,7 +199,7 @@ def test_capture_screen_keeps_the_native_size(monkeypatch, tmp_path):
         returncode = 0
         stderr = b""
 
-    def _run(args, **kwargs):  # noqa: ANN001, ANN202 - подмена запуска скрипта
+    def _run(args, **kwargs):  # подмена запуска скрипта - подмена запуска скрипта
         calls.append({"args": args})
         dest = tmp_path / "shot.png"
         dest.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -244,7 +244,7 @@ def test_capture_returns_the_real_path_and_keeps_the_old_file(monkeypatch, tmp_p
     dest = tmp_path / "shot.png"
     dest.write_bytes(b"old")
 
-    def _native(target, **kwargs):  # noqa: ANN001, ANN202 - подмена нативного снимка
+    def _native(target, **kwargs):  # подмена нативного снимка - подмена нативного снимка
         target.write_bytes(b"\x89PNG\r\n\x1a\n")
         return True
 

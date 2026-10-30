@@ -94,7 +94,7 @@ def _prune_table(
         return 0
     cutoff = db_ts(datetime.now(UTC) - timedelta(days=keep_days))
     try:
-        cur = conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))  # noqa: S608
+        cur = conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
     except sqlite3.Error as exc:
         # Уборка не должна ронять сон: записи пропадут, сон — нет.
         log.info("%s не убраны: %s", label, exc)

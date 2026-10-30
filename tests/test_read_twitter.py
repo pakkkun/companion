@@ -68,7 +68,7 @@ async def test_without_an_account_one_is_picked(tool):
 
 async def test_the_posts_keep_their_images(tool, monkeypatch, tmp_path):
     """Картинки постов доезжают до неё: она их видит."""
-    import companion.channels.attachments as attachments
+    from companion.channels import attachments
 
     # Картинки из теста не должны оседать в настоящей папке вложений:
     # иначе каждый прогон оставляет там мусорный x-abc.jpg.

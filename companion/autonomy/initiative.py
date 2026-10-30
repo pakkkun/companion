@@ -24,13 +24,17 @@ import logging
 import sqlite3
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..db.db import fetch_all_async
 from ..memory.store import record_activity, save_message
 from ..text import clamp
 from ..tools.builtin import activity_result_limit
 from .sleep import Phase, SleepController
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
+    from ..llm.router import Router
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +64,9 @@ WARM_WRITE_COOLDOWN = 120.0
 class Initiator:
     """Решает, стоит ли сейчас написать первой, и пишет."""
 
-    def __init__(self, config, conn: sqlite3.Connection, router) -> None:  # noqa: ANN001
+    def __init__(
+        self, config: AppConfig, conn: sqlite3.Connection, router: Router
+    ) -> None:
         self.config = config
         self.conn = conn
         self.router = router
@@ -160,9 +166,11 @@ class Initiator:
             verb = ACTIVITY_WORDS.get(str(activity.get("target") or ""), str(activity.get("target")))
             return f"она только что {verb}"
 
-        if silent_hours >= float(self.config.autonomy.write_first_absence_hours):
-            if self._recent_user_return():
-                return "он вернулся за компьютер"
+        if (
+            silent_hours >= float(self.config.autonomy.write_first_absence_hours)
+            and self._recent_user_return()
+        ):
+            return "он вернулся за компьютер"
         return ""
 
     def _warm_write_allowed(self, now: float) -> bool:

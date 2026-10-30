@@ -294,6 +294,53 @@ def _launch_command(app: str, commands: dict[str, Any]) -> list[str] | None:
     return [text]
 
 
+def _launch_by_command(name: str, commands: dict[str, Any]) -> dict[str, Any] | None:
+    """Запуск командой из политики; None — такой команды нет."""
+    command = _launch_command(name, commands)
+    if not command:
+        return None
+    try:
+        subprocess.Popen(command, shell=False)
+    except OSError as exc:
+        return {"ok": False, "reason": f"не запустилось: {exc}"}
+    return {"ok": True, "app": name}
+
+
+def _launch_by_path(name: str) -> dict[str, Any] | None:
+    """Запуск ярлыка или файла через оболочку; None — такого файла нет."""
+    if not os.path.exists(name):
+        return None
+    try:
+        os.startfile(name)  # type: ignore[attr-defined]
+    except OSError as exc:
+        return {"ok": False, "reason": f"не запустилось: {exc}"}
+    return {"ok": True, "app": name}
+
+
+def _launch_from_path_lookup(name: str) -> dict[str, Any] | None:
+    """Запуск приложения из PATH; None — в PATH его нет."""
+    for ext in (".exe", ".lnk", ".bat"):
+        found = shutil.which(name if name.lower().endswith(ext) else name + ext)
+        if found:
+            try:
+                subprocess.Popen([found], shell=False)  # путь из PATH
+            except OSError as exc:
+                return {"ok": False, "reason": f"не запустилось: {exc}"}
+            return {"ok": True, "app": name}
+    return None
+
+
+def _launch_store_app(name: str) -> dict[str, Any] | None:
+    """Запуск приложения из «Магазина» (Package!App); None — это не оно."""
+    if "!" not in name:
+        return None
+    try:
+        os.startfile(f"shell:AppsFolder\\{name}")  # type: ignore[attr-defined]
+    except OSError as exc:
+        return {"ok": False, "reason": f"не запустилось: {exc}"}
+    return {"ok": True, "app": name}
+
+
 def launch_app(app: str, commands: dict[str, Any] | None = None) -> dict[str, Any]:
     """Запустить приложение.
 
@@ -307,39 +354,15 @@ def launch_app(app: str, commands: dict[str, Any] | None = None) -> dict[str, An
         return {"ok": False, "reason": "не указано приложение"}
     commands = commands or {}
 
-    command = _launch_command(name, commands)
-    if command:
-        try:
-            subprocess.Popen(command, shell=False)  # noqa: S603 - команда из политики
-        except OSError as exc:
-            return {"ok": False, "reason": f"не запустилось: {exc}"}
-        return {"ok": True, "app": name}
-
-    # Ярлык или файл: открыть через оболочку.
-    if os.path.exists(name):
-        try:
-            os.startfile(name)  # type: ignore[attr-defined]  # noqa: S606
-        except OSError as exc:
-            return {"ok": False, "reason": f"не запустилось: {exc}"}
-        return {"ok": True, "app": name}
-
-    # Приложение из PATH.
-    for ext in (".exe", ".lnk", ".bat"):
-        found = shutil.which(name if name.lower().endswith(ext) else name + ext)
-        if found:
-            try:
-                subprocess.Popen([found], shell=False)  # noqa: S603 - путь из PATH
-            except OSError as exc:
-                return {"ok": False, "reason": f"не запустилось: {exc}"}
-            return {"ok": True, "app": name}
-
-    # Приложение из «Магазина»: идентификатор вида Package!App.
-    if "!" in name:
-        try:
-            os.startfile(f"shell:AppsFolder\\{name}")  # type: ignore[attr-defined]  # noqa: S606
-        except OSError as exc:
-            return {"ok": False, "reason": f"не запустилось: {exc}"}
-        return {"ok": True, "app": name}
+    result = _launch_by_command(name, commands)
+    if result is None:
+        result = _launch_by_path(name)
+    if result is None:
+        result = _launch_from_path_lookup(name)
+    if result is None:
+        result = _launch_store_app(name)
+    if result is not None:
+        return result
 
     return {"ok": False, "reason": f"не знаю, как запустить «{name}»"}
 

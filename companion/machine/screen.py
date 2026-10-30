@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import os
@@ -249,10 +250,8 @@ def _write_atomic(image: Any, dest: Path) -> None:
         os.replace(temp, dest)
     finally:
         if temp.exists():
-            try:
+            with contextlib.suppress(OSError):
                 temp.unlink()
-            except OSError:
-                pass
 
 
 def _capture_native(
@@ -312,10 +311,7 @@ def _remember_scale(dest: Path) -> None:
     global _capture_scale
     width, _ = _png_size(dest)
     _, _, virtual_width, _ = virtual_screen()
-    if width and virtual_width:
-        _capture_scale = virtual_width / width
-    else:
-        _capture_scale = 1.0
+    _capture_scale = virtual_width / width if width and virtual_width else 1.0
 
 
 def shot_path(folder: Path, prefix: str = "shot", suffix: str = "") -> Path:
@@ -388,7 +384,7 @@ def _capture_powershell(
             str(int(height)),
         ]
     try:
-        proc = subprocess.run(  # noqa: S603 - свой скрипт, аргументы под контролем
+        proc = subprocess.run(  # свой скрипт, аргументы под контролем
             args,
             capture_output=True,
             timeout=30,
@@ -543,11 +539,10 @@ def capture_screen(
     _grab_pixels = None
     if not _capture_native(
         dest, max_width=max_width, primary=primary, region=region
+    ) and not _capture_powershell(
+        dest, max_width=max_width, primary=primary, region=region
     ):
-        if not _capture_powershell(
-            dest, max_width=max_width, primary=primary, region=region
-        ):
-            return None
+        return None
     if region:
         # Снимок куска экрана: его пиксели — пиксели экрана, без уменьшения.
         _capture_scale = 1.0
@@ -558,10 +553,8 @@ def capture_screen(
     if mask and not _privacy_mask(dest, region=region, primary=primary):
         # Кадр остался незакрытым: отправлять его нельзя, и на диске он тоже
         # лишний — из data/screenshots файлы уходят в Discord по прямой просьбе.
-        try:
+        with contextlib.suppress(OSError):
             dest.unlink()
-        except OSError:  # noqa: BLE001 - чистка не критична
-            pass
         return None
     return dest
 
@@ -591,7 +584,7 @@ def prune_screenshots(folder: Path, *, keep: int = 40) -> int:
         try:
             old.unlink()
             removed += 1
-        except OSError as exc:  # noqa: BLE001 - чистка не критична
+        except OSError as exc:  # чистка не критична
             log.debug("Старый снимок не убран: %s", exc)
     if removed:
         log.info("Снимков убрано: %d (осталось %d)", removed, min(keep, len(shots)))
@@ -728,7 +721,7 @@ def list_windows(limit: int = 20) -> list[dict[str, Any]]:
         import os
 
         own_pid = os.getpid()
-    except Exception:  # noqa: BLE001,S110 - необязательно
+    except Exception:  # noqa: BLE001 - необязательно
         pass
 
     out: list[dict[str, Any]] = []

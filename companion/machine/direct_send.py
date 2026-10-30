@@ -139,10 +139,7 @@ def folder_is_private(
             forbidden.append((base / str(name)).resolve())
     for name in image_dirs():
         forbidden.append((base / str(name)).resolve())
-    for other in forbidden:
-        if target == other or other in target.parents:
-            return False
-    return True
+    return not any(target == other or other in target.parents for other in forbidden)
 
 
 def screenshot_allowed(policy: dict[str, Any] | None = None) -> bool:
@@ -174,7 +171,7 @@ def file_digest(path: Path | str) -> str:
         with Path(path).open("rb") as handle:
             for chunk in iter(lambda: handle.read(65536), b""):
                 digest.update(chunk)
-    except OSError as exc:  # noqa: BLE001 - хэш не критичен для отправки
+    except OSError as exc:  # хэш не критичен для отправки
         log.info("Хэш снимка не посчитан: %s", exc)
         return ""
     return digest.hexdigest()
@@ -221,7 +218,7 @@ def _remove(path: Path) -> None:
     """Удалить кадр: на диске незакрытого снимка остаться не должно."""
     try:
         path.unlink()
-    except OSError as exc:  # noqa: BLE001 - чистка не критична
+    except OSError as exc:  # чистка не критична
         log.info("Снимок после отправки не убран: %s", exc)
 
 
@@ -245,7 +242,72 @@ async def _resolve_area(
     return rect, found[1], ""
 
 
-async def send_screen(
+def _screen_refusal(
+    settings: DirectSendSettings,
+    bot: Any,
+    policy: dict[str, Any] | None,
+    root: Path,
+) -> str:
+    """Причина отказа до съёмки; пустая строка — можно снимать."""
+    if not settings.active():
+        return "прямая отправка снимков выключена политикой"
+    if bot is None:
+        return "Discord не подключён"
+    if not screenshot_allowed(policy):
+        return "снимки экрана запрещены политикой"
+    folder = folder_path(root, settings)
+    if not folder_is_private(folder, root, policy):
+        return "папка для снимков доступна ей: отправлять отсюда нельзя"
+    return ""
+
+
+async def _capture_for_send(
+    folder: Path, settings: DirectSendSettings, region: tuple[int, int, int, int] | None, primary: bool
+) -> Path | None:
+    """Снять экран в папку отправки; None — снимок не получился."""
+    dest = screen.shot_path(folder, "send")
+    return await asyncio.to_thread(
+        screen.capture_screen, dest, mask=settings.mask, region=region, primary=primary
+    )
+
+
+async def _file_size(path: Path) -> int:
+    """Размер файла снимка; не посчитан — ноль."""
+    try:
+        return (await asyncio.to_thread(path.stat)).st_size
+    except OSError:
+        return 0
+
+
+async def _deliver(
+    bot: Any,
+    path: Path,
+    text: str,
+    friend: str,
+    server: str,
+    channel: str,
+    chat_id: str,
+) -> Any:
+    """Отправить файл и убрать его с диска; ответ — как от бота."""
+    try:
+        result = await bot.send_file(
+            path=str(path),
+            caption=text,
+            chat=str(friend or ""),
+            server=str(server or ""),
+            channel=str(channel or ""),
+            chat_id=str(chat_id or ""),
+        )
+    except Exception as exc:  # noqa: BLE001 - отправка не должна ронять сервис
+        log.info("Снимок в Discord не ушёл: %s", exc)
+        result = {"ok": False, "reason": str(exc) or type(exc).__name__}
+    finally:
+        # Файл удаляется всегда: незакрытый снимок на диске — лишний риск.
+        await asyncio.to_thread(_remove, path)
+    return result
+
+
+async def send_screen(  # noqa: PLR0913 - публичный вызов из слоя инструментов
     bot: Any,
     *,
     root: Path,
@@ -272,18 +334,10 @@ async def send_screen(
     уходит, а другой проходит сразу.
     """
     settings = settings_from_policy(policy)
-    if not settings.active():
-        return {"ok": False, "reason": "прямая отправка снимков выключена политикой"}
-    if bot is None:
-        return {"ok": False, "reason": "Discord не подключён"}
-    if not screenshot_allowed(policy):
-        return {"ok": False, "reason": "снимки экрана запрещены политикой"}
+    refusal = _screen_refusal(settings, bot, policy, root)
+    if refusal:
+        return {"ok": False, "reason": refusal}
     folder = folder_path(root, settings)
-    if not folder_is_private(folder, root, policy):
-        return {
-            "ok": False,
-            "reason": "папка для снимков доступна ей: отправлять отсюда нельзя",
-        }
     target = _target_key(friend, server, channel, chat_id)
     region, window_title, error = await _resolve_area(window)
     if error:
@@ -293,17 +347,10 @@ async def send_screen(
     if delay > 0:
         # Ждём асинхронно: цикл событий в это время не должен стоять.
         await asyncio.sleep(delay)
-    dest = screen.shot_path(folder, "send")
-    path = await asyncio.to_thread(
-        screen.capture_screen, dest, mask=settings.mask, region=region, primary=primary
-    )
+    path = await _capture_for_send(folder, settings, region, primary)
     if path is None:
         return {"ok": False, "reason": "снимок не получился"}
-    size = 0
-    try:
-        size = (await asyncio.to_thread(path.stat)).st_size
-    except OSError:
-        size = 0
+    size = await _file_size(path)
     width, height = await asyncio.to_thread(screen.image_size, path)
     digest = await asyncio.to_thread(file_digest, path)
     if sent_recently(target, settings.repeat_window_seconds, digest):
@@ -315,21 +362,7 @@ async def send_screen(
             "detail": "этот экран я уже отправляла только что",
         }
     text = str(caption or "").strip() or settings.default_caption
-    try:
-        result = await bot.send_file(
-            path=str(path),
-            caption=text,
-            chat=str(friend or ""),
-            server=str(server or ""),
-            channel=str(channel or ""),
-            chat_id=str(chat_id or ""),
-        )
-    except Exception as exc:  # noqa: BLE001 - отправка не должна ронять сервис
-        log.info("Снимок в Discord не ушёл: %s", exc)
-        result = {"ok": False, "reason": str(exc) or type(exc).__name__}
-    finally:
-        # Файл удаляется всегда: незакрытый снимок на диске — лишний риск.
-        await asyncio.to_thread(_remove, path)
+    result = await _deliver(bot, path, text, friend, server, channel, chat_id)
     if not isinstance(result, dict) or not result.get("ok"):
         reason = ""
         if isinstance(result, dict):

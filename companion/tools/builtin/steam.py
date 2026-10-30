@@ -7,6 +7,26 @@ from typing import Any
 from ..registry import READ, WRITE, Registry
 
 
+def _steam_named(query: str) -> tuple[dict[str, Any] | None, str]:
+    """Одна игра по названию или appid. Несколько — честный вопрос."""
+    from ..steam import find_games, installed_games
+
+    games = installed_games()
+    if not games:
+        return None, "не нашла Steam с установленными играми на этой машине"
+    text = str(query or "").strip()
+    if not text:
+        return None, "какую игру? назови её или appid"
+    found = find_games(text, games)
+    if not found:
+        names = ", ".join(game["name"] for game in games[:12])
+        return None, f"не нашла «{text}» среди установленных. Есть: {names}"
+    if len(found) > 1:
+        names = ", ".join(game["name"] for game in found[:8])
+        return None, f"под «{text}» подходит несколько игр: {names}. Уточни, какая"
+    return found[0], ""
+
+
 def _register_steam(registry: Registry) -> None:
     """Steam: библиотека, профиль, достижения, новости и запуск игры.
 
@@ -15,25 +35,13 @@ def _register_steam(registry: Registry) -> None:
     достижения — из открытых страниц сообщества: она видит настоящие названия
     и числа, а не догадки по снимку экрана.
     """
+    _register_steam_library(registry)
+    _register_steam_game(registry)
+    _register_steam_client(registry)
 
-    def _named(query: str) -> tuple[dict[str, Any] | None, str]:
-        """Одна игра по названию или appid. Несколько — честный вопрос."""
-        from ..steam import find_games, installed_games
 
-        games = installed_games()
-        if not games:
-            return None, "не нашла Steam с установленными играми на этой машине"
-        text = str(query or "").strip()
-        if not text:
-            return None, "какую игру? назови её или appid"
-        found = find_games(text, games)
-        if not found:
-            names = ", ".join(game["name"] for game in games[:12])
-            return None, f"не нашла «{text}» среди установленных. Есть: {names}"
-        if len(found) > 1:
-            names = ", ".join(game["name"] for game in found[:8])
-            return None, f"под «{text}» подходит несколько игр: {names}. Уточни, какая"
-        return found[0], ""
+def _register_steam_library(registry: Registry) -> None:
+    """Библиотека Steam и профиль."""
 
     @registry.tool(
         "steam.library",
@@ -86,6 +94,10 @@ def _register_steam(registry: Registry) -> None:
 
         return await profile()
 
+
+def _register_steam_game(registry: Registry) -> None:
+    """Достижения и новости по игре."""
+
     @registry.tool(
         "steam.achievements",
         "Достижения по игре: сколько открыто, сколько всего и какие недавно",
@@ -105,7 +117,7 @@ def _register_steam(registry: Registry) -> None:
     async def steam_achievements(game: str = "", **_: Any) -> dict[str, Any]:
         from ..steam import achievements
 
-        found, reason = _named(game)
+        found, reason = _steam_named(game)
         if found is None:
             return {"ok": False, "reason": reason}
         result = await achievements(found["appid"], _steam_limit("achievements_limit"))
@@ -131,12 +143,16 @@ def _register_steam(registry: Registry) -> None:
     async def steam_news(game: str = "", **_: Any) -> dict[str, Any]:
         from ..steam import news
 
-        found, reason = _named(game)
+        found, reason = _steam_named(game)
         if found is None:
             return {"ok": False, "reason": reason}
         result = await news(found["appid"], _steam_limit("news_limit"))
         result["name"] = found["name"]
         return result
+
+
+def _register_steam_client(registry: Registry) -> None:
+    """Вкладки клиента Steam и запуск игры."""
 
     @registry.tool(
         "steam.open",
@@ -165,7 +181,7 @@ def _register_steam(registry: Registry) -> None:
         appid = ""
         name = ""
         if str(game or "").strip():
-            found, reason = _named(game)
+            found, reason = _steam_named(game)
             if found is None:
                 return {"ok": False, "reason": reason}
             appid, name = found["appid"], found["name"]
@@ -200,7 +216,7 @@ def _register_steam(registry: Registry) -> None:
     async def steam_launch(game: str = "", **_: Any) -> dict[str, Any]:
         from ..steam import open_client
 
-        found, reason = _named(game)
+        found, reason = _steam_named(game)
         if found is None:
             return {"ok": False, "reason": reason}
         result = open_client(f"steam://rungameid/{found['appid']}")

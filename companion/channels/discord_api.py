@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -172,10 +173,8 @@ class DiscordApi:
 
     async def start_typing(self, channel_id: str) -> None:
         """Индикатор «печатает…»: Discord держит его 10 секунд."""
-        try:
+        with contextlib.suppress(DiscordApiError):
             await self._post(f"/channels/{channel_id}/typing", {})
-        except DiscordApiError:
-            pass
 
     async def open_dm(self, user_id: str) -> str:
         """Открыть личный чат с пользователем и вернуть id канала."""
@@ -308,10 +307,9 @@ class DiscordGateway:
         self._stop.set()
         if self._task is not None:
             self._task.cancel()
-            try:
+            # Задача могла умереть сама: при остановке это не повод падать.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001 - задача могла умереть сама
-                pass
             self._task = None
 
     async def _run(self) -> None:

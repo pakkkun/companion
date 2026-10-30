@@ -13,7 +13,10 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
 
 log = logging.getLogger(__name__)
 
@@ -49,7 +52,7 @@ class SleepController:
     `autonomy`. Часов тишины как таковых нет: важно, рядом ли человек.
     """
 
-    def __init__(self, config, conn: sqlite3.Connection) -> None:  # noqa: ANN001 - AppConfig
+    def __init__(self, config: AppConfig, conn: sqlite3.Connection) -> None:
         self.config = config
         self.conn = conn
         raw = self._read()

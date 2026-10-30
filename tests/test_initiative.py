@@ -44,19 +44,19 @@ def cfg():
 
 
 class FakeRouter:
-    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+    async def complete(self, role: str, messages, params=None):
         return "сыграла партию и проиграла. вот и день"
 
 
 class BrokenRouter:
-    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+    async def complete(self, role: str, messages, params=None):
         raise RuntimeError("квота")
 
 
 class ToolCallRouter:
     """Вместо реплики модель зовёт инструменты — так однажды улетел сырой JSON."""
 
-    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+    async def complete(self, role: str, messages, params=None):
         return (
             '{"tool": "discord.chats", "args": {}}'
             '{"tool": "discord.write_dm", "args": {"chat_id": "1", "text": "привет"}}'
@@ -366,7 +366,7 @@ async def test_tick_can_trigger_a_message(db, cfg, monkeypatch):
     )
 
     class Router(FakeRouter):
-        async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+        async def structured(self, role, messages, schema, params=None):
             return {"action": "читать", "detail": "новости", "mood": "скука"}
 
     loop.router = Router()

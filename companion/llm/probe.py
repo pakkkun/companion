@@ -17,7 +17,14 @@ from typing import Any
 import httpx
 
 from ..config import AppConfig
-from .client import LLMAuthError, LLMBadOutput, LLMError, ModelSpec, build_client
+from .client import (
+    BaseClient,
+    LLMAuthError,
+    LLMBadOutput,
+    LLMError,
+    ModelSpec,
+    build_client,
+)
 from .router import PROBE_ROLE, BudgetExceeded, Router, Usage
 
 log = logging.getLogger(__name__)
@@ -34,7 +41,7 @@ _SAMPLE_SCHEMA: dict[str, Any] = {
 _PROBE_PROMPT = "Пользователь написал: «ты сегодня пропала». Кратко опиши её состояние."
 
 
-async def _check_reachable(client) -> tuple[bool, float]:
+async def _check_reachable(client: BaseClient) -> tuple[bool, float]:
     start = time.perf_counter()
     try:
         # 64 токена, а не 16: у reasoning-моделей весь маленький лимит уходит
@@ -49,7 +56,7 @@ async def _check_reachable(client) -> tuple[bool, float]:
         return False, (time.perf_counter() - start) * 1000
 
 
-async def _check_stream(client, max_tokens: int = 600) -> dict[str, Any]:
+async def _check_stream(client: BaseClient, max_tokens: int = 600) -> dict[str, Any]:
     """Идёт ли поток. Две попытки: шлюз иногда отвечает пустым — это не приговор.
 
     Один сбой сети или пустой ответ не должен отстранять модель на половину
@@ -84,7 +91,7 @@ async def _check_stream(client, max_tokens: int = 600) -> dict[str, Any]:
 
 
 async def _check_json_schema(
-    client, attempts: int = 3, min_ratio: float = 0.8
+    client: BaseClient, attempts: int = 3, min_ratio: float = 0.8
 ) -> dict[str, Any]:
     valid = 0
     for _ in range(attempts):
@@ -103,7 +110,9 @@ async def _check_json_schema(
     return {"ok": ratio >= float(min_ratio), "valid": valid, "attempts": attempts, "ratio": ratio}
 
 
-async def _check_tool_plan(client, attempts: int = 3, min_ratio: float = 0.66) -> dict[str, Any]:
+async def _check_tool_plan(
+    client: BaseClient, attempts: int = 3, min_ratio: float = 0.66
+) -> dict[str, Any]:
     """Модель должна уметь вернуть план действий строго по схеме."""
     schema = {
         "type": "object",
@@ -138,7 +147,7 @@ async def _check_tool_plan(client, attempts: int = 3, min_ratio: float = 0.66) -
     }
 
 
-async def _check_systemone(client) -> dict[str, Any]:
+async def _check_systemone(client: BaseClient) -> dict[str, Any]:
     try:
         data = await client.evaluate(
             state="Пользователь не отвечал три дня.",

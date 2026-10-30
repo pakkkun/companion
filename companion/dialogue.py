@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -36,7 +37,7 @@ from .core.prompt_builder import (
 from .core.session import SessionRegistry
 from .db.db import get_kv_async, run_db, set_kv_async, transaction
 from .emotions.appraisal import Appraiser
-from .emotions.core import EMOTIONS, EmotionCore, detects_resolution
+from .emotions.core import EMOTIONS, EmotionCore, EmotionState, detects_resolution
 from .emotions.expression import (
     anti_repeat,
     clean_chat_text,
@@ -76,7 +77,7 @@ from .memory.store import (
 )
 from .solo import VERDICT_SKIP, SoloChat, thought_texts
 from .text import clamp, looks_english, mostly_russian, wants_screenshot
-from .tools.gateway import ToolGateway
+from .tools.gateway import ToolGateway, ToolResult
 
 # Чужой формат вызова инструмента: модель иногда отвечает им вместо нашего
 # JSON. Пользователю такое видеть нельзя, а выполнять такой вызов мы умеем.
@@ -506,7 +507,7 @@ class Dialogue:
             return 0.0
         return seconds_since(last) or 0.0
 
-    def _came_back(self, silence_seconds: float, state) -> bool:
+    def _came_back(self, silence_seconds: float, state: EmotionState) -> bool:
         """Считать ли его реплику возвращением, а не рядовым словом."""
         threshold = max(0.0, float(self.config.emotions.return_after_hours)) * 3600.0
         if threshold and silence_seconds >= threshold:
@@ -519,7 +520,7 @@ class Dialogue:
         self,
         channel: str,
         chat_id: str,
-        state,
+        state: EmotionState,
         user_text: str,
         his: str = "",
         prefs: str = "",
@@ -828,10 +829,10 @@ class Dialogue:
         # Наружный предел — не меньше, чем таймаут роли «мысль»: иначе самая
         # долгая мысль никогда не успевает, и квота модели тратится впустую.
         timeout = float(self.config.solo.think_timeout_seconds)
-        try:
+        # Таймаут роли — украшение, а не причина: если он недоступен, остаётся
+        # обычный предел из конфига.
+        with contextlib.suppress(Exception):
             timeout = max(timeout, float(self.router.role_timeout_seconds("thinking")) + 5.0)
-        except Exception:  # noqa: BLE001 - таймаут роли — украшение, а не причина
-            pass
         try:
             result = await asyncio.wait_for(task, timeout=timeout)
         except TimeoutError:
@@ -856,9 +857,7 @@ class Dialogue:
         if not author_id:
             return False
         primary = self.config.channel("discord").primary_user_id
-        if primary and author_id == primary:
-            return False
-        return True
+        return not (primary and author_id == primary)
 
     @staticmethod
     def _tool_hint(tool_notes: list[str], strict: bool = False) -> str:
@@ -927,7 +926,14 @@ class Dialogue:
             return fixed
         return "Прости, я сбилась на английский. Скажи ещё раз, пожалуйста."
 
-    def _remember_reply(self, channel: str, chat_id: str, text: str, state, fallback: bool = False) -> None:
+    def _remember_reply(
+        self,
+        channel: str,
+        chat_id: str,
+        text: str,
+        state: EmotionState,
+        fallback: bool = False,
+    ) -> None:
         """Сохранить её реплику вместе с состоянием в момент произнесения.
 
         Провал системы — не её слова и не событие диалога: такие сообщения
@@ -1399,17 +1405,17 @@ class Dialogue:
                 log.info("Ход не уложился в дедлайн: %s", exc)
                 try:
                     await stream.fail(self._unavailable_text(exc))
-                except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
+                except Exception:  # уже падаем, но молча не уходим
                     log.exception("Диалог: не удалось отправить отказ по времени")
                 return stream
-            except Exception as exc:  # noqa: BLE001 - ход не должен зависать
+            except Exception as exc:
                 # Любая неожиданная ошибка внутри хода не должна оставлять человека
                 # перед пустым экраном: говорим честно, что сломалось.
                 log.exception("Диалог оборвался: %s", exc)
                 reply = "у меня внутри что-то сломалось, попробуй ещё раз"
                 try:
                     await stream.fail(reply)
-                except Exception:  # noqa: BLE001 - уже падаем, но молча не уходим
+                except Exception:
                     log.exception("Диалог: не удалось отправить отказ")
                 return stream
             finally:
@@ -1773,11 +1779,9 @@ class Dialogue:
         False — модель не ответила, отказ уже отправлен в поток.
         """
         state = work.state
-        now = work.now
         conversation = work.conversation
-        system_prompt = self._system_prompt_now()
         messages = build_messages(
-            system_prompt,
+            self._system_prompt_now(),
             work.context,
             work.model_text,
             self.config.persona.history_window,
@@ -1796,18 +1800,7 @@ class Dialogue:
             except LLMError as exc:
                 # Модель недоступна — это не повод ронять запрос: она честно говорит,
                 # что не смогла ответить, вместо выдуманной реплики.
-                log.warning("Диалог без ответа модели: %s", exc)
-                # Но если он прямо просил снимок экрана, слова не нужны:
-                # снять и отправить можно механически. Отказ выглядел бы
-                # как беспомощность там, где дело делается без модели.
-                if owner and await self._screenshot_on_request(
-                    work.channel, work.chat_id, work.user_text, stream, state
-                ):
-                    return False
-                reply = self._unavailable_text(exc)
-                await stream.fail(reply)
-                # Провал модели — не её реплика. В историю он не попадает:
-                # иначе она потом помнит отказ как свои слова и злится на него.
+                await self._report_model_failure(work, stream, state, exc, owner=owner)
                 return False
             call = self.parse_tool_call(text)
             if not call:
@@ -1857,70 +1850,7 @@ class Dialogue:
                 ctx=self._tool_context(work.channel, work.chat_id),
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
-            # Дело сделано — тема, которая «не отпускала», закрыта. Проверяем
-            # только его просьбу о действии: иначе любой успешный инструмент
-            # снимал бы чувство, к которому не имеет отношения.
-            if (
-                getattr(result, "ok", False)
-                and state.rumination
-                and any(cue in work.user_text.lower() for cue in _ACTION_CUES)
-            ):
-                state = self.emotions.release_rumination(
-                    state, reason="действие выполнено", now=now
-                )
-                await run_db(self.emotions.save, self.conn, state)
-                await run_db(
-                    self.emotions.log, self.conn, state, context="действие выполнено"
-                )
-            if (
-                name == "emotions.read"
-                and isinstance(result.value, dict)
-                and result.value.get("ok")
-            ):
-                # Прочитанные чужие чувства её слегка задевают: не сильно, но задевают.
-                dominant = result.value.get("dominant") or {}
-                label = str(dominant.get("emotion") or "")
-                if label in EMOTIONS:
-                    strength = float(dominant.get("intensity") or 0.0)
-                    state = self.emotions.apply_event(
-                        state,
-                        (0.0, 0.0, 0.0),
-                        label,
-                        0.12 + 0.25 * strength,
-                        f"прочитала, что {dominant.get('who', 'человек')} чувствует {label}",
-                        now,
-                    )
-                    await run_db(self.emotions.save, self.conn, state)
-                    await run_db(
-                        self.emotions.log,
-                        self.conn,
-                        state,
-                        context="прочитала чужие чувства",
-                    )
-            if (
-                name == "memory.retract"
-                and isinstance(result.value, dict)
-                and result.value.get("ok")
-            ):
-                # Узнать, что её прежнее знание было ложным, — тоже событие: стыдно,
-                # что держалась за неправду, и легче, что правда на месте.
-                importance = float(result.value.get("importance") or 0.6)
-                significance = max(0.25, min(0.8, 0.3 + 0.4 * importance))
-                state = self.emotions.apply_event(
-                    state,
-                    (-0.2, 0.05, -0.25),
-                    "стыд",
-                    significance,
-                    "выяснилось, что её память держалась за ложный факт",
-                    now,
-                )
-                await run_db(self.emotions.save, self.conn, state)
-                await run_db(
-                    self.emotions.log,
-                    self.conn,
-                    state,
-                    context="перекрыла ложный факт",
-                )
+            state = await self._after_tool_result(work, state, name, result)
             # Что она видит после действия: новости целиком, а не обрывок.
             # Раньше здесь обрезалось до 400 знаков, и заголовок новости
             # обрывался на середине — модель потом говорила о нём наугад.
@@ -1939,35 +1869,9 @@ class Dialogue:
         # проверка имён и проверка русского текста.
         work.messages = messages
 
-        if self.parse_tool_call(text) or NATIVE_TOOL_MARKERS.search(text or ""):
-            # Модель до последнего круга просит инструменты и так и не сказала
-            # ни слова. Ещё один круг — только слова: иначе человек получит
-            # «не смогла это сказать словами» вместо ответа.
-            log.info("Модель кончила круги на инструментах — спрашиваю словами")
-            try:
-                final = await self._stream_text(
-                    [
-                        *messages,
-                        {"role": "user", "content": self._tool_hint(tool_notes, strict=True)},
-                    ],
-                    conversation,
-                    stream,
-                )
-            except LLMError as exc:
-                log.warning("Диалог: не вышло добиться слов: %s", exc)
-                final = ""
-            if (
-                final
-                and not self.parse_tool_call(final)
-                and not NATIVE_TOOL_MARKERS.search(final)
-            ):
-                text = final
-            else:
-                # Служебный мусор не показываем: вместо него — честная фраза.
-                log.info(
-                    "Вместо реплики пришёл вызов инструмента — заменяю на обычные слова"
-                )
-                text = self._no_words_text()
+        text = await self._turn_words_instead_of_tool(
+            work, stream, messages, conversation, text, tool_notes
+        )
         # Основная модель диалога иногда отказывается говорить на взрослую
         # тему, хотя запасная её держит. Переключаемся только на таком
         # содержании и только если пришёл настоящий отказ, а не обычная реплика.
@@ -1976,28 +1880,7 @@ class Dialogue:
         # описание, которое осталось в истории хода. Если зрение само
         # отказалось описывать детали, маркеров в описании может не быть —
         # тогда взрослость видна по самому отказу («это эротика»).
-        adult_turn = is_adult_content(work.history_text or work.user_text) or (
-            is_adult_content(text)
-        )
-        adult_alias = self._adult_fallback_alias()
-        if text and adult_alias and is_refusal(text) and adult_turn:
-            log.info(
-                "Диалог: основная модель отказалась от взрослой темы — "
-                "переспрашиваю %s",
-                adult_alias,
-            )
-            try:
-                alternate = await self.router.complete_alias(adult_alias, messages)
-            except LLMError as exc:
-                log.warning("Диалог: запасная модель тоже не ответила: %s", exc)
-            else:
-                if (
-                    alternate
-                    and not is_refusal(alternate)
-                    and not self.parse_tool_call(alternate)
-                ):
-                    text = alternate
-                    self._turn_model = adult_alias
+        text = await self._turn_adult_fallback(work, messages, text)
         # Проверка имён перед отправкой: выдуманный сервер или канал уходит
         # в чат только один раз — и возвращается потом как правда.
         text = await self._fix_false_names(text, messages, conversation)
@@ -2007,6 +1890,185 @@ class Dialogue:
             text = "…"
         work.text = text
         return True
+
+    async def _report_model_failure(
+        self,
+        work: _TurnWork,
+        stream: DialogueStream,
+        state: EmotionState,
+        exc: Exception,
+        *,
+        owner: bool,
+    ) -> None:
+        """Модель промолчала: сказать об этом честно и закончить ход.
+
+        Но если он прямо просил снимок экрана, слова не нужны: снять и
+        отправить можно механически. Отказ выглядел бы как беспомощность там,
+        где дело делается без модели.
+        """
+        log.warning("Диалог без ответа модели: %s", exc)
+        if owner and await self._screenshot_on_request(
+            work.channel, work.chat_id, work.user_text, stream, state
+        ):
+            return
+        reply = self._unavailable_text(exc)
+        await stream.fail(reply)
+        # Провал модели — не её реплика. В историю он не попадает:
+        # иначе она потом помнит отказ как свои слова и злится на него.
+
+    async def _after_tool_result(
+        self,
+        work: _TurnWork,
+        state: EmotionState,
+        name: str,
+        result: ToolResult,
+    ) -> EmotionState:
+        """Что изменилось в её состоянии после действия."""
+        now = work.now
+        # Дело сделано — тема, которая «не отпускала», закрыта. Проверяем
+        # только его просьбу о действии: иначе любой успешный инструмент
+        # снимал бы чувство, к которому не имеет отношения.
+        if (
+            getattr(result, "ok", False)
+            and state.rumination
+            and any(cue in work.user_text.lower() for cue in _ACTION_CUES)
+        ):
+            state = self.emotions.release_rumination(
+                state, reason="действие выполнено", now=now
+            )
+            await run_db(self.emotions.save, self.conn, state)
+            await run_db(
+                self.emotions.log, self.conn, state, context="действие выполнено"
+            )
+        if (
+            name == "emotions.read"
+            and isinstance(result.value, dict)
+            and result.value.get("ok")
+        ):
+            # Прочитанные чужие чувства её слегка задевают: не сильно, но задевают.
+            dominant = result.value.get("dominant") or {}
+            label = str(dominant.get("emotion") or "")
+            if label in EMOTIONS:
+                strength = float(dominant.get("intensity") or 0.0)
+                state = self.emotions.apply_event(
+                    state,
+                    (0.0, 0.0, 0.0),
+                    label,
+                    0.12 + 0.25 * strength,
+                    f"прочитала, что {dominant.get('who', 'человек')} чувствует {label}",
+                    now,
+                )
+                await run_db(self.emotions.save, self.conn, state)
+                await run_db(
+                    self.emotions.log,
+                    self.conn,
+                    state,
+                    context="прочитала чужие чувства",
+                )
+        if (
+            name == "memory.retract"
+            and isinstance(result.value, dict)
+            and result.value.get("ok")
+        ):
+            # Узнать, что её прежнее знание было ложным, — тоже событие: стыдно,
+            # что держалась за неправду, и легче, что правда на месте.
+            importance = float(result.value.get("importance") or 0.6)
+            significance = max(0.25, min(0.8, 0.3 + 0.4 * importance))
+            state = self.emotions.apply_event(
+                state,
+                (-0.2, 0.05, -0.25),
+                "стыд",
+                significance,
+                "выяснилось, что её память держалась за ложный факт",
+                now,
+            )
+            await run_db(self.emotions.save, self.conn, state)
+            await run_db(
+                self.emotions.log,
+                self.conn,
+                state,
+                context="перекрыла ложный факт",
+            )
+        return state
+
+    async def _turn_words_instead_of_tool(
+        self,
+        work: _TurnWork,
+        stream: DialogueStream,
+        messages: list[dict[str, Any]],
+        conversation: str,
+        text: str,
+        tool_notes: list[str],
+    ) -> str:
+        """Она так и не сказала ни слова — попросить словами.
+
+        Модель до последнего круга просит инструменты: ещё один круг — только
+        слова, иначе человек получит «не смогла это сказать словами» вместо
+        ответа.
+        """
+        if not (self.parse_tool_call(text) or NATIVE_TOOL_MARKERS.search(text or "")):
+            return text
+        log.info("Модель кончила круги на инструментах — спрашиваю словами")
+        try:
+            final = await self._stream_text(
+                [
+                    *messages,
+                    {"role": "user", "content": self._tool_hint(tool_notes, strict=True)},
+                ],
+                conversation,
+                stream,
+            )
+        except LLMError as exc:
+            log.warning("Диалог: не вышло добиться слов: %s", exc)
+            final = ""
+        if (
+            final
+            and not self.parse_tool_call(final)
+            and not NATIVE_TOOL_MARKERS.search(final)
+        ):
+            return final
+        # Служебный мусор не показываем: вместо него — честная фраза.
+        log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
+        return self._no_words_text()
+
+    async def _turn_adult_fallback(
+        self,
+        work: _TurnWork,
+        messages: list[dict[str, Any]],
+        text: str,
+    ) -> str:
+        """Основная модель отказалась говорить на взрослую тему — спросить запасную.
+
+        Переключаемся только на таком содержании и только если пришёл настоящий
+        отказ, а не обычная реплика. Взрослое содержание может быть не в его
+        словах, а в картинке: «Попробуй ещё раз» + откровенный кадр. Поэтому
+        смотрим и на описание, которое осталось в истории хода. Если зрение само
+        отказалось описывать детали, маркеров в описании может не быть —
+        тогда взрослость видна по самому отказу («это эротика»).
+        """
+        adult_turn = is_adult_content(work.history_text or work.user_text) or (
+            is_adult_content(text)
+        )
+        adult_alias = self._adult_fallback_alias()
+        if not (text and adult_alias and is_refusal(text) and adult_turn):
+            return text
+        log.info(
+            "Диалог: основная модель отказалась от взрослой темы — переспрашиваю %s",
+            adult_alias,
+        )
+        try:
+            alternate = await self.router.complete_alias(adult_alias, messages)
+        except LLMError as exc:
+            log.warning("Диалог: запасная модель тоже не ответила: %s", exc)
+            return text
+        if (
+            alternate
+            and not is_refusal(alternate)
+            and not self.parse_tool_call(alternate)
+        ):
+            self._turn_model = adult_alias
+            return alternate
+        return text
 
     async def _turn_express(self, work: _TurnWork, stream: DialogueStream) -> None:
         """Шаг 4: выражение (убираем повторы, режем длину) и запись реплики."""

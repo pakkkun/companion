@@ -118,7 +118,6 @@ class FakePage:
         self, script: str, arg: object = None, **_: object
     ) -> None:
         self.waited.append((script, arg))
-        return None
 
     async def evaluate(self, script: str, arg: object = None) -> object:
         self.clicked.append((script, arg))

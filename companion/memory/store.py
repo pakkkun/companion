@@ -465,7 +465,7 @@ def edit_fact(
     if fields:
         sets = ", ".join(f"{key} = ?" for key in fields)
         conn.execute(
-            f"UPDATE facts SET {sets} WHERE id = ?",  # noqa: S608 - поля из кода, не из ввода
+            f"UPDATE facts SET {sets} WHERE id = ?",  # поля из кода, не из ввода
             [*fields.values(), int(fact_id)],
         )
         # Правка возвращает факт в память: человек его починил, а не убрал.

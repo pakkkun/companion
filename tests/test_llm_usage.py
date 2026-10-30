@@ -68,7 +68,7 @@ class _Client:
         self.text = text
         self.fail = fail
 
-    async def complete(self, messages, params=None):  # noqa: ANN001
+    async def complete(self, messages, params=None):
         if self.fail:
             raise LLMUnavailable("модель недоступна")
         return self.text
@@ -80,7 +80,7 @@ class _RetryingClient:
     def __init__(self) -> None:
         self.requests = 0
 
-    async def complete(self, messages, params=None):  # noqa: ANN001
+    async def complete(self, messages, params=None):
         self.requests += 2
         return "ответ"
 
@@ -142,7 +142,7 @@ async def test_the_cascade_stops_when_the_limit_is_gone(cfg, monkeypatch):
     attempts: list[str] = []
 
     class _Counting(_Client):
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             attempts.append("complete")
             raise LLMUnavailable("модель недоступна")
 
@@ -239,15 +239,15 @@ async def test_the_probe_costs_the_budget(cfg, monkeypatch):
         def __init__(self) -> None:
             self.requests = 0
 
-    async def reachable(client):  # noqa: ARG001
+    async def reachable(client):
         client.requests += 1
         return True, 100.0
 
-    async def stream_ok(client, max_tokens=600):  # noqa: ARG001
+    async def stream_ok(client, max_tokens=600):
         client.requests += 1
         return {"ok": True}
 
-    async def json_check(*args, **kwargs):  # noqa: ARG001
+    async def json_check(*args, **kwargs):
         return {"ok": True}
 
     monkeypatch.setattr(probe, "_check_reachable", reachable)
@@ -276,7 +276,7 @@ async def test_the_probe_stops_when_its_limit_is_gone(cfg, db: sqlite3.Connectio
     router.bind_usage(db)
     router.usage.bump(PROBE_ROLE, 1)
 
-    async def never(*args, **kwargs):  # noqa: ARG001
+    async def never(*args, **kwargs):
         raise AssertionError("проба не должна была запускаться")
 
     monkeypatch.setattr(probe, "probe_model", never)

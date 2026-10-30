@@ -49,14 +49,14 @@ class FakeRouter:
         self.queries = queries or []
         self.calls: list[str] = []
 
-    async def structured(self, role: str, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema, params=None):
         self.calls.append("structured")
         properties = schema.get("properties") or {}
         if "queries" in properties:
             return {"queries": list(self.queries)}
         return {"note": "прочитала страницу про механики игр", "next_step": ""}
 
-    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+    async def complete(self, role: str, messages, params=None):
         self.calls.append("complete")
         return "обычный день"
 
@@ -71,7 +71,7 @@ class FakeSearch:
         self.reads: list[str] = []
         self.fail_search = False
 
-    async def call(self, name: str, args: dict, ctx: dict) -> dict:  # noqa: ANN001
+    async def call(self, name: str, args: dict, ctx: dict) -> dict:
         if name == "web.search":
             query = str(args.get("query") or "")
             self.searches.append(query)
@@ -93,10 +93,10 @@ class FakeSearch:
         return {"ok": False, "reason": "инструмент не нужен"}
 
 
-def make_loop(db, cfg, router=None, search=None):  # noqa: ANN001
+def make_loop(db, cfg, router=None, search=None):
     loop = AutonomyLoop(cfg, db, router or FakeRouter(), None, SleepController(cfg, db))
     fake = search or FakeSearch([])
-    loop._call_tool = fake.call  # noqa: SLF001 - подмена сети в тесте
+    loop._call_tool = fake.call  # подмена сети в тесте - подмена сети в тесте
     return loop, fake
 
 
@@ -179,9 +179,9 @@ async def test_search_does_not_repeat_the_same_query(db, cfg):
     """Вторая сессия берёт другой запрос: тот же уже отработал."""
     loop, fake = make_loop(db, cfg)
     project = make_project(db)
-    first = await loop._read_material(project)  # noqa: SLF001
+    first = await loop._read_material(project)
     assert first["ok"] is True
-    second = await loop._read_material(project)  # noqa: SLF001
+    second = await loop._read_material(project)
     assert second["ok"] is True
     assert fake.searches[0] != fake.searches[1]
 
@@ -194,8 +194,8 @@ async def test_search_skips_already_read_page(db, cfg):
     ]
     loop, fake = make_loop(db, cfg, search=FakeSearch(items))
     project = make_project(db)
-    await loop._read_material(project)  # noqa: SLF001
-    await loop._read_material(project)  # noqa: SLF001
+    await loop._read_material(project)
+    await loop._read_material(project)
     assert fake.reads[0] == "https://example.org/one"
     assert fake.reads[1] == "https://example.org/two"
     assert len(fake.reads) == len(set(fake.reads))
@@ -207,11 +207,11 @@ async def test_search_stops_when_nothing_new_is_left(db, cfg):
     loop, fake = make_loop(db, cfg, search=FakeSearch(items))
     project = make_project(db)
     for _ in range(cfg.autonomy.search_query_variants + 2):
-        result = await loop._read_material(project)  # noqa: SLF001
+        result = await loop._read_material(project)
     assert result["ok"] is False
     assert "новых источников нет" in result["reason"]
     searches = len(fake.searches)
-    await loop._read_material(project)  # noqa: SLF001
+    await loop._read_material(project)
     assert len(fake.searches) == searches
 
 
@@ -222,7 +222,7 @@ async def test_exhausted_keywords_ask_the_model_for_new_ones(db, cfg):
     loop, fake = make_loop(db, cfg, router=router, search=FakeSearch(items))
     project = make_project(db)
     for _ in range(cfg.autonomy.search_query_variants + 1):
-        await loop._read_material(project)  # noqa: SLF001
+        await loop._read_material(project)
     assert "сравнение механик в разных играх" in fake.searches
 
 
@@ -236,7 +236,7 @@ async def test_attached_query_source_is_used_once(db, cfg):
     project = dict(
         db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     )
-    result = await loop._read_material(project)  # noqa: SLF001
+    result = await loop._read_material(project)
     assert result["ok"] is True
     assert projects.next_source(db, project_id) is None
 
@@ -246,9 +246,9 @@ async def test_broken_search_is_retried_next_time(db, cfg):
     loop, fake = make_loop(db, cfg)
     fake.fail_search = True
     project = make_project(db)
-    result = await loop._read_material(project)  # noqa: SLF001
+    result = await loop._read_material(project)
     assert result["ok"] is False
     fake.fail_search = False
-    second = await loop._read_material(project)  # noqa: SLF001
+    second = await loop._read_material(project)
     assert second["ok"] is True
     assert fake.searches[0] == fake.searches[1]

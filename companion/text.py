@@ -32,8 +32,7 @@ def clamp(text: str, limit: int, tail: str = "…") -> str:
     for ends in (_SENTENCE_ENDS, _SOFT_ENDS):
         for end in ends:
             pos = cut.rfind(end)
-            if pos > best:
-                best = pos
+            best = max(best, pos)
         if best > len(cut) // 3:
             break
     if best > len(cut) // 3:

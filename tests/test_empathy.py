@@ -43,7 +43,7 @@ class FakeRouter:
         self.fail = fail
         self.calls = 0
 
-    async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role, messages, schema, params=None):
         self.calls += 1
         if self.fail:
             raise TimeoutError("модель молчит")
@@ -131,7 +131,7 @@ class Judge:
         self.his_emotion = his_emotion
         self.his_intensity = his_intensity
 
-    async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role, messages, schema, params=None):
         return {
             "event": "признание",
             "significance": 0.6,
@@ -184,7 +184,7 @@ async def test_empty_model_reason_falls_back_to_his_words():
     from companion.emotions.appraisal import Appraiser
 
     class _SilentReasonJudge(Judge):
-        async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+        async def structured(self, role, messages, schema, params=None):
             data = await super().structured(role, messages, schema, params)
             data["reason"] = ""
             return data

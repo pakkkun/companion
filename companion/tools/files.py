@@ -177,7 +177,7 @@ def save_download(data: bytes, filename: str, root: Path) -> str:
             index += 1
         target.write_bytes(data)
         return str(target)
-    except OSError as exc:  # noqa: BLE001 - файл не сохранился
+    except OSError as exc:  # файл не сохранился
         log.info("Скачанный файл не сохранил: %s", exc)
         return ""
 

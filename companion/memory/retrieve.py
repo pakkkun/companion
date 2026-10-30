@@ -184,9 +184,10 @@ def _fact_fragment(fact: Any, score: float) -> MemoryFragment:
 def _has_source(fact: Any) -> bool:
     """Есть ли в факте колонка источника: старая база могла её не иметь."""
     try:
-        return "source" in fact.keys()  # type: ignore[union-attr]
+        keys = fact.keys()
     except AttributeError:
         return False
+    return "source" in keys
 
 
 def _is_pinned(fact: Any) -> bool:

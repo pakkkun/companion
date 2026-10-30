@@ -38,6 +38,38 @@ def _has_negation(text: str, index: int) -> bool:
     return any(marker in before for marker in _NEGATIONS)
 
 
+def _evidence_items(items: Any) -> list[str]:
+    """Куски прочитанного из списка результатов: заголовок, текст, выдержка."""
+    parts: list[str] = []
+    if not isinstance(items, list):
+        return parts
+    for item in items:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            for key in ("title", "text", "snippet", "description"):
+                value_item = item.get(key)
+                if isinstance(value_item, str) and value_item.strip():
+                    parts.append(value_item.strip())
+                    break
+    return parts
+
+
+def _evidence_books(books: Any) -> list[str]:
+    """Куски прочитанного из книг: название и автор."""
+    parts: list[str] = []
+    if not isinstance(books, list):
+        return parts
+    for item in books:
+        if isinstance(item, dict):
+            title = str(item.get("title") or "").strip()
+            author = str(item.get("author") or item.get("authors") or "").strip()
+            parts.append(" ".join(part for part in (title, author) if part))
+        elif isinstance(item, str):
+            parts.append(item)
+    return parts
+
+
 def _evidence_text(value: Any) -> str:
     """Текст прочитанного из результата инструмента.
 
@@ -57,26 +89,8 @@ def _evidence_text(value: Any) -> str:
     lines = value.get("lines")
     if isinstance(lines, list):
         parts.extend(str(line) for line in lines if str(line).strip())
-    items = value.get("items")
-    if isinstance(items, list):
-        for item in items:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                for key in ("title", "text", "snippet", "description"):
-                    value_item = item.get(key)
-                    if isinstance(value_item, str) and value_item.strip():
-                        parts.append(value_item.strip())
-                        break
-    books = value.get("books")
-    if isinstance(books, list):
-        for item in books:
-            if isinstance(item, dict):
-                title = str(item.get("title") or "").strip()
-                author = str(item.get("author") or item.get("authors") or "").strip()
-                parts.append(" ".join(part for part in (title, author) if part))
-            elif isinstance(item, str):
-                parts.append(item)
+    parts.extend(_evidence_items(value.get("items")))
+    parts.extend(_evidence_books(value.get("books")))
     if parts:
         return "\n".join(parts).strip()
     # Ничего знакомого не нашлось — берём сырой результат: пусть даже он
@@ -195,6 +209,20 @@ class ToolGateway:
 
     # --- проверки ------------------------------------------------------------
 
+    def _forbidden_reason(self, lowered: str) -> str:
+        """Почему путь запрещён политикой (пустая строка — путь разрешён).
+
+        Проверка идёт по приведённому виду пути: сначала по тому, что прислали,
+        потом — по разрешённому пути, где «..» уже схлопнулся.
+        """
+        for forbidden in self.forbidden:
+            if lowered.startswith(forbidden.lower()):
+                return f"путь запрещён политикой: {forbidden}"
+        for pattern in self.forbidden_patterns:
+            if pattern.strip("*") and pattern.strip("*") in lowered:
+                return "путь попадает под запрещённый шаблон"
+        return ""
+
     def check_path(self, path: str, *, writable: bool = True) -> tuple[bool, str]:
         """Песочница: путь разрешён только внутри sandbox_roots и не в запрещённых зонах.
 
@@ -202,13 +230,9 @@ class ToolGateway:
         загрузок, где лежит то, что она сама скачала. Записать туда нельзя.
         """
         lowered = path.lower().replace("\\", "/")
-        for forbidden in self.forbidden:
-            if lowered.startswith(forbidden.lower()):
-                return False, f"путь запрещён политикой: {forbidden}"
-        for pattern in self.forbidden_patterns:
-            if pattern.strip("*") and pattern.strip("*") in lowered:
-                return False, "путь попадает под запрещённый шаблон"
-        from pathlib import Path
+        reason = self._forbidden_reason(lowered)
+        if reason:
+            return False, reason
 
         try:
             resolved = Path(path).resolve()
@@ -216,13 +240,9 @@ class ToolGateway:
             return False, "не поняла путь"
         # Тот же запрет — по разрешённому пути: «..» схлопывается, и
         # «data/her/../../Windows/...» указывает на запрещённое место.
-        resolved_low = str(resolved).lower().replace("\\", "/")
-        for forbidden in self.forbidden:
-            if resolved_low.startswith(forbidden.lower()):
-                return False, f"путь запрещён политикой: {forbidden}"
-        for pattern in self.forbidden_patterns:
-            if pattern.strip("*") and pattern.strip("*") in resolved_low:
-                return False, "путь попадает под запрещённый шаблон"
+        reason = self._forbidden_reason(str(resolved).lower().replace("\\", "/"))
+        if reason:
+            return False, reason
         roots = list(self.sandbox_roots)
         if not writable:
             roots += self.read_only_roots
@@ -371,25 +391,18 @@ class ToolGateway:
 
     # --- исполнение ----------------------------------------------------------
 
-    async def execute(
+    def _check_permissions(
         self,
         name: str,
+        tool: Tool,
         args: dict[str, Any],
-        *,
-        channel: str = "web",
-        user_request: str = "",
-        ctx: dict[str, Any] | None = None,
-    ) -> ToolResult:
-        tool = self.registry.get(name)
-        if tool is None:
-            self._audit(name, args, "error", summary="неизвестный инструмент")
-            return ToolResult(ok=False, reason=f"нет инструмента '{name}'")
+        user_request: str,
+    ) -> ToolResult | None:
+        """Можно ли выполнять инструмент: частота, его слова, машина.
 
-        error = validate_args(tool, args)
-        if error:
-            self._audit(name, args, "error", summary=error)
-            return ToolResult(ok=False, reason=error)
-
+        None — можно выполнять. Иначе готовый отказ: почему именно, решает
+        политика, а не личность.
+        """
         rate_ok, rate_reason = self._rate_ok(tool)
         if not rate_ok:
             self._audit(name, args, "denied", summary=rate_reason)
@@ -412,7 +425,21 @@ class ToolGateway:
         if not allowed:
             self._audit(name, args, "denied", summary=control_reason)
             return ToolResult(ok=False, reason=control_reason)
+        return None
 
+    def _check_files(
+        self,
+        name: str,
+        tool: Tool,
+        args: dict[str, Any],
+        *,
+        channel: str,
+        ctx: dict[str, Any] | None,
+    ) -> ToolResult | None:
+        """Файловые проверки: песочница, удаление и повтор отправки.
+
+        None — можно выполнять. Иначе готовый отказ.
+        """
         if tool.name.startswith("fs.") or "path" in tool.schema.get("properties", {}):
             path = str(args.get("path", ""))
             if path:
@@ -438,16 +465,25 @@ class ToolGateway:
             if repeat:
                 self._audit(name, args, "denied", summary=repeat)
                 return ToolResult(ok=False, reason=repeat)
+        return None
 
+    async def _run_tool(
+        self,
+        name: str,
+        tool: Tool,
+        args: dict[str, Any],
+        ctx: dict[str, Any] | None,
+    ) -> ToolResult:
+        """Сам вызов инструмента и запись результата в журнал."""
         try:
             value = await tool.handler(**args, conn=self.conn, ctx=ctx or {})
         except TypeError:
             try:
                 value = await tool.handler(**args)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - ошибка инструмента не должна ронять шлюз
                 self._audit(name, args, "error", summary=str(exc))
                 return ToolResult(ok=False, reason=str(exc))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - ошибка инструмента не должна ронять шлюз
             self._audit(name, args, "error", summary=str(exc))
             return ToolResult(ok=False, reason=str(exc))
 
@@ -457,6 +493,35 @@ class ToolGateway:
         self._note_evidence(tool.name, ctx or {}, value)
         self._audit(name, args, "ok", summary=clamp(str(value), load_limits().audit_summary))
         return ToolResult(ok=True, value=value)
+
+    async def execute(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        channel: str = "web",
+        user_request: str = "",
+        ctx: dict[str, Any] | None = None,
+    ) -> ToolResult:
+        tool = self.registry.get(name)
+        if tool is None:
+            self._audit(name, args, "error", summary="неизвестный инструмент")
+            return ToolResult(ok=False, reason=f"нет инструмента '{name}'")
+
+        error = validate_args(tool, args)
+        if error:
+            self._audit(name, args, "error", summary=error)
+            return ToolResult(ok=False, reason=error)
+
+        denied = self._check_permissions(name, tool, args, user_request)
+        if denied is not None:
+            return denied
+
+        denied = self._check_files(name, tool, args, channel=channel, ctx=ctx)
+        if denied is not None:
+            return denied
+
+        return await self._run_tool(name, tool, args, ctx)
 
     def _note_evidence(
         self, tool_name: str, ctx: dict[str, Any], value: Any = None

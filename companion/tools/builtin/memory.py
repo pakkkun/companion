@@ -14,6 +14,15 @@ log = logging.getLogger(__name__)
 
 
 def _register_memory(registry: Registry) -> None:
+    """Память: факты, уроки, знания, закреплённое."""
+    _register_memory_facts(registry)
+    _register_memory_knowledge(registry)
+    _register_memory_pin(registry)
+
+
+def _register_memory_facts(registry: Registry) -> None:
+    """Факты о нём и уроки на будущее."""
+
     @registry.tool(
         "memory.remember",
         "Запомнить факт о нём. importance: от 0.6 — помнит всегда, 0.3–0.6 — "
@@ -124,6 +133,10 @@ def _register_memory(registry: Registry) -> None:
             note="урок на будущее",
         )
         return {"ok": True, "fact_id": fact_id, "text": lesson}
+
+
+def _register_memory_knowledge(registry: Registry) -> None:
+    """База знаний: записи, поиск и разбор."""
 
     @registry.tool(
         "knowledge.remember",
@@ -278,6 +291,10 @@ def _register_memory(registry: Registry) -> None:
         router = (ctx or {}).get("router")
         report = await knowledge.organize(conn, router, limit=int(limit))
         return report
+
+
+def _register_memory_pin(registry: Registry) -> None:
+    """Закрепление и перекрытие фактов."""
 
     @registry.tool(
         "memory.pin",

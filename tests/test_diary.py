@@ -87,7 +87,7 @@ async def test_the_same_thought_is_not_written_twice(db, notes_dir, tmp_path, mo
     monkeypatch.setattr("companion.config.load_config", lambda *a, **k: fake)
 
     class Router:
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             return "день был обычный"
 
     tool = register_all(Registry()).get("self.reflect")
@@ -96,7 +96,7 @@ async def test_the_same_thought_is_not_written_twice(db, notes_dir, tmp_path, mo
     assert "коротко" in first["reason"]
 
     class LongRouter:
-        async def complete(self, role, messages, params=None):  # noqa: ANN001
+        async def complete(self, role, messages, params=None):
             return "День был обычный: я читала новости и ни о чём не жалела."
 
     tool = register_all(Registry()).get("self.reflect")

@@ -10,15 +10,24 @@ from ..registry import ATTACH, READ, WRITE, Registry
 log = logging.getLogger(__name__)
 
 
+def _discord_bot(ctx: Any) -> Any:
+    """Подключённый Discord-бот из контекста (None — не подключён)."""
+    return (ctx or {}).get("discord")
+
+
 def _register_discord(registry: Registry) -> None:
     """Серверы Discord: где она есть, что там написано и как она туда пишет.
 
     В чат (диалог) пересылается только личка. Серверные каналы она читает и
     пишет сама — но в разговор они не превращаются.
     """
+    _register_discord_servers(registry)
+    _register_discord_chats(registry)
+    _register_discord_files(registry)
 
-    def _bot(ctx: Any) -> Any:
-        return (ctx or {}).get("discord")
+
+def _register_discord_servers(registry: Registry) -> None:
+    """Серверы и каналы Discord."""
 
     @registry.tool(
         "discord.servers",
@@ -28,7 +37,7 @@ def _register_discord(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def discord_servers(ctx: Any = None, **_: Any) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.list_servers()
@@ -50,7 +59,7 @@ def _register_discord(registry: Registry) -> None:
     async def discord_read_channel(
         server: str = "", channel: str = "", limit: int = 15, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.read_server_channel(server=server, channel=channel, limit=limit)
@@ -72,7 +81,7 @@ def _register_discord(registry: Registry) -> None:
     async def discord_write_channel(
         server: str = "", channel: str = "", text: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.write_server_channel(server=server, channel=channel, text=text)
@@ -90,10 +99,14 @@ def _register_discord(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def discord_read_above(limit: int = 10, ctx: Any = None, **_: Any) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.read_above(limit=limit)
+
+
+def _register_discord_chats(registry: Registry) -> None:
+    """Беседы Discord: друзья, список бесед и личные сообщения."""
 
     @registry.tool(
         "discord.friends",
@@ -103,7 +116,7 @@ def _register_discord(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def discord_friends(ctx: Any = None, **_: Any) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.list_friends()
@@ -116,7 +129,7 @@ def _register_discord(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def discord_chats(ctx: Any = None, **_: Any) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.list_chats()
@@ -135,7 +148,7 @@ def _register_discord(registry: Registry) -> None:
         tags=["autonomy"],
     )
     async def discord_open_chat(chat: str = "", ctx: Any = None, **_: Any) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.open_chat(chat=chat)
@@ -159,10 +172,14 @@ def _register_discord(registry: Registry) -> None:
     async def discord_write_dm(
         friend: str = "", text: str = "", ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         return await bot.write_dm(user=friend, text=text)
+
+
+def _register_discord_files(registry: Registry) -> None:
+    """Отправка файлов в Discord."""
 
     @registry.tool(
         "discord.send_file",
@@ -212,7 +229,7 @@ def _register_discord(registry: Registry) -> None:
         from ...config import load_config
         from ..files import attach_roots, mentioned_files, resolve_sendable
 
-        bot = _bot(ctx)
+        bot = _discord_bot(ctx)
         if bot is None:
             return {"ok": False, "reason": "Discord не подключён"}
         config = load_config()

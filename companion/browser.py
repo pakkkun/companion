@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -64,6 +66,23 @@ KEY_ALIASES = {
     "end": "End",
 }
 RETRY_ATTEMPTS = 3
+
+
+@dataclass
+class ActOptions:
+    """Параметры виртуального действия: мышь, прокрутка и ожидание.
+
+    Отдельным объектом, а не списком аргументов: у действия их больше
+    десятка, и в сигнатуре они превращаются в стену параметров.
+    """
+
+    x: float | None = None
+    y: float | None = None
+    button: str = "left"
+    dx: float = 0
+    dy: float = 0
+    milliseconds: int = 500
+
 # Сколько текста забрать, если разобрать по элементам не вышло.
 TEXT_LIMIT = 4000
 # Селекторы заголовков — по очереди, пока что-нибудь не найдётся.
@@ -713,12 +732,8 @@ class TabManager:
         selector: str = "",
         text: str = "",
         key: str = "",
-        x: float | None = None,
-        y: float | None = None,
-        button: str = "left",
-        dx: float = 0,
-        dy: float = 0,
-        milliseconds: int = 500,
+        options: ActOptions | None = None,
+        *,
         timeout_ms: int = 8000,
         no_typing_hosts: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -753,46 +768,13 @@ class TabManager:
                 ),
             }
         try:
-            if kind in ("click", "double_click", "right_click", "hover"):
-                await self._pointer_action(
-                    page, kind, selector, x, y, button, timeout_ms
-                )
-            elif kind == "type":
-                if selector:
-                    # Клик нужен, чтобы поле получило фокус внутри страницы:
-                    # без него клавиши уходят в пустоту.
-                    locator = await self._click_selector(page, selector, timeout_ms)
-                    await locator.click(timeout=timeout_ms)
-                    # Фокус ставим явно: окно может быть в фоне, и клик по
-                    # фоновому окну фокус поля не всегда ставит.
-                    try:
-                        await locator.focus(timeout=timeout_ms)
-                    except Exception:  # noqa: BLE001 - не всякий элемент умеет
-                        pass
-                await page.keyboard.type(str(text or ""), delay=0)
-            elif kind == "fill":
-                if not selector:
-                    return {"ok": False, "reason": "для fill нужен selector"}
-                await page.fill(selector, str(text or ""))
-            elif kind == "press":
-                await page.keyboard.press(self._key_name(key))
-            elif kind == "scroll":
-                await page.mouse.wheel(float(dx or 0), float(dy or 0))
-            elif kind == "wait":
-                await page.wait_for_timeout(
-                    max(0, min(int(milliseconds or 0), 10000))
-                )
+            failed = await self._perform(
+                page, kind, selector, text, key, options or ActOptions(), timeout_ms
+            )
         except Exception as exc:  # noqa: BLE001 - страница могла уйти из-под ног
-            # Если не нашёлся элемент — скажем, где искать. Иначе модель
-            # повторяет тот же неверный селектор: четыре попытки подряд на
-            # «input[name=q]» — это уже не ошибка, а привычка.
-            hint = ""
-            if selector and "Timeout" in str(exc):
-                hint = (
-                    " Позови browser.controls — он покажет настоящие поля и "
-                    "кнопки этой страницы с готовыми селекторами."
-                )
-            return {"ok": False, "reason": f"не вышло: {exc}{hint}"}
+            return {"ok": False, "reason": f"не вышло: {exc}{self._act_hint(selector, exc)}"}
+        if failed is not None:
+            return failed
         number = self._number(page)
         self._current = number
         return {
@@ -802,6 +784,65 @@ class TabManager:
             "url": self._url(page),
             "title": await self._title(page),
         }
+
+    async def _perform(
+        self,
+        page: Any,
+        kind: str,
+        selector: str,
+        text: str,
+        key: str,
+        options: ActOptions,
+        timeout_ms: int,
+    ) -> dict[str, Any] | None:
+        """Само действие. None — всё прошло; словарь — отказ с причиной."""
+        if kind in ("click", "double_click", "right_click", "hover"):
+            await self._pointer_action(
+                page, kind, selector, options.x, options.y, options.button, timeout_ms
+            )
+        elif kind == "type":
+            await self._type_text(page, selector, text, timeout_ms)
+        elif kind == "fill":
+            if not selector:
+                return {"ok": False, "reason": "для fill нужен selector"}
+            await page.fill(selector, str(text or ""))
+        elif kind == "press":
+            await page.keyboard.press(self._key_name(key))
+        elif kind == "scroll":
+            await page.mouse.wheel(float(options.dx or 0), float(options.dy or 0))
+        elif kind == "wait":
+            await page.wait_for_timeout(
+                max(0, min(int(options.milliseconds or 0), 10000))
+            )
+        return None
+
+    async def _type_text(
+        self, page: Any, selector: str, text: str, timeout_ms: int
+    ) -> None:
+        """Напечатать в поле: сначала клик, чтобы поле получило фокус."""
+        if selector:
+            # Клик нужен, чтобы поле получило фокус внутри страницы:
+            # без него клавиши уходят в пустоту.
+            locator = await self._click_selector(page, selector, timeout_ms)
+            await locator.click(timeout=timeout_ms)
+            # Фокус ставим явно: окно может быть в фоне, и клик по
+            # фоновому окну фокус поля не всегда ставит.
+            with suppress(Exception):
+                await locator.focus(timeout=timeout_ms)
+        await page.keyboard.type(str(text or ""), delay=0)
+
+    def _act_hint(self, selector: str, exc: Exception) -> str:
+        """Подсказка, где искать элемент: иначе модель повторит тот же селектор.
+
+        Четыре попытки подряд на «input[name=q]» — это уже не ошибка,
+        а привычка.
+        """
+        if selector and "Timeout" in str(exc):
+            return (
+                " Позови browser.controls — он покажет настоящие поля и "
+                "кнопки этой страницы с готовыми селекторами."
+            )
+        return ""
 
     # --- внутреннее ---------------------------------------------------------
 
@@ -944,15 +985,14 @@ class TabManager:
         own = [page for page in self._mine.values() if page is not self._scratch]
         while len(own) >= self._max_tabs:
             oldest = own.pop(0)
-            try:
+            with suppress(Exception):
                 await oldest.close()
-            except Exception:  # noqa: BLE001
-                pass
             self._mine.pop(id(oldest), None)
             self._numbers.pop(id(oldest), None)
 
 
 __all__ = [
+    "ActOptions",
     "PageReader",
     "TabManager",
     "ALLOWED_SCHEMES",

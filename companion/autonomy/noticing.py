@@ -17,13 +17,17 @@ import logging
 import re
 import sqlite3
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..db.db import fetch_all_async
 from ..machine import sensors
 from ..machine.watch import WATCH_KIND
 from ..text import clamp
 from .presence import AWAY_SECONDS
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
+    from ..llm.router import Router
 
 log = logging.getLogger(__name__)
 
@@ -115,7 +119,7 @@ def app_name(title: str) -> str:
 class Noticer:
     """Она замечает его действия и решает, что с ними делать."""
 
-    def __init__(self, config, conn: sqlite3.Connection, router) -> None:  # noqa: ANN001
+    def __init__(self, config: AppConfig, conn: sqlite3.Connection, router: Router) -> None:
         self.config = config
         self.conn = conn
         self.router = router

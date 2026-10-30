@@ -204,27 +204,38 @@ async def _posts_with_images(
     return out
 
 
+def _rss_text(xml: str, limit: int) -> list[str]:
+    """Заголовки из RSS. Разбор — без внешних библиотек: ленты простые."""
+    import html
+    import re
+
+    # <item> у некоторых лент с атрибутами («<item >»): жёсткий разбор
+    # их молча терял, и лента выглядела пустой.
+    items = re.findall(r"<item[^>]*>(.*?)</item>", xml, re.DOTALL)
+    out: list[str] = []
+    for item in items[:limit]:
+        title = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", item, re.DOTALL)
+        link = re.search(r"<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>", item, re.DOTALL)
+        if not title:
+            continue
+        clean = html.unescape(re.sub(r"<[^>]+>", "", title.group(1))).strip()
+        url = html.unescape(link.group(1).strip()) if link else ""
+        out.append(f"{clean} — {url}" if url else clean)
+    return out
+
+
 def _register_web(registry: Registry) -> None:
+    """Интернет: новости, книги, поиск, посты X и загрузка файлов."""
+    _register_web_news(registry)
+    _register_web_books(registry)
+    _register_web_browser(registry)
+    _register_web_twitter(registry)
+    _register_web_download(registry)
+
+
+def _register_web_news(registry: Registry) -> None:
+    """Свежие новости из RSS-лент."""
     import httpx
-
-    def _rss_text(xml: str, limit: int) -> list[str]:
-        """Заголовки из RSS. Разбор — без внешних библиотек: ленты простые."""
-        import html
-        import re
-
-        # <item> у некоторых лент с атрибутами («<item >»): жёсткий разбор
-        # их молча терял, и лента выглядела пустой.
-        items = re.findall(r"<item[^>]*>(.*?)</item>", xml, re.DOTALL)
-        out: list[str] = []
-        for item in items[:limit]:
-            title = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", item, re.DOTALL)
-            link = re.search(r"<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>", item, re.DOTALL)
-            if not title:
-                continue
-            clean = html.unescape(re.sub(r"<[^>]+>", "", title.group(1))).strip()
-            url = html.unescape(link.group(1).strip()) if link else ""
-            out.append(f"{clean} — {url}" if url else clean)
-        return out
 
     @registry.tool(
         "web.read_news",
@@ -249,6 +260,11 @@ def _register_web(registry: Registry) -> None:
             resp = await client.get(feeds[name], headers={"User-Agent": USER_AGENT})
             resp.raise_for_status()
         return {"source": name, "items": _rss_text(resp.text, max(1, min(int(limit), 10)))}
+
+
+def _register_web_books(registry: Registry) -> None:
+    """Поиск книг в открытом каталоге."""
+    import httpx
 
     @registry.tool(
         "web.find_books",
@@ -319,6 +335,10 @@ def _register_web(registry: Registry) -> None:
                 "hint": "попробуй другие слова или ищи через web.search",
             }
         return {"ok": True, "query": query, "search": used, "books": books}
+
+
+def _register_web_browser(registry: Registry) -> None:
+    """Поиск в интернете и чтение страницы браузером."""
 
     @registry.tool(
         "web.search",
@@ -400,6 +420,10 @@ def _register_web(registry: Registry) -> None:
         # С прокруткой: картинки на странице подгружаются лениво, и без прокрутки
         # в разборе их нет.
         return await reader.read(url, selector=selector, limit=limit, scroll=True)
+
+
+def _register_web_twitter(registry: Registry) -> None:
+    """Посты X: лента аккаунта и отдельный пост по ссылке."""
 
     @registry.tool(
         "web.read_twitter",
@@ -533,6 +557,11 @@ def _register_web(registry: Registry) -> None:
                 continue
             return await _tweet_result(tweet, handle, tweet_id, ctx, str(describe or ""))
         return {"ok": False, "reason": "эмбеддер не отдал пост"}
+
+
+def _register_web_download(registry: Registry) -> None:
+    """Скачивание файла из интернета."""
+    import httpx
 
     @registry.tool(
         "web.download",

@@ -55,13 +55,13 @@ class FakeRouter:
         }
         self.calls: list[str] = []
 
-    async def structured(self, role: str, messages, schema=None, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema=None, params=None):
         self.calls.append(role)
         return dict(self.payload)
 
 
 class BrokenRouter:
-    async def structured(self, role: str, messages, schema=None, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema=None, params=None):
         raise RuntimeError("квота кончилась")
 
 
@@ -236,7 +236,7 @@ async def test_no_screenshot_when_the_policy_forbids_it(db, cfg):
 # --- решение промолчать --------------------------------------------------------
 
 
-def _dialogue(db: sqlite3.Connection, cfg):  # noqa: ANN202 - собираем диалог
+def _dialogue(db: sqlite3.Connection, cfg):  # собираем диалог - собираем диалог
     return Dialogue(cfg, db, None)  # type: ignore[arg-type]
 
 
@@ -298,7 +298,7 @@ class VisionRouter:
     def __init__(self) -> None:
         self.seen: list[bytes] = []
 
-    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
+    async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:
         self.seen.append(image)
         return "на экране Discord и GIMP"
 
@@ -332,7 +332,7 @@ async def test_screen_look_tool_obeys_the_policy(db, cfg, monkeypatch, tmp_path)
     """Политика запрещает снимки — инструмент не снимает экран."""
     import companion.machine.screen as screen_module
 
-    def _boom(dest, **kwargs):  # noqa: ANN001, ANN202 - снимка быть не должно
+    def _boom(dest, **kwargs):  # снимка быть не должно - снимка быть не должно
         raise AssertionError("снимок экрана не разрешён")
 
     monkeypatch.setattr(screen_module, "capture_screen", _boom)
@@ -357,7 +357,7 @@ async def test_screen_look_can_capture_one_window(db, cfg, monkeypatch, tmp_path
     shot.write_bytes(b"\x89PNG\r\n\x1a\n")
     seen: dict[str, object] = {}
 
-    def _capture(dest, **kwargs):  # noqa: ANN001, ANN202 - подмена снимка
+    def _capture(dest, **kwargs):  # подмена снимка - подмена снимка
         seen.update(kwargs)
         return shot
 
@@ -409,7 +409,7 @@ async def test_screen_look_asks_the_model_to_be_honest(db, cfg, monkeypatch, tmp
     class _Router:
         prompt = ""
 
-        async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:  # noqa: ANN001
+        async def describe_image(self, role: str, image: bytes, prompt: str, params=None) -> str:
             self.prompt = prompt
             return "окно"
 

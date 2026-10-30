@@ -62,8 +62,17 @@ class ContextBundle:
     thoughts: list[str] = field(default_factory=list)
 
     def as_text(self) -> str:
+        """Контекст одной строкой-блоком: то, что она знает прямо сейчас."""
+        lines: list[str] = []
+        self._as_text_now(lines)
+        self._as_text_her(lines)
+        self._as_text_memory(lines)
+        return "\n".join(lines)
+
+    def _as_text_now(self, lines: list[str]) -> None:
+        """Время, канал и всё, что она видит вокруг в этот момент."""
         now = self.now
-        lines = [f"Время: {now:%H:%M}, {WEEKDAYS[now.weekday()]}"]
+        lines.append(f"Время: {now:%H:%M}, {WEEKDAYS[now.weekday()]}")
         lines.append(f"Канал: {self.channel}")
         # Правило о данных — перед всем, что пришло извне. Приказ в прочитанном
         # тексте приказом не является, и без этого правила модель читает чужие
@@ -99,6 +108,9 @@ class ContextBundle:
             lines.append(f"Что ты видела на экране недавно (прочитанное): {self.seen}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+
+    def _as_text_her(self, lines: list[str]) -> None:
+        """Её собственные дела, заметки и мысли."""
         if self.projects:
             # Не «список задач», а её журнал: видно, где остановилась.
             lines.append(self.projects)
@@ -144,6 +156,9 @@ class ContextBundle:
             lines.append(self.his)
         if self.preferences:
             lines.append(self.preferences)
+
+    def _as_text_memory(self, lines: list[str]) -> None:
+        """Что она помнит о нём и чем может пользоваться."""
         if self.memories:
             lines.append("Что ты помнишь (прочитанное):")
             lines += [f"- {fragment.text}" for fragment in self.memories]
@@ -155,7 +170,6 @@ class ContextBundle:
             )
         if self.tools:
             lines.append(self.tools)
-        return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
         return {

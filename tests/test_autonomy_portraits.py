@@ -60,13 +60,13 @@ class FakeRouter:
         self.names = names or []
         self.prompts: list[str] = []
 
-    async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role, messages, schema, params=None):
         self.prompts.append(str(messages[-1].get("content") or ""))
         if "portraits" in (schema.get("properties") or {}):
             return {"portraits": list(self.names)}
         return {"action": "ничего", "detail": "", "mood": "скука"}
 
-    async def complete(self, role, messages, params=None):  # noqa: ANN001
+    async def complete(self, role, messages, params=None):
         return "день был обычный"
 
 
@@ -88,7 +88,7 @@ class FakeGateway:
         self.parts = parts or []
         self.calls: list[str] = []
 
-    async def execute(self, name, args, channel="system", ctx=None):  # noqa: ANN001
+    async def execute(self, name, args, channel="system", ctx=None):
         self.calls.append(name)
         if name == "image.parts":
             return FakeResult(True, {"ok": True, "parts": list(self.parts)})
@@ -114,7 +114,7 @@ class FakeGateway:
         return FakeResult(False, {"ok": False, "reason": "инструмент не нужен"})
 
 
-def make_loop(db, cfg, router=None, gateway=None):  # noqa: ANN001
+def make_loop(db, cfg, router=None, gateway=None):
     fake_gateway = gateway or FakeGateway(db)
     loop = AutonomyLoop(
         cfg, db, router or FakeRouter(), fake_gateway, SleepController(cfg, db)
@@ -233,7 +233,7 @@ async def test_portrait_is_created_from_a_frame(db, cfg):
         ],
     )
     loop, _ = make_loop(db, cfg, router, gateway)
-    result = await loop._maybe_portrait()  # noqa: SLF001
+    result = await loop._maybe_portrait()
     assert result["acted"] is True
     assert result["created"] == ["2B"]
     row = db.execute("SELECT id FROM character_profiles WHERE name = '2B'").fetchone()
@@ -255,7 +255,7 @@ async def test_unsure_name_does_not_become_a_portrait(db, cfg):
         [{"kind": "person", "name": "", "description": "девушка", "image_id": part_id}],
     )
     loop, _ = make_loop(db, cfg, router, gateway)
-    result = await loop._maybe_portrait()  # noqa: SLF001
+    result = await loop._maybe_portrait()
     assert result["acted"] is False
     assert db.execute("SELECT COUNT(*) AS n FROM character_profiles").fetchone()["n"] == 0
 
@@ -270,7 +270,7 @@ async def test_generic_name_does_not_become_a_portrait(db, cfg):
         [{"kind": "person", "name": "", "description": "девушка", "image_id": part_id}],
     )
     loop, _ = make_loop(db, cfg, router, gateway)
-    result = await loop._maybe_portrait()  # noqa: SLF001
+    result = await loop._maybe_portrait()
     assert result["acted"] is False
     assert db.execute("SELECT COUNT(*) AS n FROM character_profiles").fetchone()["n"] == 0
 
@@ -286,7 +286,7 @@ async def test_existing_profile_is_only_strengthened(db, cfg):
         [{"kind": "person", "name": "", "description": "девушка", "image_id": part_id}],
     )
     loop, _ = make_loop(db, cfg, router, gateway)
-    result = await loop._maybe_portrait()  # noqa: SLF001
+    result = await loop._maybe_portrait()
     assert result["acted"] is True
     assert result["strengthened"] == ["2B"]
     assert db.execute("SELECT COUNT(*) AS n FROM character_profiles").fetchone()["n"] == 1
@@ -309,7 +309,7 @@ async def test_daily_limit_stops_new_portraits(db, cfg):
         [{"kind": "person", "name": "", "description": "девушка", "image_id": part_id}],
     )
     loop, _ = make_loop(db, cfg, FakeRouter([named("2B")]), gateway)
-    first = await loop._maybe_portrait()  # noqa: SLF001
+    first = await loop._maybe_portrait()
     assert first["created"] == ["2B"]
     assert portraits.created_today(db) == 1
 
@@ -317,7 +317,7 @@ async def test_daily_limit_stops_new_portraits(db, cfg):
     add_picture(db, description="в игре парень с белыми волосами", minutes_ago=2)
     set_kv(db, portraits.LAST_PASS_KEY, "0")  # кулдаун тут ни при чём
     loop, _ = make_loop(db, tight, FakeRouter([named("9S")]), gateway)
-    second = await loop._maybe_portrait()  # noqa: SLF001
+    second = await loop._maybe_portrait()
     assert second["acted"] is False
     assert db.execute("SELECT COUNT(*) AS n FROM character_profiles").fetchone()["n"] == 1
 
@@ -331,8 +331,8 @@ async def test_the_same_frame_is_not_parsed_twice(db, cfg):
         [{"kind": "person", "name": "", "description": "девушка", "image_id": part_id}],
     )
     loop, _ = make_loop(db, cfg, FakeRouter([named("2B")]), gateway)
-    await loop._maybe_portrait()  # noqa: SLF001
-    second = await loop._maybe_portrait()  # noqa: SLF001
+    await loop._maybe_portrait()
+    second = await loop._maybe_portrait()
     assert second["acted"] is False
     assert gateway.calls.count("image.parts") == 1
 
@@ -344,7 +344,7 @@ async def test_failed_split_returns_the_frame_to_the_queue(db, cfg):
     class BrokenGateway(FakeGateway):
         """Разбор кадра не удался: апстрим не ответил."""
 
-        async def execute(self, name, args, channel="system", ctx=None):  # noqa: ANN001
+        async def execute(self, name, args, channel="system", ctx=None):
             if name == "image.parts":
                 self.calls.append(name)
                 return FakeResult(False, {"ok": False, "reason": "зрение не ответило"})
@@ -352,7 +352,7 @@ async def test_failed_split_returns_the_frame_to_the_queue(db, cfg):
 
     gateway = BrokenGateway(db)
     loop, _ = make_loop(db, cfg, FakeRouter(), gateway)
-    result = await loop._maybe_portrait()  # noqa: SLF001
+    result = await loop._maybe_portrait()
     assert result["acted"] is False
     frame = db.execute(
         "SELECT id FROM attachments WHERE source = 'watch' ORDER BY id DESC LIMIT 1"
@@ -380,7 +380,7 @@ async def test_only_a_limited_number_of_parts_is_named(db, cfg):
     router = FakeRouter([named("2B")])
     gateway = FakeGateway(db, parts)
     loop, _ = make_loop(db, tight, router, gateway)
-    await loop._maybe_portrait()  # noqa: SLF001
+    await loop._maybe_portrait()
     prompt = router.prompts[-1]
     listed = [line for line in prompt.splitlines() if line[:1].isdigit()]
     assert len(listed) == 2

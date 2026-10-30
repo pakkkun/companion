@@ -141,11 +141,12 @@ def _matches(reference: str, name: str) -> bool:
 class DiscordCompanion:
     """Она в Discord: та же личность, другой способ доставки реплик."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - сигнатура задана вызывающим кодом
         self,
         config: AppConfig,
         dialogue: Dialogue,
         token: str,
+        *,
         tools: Any = None,
         lifecycle: Any = None,
         allowed_user_ids: tuple[str, ...] = (),
@@ -1364,9 +1365,12 @@ class DiscordCompanion:
         Чужое сообщение — даже с его ником — разрешением не является: поэтому
         проверка по друзьям идёт только после неудачи, а не вместо неё.
         """
-        if self.owner_names and str(name or "").strip().casefold() in self.owner_names:
-            if not self.owner_avatar or self.owner_avatar in str(avatar or ""):
-                return True
+        if (
+            self.owner_names
+            and str(name or "").strip().casefold() in self.owner_names
+            and (not self.owner_avatar or self.owner_avatar in str(avatar or ""))
+        ):
+            return True
         # Сразу не определили: он может быть в друзьях.
         return await self._is_friend(name, user_id)
 
@@ -1444,12 +1448,11 @@ class DiscordCompanion:
                 reply = str(event.data.get("text") or event.data.get("reason") or "")
                 break
 
-        if not reply.strip() and may_silence:
-            # Она промолчала: тема в этом канале её больше не держит — окно
-            # контекста закрывается, и снова звать её придётся.
-            if self._context_open(chat_id):
-                log.info("Discord: канал %s — она промолчала, окно контекста закрыто", chat_id)
-                self._close_context(chat_id)
+        # Она промолчала: тема в этом канале её больше не держит — окно
+        # контекста закрывается, и снова звать её придётся.
+        if not reply.strip() and may_silence and self._context_open(chat_id):
+            log.info("Discord: канал %s — она промолчала, окно контекста закрыто", chat_id)
+            self._close_context(chat_id)
         if self.lifecycle is not None:
             self.lifecycle.mark_idle()
         return reply
@@ -1951,6 +1954,40 @@ class DiscordCompanion:
 
     # --- файлы: картинки и документы --------------------------------------------
 
+    async def _send_file_to_channel(
+        self, path: str, text: str, server: str, channel: str
+    ) -> dict[str, Any]:
+        """Отправить файл в канал сервера."""
+        target = await self._resolve_channel(server, channel)
+        if target is None:
+            return {"ok": False, "reason": "не нашла такой канал"}
+        guild_id, channel_id, title = target
+        try:
+            message = await self.browser.send_file(channel_id, path, text, guild_id=guild_id)
+        except DiscordBrowserError as exc:
+            log.error("Discord: не отправила файл в канал %s: %s", title, exc)
+            return {"ok": False, "reason": str(exc)}
+        return {
+            "ok": True,
+            "source": title,
+            "id": str(message.get("id") or ""),
+            "file": str(message.get("file") or ""),
+        }
+
+    async def _resolve_file_chat(self, chat: str, chat_id: str) -> tuple[str, str, str]:
+        """Беседа для файла: канал, название и причина отказа."""
+        direct = self._channel_from_chat_id(chat_id)
+        if direct:
+            channel_id, source = direct
+            return channel_id, source, ""
+        name = str(chat or "").strip()
+        if not name:
+            return self.browser.main_chat, "его личка", ""
+        opened = await self.browser.open_friend_dm(name)
+        if not opened.get("ok"):
+            return "", "", str(opened.get("reason") or "не открылась беседа")
+        return str(opened.get("id") or ""), str(opened.get("friend") or name), ""
+
     async def send_file(
         self,
         path: str = "",
@@ -1977,38 +2014,10 @@ class DiscordCompanion:
         if blocked:
             return {"ok": False, "reason": blocked}
         if server or channel:
-            target = await self._resolve_channel(server, channel)
-            if target is None:
-                return {"ok": False, "reason": "не нашла такой канал"}
-            guild_id, channel_id, title = target
-            try:
-                message = await self.browser.send_file(channel_id, path, text, guild_id=guild_id)
-            except DiscordBrowserError as exc:
-                log.error("Discord: не отправила файл в канал %s: %s", title, exc)
-                return {"ok": False, "reason": str(exc)}
-            return {
-                "ok": True,
-                "source": title,
-                "id": str(message.get("id") or ""),
-                "file": str(message.get("file") or ""),
-            }
-        direct = self._channel_from_chat_id(chat_id)
-        if direct:
-            channel_id, source = direct
-        else:
-            name = str(chat or "").strip()
-            if name:
-                opened = await self.browser.open_friend_dm(name)
-                if not opened.get("ok"):
-                    return {
-                        "ok": False,
-                        "reason": str(opened.get("reason") or "не открылась беседа"),
-                    }
-                channel_id = str(opened.get("id") or "")
-                source = str(opened.get("friend") or name)
-            else:
-                channel_id = self.browser.main_chat
-                source = "его личка"
+            return await self._send_file_to_channel(path, text, server, channel)
+        channel_id, source, error = await self._resolve_file_chat(chat, chat_id)
+        if error:
+            return {"ok": False, "reason": error}
         if not channel_id:
             return {"ok": False, "reason": "не знаю, в какую беседу писать"}
         try:
@@ -2153,9 +2162,12 @@ class DiscordCompanion:
             for item in await self.browser.list_channels(guild_id):
                 channel_id = str(item.get("id") or "")
                 channel_name = str(item.get("name") or "")
-                if wanted_channel and wanted_channel != channel_id:
-                    if not _matches(wanted_channel, channel_name):
-                        continue
+                if (
+                    wanted_channel
+                    and wanted_channel != channel_id
+                    and not _matches(wanted_channel, channel_name)
+                ):
+                    continue
                 return (guild_id, channel_id, f"{guild_name} / {channel_name}")
         return None
 

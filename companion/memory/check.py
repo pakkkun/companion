@@ -171,7 +171,7 @@ async def compare_by_model(
     }
 
 
-async def run_case(router: Any, case: Case, tmp_root: Path) -> dict[str, Any]:  # noqa: ANN401
+async def run_case(router: Any, case: Case, tmp_root: Path) -> dict[str, Any]:
     """Прогнать извлечение по словам случая и сравнить с ожидаемым."""
     from ..db.db import connect, init_db
     from .extract import FactExtractor

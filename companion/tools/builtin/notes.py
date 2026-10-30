@@ -34,6 +34,18 @@ def _thought_repeats(thought: str, past: list[str]) -> bool:
 
 
 def _register_notes(registry: Registry) -> None:
+    """Заметки, проекты и размышления о своём дне."""
+    _register_notes_diary(registry)
+    _register_notes_projects(registry)
+    _register_notes_materials(registry)
+    _register_notes_attach(registry)
+    _register_notes_plan(registry)
+    _register_notes_reflect(registry)
+
+
+def _register_notes_diary(registry: Registry) -> None:
+    """Дневник: запись и зачёркивание."""
+
     @registry.tool(
         "notes.write",
         "Оставить себе заметку в свой дневник",
@@ -79,6 +91,10 @@ def _register_notes(registry: Registry) -> None:
         from ...autonomy.activities import cross_out_note
 
         return cross_out_note(text, reason)
+
+
+def _register_notes_projects(registry: Registry) -> None:
+    """Проекты: начать, закрыть, отметить сделанное."""
 
     @registry.tool(
         "projects.start",
@@ -204,6 +220,10 @@ def _register_notes(registry: Registry) -> None:
         saved = _remember_project_note(conn, row, note)
         return {"ok": True, "project": row, **({"knowledge": saved} if saved else {})}
 
+
+def _register_notes_materials(registry: Registry) -> None:
+    """Материалы проекта: источники, картинки и следующий шаг."""
+
     @registry.tool(
         "projects.source",
         "Прикрепить к проекту материал, который есть что прочитать: адрес "
@@ -292,6 +312,10 @@ def _register_notes(registry: Registry) -> None:
                 }
             )
         return {"ok": True, "projects": result}
+
+
+def _register_notes_attach(registry: Registry) -> None:
+    """Картинка как материал проекта."""
 
     @registry.tool(
         "projects.attach",
@@ -389,6 +413,10 @@ def _register_notes(registry: Registry) -> None:
             "description": description,
         }
 
+
+def _register_notes_plan(registry: Registry) -> None:
+    """Следующий шаг по проекту."""
+
     @registry.tool(
         "projects.plan",
         "Поставить себе следующий шаг по проекту, не выдавая его за сделанное. "
@@ -422,6 +450,10 @@ def _register_notes(registry: Registry) -> None:
         if row is None:
             return {"ok": False, "reason": "нет такого проекта"}
         return {"ok": True, "project": row}
+
+
+def _register_notes_reflect(registry: Registry) -> None:
+    """Размышление о своём дне."""
 
     @registry.tool(
         "self.reflect",

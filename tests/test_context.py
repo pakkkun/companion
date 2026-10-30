@@ -40,7 +40,7 @@ def dialogue(db, cfg):
     return Dialogue(cfg, db, None)  # type: ignore[arg-type]
 
 
-def _context(dialogue: Dialogue):  # noqa: ANN201 - собираем контекст как в панели
+def _context(dialogue: Dialogue):  # собираем контекст как в панели - собираем контекст как в панели
     state = dialogue.emotions.load(dialogue.conn)
     return dialogue.build_context("web", "local", state, "")
 

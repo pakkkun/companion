@@ -34,7 +34,7 @@ class FakeDialogue:
         picture: dict | None = None,
         may_silence: bool = False,
         owner: bool = True,
-    ):  # noqa: ANN201
+    ):
         from companion.core.bus import DialogueStream
 
         self.calls.append((channel, chat_id, text))

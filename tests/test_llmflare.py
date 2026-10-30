@@ -175,7 +175,7 @@ async def test_heuristic_appraisal_does_not_call_the_model():
     from companion.emotions.appraisal import Appraiser
 
     class ExplodingRouter:
-        async def structured(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        async def structured(self, *args, **kwargs):
             raise AssertionError("модель не должна вызываться")
 
     appraisal = await Appraiser(ExplodingRouter()).evaluate("ты меня забыла?", use_model=False)
@@ -249,13 +249,13 @@ class _Client:
     def __init__(self, spec: ModelSpec) -> None:
         self.spec = spec
 
-    async def complete(self, messages, params=None):  # noqa: ANN001
+    async def complete(self, messages, params=None):
         type(self).calls += 1
         if type(self).calls == 1:
             raise OSError("соединение отклонено")
         return "ответ запасной модели"
 
-    async def structured(self, messages, schema, params=None, retries=1):  # noqa: ANN001
+    async def structured(self, messages, schema, params=None, retries=1):
         type(self).calls += 1
         if type(self).calls == 1:
             raise OSError("соединение отклонено")
@@ -288,5 +288,5 @@ class _DeadClient:
     def __init__(self, spec: ModelSpec) -> None:
         self.spec = spec
 
-    async def complete(self, messages, params=None):  # noqa: ANN001
+    async def complete(self, messages, params=None):
         raise OSError("All connection attempts failed")

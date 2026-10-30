@@ -300,7 +300,7 @@ def save_image(data: bytes, filename: str = "image.png") -> str:
             index += 1
         target.write_bytes(data)
         return str(target)
-    except OSError as exc:  # noqa: BLE001 - файл не сохранился, но картинка уже есть
+    except OSError as exc:  # файл не сохранился, но картинка уже есть
         log.info("Картинку не сохранил: %s", exc)
         return ""
 

@@ -209,7 +209,7 @@ def test_spawn_service_uses_pythonw(monkeypatch, tmp_path):
     """Новый процесс поднимается скрыто: без окна консоли."""
     calls: list[dict] = []
 
-    def fake_popen(cmd, **kwargs):  # noqa: ANN001, ANN202
+    def fake_popen(cmd, **kwargs):
         calls.append({"cmd": list(cmd), **kwargs})
         return object()
 
@@ -226,7 +226,7 @@ def test_spawn_service_uses_pythonw(monkeypatch, tmp_path):
 def test_spawn_service_reports_a_failure(monkeypatch, tmp_path):
     """Не удалось поднять процесс — об этом честно говорят."""
 
-    def fake_popen(cmd, **kwargs):  # noqa: ANN001, ANN202
+    def fake_popen(cmd, **kwargs):
         raise OSError("нет такого файла")
 
     monkeypatch.setattr("companion.service.subprocess.Popen", fake_popen)

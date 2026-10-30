@@ -76,7 +76,7 @@ def prune(root: Path, *, keep: int = KEEP) -> int:
         try:
             old.unlink()
             removed += 1
-        except OSError as exc:  # noqa: BLE001 - чистка не должна ломать сон
+        except OSError as exc:  # чистка не должна ломать сон
             log.debug("Старый бэкап не убран: %s", exc)
     return removed
 

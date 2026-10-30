@@ -36,6 +36,17 @@ def _resolve_profile(conn: Any, name: str) -> int | None:
 
 
 def _register_images(registry: Registry) -> None:
+    """Картинки: поиск, похожие, важность, образы."""
+    _register_images_search(registry)
+    _register_images_importance(registry)
+    _register_images_profiles(registry)
+    _register_images_profiles_read(registry)
+    _register_images_forget(registry)
+
+
+def _register_images_search(registry: Registry) -> None:
+    """Поиск картинок в памяти и похожих к ним."""
+
     @registry.tool(
         "image.recall",
         "Найти картинку в памяти: по описанию, тегу или имени файла. "
@@ -136,6 +147,10 @@ def _register_images(registry: Registry) -> None:
         found.sort(key=lambda item: item["distance"])
         return {"ok": True, "items": found[: max(1, min(20, int(limit)))], "max_distance": max_dist}
 
+
+def _register_images_importance(registry: Registry) -> None:
+    """Важность картинки и забвение."""
+
     @registry.tool(
         "image.importance",
         "Изменить важность картинки или закрепить её. importance: 0..1; "
@@ -180,6 +195,10 @@ def _register_images(registry: Registry) -> None:
             "pinned": bool(row["pinned"]),
             "description": row["description"],
         }
+
+
+def _register_images_profiles(registry: Registry) -> None:
+    """Образы: создание и работа с опорами."""
 
     @registry.tool(
         "image.profile_create",
@@ -334,6 +353,10 @@ def _register_images(registry: Registry) -> None:
             kind=str(kind) if kind else None,
         )
 
+
+def _register_images_profiles_read(registry: Registry) -> None:
+    """Чтение образов: список и проверка картинки."""
+
     @registry.tool(
         "image.profile_list",
         "Список образов: вид, имя (у безымянного — номер), заметка, опорные "
@@ -372,6 +395,10 @@ def _register_images(registry: Registry) -> None:
         if profile and profile_id is None:
             return {"ok": False, "error": f"образа «{profile}» нет"}
         return check_image(conn, int(image_id), profile_id)
+
+
+def _register_images_forget(registry: Registry) -> None:
+    """Забыть картинку."""
 
     @registry.tool(
         "image.forget",

@@ -40,13 +40,13 @@ class FakeRouter:
         self.picture = picture or {"title": "закат", "strokes": []}
         self.prompts: list[str] = []
 
-    async def structured(self, role, messages, schema, params=None):  # noqa: ANN001
+    async def structured(self, role, messages, schema, params=None):
         self.prompts.append(str(messages[-1].get("content") or ""))
         if "strokes" in (schema.get("properties") or {}):
             return dict(self.picture)
         return dict(self.plan)
 
-    async def complete(self, role, messages, params=None):  # noqa: ANN001
+    async def complete(self, role, messages, params=None):
         return "день был обычный"
 
 
@@ -66,7 +66,7 @@ class FakeGateway:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
 
-    async def execute(self, name, args, channel="system", ctx=None):  # noqa: ANN001
+    async def execute(self, name, args, channel="system", ctx=None):
         self.calls.append((name, dict(args or {})))
         if name == "canvas.draw":
             strokes = args.get("strokes") or []
@@ -78,7 +78,7 @@ class FakeGateway:
         return FakeResult(False, {"ok": False, "reason": "инструмент не нужен"})
 
 
-def make_loop(db, cfg, router=None, gateway=None):  # noqa: ANN001
+def make_loop(db, cfg, router=None, gateway=None):
     fake = gateway or FakeGateway()
     loop = AutonomyLoop(
         cfg, db, router or FakeRouter(), fake, SleepController(cfg, db)
@@ -102,7 +102,7 @@ def test_drawing_is_reachable_from_the_decision():
 def test_canvas_look_asks_what_she_wants_to_see(db, cfg):
     """Вопрос холсту — из её плана, а не пустой."""
     loop, _ = make_loop(db, cfg)
-    args = loop._args_for("canvas.look", "хочу посмотреть, что вышло")  # noqa: SLF001
+    args = loop._args_for("canvas.look", "хочу посмотреть, что вышло")
     assert args["question"] == "хочу посмотреть, что вышло"
 
 
@@ -155,7 +155,7 @@ async def test_picture_is_drawn_saved_and_reviewed(db, cfg):
         }
     )
     loop, gateway = make_loop(db, cfg, router)
-    result = await loop._draw_picture("закат над морем")  # noqa: SLF001
+    result = await loop._draw_picture("закат над морем")
     assert result["ok"] is True
     names = [name for name, _args in gateway.calls]
     assert names == ["canvas.draw", "canvas.save", "canvas.look"]
@@ -169,7 +169,7 @@ async def test_nothing_is_drawn_without_a_plan(db, cfg):
     """Нет штрихов — нет и картины: холст не трогают."""
     router = FakeRouter(picture={"title": "пусто", "strokes": []})
     loop, gateway = make_loop(db, cfg, router)
-    result = await loop._draw_picture("что-то")  # noqa: SLF001
+    result = await loop._draw_picture("что-то")
     assert result["ok"] is False
     assert gateway.calls == []
 
@@ -182,7 +182,7 @@ async def test_the_canvas_can_be_left_alone(db, cfg):
         cfg, autonomy=dataclasses.replace(cfg.autonomy, canvas_draw_enabled=False)
     )
     loop, gateway = make_loop(db, quiet)
-    result = await loop._draw_picture("закат")  # noqa: SLF001
+    result = await loop._draw_picture("закат")
     assert result["ok"] is False
     assert gateway.calls == []
 

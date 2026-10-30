@@ -285,9 +285,8 @@ async def test_launch_uses_the_command_from_the_policy(db, cfg, monkeypatch):
 
     started: list[list[str]] = []
 
-    def _fake_popen(command, **kwargs):  # noqa: ANN001, ANN202
+    def _fake_popen(command, **kwargs):
         started.append(list(command))
-        return None
 
     monkeypatch.setattr(input_module.subprocess, "Popen", _fake_popen)
     registry = register_all(Registry())
@@ -359,11 +358,11 @@ async def test_type_switches_to_the_named_window_first(db, cfg, monkeypatch):
 
     calls: list[str] = []
 
-    def _focus(title):  # noqa: ANN001, ANN202
+    def _focus(title):
         calls.append(f"focus:{title}")
         return {"ok": True, "window": title}
 
-    def _type(text):  # noqa: ANN001, ANN202
+    def _type(text):
         calls.append(f"type:{text}")
         return {"ok": True, "typed": len(text)}
 

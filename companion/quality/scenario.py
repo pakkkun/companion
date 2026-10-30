@@ -22,6 +22,7 @@ import hashlib
 import json
 import random
 import sqlite3
+from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -46,11 +47,12 @@ class DayLine:
     fact: str = ""
 
 
-def _line(
+def _line(  # noqa: PLR0913 - строка сценария: у реплики одиннадцать полей
     user: str,
     her: str,
     label: str = "спокойно",
     significance: float = 0.25,
+    *,
     valence: float = 0.0,
     arousal: float = 0.0,
     dominance: float = 0.0,
@@ -156,7 +158,7 @@ class ScriptedRouter:
         on_model: Any = None,
         first_chunk_timeout_ms: int | None = None,
         budget: Any = None,
-    ):
+    ) -> AsyncIterator[str]:
         self.calls.append("stream")
         if on_model:
             on_model("scripted")
@@ -229,15 +231,26 @@ class ScriptedRouter:
         совпадение, потом строку с известным началом, и только в последнюю
         очередь — самое длинное совпадение внутри текста.
         """
-        # 1. Точное совпадение: так приходит сама реплика.
+        line = self._line_exact(messages)
+        if line is not None:
+            return line
+        line = self._line_in_prompt(messages)
+        if line is not None:
+            return line
+        return self._line_longest(messages)
+
+    def _line_exact(self, messages: list[dict[str, Any]] | None) -> DayLine | None:
+        """Точное совпадение: так приходит сама реплика."""
         for message in reversed(messages or []):
             if str(message.get("role") or "") != "user":
                 continue
             line = self._by_user.get(str(message.get("content") or "").strip())
             if line is not None:
                 return line
+        return None
 
-        # 2. Строка внутри промпта: «Реплика: …», «Он: …», «Он написал: …».
+    def _line_in_prompt(self, messages: list[dict[str, Any]] | None) -> DayLine | None:
+        """Строка внутри промпта: «Реплика: …», «Он: …», «Он написал: …»."""
         prefixes = ("Реплика: ", "Он: ", "Он написал: ")
         for message in reversed(messages or []):
             content = str(message.get("content") or "")
@@ -250,10 +263,14 @@ class ScriptedRouter:
                     line = self._by_user.get(candidate)
                     if line is not None:
                         return line
+        return None
 
-        # 3. Запасной путь: самое длинное совпадение. Длиннее — значит
-        # конкретнее: «что делаешь вечером» не должно превратиться в
-        # «что делаешь».
+    def _line_longest(self, messages: list[dict[str, Any]] | None) -> DayLine | None:
+        """Запасной путь: самое длинное совпадение.
+
+        Длиннее — значит конкретнее: «что делаешь вечером» не должно
+        превратиться в «что делаешь».
+        """
         best: tuple[str, DayLine] | None = None
         for message in reversed(messages or []):
             content = str(message.get("content") or "")

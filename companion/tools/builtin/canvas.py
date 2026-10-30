@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -65,15 +66,21 @@ def _canvas_plan(strokes: Any) -> dict[str, Any]:
                 except (TypeError, ValueError):
                     continue
         if "r" in stroke:
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 item["r"] = float(stroke["r"])
-            except (TypeError, ValueError):
-                pass
         items.append(item)
     return {"items": items}
 
 
 def _register_canvas(registry: Registry) -> None:
+    """Холст: нарисовать, посмотреть и сохранить."""
+    _register_canvas_draw(registry)
+    _register_canvas_look(registry)
+    _register_canvas_save(registry)
+
+
+def _register_canvas_draw(registry: Registry) -> None:
+    """Рисование на холсте."""
     from ...config import load_config
 
     canvas_width, canvas_height = load_config().canvas_size
@@ -132,6 +139,10 @@ def _register_canvas(registry: Registry) -> None:
             )
         return {"ok": True, "drawn": len(plan["items"]), "tab": page}
 
+
+def _register_canvas_look(registry: Registry) -> None:
+    """Взгляд на холст: что получилось."""
+
     @registry.tool(
         "canvas.look",
         "Посмотреть на свой холст и понять, что получилось. Опиши, что видишь, "
@@ -169,6 +180,10 @@ def _register_canvas(registry: Registry) -> None:
             "tab": page,
             "description": (description or "").strip(),
         }
+
+
+def _register_canvas_save(registry: Registry) -> None:
+    """Сохранение нарисованного: картинка и память о ней."""
 
     @registry.tool(
         "canvas.save",

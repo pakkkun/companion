@@ -26,7 +26,7 @@ class _Router:
     def __init__(self) -> None:
         self.calls: list[list[dict]] = []
 
-    async def structured(self, role: str, messages, schema=None, params=None):  # noqa: ANN001
+    async def structured(self, role: str, messages, schema=None, params=None):
         self.calls.append(messages)
         return {
             "thought": "Думаю о своём проекте, а он опять копается в коде.",
@@ -35,7 +35,7 @@ class _Router:
             "topic": "свой проект",
         }
 
-    async def complete(self, role: str, messages, params=None):  # noqa: ANN001
+    async def complete(self, role: str, messages, params=None):
         self.calls.append(messages)
         return "День вышел обычный, но я закончила одну запись."
 

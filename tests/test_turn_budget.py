@@ -110,7 +110,7 @@ async def test_an_expired_budget_stops_the_call_before_the_model(cfg, monkeypatc
     called: list[str] = []
 
     class _Client:
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             called.append("complete")
             return "ответ"
 
@@ -132,10 +132,10 @@ async def test_the_request_timeout_is_cut_to_the_rest_of_the_turn(cfg, monkeypat
     timeouts: list[int] = []
 
     class _Client:
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             return "ответ"
 
-    def build(spec, key, timeout):  # noqa: ANN001
+    def build(spec, key, timeout):
         timeouts.append(int(timeout))
         return _Client()
 
@@ -154,7 +154,7 @@ async def test_the_turn_budget_is_found_without_being_passed(cfg, monkeypatch):
     seen: list[float] = []
 
     class _Client:
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             budget = current_budget()
             seen.append(budget.remaining() if budget else -1.0)
             return "ответ"
@@ -177,7 +177,7 @@ async def test_the_cascade_stops_when_the_turn_is_over(cfg, monkeypatch):
     attempts: list[str] = []
 
     class _Client:
-        async def complete(self, messages, params=None):  # noqa: ANN001
+        async def complete(self, messages, params=None):
             attempts.append("complete")
             raise OSError("соединение отклонено")
 

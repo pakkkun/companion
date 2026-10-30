@@ -21,6 +21,14 @@ def _control_denied(tool_name: str, ctx: Any) -> str:
 
 
 def _register_control(registry: Registry) -> None:
+    """Управление машиной: окна, запуск программ, ввод и клики."""
+    _register_control_apps(registry)
+    _register_control_input(registry)
+
+
+def _register_control_apps(registry: Registry) -> None:
+    """Окна и запуск приложений."""
+
     @registry.tool(
         "apps.focus",
         "Переключиться на другое окно: указать часть названия окна",
@@ -97,6 +105,10 @@ def _register_control(registry: Registry) -> None:
                 "allowed": allowed,
             }
         return await asyncio.to_thread(launch_app, name, launch_commands(policy))
+
+
+def _register_control_input(registry: Registry) -> None:
+    """Ввод в окно: печать, клики и клавиши."""
 
     @registry.tool(
         "input.type",

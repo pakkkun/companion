@@ -476,19 +476,11 @@ async def organize(
     return await run_db(_apply_organize, conn, data)
 
 
-def _apply_organize(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
-    """Применить разбор модели к базе знаний.
-
-    Всё это — записи и переносы: их много, и каждый пишет в базу. Поэтому
-    разбор целиком уходит в поток БД, а цикл событий не стоит.
-    """
-    counts = {"updated": 0, "moved": 0, "deleted": 0, "categories": 0}
-    # Одинаковые вкладки — мусор: сливаем их до разбора, чтобы модель не
-    # перекладывала записи между двумя папками с одним именем.
-    merged = merge_duplicate_tabs(conn)
-    if merged:
-        counts["merged"] = merged
-    for item in data.get("updates") or []:
+def _apply_updates(
+    conn: sqlite3.Connection, items: list[Any], counts: dict[str, int]
+) -> None:
+    """Переписать записи: новый текст, заголовок и, если указан, вкладка."""
+    for item in items:
         record_id = int(item.get("id") or 0)
         if not record_id:
             continue
@@ -511,7 +503,11 @@ def _apply_organize(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str,
             record_id=record_id,
         )
         counts["updated"] += 1
-    for item in data.get("moves") or []:
+
+
+def _apply_moves(conn: sqlite3.Connection, items: list[Any], counts: dict[str, int]) -> None:
+    """Перенести записи в другие вкладки."""
+    for item in items:
         record_id = int(item.get("id") or 0)
         path = str(item.get("category") or "")
         if not record_id or not path:
@@ -519,16 +515,44 @@ def _apply_organize(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str,
         category = ensure_category(conn, path)
         if category and move_record(conn, record_id, int(category["id"])):
             counts["moved"] += 1
-    for item in data.get("new_categories") or []:
+
+
+def _apply_new_categories(
+    conn: sqlite3.Connection, items: list[Any], counts: dict[str, int]
+) -> None:
+    """Создать новые вкладки."""
+    for item in items:
         name = str(item.get("name") or "").strip()
         if not name:
             continue
         parent = str(item.get("parent") or "")
         if ensure_category(conn, name, parent=parent):
             counts["categories"] += 1
-    for record_id in data.get("deletes") or []:
+
+
+def _apply_deletes(conn: sqlite3.Connection, items: list[Any], counts: dict[str, int]) -> None:
+    """Убрать записи, которые модель признала ненужными."""
+    for record_id in items:
         if delete_record(conn, int(record_id or 0)):
             counts["deleted"] += 1
+
+
+def _apply_organize(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
+    """Применить разбор модели к базе знаний.
+
+    Всё это — записи и переносы: их много, и каждый пишет в базу. Поэтому
+    разбор целиком уходит в поток БД, а цикл событий не стоит.
+    """
+    counts = {"updated": 0, "moved": 0, "deleted": 0, "categories": 0}
+    # Одинаковые вкладки — мусор: сливаем их до разбора, чтобы модель не
+    # перекладывала записи между двумя папками с одним именем.
+    merged = merge_duplicate_tabs(conn)
+    if merged:
+        counts["merged"] = merged
+    _apply_updates(conn, data.get("updates") or [], counts)
+    _apply_moves(conn, data.get("moves") or [], counts)
+    _apply_new_categories(conn, data.get("new_categories") or [], counts)
+    _apply_deletes(conn, data.get("deletes") or [], counts)
     return {"ok": True, **counts}
 
 

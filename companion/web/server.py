@@ -15,7 +15,8 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -207,7 +208,7 @@ def _image_paths(text: str | None) -> list[str]:
     return [match.strip() for match in _IMAGE_FILE_RE.findall(str(text or "")) if match.strip()]
 
 
-def _watch_payload(cfg: AppConfig, autonomy: Any) -> dict[str, Any]:  # noqa: ANN401
+def _watch_payload(cfg: AppConfig, autonomy: Any) -> dict[str, Any]:
     """Состояние виджета слежения за экраном.
 
     Виджет не должен обещать кнопку, которая ничего не сделает: если снимки
@@ -557,6 +558,251 @@ async def _probe_loop(conn: sqlite3.Connection, router: Router) -> None:
         await asyncio.sleep(600)
 
 
+
+def _normalize_chat_id(channel: str, chat_id: str) -> str:
+    """Один вид идентификатора беседы — иначе переписка выглядит пустой.
+
+    Внутри канала Discord беседа называется «discord:<id>», а панель
+    присылает голый id. Если это не привести к одному виду, панель
+    покажет пустую беседу, хотя сообщения лежат в базе.
+    """
+    if channel != "discord" or not chat_id:
+        return chat_id
+    raw = chat_id.split(":", 1)[-1]
+    return f"discord:{raw}"
+
+
+async def _pictures_for_turn(items: list[PictureRequest]) -> dict[str, Any] | None:
+    """Собрать картинки из запроса: только файлы из разрешённых папок.
+
+    В модель уходит первая картинка (её она видит глазами), а в историю —
+    описания всех: иначе при загрузке нескольких файлов часть просто
+    исчезнет из разговора.
+    """
+    pictures: list[dict[str, Any]] = []
+    for item in items:
+        saved = await asyncio.to_thread(attachment_files.read_saved_image, item.path)
+        if saved is None:
+            log.info("Веб-картинка пропущена: путь вне разрешённых папок")
+            continue
+        data, kind = saved
+        label = item.filename or Path(item.path).name or "картинка"
+        note = item.note.strip()
+        mark = item.mark.strip()
+        if not note:
+            note = f"[картинка {label}: не разглядела] (файл: {item.path})"
+        if not mark:
+            mark = f"[картинка {label}]"
+        pictures.append(
+            {
+                "note": note,
+                "mark": mark,
+                "data": data,
+                "path": item.path,
+                "label": label,
+                "mime": kind,
+                "description": item.description.strip(),
+            }
+        )
+    return attachment_files.as_picture(pictures)
+
+
+def _human_uptime(seconds: float) -> str:
+    """Uptime в человеческом виде: «2 ч 15 мин»."""
+    total = int(seconds)
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} ч")
+    if minutes:
+        parts.append(f"{minutes} мин")
+    if not parts or secs:
+        parts.append(f"{secs} сек")
+    return " ".join(parts)
+
+
+def _backfill_memory_at_start(cfg: AppConfig, conn: sqlite3.Connection) -> None:
+    """Досчитать то, чего ещё нет: палитры картинок и смысловой индекс.
+
+    Считается быстро и без CLIP, поэтому досчёт идёт сразу, а не ждёт
+    фоновой уборки.
+    """
+    try:
+        from ..memory.images import remember_missing_palettes
+
+        counted = remember_missing_palettes(
+            conn, limit=cfg.memory.image_palette_backfill_limit
+        )
+        if counted:
+            log.info("Палитры старых картинок досчитаны при старте: %d", counted)
+    except Exception as exc:  # noqa: BLE001 - гамма не должна мешать старту
+        log.info("Палитры при старте не досчитались: %s", exc)
+
+    try:
+        from ..memory.semantics import ensure_index
+
+        report = ensure_index(conn)
+        if report.get("indexed"):
+            log.info(
+                "Смысловой индекс памяти: досчитано %d записей", report["indexed"]
+            )
+    except Exception as exc:  # noqa: BLE001 - индекс не должен мешать старту
+        log.info("Смысловой индекс при старте не построился: %s", exc)
+
+
+def _build_services(cfg: AppConfig, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Собрать сервисы и связать их между собой.
+
+    Роутер, шлюз, диалог и автономия должны знать друг друга: без общей базы
+    и общих счётчиков квоты они живут отдельно.
+    """
+    router = Router(cfg)
+    router.load_probes(conn)
+    # Счётчики расхода квоты живут в БД: перезапуск сервиса не должен
+    # выглядеть так, будто лимиты из models.yaml не тронуты.
+    router.bind_usage(conn)
+
+    registry = register_all(Registry())
+    gateway = ToolGateway(
+        registry,
+        cfg.tool_policy,
+        conn,
+        audit_enabled=cfg.tools.audit_enabled,
+        root=cfg.root,
+    )
+
+    dialogue = Dialogue(cfg, conn, router)
+    dialogue.registry = registry
+    dialogue.gateway = gateway
+
+    lifecycle = SleepController(cfg, conn)
+    dreamer = Dreamer(cfg, conn, router)
+    initiator = Initiator(cfg, conn, router)
+    autonomy = AutonomyLoop(cfg, conn, router, gateway, lifecycle, dreamer, initiator)
+    return {
+        "router": router,
+        "gateway": gateway,
+        "dialogue": dialogue,
+        "lifecycle": lifecycle,
+        "autonomy": autonomy,
+        "dreamer": dreamer,
+        "initiator": initiator,
+    }
+
+
+async def _open_her_page(cfg: AppConfig, tabs: TabManager) -> None:
+    """Открыть её страницу в рабочей вкладке браузера.
+
+    Страница отдаётся сервером, а он в этот момент ещё не принимает
+    соединений, поэтому вкладку открываем отдельной задачей, позже.
+    """
+    await asyncio.sleep(5)
+    try:
+        await tabs.open_in_scratch(f"http://{cfg.service.host}:{cfg.service.port}/her")
+    except Exception as exc:  # noqa: BLE001 - вкладка не критична
+        log.info("Не открылась страница Зеры: %s", exc)
+
+
+async def _attach_discord(
+    cfg: AppConfig,
+    state: dict[str, Any],
+    services: dict[str, Any],
+) -> Any:
+    """Поднять Discord и связать его с автономией и диалогом.
+
+    Если он только что был в Discord, она пишет первой туда же, а её
+    инициативная реплика должна реально уйти в беседу, а не остаться
+    в памяти: «написала первой» — это когда реплику увидели.
+    """
+    dialogue = services["dialogue"]
+    gateway = services["gateway"]
+    lifecycle = services["lifecycle"]
+    autonomy = services["autonomy"]
+    discord_bot = await _start_discord(cfg, dialogue, gateway, lifecycle)
+    if discord_bot is None:
+        return None
+    # Если он только что был в Discord, она пишет первой туда же.
+    autonomy.initiative_target = discord_bot.initiative_target
+    # И её инициативная реплика должна реально уйти в Discord, а не остаться
+    # в памяти: «написала первой» — это когда реплику увидели.
+    autonomy.deliver = discord_bot.deliver
+    # Она должна знать, что с её каналом: «Discord пока не даёт писать».
+    dialogue.channel_note = discord_bot.channel_note
+    # Читать страницы она может тем же браузером, в котором пишет:
+    # отдельный браузер ради новостей не нужен.
+    tabs = TabManager(discord_bot.browser.context if discord_bot.browser else None)
+    # Рабочая вкладка — одна на всё время, и создаётся сейчас, при
+    # старте: новая вкладка в Chromium становится активной, и окно
+    # выводится на экран. Созданная заранее вкладка остаётся тихой.
+    scratch_page = await tabs.scratch_page()
+    if scratch_page is not None:
+        task = asyncio.create_task(_open_her_page(cfg, tabs))
+        state["background"].add(task)
+        task.add_done_callback(state["background"].discard)
+    reader = PageReader(
+        discord_bot.browser.context if discord_bot.browser else None,
+        scratch_page=scratch_page,
+    )
+    autonomy.reader = reader
+    dialogue.reader = reader
+    # И вкладки те же: она открывает страницы и переключается по ним
+    # сама, без отдельного инструмента под каждый сайт.
+    autonomy.tabs = tabs
+    dialogue.tabs = tabs
+    # И ходить по серверам Discord она может тем же окном: читать
+    # каналы и писать в них.
+    autonomy.discord = discord_bot
+    dialogue.discord = discord_bot
+    return discord_bot
+
+
+async def _startup(cfg: AppConfig, state: dict[str, Any]) -> asyncio.Task[None]:
+    """Поднять всё живое: база, сервисы, Discord и пробы моделей."""
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    _backfill_memory_at_start(cfg, conn)
+    services = _build_services(cfg, conn)
+    state.update(conn=conn, **services, background=set())
+    services["autonomy"].start()
+    # Пробы моделей дважды в сутки: если модель перестала отвечать, она
+    # выпадает из ротации до следующей проверки, а вернулась — встаёт на
+    # своё же место. Без этого мёртвая модель стоит первой неделями.
+    probe_task = asyncio.create_task(
+        _probe_loop(conn, services["router"]), name="model-probes"
+    )
+    log.info(
+        "Веб готов: личность=%s, инструментов=%d, автономия=%s",
+        services["dialogue"].persona.name,
+        len(services["gateway"].registry.all()),
+        "вкл" if cfg.autonomy.enabled else "выкл",
+    )
+    discord_bot = await _attach_discord(cfg, state, services)
+    state["discord"] = discord_bot
+    return probe_task
+
+
+async def _shutdown(
+    cfg: AppConfig, state: dict[str, Any], probe_task: asyncio.Task[None]
+) -> None:
+    """Гасим всё живое по очереди: Discord, автономия, OCR, CLIP и только потом базу.
+
+    У каждой части свой предел времени — зависший браузер не должен помешать
+    закрыть базу.
+    """
+    probe_task.cancel()
+    # Дождаться отмены: иначе задача остаётся висеть на закрытом
+    # соединении и в лог уходит «Task was destroyed».
+    with suppress(asyncio.CancelledError):
+        await probe_task
+    stopped = await shutdown_all(
+        state,
+        total_timeout_s=cfg.service.shutdown_timeout_seconds,
+        step_timeout_s=cfg.service.shutdown_step_timeout_seconds,
+    )
+    log.info("Сервис остановлен: %s", ", ".join(stopped) or "ничего не было")
+
+
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
     # Правила приватности зрения: в личные окна (почта, диск, Discord) она не
@@ -580,154 +826,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         "pid": os.getpid(),
     }
 
-    from contextlib import asynccontextmanager
-
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        conn = connect(cfg.paths.db_file)
-        init_db(conn)
-
-        # Палитры старых картинок: они сохранены до появления палитры, а гамма
-        # нужна локациям, стилям и предметам. Считается быстро и без CLIP,
-        # поэтому досчёт идёт сразу, а не ждёт фоновой уборки.
-        try:
-            from ..memory.images import remember_missing_palettes
-
-            counted = remember_missing_palettes(
-                conn, limit=cfg.memory.image_palette_backfill_limit
-            )
-            if counted:
-                log.info("Палитры старых картинок досчитаны при старте: %d", counted)
-        except Exception as exc:  # noqa: BLE001 - гамма не должна мешать старту
-            log.info("Палитры при старте не досчитались: %s", exc)
-
-        # Смысловой индекс памяти: досчитать то, чего в нём ещё нет.
-        # Считается быстро (хеш-провайдер, без моделей), поэтому ждать нечего.
-        try:
-            from ..memory.semantics import ensure_index
-
-            report = ensure_index(conn)
-            if report.get("indexed"):
-                log.info(
-                    "Смысловой индекс памяти: досчитано %d записей", report["indexed"]
-                )
-        except Exception as exc:  # noqa: BLE001 - индекс не должен мешать старту
-            log.info("Смысловой индекс при старте не построился: %s", exc)
-
-        router = Router(cfg)
-        router.load_probes(conn)
-        # Счётчики расхода квоты живут в БД: перезапуск сервиса не должен
-        # выглядеть так, будто лимиты из models.yaml не тронуты.
-        router.bind_usage(conn)
-
-        registry = register_all(Registry())
-        gateway = ToolGateway(
-            registry,
-            cfg.tool_policy,
-            conn,
-            audit_enabled=cfg.tools.audit_enabled,
-            root=cfg.root,
-        )
-
-        dialogue = Dialogue(cfg, conn, router)
-        dialogue.registry = registry
-        dialogue.gateway = gateway
-
-        lifecycle = SleepController(cfg, conn)
-        dreamer = Dreamer(cfg, conn, router)
-        initiator = Initiator(cfg, conn, router)
-        autonomy = AutonomyLoop(cfg, conn, router, gateway, lifecycle, dreamer, initiator)
-
-        state.update(
-            conn=conn,
-            router=router,
-            gateway=gateway,
-            dialogue=dialogue,
-            lifecycle=lifecycle,
-            autonomy=autonomy,
-            dreamer=dreamer,
-            initiator=initiator,
-            # Ходы, которые идут прямо сейчас: держим на них ссылку, чтобы
-            # сборщик мусора не убил реплику на середине.
-            background=set(),
-        )
-        autonomy.start()
-        # Пробы моделей дважды в сутки: если модель перестала отвечать, она
-        # выпадает из ротации до следующей проверки, а вернулась — встаёт на
-        # своё же место. Без этого мёртвая модель стоит первой неделями.
-        probe_task = asyncio.create_task(_probe_loop(conn, router), name="model-probes")
-        log.info(
-            "Веб готов: личность=%s, инструментов=%d, автономия=%s",
-            dialogue.persona.name,
-            len(registry.all()),
-            "вкл" if cfg.autonomy.enabled else "выкл",
-        )
-        discord_bot = await _start_discord(cfg, dialogue, gateway, lifecycle)
-        if discord_bot is not None:
-            # Если он только что был в Discord, она пишет первой туда же.
-            autonomy.initiative_target = discord_bot.initiative_target
-            # И её инициативная реплика должна реально уйти в Discord, а не остаться
-            # в памяти: «написала первой» — это когда реплику увидели.
-            autonomy.deliver = discord_bot.deliver
-            # Она должна знать, что с её каналом: «Discord пока не даёт писать».
-            dialogue.channel_note = discord_bot.channel_note
-            # Читать страницы она может тем же браузером, в котором пишет:
-            # отдельный браузер ради новостей не нужен.
-            tabs = TabManager(discord_bot.browser.context if discord_bot.browser else None)
-            # Рабочая вкладка — одна на всё время, и создаётся сейчас, при
-            # старте: новая вкладка в Chromium становится активной, и окно
-            # выводится на экран. Созданная заранее вкладка остаётся тихой.
-            scratch_page = await tabs.scratch_page()
-            # В рабочей вкладке — её страница, а не пустой about:blank: пустая
-            # вкладка выглядит сломанной, хотя это просто заготовка под поиск.
-            # Страница отдаётся сервером, а он в этот момент ещё не принимает
-            # соединений, поэтому вкладку открываем отдельной задачей, позже.
-            if scratch_page is not None:
-
-                async def _open_her_page() -> None:
-                    await asyncio.sleep(5)
-                    try:
-                        await tabs.open_in_scratch(
-                            f"http://{cfg.service.host}:{cfg.service.port}/her"
-                        )
-                    except Exception as exc:  # noqa: BLE001 - вкладка не критична
-                        log.info("Не открылась страница Зеры: %s", exc)
-
-                task = asyncio.create_task(_open_her_page())
-                state["background"].add(task)
-                task.add_done_callback(state["background"].discard)
-            reader = PageReader(
-                discord_bot.browser.context if discord_bot.browser else None,
-                scratch_page=scratch_page,
-            )
-            autonomy.reader = reader
-            dialogue.reader = reader
-            # И вкладки те же: она открывает страницы и переключается по ним
-            # сама, без отдельного инструмента под каждый сайт.
-            autonomy.tabs = tabs
-            dialogue.tabs = tabs
-            # И ходить по серверам Discord она может тем же окном: читать
-            # каналы и писать в них.
-            autonomy.discord = discord_bot
-            dialogue.discord = discord_bot
-        state["discord"] = discord_bot
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        probe_task = await _startup(cfg, state)
         try:
             yield
         finally:
-            probe_task.cancel()
-            # Дождаться отмены: иначе задача остаётся висеть на закрытом
-            # соединении и в лог уходит «Task was destroyed».
-            with suppress(asyncio.CancelledError):
-                await probe_task
-            # Гасим всё живое по очереди: Discord, автономия, OCR, CLIP и
-            # только потом базу. У каждой части свой предел времени — зависший
-            # браузер не должен помешать закрыть базу.
-            stopped = await shutdown_all(
-                state,
-                total_timeout_s=cfg.service.shutdown_timeout_seconds,
-                step_timeout_s=cfg.service.shutdown_step_timeout_seconds,
-            )
-            log.info("Сервис остановлен: %s", ", ".join(stopped) or "ничего не было")
+            await _shutdown(cfg, state, probe_task)
 
     app = FastAPI(title="Companion", version=__version__, lifespan=lifespan)
     # Состояние сервиса — снаружи приложения: иначе его не видно ни из
@@ -735,53 +840,37 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     # чиним).
     app.state.companion_state = state
 
-    # --- чат -----------------------------------------------------------------
+    _register_attachment_routes(app, cfg, state)
+    _register_chat_routes(app, cfg, state)
+    _register_watch_routes(app, cfg, state)
+    _register_discord_routes(app, cfg, state)
+    _register_state_routes(app, cfg, state)
+    _register_memory_routes(app, cfg, state)
+    _register_knowledge_import_routes(app, cfg, state)
+    _register_fact_routes(app, cfg, state)
+    _register_image_routes(app, cfg, state)
+    _register_profile_routes(app, cfg, state)
+    _register_profile_reference_routes(app, cfg, state)
+    _register_emotion_routes(app, cfg, state)
+    _register_activity_routes(app, cfg, state)
+    _register_project_routes(app, cfg, state)
+    _register_machine_routes(app, cfg, state)
+    _register_solo_routes(app, cfg, state)
+    _register_tools_routes(app, cfg, state)
+    _register_settings_routes(app, cfg, state)
+    _register_evidence_routes(app, cfg, state)
+    _register_log_routes(app, cfg, state)
+    _register_health_routes(app, cfg, state)
+    _register_service_routes(app, cfg, state)
+    _register_static_routes(app, cfg, state)
 
-    def _normalize_chat_id(channel: str, chat_id: str) -> str:
-        """Один вид идентификатора беседы — иначе переписка выглядит пустой.
+    return app
 
-        Внутри канала Discord беседа называется «discord:<id>», а панель
-        присылает голый id. Если это не привести к одному виду, панель
-        покажет пустую беседу, хотя сообщения лежат в базе.
-        """
-        if channel != "discord" or not chat_id:
-            return chat_id
-        raw = chat_id.split(":", 1)[-1]
-        return f"discord:{raw}"
 
-    async def _pictures_for_turn(items: list[PictureRequest]) -> dict[str, Any] | None:
-        """Собрать картинки из запроса: только файлы из разрешённых папок.
-
-        В модель уходит первая картинка (её она видит глазами), а в историю —
-        описания всех: иначе при загрузке нескольких файлов часть просто
-        исчезнет из разговора.
-        """
-        pictures: list[dict[str, Any]] = []
-        for item in items:
-            saved = await asyncio.to_thread(attachment_files.read_saved_image, item.path)
-            if saved is None:
-                log.info("Веб-картинка пропущена: путь вне разрешённых папок")
-                continue
-            data, kind = saved
-            label = item.filename or Path(item.path).name or "картинка"
-            note = item.note.strip()
-            mark = item.mark.strip()
-            if not note:
-                note = f"[картинка {label}: не разглядела] (файл: {item.path})"
-            if not mark:
-                mark = f"[картинка {label}]"
-            pictures.append(
-                {
-                    "note": note,
-                    "mark": mark,
-                    "data": data,
-                    "path": item.path,
-                    "label": label,
-                    "mime": kind,
-                    "description": item.description.strip(),
-                }
-            )
-        return attachment_files.as_picture(pictures)
+def _register_attachment_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Картинки веб-чата: принять файл и отдать его обратно."""
 
     @app.post("/api/attachments")
     async def api_upload_attachment(request: Request, filename: str = "image.png") -> dict[str, Any]:
@@ -843,6 +932,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="картинка недоступна")
         return FileResponse(resolved, headers=_NO_CACHE)
 
+
+def _register_chat_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Чат: реплика уходит потоком событий."""
+
     @app.post("/api/chat")
     async def chat(request: ChatRequest) -> StreamingResponse:
         """Диалог в виде потока событий: пауза, состояние, контекст, текст, финал."""
@@ -879,7 +974,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         background.add(task)
         task.add_done_callback(background.discard)
 
-        async def event_source():
+        async def event_source() -> AsyncIterator[str]:
             async for event in _iter_events(stream):
                 yield f"data: {json.dumps(event.to_dict(), ensure_ascii=False)}\n\n"
 
@@ -889,7 +984,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # --- слежение за экраном -------------------------------------------------
+
+def _register_watch_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Слежение за экраном: виджет и кнопка."""
 
     @app.get("/api/watch")
     async def api_watch() -> dict[str, Any]:
@@ -915,7 +1014,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         result = watcher.set_mode(request.on, request.minutes, request.window)
         return {**result, "status": _watch_payload(cfg, autonomy)}
 
-    # --- состояние -----------------------------------------------------------
+
+def _register_discord_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Канал Discord из панели: окно браузера и проверка доставки."""
 
     @app.post("/api/discord/browser")
     async def api_open_discord_browser() -> dict[str, Any]:
@@ -927,7 +1030,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"running": True, "message": "окно уже открыто"}
         try:
             await bot.browser.start()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # гамма не должна мешать старту
             raise HTTPException(status_code=500, detail=f"не открылось: {exc}") from exc
         return {"running": True, "message": "окно открыто"}
 
@@ -957,6 +1060,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not image:
             raise HTTPException(status_code=503, detail="окно не отвечает")
         return Response(content=image, media_type="image/png")
+
+
+def _register_state_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Живое состояние сервиса и контекст, который она увидит."""
 
     @app.get("/api/context")
     async def api_context(channel: str = "web", chat_id: str = "local") -> dict[str, Any]:
@@ -997,7 +1106,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 {"alias": s.alias, "id": s.id, "transport": s.transport, "privacy": s.privacy}
                 for s in router.chain("dialog", personal=True)
             ]
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - цепочка моделей не должна ронять панель
             chain = []
 
         return {
@@ -1033,7 +1142,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "now": datetime.now().isoformat(timespec="seconds"),
         }
 
-    # --- память --------------------------------------------------------------
+
+def _register_memory_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Память: факты, база знаний и картинки."""
 
     @app.get("/api/memory")
     async def api_memory(q: str = "") -> dict[str, Any]:
@@ -1170,6 +1283,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
 
+
+def _register_knowledge_import_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Импорт базы знаний: много записей, поэтому отдельный маршрут."""
+
     @app.post("/api/knowledge/import")
     async def api_knowledge_import(request: Request) -> dict[str, Any]:
         """Импорт базы знаний из JSON: записи и вкладки.
@@ -1220,6 +1339,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         imported, updated = await run_db(_import_all)
         return {"ok": True, "imported": imported, "updated": updated}
+
+
+def _register_fact_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Факты: добавить, править, перекрыть, закрепить."""
 
     @app.post("/api/facts")
     async def api_add_fact(request: FactRequest) -> dict[str, Any]:
@@ -1279,6 +1404,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not await run_db(store.pin_fact, conn, fact_id, request.pinned):
             return {"ok": False, "error": "нет такого факта"}
         return {"ok": True, "pinned": fact_id, "value": request.pinned}
+
+
+def _register_image_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Картинки памяти: важность, забывание, список."""
 
     @app.post("/api/images/{image_id}/importance")
     async def api_image_importance(
@@ -1346,13 +1477,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return {"query": q, "images": page, "total": total,
                 "limit": int(limit), "offset": int(offset)}
 
+
+def _register_profile_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Образы: завести, переименовать, задать опоры."""
+
     @app.post("/api/profile")
     async def api_set_profile(request: ProfileRequest) -> dict[str, Any]:
         conn: sqlite3.Connection = state["conn"]
         await run_db(store.set_profile, conn, request.key, request.value)
         return {"ok": True}
-
-    # --- образы ---------------------------------------------------------------
 
     @app.get("/api/profiles")
     async def api_profiles() -> dict[str, Any]:
@@ -1412,6 +1547,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"ok": False, "error": result.get("reason", "не получилось")}
         return {"ok": True, **result}
 
+
+def _register_profile_reference_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Опоры образа: добавить картинку, убрать, проверить."""
+
     @app.delete("/api/profiles/{profile_id}")
     async def api_delete_profile(profile_id: int) -> dict[str, Any]:
         """Убрать образ вместе с его опорами. Сами картинки в памяти останутся."""
@@ -1469,7 +1610,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 return {"ok": False, "error": f"образа «{request.profile}» нет"}
         return await run_db(check_image, conn, request.image_id, profile_id)
 
-    # --- эмоции --------------------------------------------------------------
+
+def _register_emotion_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Эмоции: текущее состояние и история."""
 
     @app.get("/api/emotions")
     async def api_emotions() -> dict[str, Any]:
@@ -1499,7 +1644,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "history": history,
         }
 
-    # --- активности ----------------------------------------------------------
+
+def _register_activity_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Чем она занимается, как спит и что писала первой."""
 
     @app.get("/api/activity")
     async def api_activity() -> dict[str, Any]:
@@ -1508,8 +1657,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "activities": await run_db(store.list_activities, conn, limit=60),
             "projects": await run_db(list_projects, conn),
         }
-
-    # --- её собственная жизнь ------------------------------------------------
 
     @app.get("/api/lifecycle")
     async def api_lifecycle() -> dict[str, Any]:
@@ -1567,7 +1714,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         }
 
     @app.get("/api/chat/history")
-    async def api_chat_history(channel: str = "web", chat_id: str = "local", limit: int = 50):
+    async def api_chat_history(
+        channel: str = "web", chat_id: str = "local", limit: int = 50
+    ) -> dict[str, Any]:
         """История диалога для панели: после перезагрузки чат не должен быть пустым."""
         conn: sqlite3.Connection = state["conn"]
         chat_id = _normalize_chat_id(channel, chat_id)
@@ -1610,6 +1759,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         dreamer: Dreamer = state["dreamer"]
         return await dreamer.run_once(force=True)
 
+
+def _register_project_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Её проекты: список, новый проект, следующий шаг."""
+
     @app.get("/api/projects")
     async def api_projects() -> dict[str, Any]:
         """Её проекты и след того, что она по ним делала."""
@@ -1644,7 +1799,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"ok": False, "error": "нет такого проекта"}
         return {"ok": True, "project": row}
 
-    # --- машина --------------------------------------------------------------
+
+def _register_machine_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Машина: что она видит вокруг."""
 
     @app.get("/api/machine")
     async def api_machine() -> dict[str, Any]:
@@ -1659,7 +1818,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         ]
         return {"snapshot": data, "history": recent}
 
-    # --- одиночный чат --------------------------------------------------------
+
+def _register_solo_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Одиночный чат: мысли, которые она оставила себе."""
 
     @app.get("/api/solo")
     async def api_solo(limit: int = 0) -> dict[str, Any]:
@@ -1718,7 +1881,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="снимок недоступен")
         return FileResponse(resolved, media_type="image/png")
 
-    # --- инструменты ---------------------------------------------------------
+
+def _register_tools_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Инструменты: каталог, песочница и журнал."""
 
     @app.get("/api/tools")
     async def api_tools() -> dict[str, Any]:
@@ -1741,7 +1908,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "audit": gateway.audit_log(limit=40),
         }
 
-    # --- настройки и логи ----------------------------------------------------
+
+def _register_settings_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Настройки: общие, пороги CLIP и его выгрузка."""
 
     @app.get("/api/settings")
     async def api_settings() -> dict[str, Any]:
@@ -1832,6 +2003,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "loaded": clip.loaded(),
         }
 
+
+def _register_evidence_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Свидетельства факта: его слова и наблюдения."""
+
     @app.get("/api/facts/{fact_id}/evidence")
     async def api_fact_evidence(fact_id: int) -> dict[str, Any]:
         """Свидетельства факта: его слова и наблюдения, на которых он стоит.
@@ -1860,6 +2037,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "grounded": bool(evidence.grounded) if evidence else False,
         }
 
+
+def _register_log_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Хвост журнала: последние строки, а не весь файл."""
+
     @app.get("/api/logs")
     async def api_logs(lines: int = 60) -> dict[str, Any]:
         """Хвост лога: последние строки, без чтения файла целиком.
@@ -1873,6 +2056,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"lines": []}
         tail = await asyncio.to_thread(tail_lines, log_file, wanted)
         return {"lines": tail}
+
+
+def _register_health_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Диагностика: что живо, что сломано и кто отвечает."""
 
     @app.get("/api/health")
     async def api_health() -> JSONResponse:
@@ -1953,7 +2142,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             },
         }
 
-    # --- управление сервисом --------------------------------------------------
+
+def _register_service_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Управление сервисом: статус, перезапуск, остановка."""
 
     @app.get("/api/service/status")
     async def api_service_status() -> dict[str, Any]:
@@ -2000,21 +2193,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         mode = request_exit(EXIT_STOP, cfg.service.shutdown_timeout_seconds * 3)
         return {"ok": True, "mode": mode}
 
-    def _human_uptime(seconds: float) -> str:
-        """Uptime в человеческом виде: «2 ч 15 мин»."""
-        total = int(seconds)
-        hours, remainder = divmod(total, 3600)
-        minutes, secs = divmod(remainder, 60)
-        parts = []
-        if hours:
-            parts.append(f"{hours} ч")
-        if minutes:
-            parts.append(f"{minutes} мин")
-        if not parts or secs:
-            parts.append(f"{secs} сек")
-        return " ".join(parts)
 
-    # --- статика -------------------------------------------------------------
+def _register_static_routes(
+    app: FastAPI, cfg: AppConfig, state: dict[str, Any]
+) -> None:
+    """Статика: панель, холст и её страница."""
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -2067,10 +2250,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         html = html.replace("__KNOWLEDGE__", await run_db(_her_knowledge, conn))
         return HTMLResponse(html, headers=_NO_CACHE)
 
-    return app
 
-
-async def _iter_events(stream) -> Any:  # noqa: ANN001
+async def _iter_events(stream: DialogueStream) -> AsyncIterator[Any]:
     while True:
         event = await stream.queue.get()
         yield event

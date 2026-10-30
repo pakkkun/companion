@@ -15,7 +15,10 @@ import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..config import EmotionsConfig
 
 log = logging.getLogger(__name__)
 
@@ -104,7 +107,7 @@ class EmotionState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EmotionState:
-        known = {f for f in cls.__dataclass_fields__}
+        known = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in data.items() if k in known})
 
     def pad(self) -> tuple[float, float, float]:
@@ -138,7 +141,7 @@ def _clamp(value: float, low: float = -1.0, high: float = 1.0) -> float:
 class EmotionCore:
     """Все формулы эмоций собраны здесь: их можно крутить в конфиге, а не в коде."""
 
-    def __init__(self, config) -> None:  # noqa: ANN001 - EmotionsConfig
+    def __init__(self, config: EmotionsConfig) -> None:
         self.config = config
         self.sigmoid_k = float(config.sigmoid.get("k", 4.0))
         self.sigmoid_s0 = float(config.sigmoid.get("s0", 0.3))
@@ -282,7 +285,7 @@ class EmotionCore:
         if not spec:
             return None
         pad = spec.get("pad", (0.0, 0.0, 0.0))
-        return tuple(  # noqa: C416
+        return tuple(
             _clamp(base + self.target_bias * delta, -0.95, 0.95)
             for base, delta in zip(pad, deltas, strict=False)
         )
@@ -511,24 +514,26 @@ def heuristic_deltas(text: str) -> tuple[tuple[float, float, float], str, float,
     )
     teasing = ("ха-ха", "лол", "ржу", "шучу", "хохочу", "смеял", "уморил", "ржач")
     if any(word in lowered for word in grief):
-        return (-0.55, -0.2, -0.3), "грусть", 0.65, _pick(("ему тяжело", "у него плохо", "его что-то задело"))
-    if any(word in lowered for word in anxiety):
-        return (-0.3, 0.6, -0.4), "тревога", 0.6, _pick(("он волнуется", "он нервничает", "у него тревога"))
-    if any(word in lowered for word in insult):
-        return (-0.45, 0.4, -0.1), "раздражение", 0.55, _pick(("он грубит", "он задел", "он сказал резко"))
-    if any(word in lowered for word in greeting):
+        result = (-0.55, -0.2, -0.3), "грусть", 0.65, _pick(("ему тяжело", "у него плохо", "его что-то задело"))
+    elif any(word in lowered for word in anxiety):
+        result = (-0.3, 0.6, -0.4), "тревога", 0.6, _pick(("он волнуется", "он нервничает", "у него тревога"))
+    elif any(word in lowered for word in insult):
+        result = (-0.45, 0.4, -0.1), "раздражение", 0.55, _pick(("он грубит", "он задел", "он сказал резко"))
+    elif any(word in lowered for word in greeting):
         # приветствие — тёплое, но мелкое событие: состояние не перекрашиваем
-        return (0.15, 0.10, 0.05), "спокойно", 0.15, _pick(("он поздоровался", "привет от него", "он заглянул"))
-    if any(word in lowered for word in affection):
-        return (0.5, -0.1, 0.1), "тепло", 0.55, _pick(("он выразил теплоту", "он был мил", "он сказал что-то приятное"))
-    if any(word in lowered for word in positive):
-        return (0.35, 0.25, 0.15), "радость", 0.45, _pick(("он сказал что-то приятное", "он похвалил", "он порадовал"))
-    if any(word in lowered for word in fatigue):
-        return (0.0, -0.15, 0.05), "спокойно", 0.3, _pick(("он устал", "он выдохся", "он не спал"))
-    if any(word in lowered for word in boredom):
-        return (-0.1, -0.4, -0.1), "скука", 0.35, _pick(("ему скучно", "ему нечем заняться", "он скучает"))
-    if any(word in lowered for word in teasing):
-        return (0.25, 0.35, 0.1), "интерес", 0.35, _pick(("он пошутил", "он рассмешил", "он шутил"))
-    if len(text.strip()) < 3:
-        return (0.0, 0.05, 0.0), "спокойно", 0.1, _pick(("почти ничего не сказал", "почти пусто", "он коротко"))
-    return (0.0, 0.1, 0.0), "спокойно", 0.2, _pick(("обычная реплика", "ничего особенного", "он ни о чём", "просто реплика"))
+        result = (0.15, 0.10, 0.05), "спокойно", 0.15, _pick(("он поздоровался", "привет от него", "он заглянул"))
+    elif any(word in lowered for word in affection):
+        result = (0.5, -0.1, 0.1), "тепло", 0.55, _pick(("он выразил теплоту", "он был мил", "он сказал что-то приятное"))
+    elif any(word in lowered for word in positive):
+        result = (0.35, 0.25, 0.15), "радость", 0.45, _pick(("он сказал что-то приятное", "он похвалил", "он порадовал"))
+    elif any(word in lowered for word in fatigue):
+        result = (0.0, -0.15, 0.05), "спокойно", 0.3, _pick(("он устал", "он выдохся", "он не спал"))
+    elif any(word in lowered for word in boredom):
+        result = (-0.1, -0.4, -0.1), "скука", 0.35, _pick(("ему скучно", "ему нечем заняться", "он скучает"))
+    elif any(word in lowered for word in teasing):
+        result = (0.25, 0.35, 0.1), "интерес", 0.35, _pick(("он пошутил", "он рассмешил", "он шутил"))
+    elif len(text.strip()) < 3:
+        result = (0.0, 0.05, 0.0), "спокойно", 0.1, _pick(("почти ничего не сказал", "почти пусто", "он коротко"))
+    else:
+        result = (0.0, 0.1, 0.0), "спокойно", 0.2, _pick(("обычная реплика", "ничего особенного", "он ни о чём", "просто реплика"))
+    return result

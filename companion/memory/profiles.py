@@ -470,12 +470,13 @@ def add_reference(
     if row is None:
         return {"ok": False, "reason": "картинки с таким id нет в памяти"}
     image_id = int(row["id"])
-    if vectors.get(conn, image_id) is None:
-        if not _embed_from_file(conn, image_id, str(row["path"] or "")):
-            return {
-                "ok": False,
-                "reason": "у картинки не получилось посчитать отпечаток (CLIP недоступен?)",
-            }
+    if vectors.get(conn, image_id) is None and not _embed_from_file(
+        conn, image_id, str(row["path"] or "")
+    ):
+        return {
+            "ok": False,
+            "reason": "у картинки не получилось посчитать отпечаток (CLIP недоступен?)",
+        }
     if palette.get(conn, image_id) is None:
         _palette_from_file(conn, image_id, str(row["path"] or ""))
     conn.execute(

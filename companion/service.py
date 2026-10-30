@@ -21,6 +21,7 @@ HTTP-клиент Discord, работник OCR, модель CLIP, автоно
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import socket
@@ -159,10 +160,10 @@ async def shutdown_all(
             for task in tasks:
                 task.cancel()
             for task in tasks:
-                try:
+                # Отменённая задача может кинуть что угодно: при остановке
+                # это не повод падать, поэтому глушим и отмену, и ошибку.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
-                except (asyncio.CancelledError, Exception):  # noqa: B014
-                    pass
 
         await step("фоновые задачи", _cancel_background)
 
@@ -215,7 +216,7 @@ def spawn_service(root: Path) -> bool:
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
     try:
-        subprocess.Popen(  # noqa: ASYNC220 - разовый запуск, не в цикле
+        subprocess.Popen(  # разовый запуск, не в цикле
             cmd,
             cwd=str(root),
             creationflags=flags,

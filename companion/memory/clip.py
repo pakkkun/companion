@@ -23,6 +23,7 @@ Torch и веса занимают около гигабайта, а карти�
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -122,23 +123,19 @@ def _kill_tree(process: subprocess.Popen[bytes]) -> None:
     запускалку — значит оставить гигабайт памяти в живом процессе.
     """
     if os.name != "nt":
-        try:
+        with contextlib.suppress(OSError):
             process.kill()
-        except OSError:
-            pass
         return
     try:
-        subprocess.run(  # noqa: S603 - свой дочерний процесс, по pid
+        subprocess.run(  # свой дочерний процесс, по pid
             ["taskkill", "/T", "/F", "/PID", str(process.pid)],
             check=False,
             capture_output=True,
             timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
-        try:
+        with contextlib.suppress(OSError):
             process.kill()
-        except OSError:
-            pass
 
 
 def _pump_stderr(process: subprocess.Popen[bytes]) -> None:
@@ -203,7 +200,7 @@ def _start_worker() -> bool:
     python_path = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{root}{os.pathsep}{python_path}" if python_path else str(root)
     try:
-        _worker = subprocess.Popen(  # noqa: S603 - свой модуль, путь под контролем
+        _worker = subprocess.Popen(  # свой модуль, путь под контролем
             _worker_command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
