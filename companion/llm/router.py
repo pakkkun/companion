@@ -332,6 +332,27 @@ def _is_substituted(served_by: str, spec: ModelSpec) -> bool:
     return served not in {spec.id, spec.alias}
 
 
+@dataclass
+class _VisionCascade:
+    """Состояние каскада зрения: что пробовали, что нашли и почему нет.
+
+    Каскад длинный, и его состояние жило в локальных переменных одного
+    метода. Отдельная структура позволяет передавать накопленное между
+    шагами и не терять историю попыток.
+    """
+
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+    candidates: list[VisionResult] = field(default_factory=list)
+    refusals: list[str] = field(default_factory=list)
+    empty_models: list[str] = field(default_factory=list)
+    failed: list[ModelSpec] = field(default_factory=list)
+    last_error: Exception | None = None
+    # Сколько заняла последняя удачная попытка: это скорость апстрима,
+    # а не длина всего каскада.
+    attempt_ms: float = 0.0
+    # С какого момента начался каскад: по нему считается полное время.
+    started: float = 0.0
+
 class Router:
     def __init__(
         self,
@@ -1133,12 +1154,62 @@ class Router:
             raise LLMError(f"Для роли '{role}' нет модели со зрением")
         role_spec = self.config.role_models()[role]
         default_timeout = int(role_spec.get("timeout_ms", self.config.llm.request_timeout_ms))
+        messages = self._vision_messages(role_spec, image, prompt)
+        cascade = _VisionCascade(started=time.monotonic())
+        # Пустой ответ рассуждающей модели детерминирован: тот же промпт при
+        # том же лимите токенов снова съест лимит размышлениями. Поэтому пустота
+        # — это сразу следующая модель, а не повтор той же.
+        escalate_empty = bool(role_spec.get("escalate_on_empty", True))
+
+        for index, spec in enumerate(chain):
+            last_spec = index == len(chain) - 1
+            limit = self._vision_limit(index, role_spec, max_attempts)
+            timeout_ms = _model_timeout(spec, role_spec, default_timeout)
+            if budget is not None:
+                budget.check()
+                budget.note_attempt()
+                timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
+            try:
+                client = build_client(spec, _api_key(spec), timeout_ms)
+            except LLMError as exc:
+                cascade.last_error = exc
+                cascade.failed.append(spec)
+                log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
+                continue
+
+            outcome, result = await self._vision_try_model(
+                spec=spec,
+                role=role,
+                role_spec=role_spec,
+                messages=messages,
+                params=params,
+                client=client,
+                limit=limit,
+                last_spec=last_spec,
+                index=index,
+                require_scene=require_scene,
+                escalate_empty=escalate_empty,
+                budget=budget,
+                cascade=cascade,
+            )
+            if outcome == "result" and result is not None:
+                return result
+
+        return self._vision_finish(role, cascade)
+
+    def _vision_messages(
+        self,
+        role_spec: dict[str, Any],
+        image: bytes,
+        prompt: str,
+    ) -> list[dict[str, Any]]:
+        """Запрос к модели зрения: текст и картинка одним сообщением."""
         data_uri = image_data_uri(
             image,
             max_side=int(role_spec.get("image_max_side", 0) or 0),
             quality=int(role_spec.get("image_quality", 85) or 85),
         )
-        messages: list[dict[str, Any]] = [
+        return [
             {
                 "role": "user",
                 "content": [
@@ -1148,275 +1219,278 @@ class Router:
             }
         ]
 
-        attempts: list[dict[str, Any]] = []
-        candidates: list[VisionResult] = []
-        refusals: list[str] = []
-        empty_models: list[str] = []
-        last_error: Exception | None = None
-        failed: list[ModelSpec] = []
-        started = time.monotonic()
-        # Сколько заняла последняя попытка: это скорость апстрима, а не длина
-        # всего каскада.
-        attempt_ms = 0.0
+    def _vision_limit(
+        self,
+        index: int,
+        role_spec: dict[str, Any],
+        max_attempts: int | None,
+    ) -> int:
+        """Сколько попыток у этой модели.
 
-        # Пустой ответ рассуждающей модели детерминирован: тот же промпт при
-        # том же лимите токенов снова съест лимит размышлениями. Поэтому пустота
-        # — это сразу следующая модель, а не повтор той же.
-        escalate_empty = bool(role_spec.get("escalate_on_empty", True))
+        У запасной модели по умолчанию одна попытка: если основная
+        отказалась, повторять детерминированный отказ бессмысленно.
+        """
+        if max_attempts is not None:
+            return max(1, int(max_attempts))
+        if index == 0:
+            return max(1, int(role_spec.get("retries", 0)) + 1)
+        return max(1, int(role_spec.get("fallback_retries", 0)) + 1)
 
-        for index, spec in enumerate(chain):
-            last_spec = index == len(chain) - 1
-            # У запасной модели по умолчанию одна попытка: если основная
-            # отказалась, повторять детерминированный отказ бессмысленно.
-            if max_attempts is not None:
-                limit = max(1, int(max_attempts))
-            elif index == 0:
-                limit = max(1, int(role_spec.get("retries", 0)) + 1)
-            else:
-                limit = max(1, int(role_spec.get("fallback_retries", 0)) + 1)
-            timeout_ms = _model_timeout(spec, role_spec, default_timeout)
+    async def _vision_try_model(
+        self,
+        *,
+        spec: ModelSpec,
+        role: str,
+        role_spec: dict[str, Any],
+        messages: list[dict[str, Any]],
+        params: dict[str, Any] | None,
+        client: Any,
+        limit: int,
+        last_spec: bool,
+        index: int,
+        require_scene: bool,
+        escalate_empty: bool,
+        budget: TurnBudget | None,
+        cascade: _VisionCascade,
+    ) -> tuple[str, VisionResult | None]:
+        """Попытки одной модели: описание, отказ, пустота или ошибка.
+
+        Итог: ("result", описание) — ответ найден, ("next_model", None) —
+        перейти к следующей модели, ("retry", None) — повторить эту же.
+        """
+        # Ответ без сцены — повод спросить ещё раз, но это не повод
+        # повторять зависшую модель: поэтому у роли отдельный запас на
+        # сцену (scene_retries), а не общий счётчик попыток.
+        scene_retries = max(0, int(role_spec.get("scene_retries", 0) or 0))
+        attempt_no = 0
+        attempts_left = limit
+        # Сколько запросов по этой модели уже учтено: клиент один на все
+        # попытки, а счётчик запросов у него общий.
+        counted = 0
+        while attempts_left > 0:
+            attempt_no += 1
+            attempts_left -= 1
             if budget is not None:
                 budget.check()
                 budget.note_attempt()
-                timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
+            # Лимит роли — тоже перед каждой попыткой: повтор «на сцену»
+            # не должен проскакивать мимо исчерпанного лимита.
+            self._check_budget(role)
+            attempt_started = time.monotonic()
             try:
-                client = build_client(spec, _api_key(spec), timeout_ms)
-            except LLMError as exc:
-                last_error = exc
-                failed.append(spec)
-                log.info("Роль %s: модель %s пропущена (%s)", role, spec.id, exc)
-                continue
-
-            # Ответ без сцены — повод спросить ещё раз, но это не повод
-            # повторять зависшую модель: поэтому у роли отдельный запас на
-            # сцену (scene_retries), а не общий счётчик попыток.
-            scene_retries = max(0, int(role_spec.get("scene_retries", 0) or 0))
-            attempt_no = 0
-            attempts_left = limit
-            # Сколько запросов по этой модели уже учтено: клиент один на все
-            # попытки, а счётчик запросов у него общий.
-            counted = 0
-            while attempts_left > 0:
-                attempt_no += 1
-                attempts_left -= 1
-                if budget is not None:
-                    budget.check()
-                    budget.note_attempt()
-                # Лимит роли — тоже перед каждой попыткой: повтор «на сцену»
-                # не должен проскакивать мимо исчерпанного лимита.
-                self._check_budget(role)
-                attempt_started = time.monotonic()
-                try:
-                    async with self.gate.slot(role):
-                        # Скорость апстрима считаем от отправки запроса, а не от
-                        # входа в каскад: ожидание места в очереди — наша задержка.
-                        attempt_started = time.monotonic()
-                        text = await client.complete(messages, _params(spec, role_spec, params))
-                except (LLMError, OSError) as exc:
-                    counted = self._count_requests(role, client, counted)
-                    self.record_failure(role, _failure_kind(exc))
-                    last_error = exc
-                    failed.append(spec)
-                    attempts.append(
-                        {
-                            "alias": spec.alias,
-                            "attempt": attempt_no,
-                            "status": "error",
-                            "error": type(exc).__name__,
-                            "seconds": round(time.monotonic() - attempt_started, 1),
-                        }
-                    )
-                    # Провал попытки — тоже вызов: иначе в статистике видно
-                    # только удачные ответы, а каскад выглядит короче, чем был.
-                    self.record_call(
-                        role,
-                        (time.monotonic() - started) * 1000,
-                        False,
-                        spec.alias,
-                        first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
-                        attempts=attempts,
-                    )
-                    log.info(
-                        "Роль %s: модель %s не разглядела картинку (%s), попытка %s/%s",
-                        role,
-                        spec.id,
-                        exc,
-                        attempt_no,
-                        limit,
-                    )
-                    continue
-
+                async with self.gate.slot(role):
+                    # Скорость апстрима считаем от отправки запроса, а не от
+                    # входа в каскад: ожидание места в очереди — наша задержка.
+                    attempt_started = time.monotonic()
+                    text = await client.complete(messages, _params(spec, role_spec, params))
+            except (LLMError, OSError) as exc:
                 counted = self._count_requests(role, client, counted)
-                served_by = str(getattr(client, "last_served_by", "") or "")
-                if _is_substituted(served_by, spec):
-                    # Шлюз умеет тихо отдать другую модель и назвать её
-                    # запрошенным именем. Для зрения это важнее, чем для
-                    # диалога: чужой отказ иначе запишется как отказ основной модели.
-                    last_error = LLMUnavailable(
-                        f"{spec.id}: шлюз подменил модель на {served_by}"
-                    )
-                    failed.append(spec)
-                    self.record_failure(role, "substituted")
-                    attempts.append(
-                        {
-                            "alias": spec.alias,
-                            "attempt": attempt_no,
-                            "status": "substituted",
-                            "served_by": served_by,
-                            "seconds": round(time.monotonic() - attempt_started, 1),
-                        }
-                    )
-                    log.warning(
-                        "Роль %s: просили %s, шлюз ответил %s", role, spec.id, served_by
-                    )
-                    # Подмена обычно означает, что модели нет в каталоге и
-                    # шлюз подставит её же снова — сразу идём к запасной.
-                    if not last_spec:
-                        break
-                    continue
-
-                value = (text or "").strip()
-                if not value:
-                    attempts.append(
-                        {
-                            "alias": spec.alias,
-                            "attempt": attempt_no,
-                            "status": "empty",
-                            "served_by": served_by,
-                            "seconds": round(time.monotonic() - attempt_started, 1),
-                        }
-                    )
-                    empty_models.append(spec.alias)
-                    self.record_failure(role, "empty")
-                    self.record_call(
-                        role,
-                        (time.monotonic() - started) * 1000,
-                        False,
-                        spec.alias,
-                        first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
-                        attempts=attempts,
-                    )
-                    log.info(
-                        "Роль %s: модель %s вернула пустой ответ (попытка %s/%s)",
-                        role,
-                        spec.id,
-                        attempt_no,
-                        limit,
-                    )
-                    # Сразу к запасной модели: повторять модель, у которой
-                    # лимит токенов ушёл на размышления, — это ещё минута
-                    # молчания ради того же пустого ответа.
-                    if escalate_empty and not last_spec:
-                        break
-                    continue
-
-                if is_refusal(value):
-                    refusals.append(value)
-                    self.record_failure(role, "refusal")
-                    attempts.append(
-                        {
-                            "alias": spec.alias,
-                            "attempt": attempt_no,
-                            "status": "refusal",
-                            "chars": len(value),
-                            "served_by": served_by,
-                            "seconds": round(time.monotonic() - attempt_started, 1),
-                        }
-                    )
-                    log.info(
-                        "Роль %s: модель %s отказалась (попытка %s/%s)",
-                        role,
-                        spec.id,
-                        attempt_no,
-                        limit,
-                    )
-                    # Отказ на откровенном кадре детерминирован: не тратим
-                    # попытки, сразу отдаём тот же кадр следующей модели.
-                    if role_spec.get("escalate_on_refusal") and not last_spec:
-                        break
-                    continue
-
-                vague = is_vague_adult(value)
-                scene_missing = require_scene and "СЦЕНА" not in value.upper()
-                attempt_ms = (time.monotonic() - attempt_started) * 1000
-                result = VisionResult(
-                    text=value,
-                    alias=spec.alias,
-                    vague=vague,
-                    degraded=vague and index > 0,
-                    scene_missing=scene_missing,
-                    attempts=attempts,
-                )
-                attempts.append(
+                self.record_failure(role, _failure_kind(exc))
+                cascade.last_error = exc
+                cascade.failed.append(spec)
+                cascade.attempts.append(
                     {
                         "alias": spec.alias,
                         "attempt": attempt_no,
-                        "status": "ok",
-                        "chars": len(value),
-                        "vague": vague,
-                        "scene_missing": scene_missing,
+                        "status": "error",
+                        "error": type(exc).__name__,
+                        "seconds": round(time.monotonic() - attempt_started, 1),
+                    }
+                )
+                # Провал попытки — тоже вызов: иначе в статистике видно
+                # только удачные ответы, а каскад выглядит короче, чем был.
+                self.record_call(
+                    role,
+                    (time.monotonic() - cascade.started) * 1000,
+                    False,
+                    spec.alias,
+                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                    attempts=cascade.attempts,
+                )
+                log.info(
+                    "Роль %s: модель %s не разглядела картинку (%s), попытка %s/%s",
+                    role,
+                    spec.id,
+                    exc,
+                    attempt_no,
+                    limit,
+                )
+                continue
+
+            counted = self._count_requests(role, client, counted)
+            served_by = str(getattr(client, "last_served_by", "") or "")
+            if _is_substituted(served_by, spec):
+                # Шлюз умеет тихо отдать другую модель и назвать её
+                # запрошенным именем. Для зрения это важнее, чем для
+                # диалога: чужой отказ иначе запишется как отказ основной модели.
+                cascade.last_error = LLMUnavailable(
+                    f"{spec.id}: шлюз подменил модель на {served_by}"
+                )
+                cascade.failed.append(spec)
+                self.record_failure(role, "substituted")
+                cascade.attempts.append(
+                    {
+                        "alias": spec.alias,
+                        "attempt": attempt_no,
+                        "status": "substituted",
                         "served_by": served_by,
                         "seconds": round(time.monotonic() - attempt_started, 1),
                     }
                 )
-                # Слабое описание откровенного кадра — повод отдать тот же
-                # кадр точной модели, но не повод терять то, что уже есть.
-                if vague and role_spec.get("escalate_on_vague") and not last_spec:
-                    candidates.append(result)
-                    break
-                if scene_missing and (attempt_no < limit or attempt_no <= scene_retries):
-                    # Модель ответила, но без сцены: спросим ещё раз. Это
-                    # дешёвый повтор (модель уже ответила), в отличие от
-                    # повтора зависшей модели.
-                    candidates.append(result)
-                    # Повтор без сцены разрешён, даже если общий запас попыток
-                    # уже исчерпан: счётчик возвращается на одну попытку.
-                    attempts_left = max(attempts_left, 1)
-                    continue
+                log.warning(
+                    "Роль %s: просили %s, шлюз ответил %s", role, spec.id, served_by
+                )
+                # Подмена обычно означает, что модели нет в каталоге и
+                # шлюз подставит её же снова — сразу идём к запасной.
+                if not last_spec:
+                    return "next_model", None
+                continue
+
+            value = (text or "").strip()
+            if not value:
+                cascade.attempts.append(
+                    {
+                        "alias": spec.alias,
+                        "attempt": attempt_no,
+                        "status": "empty",
+                        "served_by": served_by,
+                        "seconds": round(time.monotonic() - attempt_started, 1),
+                    }
+                )
+                cascade.empty_models.append(spec.alias)
+                self.record_failure(role, "empty")
                 self.record_call(
                     role,
-                    (time.monotonic() - started) * 1000,
-                    True,
+                    (time.monotonic() - cascade.started) * 1000,
+                    False,
                     spec.alias,
-                    first_chunk_ms=attempt_ms,
-                    attempts=attempts,
+                    first_chunk_ms=(time.monotonic() - attempt_started) * 1000,
+                    attempts=cascade.attempts,
                 )
-                return result
+                log.info(
+                    "Роль %s: модель %s вернула пустой ответ (попытка %s/%s)",
+                    role,
+                    spec.id,
+                    attempt_no,
+                    limit,
+                )
+                # Сразу к запасной модели: повторять модель, у которой
+                # лимит токенов ушёл на размышления, — это ещё минута
+                # молчания ради того же пустого ответа.
+                if escalate_empty and not last_spec:
+                    return "next_model", None
+                continue
 
-        if candidates:
-            best = _best_candidate(candidates)
-            best.attempts = attempts
+            if is_refusal(value):
+                cascade.refusals.append(value)
+                self.record_failure(role, "refusal")
+                cascade.attempts.append(
+                    {
+                        "alias": spec.alias,
+                        "attempt": attempt_no,
+                        "status": "refusal",
+                        "chars": len(value),
+                        "served_by": served_by,
+                        "seconds": round(time.monotonic() - attempt_started, 1),
+                    }
+                )
+                log.info(
+                    "Роль %s: модель %s отказалась (попытка %s/%s)",
+                    role,
+                    spec.id,
+                    attempt_no,
+                    limit,
+                )
+                # Отказ на откровенном кадре детерминирован: не тратим
+                # попытки, сразу отдаём тот же кадр следующей модели.
+                if role_spec.get("escalate_on_refusal") and not last_spec:
+                    return "next_model", None
+                continue
+
+            vague = is_vague_adult(value)
+            scene_missing = require_scene and "СЦЕНА" not in value.upper()
+            cascade.attempt_ms = (time.monotonic() - attempt_started) * 1000
+            result = VisionResult(
+                text=value,
+                alias=spec.alias,
+                vague=vague,
+                degraded=vague and index > 0,
+                scene_missing=scene_missing,
+                attempts=cascade.attempts,
+            )
+            cascade.attempts.append(
+                {
+                    "alias": spec.alias,
+                    "attempt": attempt_no,
+                    "status": "ok",
+                    "chars": len(value),
+                    "vague": vague,
+                    "scene_missing": scene_missing,
+                    "served_by": served_by,
+                    "seconds": round(time.monotonic() - attempt_started, 1),
+                }
+            )
+            # Слабое описание откровенного кадра — повод отдать тот же
+            # кадр точной модели, но не повод терять то, что уже есть.
+            if vague and role_spec.get("escalate_on_vague") and not last_spec:
+                cascade.candidates.append(result)
+                return "next_model", None
+            if scene_missing and (attempt_no < limit or attempt_no <= scene_retries):
+                # Модель ответила, но без сцены: спросим ещё раз. Это
+                # дешёвый повтор (модель уже ответила), в отличие от
+                # повтора зависшей модели.
+                cascade.candidates.append(result)
+                # Повтор без сцены разрешён, даже если общий запас попыток
+                # уже исчерпан: счётчик возвращается на одну попытку.
+                attempts_left = max(attempts_left, 1)
+                continue
+            self.record_call(
+                role,
+                (time.monotonic() - cascade.started) * 1000,
+                True,
+                spec.alias,
+                first_chunk_ms=cascade.attempt_ms,
+                attempts=cascade.attempts,
+            )
+            return "result", result
+        return "next_model", None
+
+    def _vision_finish(self, role: str, cascade: _VisionCascade) -> VisionResult:
+        """Итог каскада: лучшее описание, отказ или честная ошибка."""
+        if cascade.candidates:
+            best = _best_candidate(cascade.candidates)
+            best.attempts = cascade.attempts
             # Это запасное общее описание: точная модель не ответила.
             best.degraded = True
             self.record_call(
                 role,
-                (time.monotonic() - started) * 1000,
+                (time.monotonic() - cascade.started) * 1000,
                 True,
                 best.alias,
-                first_chunk_ms=attempt_ms,
-                attempts=attempts,
+                first_chunk_ms=cascade.attempt_ms,
+                attempts=cascade.attempts,
             )
             return best
 
-        if refusals:
+        if cascade.refusals:
             raise VisionRefused(
                 "все модели зрения отказались описывать этот кадр",
-                adult=any(is_adult_refusal(text) for text in refusals),
+                adult=any(is_adult_refusal(text) for text in cascade.refusals),
             )
 
-        if last_error is None and empty_models:
+        if cascade.last_error is None and cascade.empty_models:
             # Ни одна модель не ответила, но и не упала: все вернули пустоту.
             # Причина обычно одна — лимит токенов ушёл на размышления.
-            names = ", ".join(dict.fromkeys(empty_models))
+            names = ", ".join(dict.fromkeys(cascade.empty_models))
             detail = f"модели {names} вернули пустой ответ (лимит ушёл на размышления)"
-        elif last_error is None:
+        elif cascade.last_error is None:
             detail = "у моделей нет ответа"
         else:
-            detail = str(last_error)
+            detail = str(cascade.last_error)
 
         raise LLMUnavailable(
             f"Ни одна модель роли '{role}' не разглядела картинку: "
-            f"{detail}{_failure_hint(failed)}"
+            f"{detail}{_failure_hint(cascade.failed)}"
         )
 
     async def describe_image(

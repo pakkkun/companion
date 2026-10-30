@@ -391,6 +391,20 @@
   <button id="watch-toggle" type="button" disabled>включить</button>
 </div>
 
+<!-- Панель разбита по доменам: сначала общие помощники, потом домены,
+     потом планировщик обновлений и вход. Порядок важен: файлы делят одну
+     глобальную область, и планировщик знает про все вкладки. -->
+<script src="/static/app.core.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.tabs.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.chat.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.render.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.watch.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.panels.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.memory.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.profiles.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.system.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.knowledge.js?v=__PANEL_VERSION__"></script>
+<script src="/static/app.scheduler.js?v=__PANEL_VERSION__"></script>
 <script src="/static/app.js?v=__PANEL_VERSION__"></script>
 </body>
 </html>

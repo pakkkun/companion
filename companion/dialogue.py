@@ -17,6 +17,7 @@ import logging
 import re
 import sqlite3
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -263,6 +264,33 @@ def _json_objects(text: str) -> list[dict[str, Any]]:
         index = text.find("{", index + max(1, end))
     return found
 
+
+@dataclass
+class _TurnWork:
+    """Данные одного хода: то, что переходит от шага к шагу.
+
+    Ход разбит на несколько шагов, и между ними нужно передавать одно и то
+    же: его тексты, состояние, собранный промпт и ответ. Без этой структуры
+    каждый шаг получал бы длинный список аргументов, в котором легко
+    перепутать местами одноимённые значения.
+    """
+
+    channel: str
+    chat_id: str
+    user_text: str
+    model_text: str = ""
+    history_text: str = ""
+    conversation: str = ""
+    image: str = ""
+    image_rows: list[dict[str, Any]] = field(default_factory=list)
+    silence_seconds: float = 0.0
+    state: Any = None
+    appraisal: Any = None
+    context: ContextBundle | None = None
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    tool_notes: list[str] = field(default_factory=list)
+    text: str = ""
+    now: float = 0.0
 
 class Dialogue:
     """Один объект на весь сервис: держит личность, состояние и доступ к моделям."""
@@ -1473,28 +1501,64 @@ class Dialogue:
         may_silence: bool = False,
         owner: bool = True,
     ) -> DialogueStream:
-        """Тело хода: от оценки эмоции до реплики."""
-        self._appraisal_turn += 1
+        """Тело хода: от оценки эмоции до реплики.
 
+        Ход состоит из четырёх шагов, и каждый — отдельный метод: подготовка,
+        оценка события, сборка контекста, модель с инструментами и выражение
+        реплики. Так видно, где именно ход ломается, и каждый шаг можно
+        проверить отдельно.
+        """
+        self._appraisal_turn += 1
+        work = _TurnWork(channel=channel, chat_id=chat_id, user_text=user_text)
+        await self._turn_prepare(work, picture=picture, owner=owner)
+        await self._turn_assess(work, stream)
+        if not await self._turn_context(
+            work,
+            stream,
+            mention=mention,
+            author_id=author_id,
+            may_silence=may_silence,
+            think_task=think_task,
+        ):
+            # Она решила промолчать: ход закончен, реплики не будет.
+            return stream
+        if not await self._turn_generate(work, stream, owner=owner):
+            # Модель молчала: отказ уже отправлен в поток.
+            return stream
+        await self._turn_express(work, stream)
+        return stream
+
+    async def _turn_prepare(
+        self,
+        work: _TurnWork,
+        *,
+        picture: dict[str, Any] | None,
+        owner: bool,
+    ) -> None:
+        """Подготовка хода: беседа, тексты, картинки и его реплика в истории."""
         session = await run_db(
             self.sessions.register_turn,
-            channel,
-            chat_id,
+            work.channel,
+            work.chat_id,
             datetime.now().isoformat(timespec="seconds"),
         )
-        conversation = session.conversation or f"{channel}:{chat_id}"
+        work.conversation = session.conversation or f"{work.channel}:{work.chat_id}"
 
         model_note, note, image = self._picture_parts(picture)
         # То, что модель читает: её слова плюс пометка о картинке.
-        model_text = f"{user_text}\n{model_note}".strip() if model_note else user_text
+        work.model_text = (
+            f"{work.user_text}\n{model_note}".strip() if model_note else work.user_text
+        )
         # То, что остаётся в истории: с полным описанием картинки.
-        history_text = f"{user_text}\n{note}".strip() if note else user_text
+        work.history_text = (
+            f"{work.user_text}\n{note}".strip() if note else work.user_text
+        )
+        work.image = image
 
         # Сколько он молчал до этой реплики. Меряем до сохранения: иначе
         # последняя метка — его же слово, и пауза всегда выходит нулевой.
-        silence_seconds = await run_db(self._silence_before_turn)
+        work.silence_seconds = await run_db(self._silence_before_turn)
 
-        image_rows: list[dict[str, Any]] = []
         plans: list[Any] = []
         if picture and picture.get("items"):
             from .memory import images as image_memory
@@ -1513,39 +1577,43 @@ class Dialogue:
             except Exception as exc:  # noqa: BLE001 - память не должна ломать ход
                 log.info("Отпечатки картинок не посчитались: %s", exc)
                 plans = []
-        user_message_id, image_rows = await run_db(
+        _, work.image_rows = await run_db(
             self._save_user_message,
-            channel,
-            chat_id,
-            history_text,
+            work.channel,
+            work.chat_id,
+            work.history_text,
             plans,
             bool(owner),
         )
 
-        # 1. оценка события и сдвиг состояния
+    async def _turn_assess(self, work: _TurnWork, stream: DialogueStream) -> None:
+        """Шаг 1: оценка события и сдвиг состояния."""
         state = await run_db(self.emotions.load, self.conn)
         appraisal = await self.appraiser.evaluate(
-            model_text,
-            context=await run_db(self._appraisal_context, channel, chat_id),
+            work.model_text,
+            context=await run_db(
+                self._appraisal_context, work.channel, work.chat_id
+            ),
             state_hint=state.describe(),
             use_model=self._use_appraisal_model(),
         )
         # Старая рана болит сильнее: та же тема — та же обида.
         appraisal = apply_scars(
-            appraisal, await run_db(active_scars, self.conn, model_text)
+            appraisal, await run_db(active_scars, self.conn, work.model_text)
         )
-        if image_rows:
+        if work.image_rows:
             from .memory.images import apply_image_emotion
 
             appraisal = apply_image_emotion(
                 appraisal,
-                image_rows,
+                work.image_rows,
                 attenuation=self.config.memory.image_repeat_attenuation,
             )
         now = time.time()
+        work.now = now
         # Явное примирение закрывает старую тему до того, как новая оценка
         # начнёт двигать состояние.
-        if state.rumination and detects_resolution(model_text):
+        if state.rumination and detects_resolution(work.model_text):
             state = self.emotions.release_rumination(
                 state, reason="он закрыл тему", now=now
             )
@@ -1558,13 +1626,15 @@ class Dialogue:
             now,
             phrase=appraisal.rumination,
         )
-        state = self.emotions.mirror(state, appraisal.user_arousal, appraisal.user_valence, now)
+        state = self.emotions.mirror(
+            state, appraisal.user_arousal, appraisal.user_valence, now
+        )
         state = self.emotions.maybe_ruminate(state, now)
         # Он вернулся: тревога «он давно не пишет» была правдой, пока он не
         # написал. Рядовая реплика слишком слаба, чтобы снять сильное чувство,
         # поэтому возвращение — отдельное событие её жизни.
-        if self._came_back(silence_seconds, state):
-            hours = silence_seconds / 3600.0
+        if self._came_back(work.silence_seconds, state):
+            hours = work.silence_seconds / 3600.0
             state = await run_db(
                 apply_life_event,
                 self.emotions,
@@ -1576,7 +1646,7 @@ class Dialogue:
             )
         # Её собственная жизнь: три «ага» подряд её задевают — по характеру
         # («Бесит: когда отвечают "ага", "угу", "ладно"»). Один раз — нет.
-        streak = await run_db(short_reply_streak, self.conn, channel, chat_id)
+        streak = await run_db(short_reply_streak, self.conn, work.channel, work.chat_id)
         if streak >= 2:
             state = await run_db(
                 apply_life_event,
@@ -1590,7 +1660,7 @@ class Dialogue:
             )
         # Его потеря — грусть, о которой она знает по его словам, а не по
         # настроению модели: чужую потерю переживают вместе.
-        if mentions_loss(model_text):
+        if mentions_loss(work.model_text):
             state = await run_db(
                 apply_life_event,
                 self.emotions,
@@ -1602,7 +1672,7 @@ class Dialogue:
             )
         # Сильно задело — остаётся шрам: на эту тему она и дальше острее.
         if appraisal.significance >= SCAR_THRESHOLD and appraisal.label in HURT_LABELS:
-            topic = detect_topic(model_text)
+            topic = detect_topic(work.model_text)
             if topic:
                 await run_db(
                     remember_scar,
@@ -1612,12 +1682,14 @@ class Dialogue:
                     appraisal.significance,
                     appraisal.reason,
                 )
+        work.state = state
+        work.appraisal = appraisal
         await run_db(self.emotions.save, self.conn, state)
         await run_db(
             self.emotions.log,
             self.conn,
             state,
-            context=clamp(user_text, self.config.limits.emotion_context),
+            context=clamp(work.user_text, self.config.limits.emotion_context),
         )
         await stream.emit(
             "state",
@@ -1625,27 +1697,45 @@ class Dialogue:
             appraisal=appraisal.to_dict(),
         )
 
-        # 2. контекст и промпт
+    async def _turn_context(
+        self,
+        work: _TurnWork,
+        stream: DialogueStream,
+        *,
+        mention: str,
+        author_id: str,
+        may_silence: bool,
+        think_task: Any,
+    ) -> bool:
+        """Шаг 2: контекст и промпт.
+
+        False — она решила промолчать, ход на этом закончен.
+        """
+        state = work.state
+        appraisal = work.appraisal
         # Что он чувствует и как с ним обращаться: это читается, а не выдумывается.
-        await run_db(empathy.remember_preferences, self.conn, user_text)
+        await run_db(empathy.remember_preferences, self.conn, work.user_text)
         his_line = empathy.his_state_line(appraisal.his_label, appraisal.his_intensity)
         prefs_line = empathy.preferences_line(
             await run_db(empathy.load_preferences, self.conn)
         )
         context = await run_db(
             self.build_context,
-            channel,
-            chat_id,
+            work.channel,
+            work.chat_id,
             state,
-            model_text,
+            work.model_text,
             his=his_line,
             prefs=prefs_line,
             mention=mention,
-            absence_seconds=silence_seconds,
+            absence_seconds=work.silence_seconds,
         )
+        work.context = context
         await stream.emit("context", context=context.to_dict())
 
-        delay = compute_delay(state, user_text, self.config.latency, self.config.expression)
+        delay = compute_delay(
+            state, work.user_text, self.config.latency, self.config.expression
+        )
         await stream.emit("delay", ms=delay)
         if delay:
             await asyncio_sleep(delay / 1000)
@@ -1656,33 +1746,52 @@ class Dialogue:
         if thought:
             context.thought = str(thought.get("thought") or "")
             # Мысль только что прозвучала — в списке недавних она лишняя.
-            context.thoughts = [item for item in context.thoughts if item != context.thought]
+            context.thoughts = [
+                item for item in context.thoughts if item != context.thought
+            ]
             await stream.emit("thought", thought=thought)
             await stream.emit("context", context=context.to_dict())
-            if thought.get("verdict") == VERDICT_SKIP and self._may_skip(author_id, may_silence):
+            if thought.get("verdict") == VERDICT_SKIP and self._may_skip(
+                author_id, may_silence
+            ):
                 # Она решила промолчать. Её решение — не для главного
                 # собеседника: с ним молчание обижает сильнее ответа.
                 log.info("Она решила промолчать: %s", context.thought[:120])
                 await stream.finish(text="")
-                return stream
+                return False
+        return True
 
+    async def _turn_generate(
+        self,
+        work: _TurnWork,
+        stream: DialogueStream,
+        *,
+        owner: bool,
+    ) -> bool:
+        """Шаг 3: модель (текст -> инструмент -> текст, но не бесконечно).
+
+        False — модель не ответила, отказ уже отправлен в поток.
+        """
+        state = work.state
+        now = work.now
+        conversation = work.conversation
         system_prompt = self._system_prompt_now()
         messages = build_messages(
             system_prompt,
-            context,
-            model_text,
+            work.context,
+            work.model_text,
             self.config.persona.history_window,
-            image=image,
+            image=work.image,
         )
+        work.messages = messages
 
-        # 3. модель (текст -> инструмент -> текст, но не бесконечно)
         tool_notes: list[str] = []
         text = ""
         last_call: str = ""
         for attempt in range(self._tool_rounds):
             try:
                 text = await self._stream_text(
-                    messages, conversation, stream, require_vision=bool(image)
+                    messages, conversation, stream, require_vision=bool(work.image)
                 )
             except LLMError as exc:
                 # Модель недоступна — это не повод ронять запрос: она честно говорит,
@@ -1692,14 +1801,14 @@ class Dialogue:
                 # снять и отправить можно механически. Отказ выглядел бы
                 # как беспомощность там, где дело делается без модели.
                 if owner and await self._screenshot_on_request(
-                    channel, chat_id, user_text, stream, state
+                    work.channel, work.chat_id, work.user_text, stream, state
                 ):
-                    return stream
+                    return False
                 reply = self._unavailable_text(exc)
                 await stream.fail(reply)
                 # Провал модели — не её реплика. В историю он не попадает:
                 # иначе она потом помнит отказ как свои слова и злится на него.
-                return stream
+                return False
             call = self.parse_tool_call(text)
             if not call:
                 break
@@ -1709,7 +1818,9 @@ class Dialogue:
                 # узнать, что действие не сделано: иначе она скажет «готово»,
                 # и это будет ложь о том, чего не было.
                 log.info("Модель позвала инструмент '%s', а инструментов нет", name)
-                tool_notes.append(f"{name}: инструментов сейчас нет — действие не выполнено")
+                tool_notes.append(
+                    f"{name}: инструментов сейчас нет — действие не выполнено"
+                )
                 break
             signature = f"{name}:{_call_signature(args)}"
             if signature == last_call:
@@ -1729,16 +1840,21 @@ class Dialogue:
             if attempt == self._tool_rounds - 1:
                 # Хватит действий. Последний круг — только слова, иначе она
                 # так и не ответит, а пользователю улетит служебный JSON.
-                log.info("Модель на третьем круге всё ещё просит инструмент '%s' — отвечаю текстом", name)
+                log.info(
+                    "Модель на третьем круге всё ещё просит инструмент '%s' — отвечаю текстом",
+                    name,
+                )
                 break
             await stream.emit("tool_call", tool=name, args=args)
             result = await self.gateway.execute(
                 name,
                 args,
-                channel=channel,
+                channel=work.channel,
                 # Его слова — разрешение на действие.
-                user_request=await run_db(self._user_request, channel, chat_id),
-                ctx=self._tool_context(channel, chat_id),
+                user_request=await run_db(
+                    self._user_request, work.channel, work.chat_id
+                ),
+                ctx=self._tool_context(work.channel, work.chat_id),
             )
             await stream.emit("tool_result", tool=name, result=result.to_dict())
             # Дело сделано — тема, которая «не отпускала», закрыта. Проверяем
@@ -1747,7 +1863,7 @@ class Dialogue:
             if (
                 getattr(result, "ok", False)
                 and state.rumination
-                and any(cue in user_text.lower() for cue in _ACTION_CUES)
+                and any(cue in work.user_text.lower() for cue in _ACTION_CUES)
             ):
                 state = self.emotions.release_rumination(
                     state, reason="действие выполнено", now=now
@@ -1756,7 +1872,11 @@ class Dialogue:
                 await run_db(
                     self.emotions.log, self.conn, state, context="действие выполнено"
                 )
-            if name == "emotions.read" and isinstance(result.value, dict) and result.value.get("ok"):
+            if (
+                name == "emotions.read"
+                and isinstance(result.value, dict)
+                and result.value.get("ok")
+            ):
                 # Прочитанные чужие чувства её слегка задевают: не сильно, но задевают.
                 dominant = result.value.get("dominant") or {}
                 label = str(dominant.get("emotion") or "")
@@ -1777,7 +1897,11 @@ class Dialogue:
                         state,
                         context="прочитала чужие чувства",
                     )
-            if name == "memory.retract" and isinstance(result.value, dict) and result.value.get("ok"):
+            if (
+                name == "memory.retract"
+                and isinstance(result.value, dict)
+                and result.value.get("ok")
+            ):
                 # Узнать, что её прежнее знание было ложным, — тоже событие: стыдно,
                 # что держалась за неправду, и легче, что правда на месте.
                 importance = float(result.value.get("importance") or 0.6)
@@ -1792,7 +1916,10 @@ class Dialogue:
                 )
                 await run_db(self.emotions.save, self.conn, state)
                 await run_db(
-                    self.emotions.log, self.conn, state, context="перекрыла ложный факт"
+                    self.emotions.log,
+                    self.conn,
+                    state,
+                    context="перекрыла ложный факт",
                 )
             # Что она видит после действия: новости целиком, а не обрывок.
             # Раньше здесь обрезалось до 400 знаков, и заголовок новости
@@ -1806,6 +1933,11 @@ class Dialogue:
                 *messages,
                 {"role": "user", "content": self._tool_hint(tool_notes, strict=last_round)},
             ]
+        work.state = state
+        work.tool_notes = tool_notes
+        # История хода выросла на подсказки инструментов: дальше её видят
+        # проверка имён и проверка русского текста.
+        work.messages = messages
 
         if self.parse_tool_call(text) or NATIVE_TOOL_MARKERS.search(text or ""):
             # Модель до последнего круга просит инструменты и так и не сказала
@@ -1824,11 +1956,17 @@ class Dialogue:
             except LLMError as exc:
                 log.warning("Диалог: не вышло добиться слов: %s", exc)
                 final = ""
-            if final and not self.parse_tool_call(final) and not NATIVE_TOOL_MARKERS.search(final):
+            if (
+                final
+                and not self.parse_tool_call(final)
+                and not NATIVE_TOOL_MARKERS.search(final)
+            ):
                 text = final
             else:
                 # Служебный мусор не показываем: вместо него — честная фраза.
-                log.info("Вместо реплики пришёл вызов инструмента — заменяю на обычные слова")
+                log.info(
+                    "Вместо реплики пришёл вызов инструмента — заменяю на обычные слова"
+                )
                 text = self._no_words_text()
         # Основная модель диалога иногда отказывается говорить на взрослую
         # тему, хотя запасная её держит. Переключаемся только на таком
@@ -1838,7 +1976,9 @@ class Dialogue:
         # описание, которое осталось в истории хода. Если зрение само
         # отказалось описывать детали, маркеров в описании может не быть —
         # тогда взрослость видна по самому отказу («это эротика»).
-        adult_turn = is_adult_content(history_text or user_text) or is_adult_content(text)
+        adult_turn = is_adult_content(work.history_text or work.user_text) or (
+            is_adult_content(text)
+        )
         adult_alias = self._adult_fallback_alias()
         if text and adult_alias and is_refusal(text) and adult_turn:
             log.info(
@@ -1851,7 +1991,11 @@ class Dialogue:
             except LLMError as exc:
                 log.warning("Диалог: запасная модель тоже не ответила: %s", exc)
             else:
-                if alternate and not is_refusal(alternate) and not self.parse_tool_call(alternate):
+                if (
+                    alternate
+                    and not is_refusal(alternate)
+                    and not self.parse_tool_call(alternate)
+                ):
                     text = alternate
                     self._turn_model = adult_alias
         # Проверка имён перед отправкой: выдуманный сервер или канал уходит
@@ -1861,21 +2005,27 @@ class Dialogue:
             text = self._no_names_text()
         if not text:
             text = "…"
+        work.text = text
+        return True
 
-        # 4. выражение: убираем повторы, режем длину
+    async def _turn_express(self, work: _TurnWork, stream: DialogueStream) -> None:
+        """Шаг 4: выражение (убираем повторы, режем длину) и запись реплики."""
+        state = work.state
         recent = [
             row["text"]
             for row in await run_db(
                 recent_messages,
                 self.conn,
-                channel,
-                chat_id,
+                work.channel,
+                work.chat_id,
                 limit=self.config.expression.anti_repeat_window,
             )
             if row["role"] == "her"
         ]
-        text = self.clean_tool_markup(text)
-        text = await self._russian_reply(text, messages, conversation, user_text)
+        text = self.clean_tool_markup(work.text)
+        text = await self._russian_reply(
+            text, work.messages, work.conversation, work.user_text
+        )
         text = anti_repeat(
             limit_length(clean_chat_text(text), state, self.config.expression),
             recent,
@@ -1885,20 +2035,25 @@ class Dialogue:
         # 4а. Ответ, почти такой же, как только что: не отправляем второй раз.
         # Бывает: человек написал несколько сообщений подряд, она отвечает на
         # каждое — и второй ответ повторяет первый. Человеку это лишнее.
-        if await run_db(_duplicate_reply, self.conn, channel, chat_id, text):
+        if await run_db(
+            _duplicate_reply, self.conn, work.channel, work.chat_id, text
+        ):
             log.info("Ответ повторяет предыдущий — второй раз не отправляю")
             await stream.finish(text="", emotion=state.as_dict())
-            return stream
+            return
 
         # 5. сохраняем её реплику вместе с состоянием в момент произнесения
-        await run_db(self._remember_reply, channel, chat_id, text, state)
-        await stream.finish(text=text, emotion=state.as_dict(), model=self._turn_model)
+        await run_db(
+            self._remember_reply, work.channel, work.chat_id, text, state
+        )
+        await stream.finish(
+            text=text, emotion=state.as_dict(), model=self._turn_model
+        )
 
         # факты достаём после ответа: диалог не должен ждать модельную обработку
-        facts = await self.maybe_extract_facts(channel, chat_id)
+        facts = await self.maybe_extract_facts(work.channel, work.chat_id)
         if facts:
             await stream.emit("facts", facts=facts)
-        return stream
 
     def _adult_fallback_alias(self) -> str:
         """Модель, которой переспрашивают взрослую тему после отказа.

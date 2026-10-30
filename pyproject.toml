@@ -15,9 +15,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-channels = [
-    "aiogram>=3.13",
-]
 machine = [
     "psutil>=6.0",
     "pywin32>=306; sys_platform == 'win32'",

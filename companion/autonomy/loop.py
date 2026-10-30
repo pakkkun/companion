@@ -1142,20 +1142,10 @@ class AutonomyLoop:
             "wrote_first": wrote,
             "thought": thought.get("thought", False),
         }
-        phase = lifecycle["phase"]
 
-        if phase == Phase.AWAKE.value:
-            return {**lifecycle, "acted": False, "reason": "идёт разговор"}
-        if phase == Phase.ASLEEP.value and not force:
-            return {**lifecycle, "acted": False, "reason": lifecycle["sleep_reason"] or "спит"}
-        if self.budget_left() <= 0 and not force:
-            return {**lifecycle, "acted": False, "reason": "бюджет часа исчерпан"}
-        if not around and not force:
-            # Его нет рядом: она отдыхает. Думать — да, но только когда дневник
-            # давно не тронут: остальное можно сделать, когда он вернётся.
-            duty = self.duty()
-            if not duty or duty.get("tool") != "self.reflect":
-                return {**lifecycle, "acted": False, "reason": "он отошёл, она отдыхает"}
+        paused = self._tick_pause(lifecycle, force=force, around=around)
+        if paused is not None:
+            return paused
 
         noticed = await self._notice(around=around)
         log.info(
@@ -1187,35 +1177,9 @@ class AutonomyLoop:
             return result
 
         plan = await self.decide()
-        action = str(plan.get("action", "ничего")).lower().strip()
-        detail = str(plan.get("detail", ""))[:PLAN_DETAIL_LIMIT]
-        next_step = str(plan.get("next_step", ""))[:300]
-        tool = ACTION_TO_TOOL.get(action, "")
-        if not tool and action:
-            # Модель может ответить «почитать что-нибудь» или «выпить чай».
-            # Первое — это действие, второе — нет: умеем мы не всё.
-            for known, known_tool in ACTION_TO_TOOL.items():
-                if known and known in action and known_tool:
-                    tool = known_tool
-                    break
-        if tool and tool not in self.allowed:
-            tool = ""
-            plan = {**plan, "action": "ничего", "detail": f"{action} запрещено политикой"}
-
-        # Долг сильнее «почитать новости»: пока есть незакрытое дело, она им и занята.
-        # Но если она прямо решила ничего не делать — это её право, долг её не отменяет.
+        action, detail, next_step, tool, plan = self._plan_action(plan)
         duty = self.duty()
-        if (
-            duty
-            and duty["tool"] in self.allowed
-            and tool != duty["tool"]
-            and action != "ничего"
-        ):
-            log.info("Автономия: тянет долг — %s", duty["why"])
-            action = duty["action"]
-            tool = duty["tool"]
-            detail = duty["detail"]
-            plan = {**plan, "action": action, "detail": detail, "mood": "решимость"}
+        action, detail, tool, plan = self._apply_duty(plan, action, detail, tool, duty)
         if not tool:
             result.update(
                 {**lifecycle, "acted": False, "reason": "решила ничего не делать", "plan": plan}
@@ -1239,6 +1203,105 @@ class AutonomyLoop:
             else 0,
             next_step=next_step,
         )
+        return await self._tick_act(
+            tool=tool,
+            args=args,
+            plan=plan,
+            action=action,
+            detail=detail,
+            lifecycle=lifecycle,
+            result=result,
+        )
+
+    def _tick_pause(
+        self,
+        lifecycle: dict[str, Any],
+        *,
+        force: bool,
+        around: bool,
+    ) -> dict[str, Any] | None:
+        """Сейчас работать нельзя: разговор, сон, бюджет или его отсутствие.
+
+        None — тик продолжается.
+        """
+        phase = lifecycle["phase"]
+        if phase == Phase.AWAKE.value:
+            return {**lifecycle, "acted": False, "reason": "идёт разговор"}
+        if phase == Phase.ASLEEP.value and not force:
+            return {**lifecycle, "acted": False, "reason": lifecycle["sleep_reason"] or "спит"}
+        if self.budget_left() <= 0 and not force:
+            return {**lifecycle, "acted": False, "reason": "бюджет часа исчерпан"}
+        if not around and not force:
+            # Его нет рядом: она отдыхает. Думать — да, но только когда дневник
+            # давно не тронут: остальное можно сделать, когда он вернётся.
+            duty = self.duty()
+            if not duty or duty.get("tool") != "self.reflect":
+                return {**lifecycle, "acted": False, "reason": "он отошёл, она отдыхает"}
+        return None
+
+    def _plan_action(
+        self,
+        plan: dict[str, Any],
+    ) -> tuple[str, str, str, str, dict[str, Any]]:
+        """Что она надумала: действие, деталь, следующий шаг и инструмент.
+
+        Модель отвечает словами, а инструмент выбирается по ним: незнакомое
+        действие означает «ничего».
+        """
+        action = str(plan.get("action", "ничего")).lower().strip()
+        detail = str(plan.get("detail", ""))[:PLAN_DETAIL_LIMIT]
+        next_step = str(plan.get("next_step", ""))[:300]
+        tool = ACTION_TO_TOOL.get(action, "")
+        if not tool and action:
+            # Модель может ответить «почитать что-нибудь» или «выпить чай».
+            # Первое — это действие, второе — нет: умеем мы не всё.
+            for known, known_tool in ACTION_TO_TOOL.items():
+                if known and known in action and known_tool:
+                    tool = known_tool
+                    break
+        if tool and tool not in self.allowed:
+            tool = ""
+            plan = {**plan, "action": "ничего", "detail": f"{action} запрещено политикой"}
+        return action, detail, next_step, tool, plan
+
+    def _apply_duty(
+        self,
+        plan: dict[str, Any],
+        action: str,
+        detail: str,
+        tool: str,
+        duty: dict[str, Any] | None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        """Долг сильнее «почитать новости»: пока есть незакрытое дело, она им занята.
+
+        Но если она прямо решила ничего не делать — это её право, долг его
+        не отменяет.
+        """
+        if (
+            duty
+            and duty["tool"] in self.allowed
+            and tool != duty["tool"]
+            and action != "ничего"
+        ):
+            log.info("Автономия: тянет долг — %s", duty["why"])
+            action = duty["action"]
+            tool = duty["tool"]
+            detail = duty["detail"]
+            plan = {**plan, "action": action, "detail": detail, "mood": "решимость"}
+        return action, detail, tool, plan
+
+    async def _tick_act(
+        self,
+        *,
+        tool: str,
+        args: dict[str, Any],
+        plan: dict[str, Any],
+        action: str,
+        detail: str,
+        lifecycle: dict[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Выполнить выбранное действие и описать, что из этого вышло."""
         if tool == "canvas.draw":
             # Рисование: штрихи придумывает модель, а на холст их кладёт
             # программа. Без плана инструмент отвечал «нет ни одного штриха».
@@ -1314,10 +1377,10 @@ class AutonomyLoop:
             return result
         tool_result = await do_activity(
             tool,
-                self.gateway,
-                self.conn,
-                args=args,
-                ctx=self._tool_ctx(),
+            self.gateway,
+            self.conn,
+            args=args,
+            ctx=self._tool_ctx(),
         )
         result.update(
             {

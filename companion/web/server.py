@@ -81,7 +81,9 @@ def _panel_version() -> str:
     даже тогда, когда старая лежит в кэше.
     """
     stamp = 0
-    for name in ("index.html", "app.js", "style.css"):
+    names = ["index.html", "style.css"]
+    names += sorted(path.name for path in STATIC_DIR.glob("*.js"))
+    for name in names:
         try:
             stamp = max(stamp, int((STATIC_DIR / name).stat().st_mtime))
         except OSError:
