@@ -84,6 +84,21 @@ def _evidence_text(value: Any) -> str:
     return str(value)[:20000].strip()
 
 
+def _mentions(text: str, words: tuple[str, ...]) -> bool:
+    """Есть ли в тексте слово без отрицания перед ним.
+
+    «не отправь» — это запрет, а не разрешение, поэтому каждое вхождение
+    проверяется отдельно.
+    """
+    for word in words:
+        start = text.find(word)
+        while start != -1:
+            if not _has_negation(text, start):
+                return True
+            start = text.find(word, start + 1)
+    return False
+
+
 @dataclass
 class ToolResult:
     ok: bool
@@ -125,6 +140,10 @@ class ToolGateway:
         # Инструменты, которые выполняются только по его словам: инструмент ->
         # слова, которыми он мог их разрешить.
         self.verbal_rules: dict[str, tuple[str, ...]] = {}
+        # Группы слов, где нужна хотя бы одна из каждой: «отправь» вместе с
+        # «снимок». Одного «отправь» мало — иначе «отправь файл» разрешило бы
+        # отправку снимка экрана.
+        self.verbal_groups: dict[str, tuple[tuple[str, ...], ...]] = {}
         for item in approval.get("verbal_authorization") or []:
             if not isinstance(item, dict):
                 continue
@@ -132,8 +151,17 @@ class ToolGateway:
             words = tuple(
                 str(word).strip().lower() for word in (item.get("words") or []) if str(word).strip()
             )
-            if tool_name and words:
+            groups: list[tuple[str, ...]] = []
+            for group in item.get("words_all") or []:
+                values = tuple(
+                    str(word).strip().lower() for word in (group or []) if str(word).strip()
+                )
+                if values:
+                    groups.append(values)
+            if tool_name and (words or groups):
                 self.verbal_rules[tool_name] = words
+                if groups:
+                    self.verbal_groups[tool_name] = tuple(groups)
         self.verbal_window_minutes = float(approval.get("window_minutes", 15) or 15)
 
         fs = policy.get("filesystem") or {}
@@ -321,20 +349,25 @@ class ToolGateway:
 
         Отрицание считается отрицанием: «не запускай» и «не нажимай» не
         разрешают ничего, хотя и содержат нужное слово.
+
+        Инструмент может требовать и действия, и предмета: «отправь» плюс
+        «снимок». Одного слова о действии мало, иначе «отправь файл» вдруг
+        разрешило бы отправку снимка экрана.
         """
         words = self.verbal_rules.get(name)
-        if not words:
+        groups = self.verbal_groups.get(name)
+        if not words and not groups:
             return True, ""
+        reason = f"«{name}» — только если он сам попросит"
         text = " ".join(str(user_request or "").lower().split())
         if not text:
-            return False, f"«{name}» — только если он сам попросит"
-        for word in words:
-            start = text.find(word)
-            while start != -1:
-                if not _has_negation(text, start):
-                    return True, ""
-                start = text.find(word, start + 1)
-        return False, f"«{name}» — только если он сам попросит"
+            return False, reason
+        if words and not _mentions(text, words):
+            return False, reason
+        for group in groups or ():
+            if not _mentions(text, group):
+                return False, reason
+        return True, ""
 
     # --- исполнение ----------------------------------------------------------
 

@@ -1631,7 +1631,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "forbidden": gateway.forbidden,
             # Кнопок подтверждения нет: разрешение дают его слова.
             "verbal_rules": [
-                {"tool": name, "words": list(words)}
+                {
+                    "tool": name,
+                    "words": list(words),
+                    "words_all": [
+                        list(group) for group in gateway.verbal_groups.get(name, ())
+                    ],
+                }
                 for name, words in sorted(gateway.verbal_rules.items())
             ],
             "audit": gateway.audit_log(limit=40),
@@ -1788,9 +1794,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 db_ok = False
                 log.warning("Счётчики в БД не прочитались: %s", exc)
         started = float(state.get("started_at") or SERVICE_STARTED_AT)
-        from ..machine import privacy
+        from ..machine import direct_send, privacy
 
         privacy_settings = privacy.default_settings()
+        direct_send_settings = direct_send.settings_from_policy(cfg.tool_policy)
         payload: dict[str, Any] = {
             "status": "starting" if conn is None else ("ok" if db_ok else "degraded"),
             "version": __version__,
@@ -1809,6 +1816,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "mask": privacy_settings.mask,
                 "refuse": privacy_settings.refuse,
                 "private_labels": [rule.label for rule in privacy_settings.rules],
+            },
+            # Прямая отправка снимка в Discord мимо модели: файл уходит, а
+            # содержимое она не видит.
+            "direct_send": {
+                "enabled": direct_send_settings.active(),
+                "mask": direct_send_settings.mask,
+                "folder": direct_send_settings.folder,
             },
         }
         return JSONResponse(payload)

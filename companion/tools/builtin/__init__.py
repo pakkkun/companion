@@ -3604,6 +3604,60 @@ def _register_screen(registry: Registry) -> None:
         return result
 
     @registry.tool(
+        "screen.send",
+        "Отправить снимок всего экрана в Discord, не видя его самого: файл "
+        "уходит в беседу сразу, а ты получаешь только подтверждение. "
+        "Содержимое снимка тебе не показывают — не описывай его и не выдумывай.",
+        {
+            "type": "object",
+            "properties": {
+                "caption": {
+                    "type": "string",
+                    "description": "подпись к снимку (необязательно)",
+                },
+                "friend": {
+                    "type": "string",
+                    "description": "имя беседы или друга; пусто — его личка",
+                },
+                "server": {
+                    "type": "string",
+                    "description": "сервер Discord (если снимок идёт в канал сервера)",
+                },
+                "channel": {
+                    "type": "string",
+                    "description": "канал сервера",
+                },
+            },
+        },
+        policy=WRITE,
+        cooldown_s=10.0,
+    )
+    async def screen_send(
+        caption: str = "",
+        friend: str = "",
+        server: str = "",
+        channel: str = "",
+        conn: Any = None,
+        ctx: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        from ...config import load_config
+        from ...machine import direct_send
+
+        context = ctx or {}
+        config = load_config()
+        policy = context.get("policy") or config.tool_policy
+        return await direct_send.send_screen(
+            context.get("discord"),
+            root=config.root,
+            policy=policy,
+            caption=caption,
+            friend=friend,
+            server=server,
+            channel=channel,
+        )
+
+    @registry.tool(
         "image.parts",
         "Разложить картинку на части: персонаж, место, стиль, предмет, "
         "интерфейс. Каждая часть сохраняется отдельной картинкой и может "

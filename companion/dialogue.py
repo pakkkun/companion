@@ -1160,29 +1160,21 @@ class Dialogue:
             return False
         ctx = self._tool_context(channel, chat_id)
         request = self._user_request(channel, chat_id)
-        shot = await self.gateway.execute(
-            "screen.capture", {}, channel=channel, user_request=request, ctx=ctx
-        )
-        await stream.emit("tool_call", tool="screen.capture", args={})
-        await stream.emit("tool_result", tool="screen.capture", result=shot.to_dict())
-        shot_value = shot.value if isinstance(shot.value, dict) else {}
-        image = str(shot_value.get("image") or "") if shot.ok else ""
-        if not image:
-            log.info("Снимок по его просьбе не вышел: %s", shot.reason or shot_value.get("reason"))
-            return False
+        # Снимок уходит в Discord мимо модели: содержимое она не видит, а
+        # файл после отправки удаляется.
         sent = await self.gateway.execute(
-            "discord.send_file",
-            {"path": image, "caption": "вот, как сейчас выглядит экран"},
+            "screen.send",
+            {"caption": "вот, как сейчас выглядит экран"},
             channel=channel,
             user_request=request,
             ctx=ctx,
         )
-        await stream.emit("tool_call", tool="discord.send_file", args={"path": image})
-        await stream.emit("tool_result", tool="discord.send_file", result=sent.to_dict())
+        await stream.emit("tool_call", tool="screen.send", args={})
+        await stream.emit("tool_result", tool="screen.send", result=sent.to_dict())
         sent_value = sent.value if isinstance(sent.value, dict) else {}
-        if not sent.ok or not sent_value.get("ok"):
+        if not sent.ok or not sent_value.get("ok") or not sent_value.get("sent"):
             log.info(
-                "Снимок снят, но не отправлен: %s", sent.reason or sent_value.get("reason")
+                "Снимок по его просьбе не ушёл: %s", sent.reason or sent_value.get("reason")
             )
             return False
         text = "вот, как сейчас выглядит экран"

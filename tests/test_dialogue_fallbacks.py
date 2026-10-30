@@ -121,10 +121,10 @@ class _FakeGateway:
         ctx: dict | None = None,
     ) -> ToolResult:
         self.calls.append((name, dict(args)))
-        if name == "screen.capture":
-            return ToolResult(ok=True, value={"ok": True, "image": self.image})
-        if name == "discord.send_file":
-            return ToolResult(ok=True, value={"ok": True, "id": "1"})
+        if name == "screen.send":
+            # Снимок уходит в Discord мимо модели: она получает только
+            # метаданные, а не путь к файлу.
+            return ToolResult(ok=True, value={"ok": True, "sent": True, "bytes": 1024})
         return ToolResult(ok=False, reason=f"нет такого инструмента: {name}")
 
 
@@ -178,10 +178,12 @@ async def test_screenshot_goes_out_when_models_are_down(db: sqlite3.Connection, 
         owner=True,
     )
 
-    assert [name for name, _ in gateway.calls] == ["screen.capture", "discord.send_file"]
-    _, args = gateway.calls[1]
-    assert args["path"] == gateway.image
+    # Снимок уходит одним шагом: снять и отправить мимо модели.
+    assert [name for name, _ in gateway.calls] == ["screen.send"]
+    _, args = gateway.calls[0]
     assert args["caption"]
+    # Пути к файлу в аргументах нет: содержимое через неё не проходит.
+    assert "path" not in args
     # Текста-извинения нет: вместо него — файл с подписью.
     assert stream.final_text == ""
     # И в истории хода она помнит, что отправила снимок.

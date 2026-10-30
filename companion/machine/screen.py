@@ -494,6 +494,7 @@ def capture_screen(
     max_width: int = 0,
     primary: bool = False,
     region: tuple[int, int, int, int] | None = None,
+    mask: bool = True,
 ) -> Path | None:
     """Снимок экрана в PNG. None — если снимок не получился.
 
@@ -511,6 +512,11 @@ def capture_screen(
     Личные окна (почта, диск, Discord) на кадре закрываются чёрным до
     сохранения: в модель и в OCR уходит уже закрытый кадр. Если закрыть не
     вышло — снимка не будет вовсе.
+
+    mask=False — кадр без закрытия личных окон. Этот путь нужен только для
+    прямой отправки снимка в Discord мимо модели (companion/machine/
+    direct_send.py): там содержимое она не видит, а закрывать личные окна —
+    решение пользователя, и оно лежит в политике.
     """
     global _capture_scale, _capture_origin, _grab_pixels
     if not IS_WINDOWS:
@@ -535,7 +541,7 @@ def capture_screen(
     else:
         _capture_origin = None
         _remember_scale(dest)
-    if not _privacy_mask(dest, region=region, primary=primary):
+    if mask and not _privacy_mask(dest, region=region, primary=primary):
         # Кадр остался незакрытым: отправлять его нельзя, и на диске он тоже
         # лишний — из data/screenshots файлы уходят в Discord по прямой просьбе.
         try:
@@ -544,6 +550,11 @@ def capture_screen(
             pass
         return None
     return dest
+
+
+def image_size(path: Path | str) -> tuple[int, int]:
+    """Размер картинки в пикселях: (ширина, высота). (0, 0) — если не прочитать."""
+    return _png_size(Path(path))
 
 
 def prune_screenshots(folder: Path, *, keep: int = 40) -> int:
@@ -787,6 +798,7 @@ __all__ = [
     "clipboard_text",
     "find_window",
     "foreground_window",
+    "image_size",
     "list_windows",
     "screen_size",
     "virtual_screen",
