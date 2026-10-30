@@ -513,6 +513,12 @@ async def _probe_loop(conn: sqlite3.Connection, router: Router) -> None:
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
+    # Правила приватности зрения: в личные окна (почта, диск, Discord) она не
+    # смотрит, а на кадре они закрываются чёрным. Ставим при старте, чтобы
+    # правило работало во всех путях к снимку сразу.
+    from ..machine import privacy
+
+    privacy.apply_policy(cfg.tool_policy)
     state: dict[str, Any] = {
         "conn": None,
         "dialogue": None,
@@ -1782,6 +1788,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 db_ok = False
                 log.warning("Счётчики в БД не прочитались: %s", exc)
         started = float(state.get("started_at") or SERVICE_STARTED_AT)
+        from ..machine import privacy
+
+        privacy_settings = privacy.default_settings()
         payload: dict[str, Any] = {
             "status": "starting" if conn is None else ("ok" if db_ok else "degraded"),
             "version": __version__,
@@ -1793,6 +1802,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "clip": _clip_status(),
             "ocr": _ocr_status(),
             "roles": router.role_stats() if router is not None else {},
+            # Приватность зрения: какие окна она не видит. Названия окон
+            # здесь не показываются — они и есть личное.
+            "privacy": {
+                "enabled": privacy_settings.active(),
+                "mask": privacy_settings.mask,
+                "refuse": privacy_settings.refuse,
+                "private_labels": [rule.label for rule in privacy_settings.rules],
+            },
         }
         return JSONResponse(payload)
 

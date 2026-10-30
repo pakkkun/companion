@@ -133,13 +133,21 @@ def name_parts(title: str) -> list[str]:
 
 
 def known_windows() -> list[str]:
-    """Названия открытых окон и их части: настоящие, а не прочитанные с картинки."""
+    """Названия открытых окон и их части: настоящие, а не прочитанные с картинки.
+
+    Личные окна (почта, диск, Discord) в список не попадают: их названия
+    модели видеть нельзя, как и содержимое.
+    """
+    from . import privacy
     from .screen import list_windows
 
+    settings = privacy.default_settings()
     out: list[str] = []
     for item in list_windows(limit=20):
         title = str(item.get("title") or "").strip()
         if not title:
+            continue
+        if privacy.is_private_title(title, settings):
             continue
         out.append(title)
         out.extend(name_parts(title))

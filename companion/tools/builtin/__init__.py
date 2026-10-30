@@ -3211,6 +3211,7 @@ def _register_screen(registry: Registry) -> None:
     async def screen_look(
         question: str = "", window: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
+        from ...machine import privacy
         from ...machine.screen import (
             active_window_region,
             capture_scale,
@@ -3258,6 +3259,10 @@ def _register_screen(registry: Registry) -> None:
                     region, window_title = active
                 else:
                     wide = True
+        denied = privacy.refusal_reason(region=region, title=window_title)
+        if denied:
+            # Личное окно: туда не смотрим, даже по прямой просьбе.
+            return {"ok": False, "reason": denied}
         path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
@@ -3270,6 +3275,12 @@ def _register_screen(registry: Registry) -> None:
         # Про людей — тоже всегда: без одежды описание кадра молчит о том,
         # что персонаж почти голый.
         ask = f"{ask}\n\n{READ_SCREEN_RULES}\n\n{PEOPLE_RULES}"
+        if privacy.last_masked():
+            ask += (
+                "\n\nЧасть кадра закрыта чёрным: там личное окно, его содержимое "
+                "тебе не показывают. Про этот кусок ничего не говори и не "
+                "выдумывай, что там было."
+            )
         # Текст с экрана читает движок OCR: он не понимает картинку, но буквы
         # достаёт одинаково. Слова от него — настоящие, а всё, чего в списке
         # нет, модель не видела.
@@ -3372,7 +3383,12 @@ def _register_screen(registry: Registry) -> None:
             "suspects": suspects,
             # Заголовки открытых окон — настоящие данные. Ими она отвечает
             # на вопрос «что у тебя открыто», не додумывая по мелкой картинке.
-            "windows": [str(item.get("title") or "") for item in list_windows(limit=12)],
+            # Личные окна в список не попадают: их названия — тоже личное.
+            "windows": [
+                str(item.get("title") or "")
+                for item in list_windows(limit=12)
+                if not privacy.is_private_title(str(item.get("title") or ""))
+            ],
         }
         # Кадр разбирается на части: в игре или программе может быть сразу
         # персонаж, место и стиль, и каждому нужен свой образ.
@@ -3415,6 +3431,7 @@ def _register_screen(registry: Registry) -> None:
         window: str = "", conn: Any = None, ctx: Any = None, **_: Any
     ) -> dict[str, Any]:
         from ...llm.router import VisionRefused
+        from ...machine import privacy
         from ...machine.screen import (
             active_window_region,
             capture_screen,
@@ -3447,6 +3464,9 @@ def _register_screen(registry: Registry) -> None:
             if active is not None:
                 region, window_title = active
 
+        denied = privacy.refusal_reason(region=region, title=window_title)
+        if denied:
+            return {"ok": False, "reason": denied}
         path = capture_screen(shot_path(SCREENSHOT_DIR, "scene"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
@@ -3459,6 +3479,11 @@ def _register_screen(registry: Registry) -> None:
             "могло случиться то, что на кадре. Сцена — вымысел, а не факт. "
             "Раздели ответ строками «ОПИСАНИЕ:» и «СЦЕНА:»."
         )
+        if privacy.last_masked():
+            ask += (
+                "\n\nЧасть кадра закрыта чёрным: там личное окно, его содержимое "
+                "тебе не показывают. Про этот кусок ничего не говори."
+            )
         if window_title:
             ask += f"\n\nЭто снимок окна «{window_title}»."
         try:
@@ -3528,6 +3553,7 @@ def _register_screen(registry: Registry) -> None:
         ctx: Any = None,
         **_: Any,
     ) -> dict[str, Any]:
+        from ...machine import privacy
         from ...machine.screen import (
             capture_screen,
             find_window,
@@ -3564,6 +3590,9 @@ def _register_screen(registry: Registry) -> None:
             if x1 - x0 < 8 or y1 - y0 < 8:
                 return {"ok": False, "reason": "обрезать нечего: кусок слишком мал"}
             region = (x0, y0, x1 - x0, y1 - y0)
+        denied = privacy.refusal_reason(region=region, title=title)
+        if denied:
+            return {"ok": False, "reason": denied}
         path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
@@ -3720,9 +3749,14 @@ def _register_screen(registry: Registry) -> None:
         policy=READ,
     )
     async def apps_windows(conn: Any = None, **_: Any) -> dict[str, Any]:
+        from ...machine import privacy
         from ...machine.screen import list_windows
 
-        windows = list_windows(limit=20)
+        windows = [
+            item
+            for item in list_windows(limit=20)
+            if not privacy.is_private_title(str(item.get("title") or ""))
+        ]
         return {
             "ok": True,
             "count": len(windows),

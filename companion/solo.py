@@ -353,6 +353,7 @@ class SoloChat:
         всего рабочего стола модель уменьшает, мелкий текст рассыпается, и
         она читает его по-разному — или додумывает.
         """
+        from .machine import privacy
         from .machine.screen import (
             READ_SCREEN_RULES,
             active_window_region,
@@ -367,6 +368,10 @@ class SoloChat:
         active = active_window_region()
         if active is not None:
             region, window_title = active
+        denied = privacy.refusal_reason(region=region, title=window_title)
+        if denied:
+            # Личное окно: даже наедине с собой она туда не смотрит.
+            return {"ok": False, "reason": denied}
         path = capture_screen(shot_path(SCREENSHOT_DIR, "shot"), region=region)
         if path is None:
             return {"ok": False, "reason": "снимок не получился"}
@@ -376,6 +381,11 @@ class SoloChat:
             "что видно в них и на что это похоже."
         )
         ask = f"{ask}\n\n{READ_SCREEN_RULES}"
+        if privacy.last_masked():
+            ask += (
+                "\n\nЧасть кадра закрыта чёрным: там личное окно, его содержимое "
+                "тебе не показывают. Про этот кусок ничего не говори."
+            )
         if window_title:
             ask += f"\n\nЭто снимок окна «{window_title}» в натуральную величину."
         else:

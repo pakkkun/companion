@@ -105,6 +105,56 @@ machine_observation:
     - recent_files
   watched_processes: []
   poll_seconds: 30
+  # Личные окна: сюда она не смотрит. Если такое окно просто видно на экране
+  # рядом с работой, его область закрывается чёрным до того, как кадр уйдёт
+  # в модель; закрыть не вышло — снимка не будет вовсе.
+  # Это политика наблюдения, а не настройка модели: ослабить её изнутри нельзя.
+  private_windows:
+    enabled: true
+    # Закрывать ли личные окна на кадре.
+    mask: true
+    # Не отправлять кадр вовсе, если личное окно занимает его целиком.
+    refuse: true
+    # Доля кадра, закрытая личным окном, при которой снимка не будет.
+    cover_ratio: 0.8
+    rules:
+      # Почта, диск и остальные сервисы Google: там личное.
+      - label: Google
+        title_contains:
+          - gmail
+          - mail.google.com
+          - google диск
+          - google drive
+          - drive.google
+          - docs.google
+          - google документы
+          - google photos
+          - google фото
+          - google calendar
+          - google календарь
+          - google maps
+          - google карты
+          - google поиск
+          - google search
+          - google аккаунт
+          - google account
+          - myaccount.google
+          - accounts.google
+        processes:
+          - chrome.exe
+          - msedge.exe
+          - firefox.exe
+          - opera.exe
+      # Discord: переписки с людьми.
+      - label: Discord
+        title_contains:
+          - discord
+        processes:
+          - discord.exe
+          - chrome.exe
+          - msedge.exe
+          - firefox.exe
+          - opera.exe
 
 machine_control:
   # Управление компьютером по прямой просьбе человека: переключить окно,

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..llm.router import VisionRefused, VisionResult
+from . import privacy
 from .screen import (
     PEOPLE_RULES,
     READ_SCREEN_RULES,
@@ -349,6 +350,13 @@ class ScreenWatcher:
         ask = self._ask(precise=precise)
         if window:
             ask += f" Это окно «{window}»."
+        if privacy.last_masked():
+            # Чёрный прямоугольник на кадре — закрытое личное окно: без
+            # подсказки модель придумает, что там было.
+            ask += (
+                "\n\nЧасть кадра закрыта чёрным: там личное окно, его содержимое "
+                "тебе не показывают. Про этот кусок ничего не говори."
+            )
         if precise and known:
             listed = "; ".join(known[:12])
             ask += (
@@ -395,6 +403,10 @@ class ScreenWatcher:
             # читается плохо. Лучше промолчать, чем выдумать.
             return {"ok": False, "reason": "нет активного окна"}
         region, title = active
+        denied = privacy.refusal_reason(region=region, title=title)
+        if denied:
+            # Личное окно: она сама туда не смотрит.
+            return {"ok": False, "reason": denied}
         shots_dir = Path(self.config.paths.screenshots_dir)
         digest, shot = self._capture(shots_dir, region)
         if shot is None:
@@ -505,6 +517,10 @@ class ScreenWatcher:
         if active is None:
             return {"ok": False, "reason": "нет активного окна"}
         region, title = active
+        denied = privacy.refusal_reason(region=region, title=title)
+        if denied:
+            # Личное окно: за ним она не следит.
+            return {"ok": False, "reason": denied}
         shots_dir = Path(self.config.paths.screenshots_dir)
         digest, shot = self._capture(shots_dir, region)
         if shot is None:

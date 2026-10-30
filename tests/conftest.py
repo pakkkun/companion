@@ -35,3 +35,18 @@ def no_clip(monkeypatch):
     подставляют свою модель сами.
     """
     monkeypatch.setenv("COMPANION_CLIP", "off")
+
+
+@pytest.fixture(autouse=True)
+def no_private_windows():
+    """Приватность зрения в тестах выключена.
+
+    Правила личных окон приходят из политики при старте сервиса, а тесты
+    снимают экран настоящими окнами: без этого набор зависел бы от того,
+    открыт ли на машине Discord. Тесты приватности включают правила сами.
+    """
+    from companion.machine import privacy
+
+    privacy.apply_settings(privacy.PrivacySettings())
+    yield
+    privacy.apply_settings(privacy.PrivacySettings())

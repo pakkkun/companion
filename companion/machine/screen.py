@@ -25,6 +25,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import privacy
+
 log = logging.getLogger(__name__)
 
 IS_WINDOWS = sys.platform == "win32"
@@ -45,6 +47,11 @@ _capture_scale: float = 1.0
 # экрана, а одного окна. Тогда клик без указания окна всё равно попадёт туда,
 # куда она ткнула на картинке.
 _capture_origin: tuple[int, int] | None = None
+
+# Размер кадра в пикселях до уменьшения: пустой значит «не знаем» (снимок
+# сделал скрипт PowerShell). По нему проверяется, что кадр и окна считаются
+# в одной системе координат.
+_grab_pixels: tuple[int, int] | None = None
 
 
 def capture_scale() -> float:
@@ -110,6 +117,31 @@ def ocr_status() -> dict[str, Any]:
         "started": worker is not None,
         "ready": bool(getattr(worker, "ready", False)) if worker is not None else False,
     }
+
+
+def _dpi_awareness() -> int:
+    """Насколько процесс чувствителен к масштабу мониторов.
+
+    2 — по каждому монитору (PER_MONITOR_AWARE), 1 — по системе, 0 — никак.
+    Windows 10 1703 и новее: GetThreadDpiAwarenessContext. Если спросить
+    нельзя — возвращаем 0: тогда координаты окон и пиксели снимка могут быть
+    в разных системах, и закрывать личные окна по ним нельзя.
+    """
+    if not IS_WINDOWS:
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        get_context = getattr(user32, "GetThreadDpiAwarenessContext", None)
+        get_awareness = getattr(user32, "GetAwarenessFromDpiAwarenessContext", None)
+        if get_context is None or get_awareness is None:
+            return 0
+        context = get_context()
+        if not context:
+            return 0
+        return int(get_awareness(context))
+    except Exception as exc:  # noqa: BLE001 - на старых Windows так
+        log.debug("Масштаб мониторов не узнать: %s", exc)
+        return 0
 
 
 def enable_dpi_awareness() -> bool:
@@ -222,6 +254,7 @@ def _capture_native(
     стола превращал подписи в кашу, и модель потом додумывала их от себя.
     MaxWidth, если задан, ограничивает ширину.
     """
+    global _grab_pixels
     try:
         from PIL import Image, ImageGrab
     except Exception as exc:  # noqa: BLE001 - без Pillow снимка не будет
@@ -243,6 +276,9 @@ def _capture_native(
         return False
     if image is None or not getattr(image, "width", 0):
         return False
+    # Размер снимка до уменьшения: по ному видно, совпал ли кадр с той
+    # системой координат, в которой считаются окна.
+    _grab_pixels = (int(image.width), int(image.height))
     if max_width > 0 and image.width > int(max_width):
         scale = int(max_width) / float(image.width)
         image = image.resize(
@@ -357,6 +393,101 @@ def _capture_powershell(
     return True
 
 
+def _primary_screen_size() -> tuple[int, int]:
+    """Размер основного монитора: (ширина, высота)."""
+    if not IS_WINDOWS:
+        return (0, 0)
+    try:
+        import win32api  # type: ignore[import-not-found]
+
+        return (
+            int(win32api.GetSystemMetrics(0)),  # SM_CXSCREEN
+            int(win32api.GetSystemMetrics(1)),  # SM_CYSCREEN
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Размер основного экрана недоступен: %s", exc)
+        return (0, 0)
+
+
+def _privacy_mask(
+    dest: Path,
+    *,
+    region: tuple[int, int, int, int] | None,
+    primary: bool,
+) -> bool:
+    """Закрыть личные окна на кадре. False — кадр непригоден.
+
+    Закрывать надо до того, как кадр уйдёт в модель или в OCR: незакрытый
+    кадр не отправляется вообще, поэтому при любой ошибке возвращаем False и
+    удаляем файл. Лучше она не увидит ничего, чем увидит чужую почту.
+    """
+    settings = privacy.default_settings()
+    if not settings.active() or not settings.mask:
+        return True
+    rects = privacy.mask_rects(settings, region=region)
+    if not rects:
+        return True
+    if _dpi_awareness() != 2:
+        # Окна и пиксели снимка могут быть в разных системах координат:
+        # закрыть личное окно «по нему» тогда нельзя, и кадр уйдёт в модель
+        # открытым. Лучше не отправить его вовсе.
+        log.warning("Личные окна на кадре не закрыты: масштаб мониторов не учтён")
+        return False
+    width, height = _png_size(dest)
+    if width <= 0 or height <= 0:
+        log.warning("Личные окна на кадре не закрыты: файл нечитаем")
+        return False
+    if region is not None:
+        origin_x, origin_y, source_width = region[0], region[1], region[2]
+        source_height = region[3]
+    else:
+        left, top, virtual_width, virtual_height = virtual_screen()
+        origin_x, origin_y, source_width = left, top, virtual_width
+        source_height = virtual_height
+        if primary:
+            # Основной монитор всегда начинается в нуле виртуального экрана.
+            origin_x, origin_y = 0, 0
+            source_width, source_height = _primary_screen_size()
+    if source_width <= 0:
+        log.warning("Личные окна на кадре не закрыты: размер экрана неизвестен")
+        return False
+    if _grab_pixels is not None and _grab_pixels != (source_width, source_height):
+        # Кадр снят не в тех координатах, в которых считаются окна: закрыть
+        # личное окно «по нему» не получится.
+        log.warning(
+            "Личные окна на кадре не закрыты: кадр %s, а экран %s",
+            _grab_pixels,
+            (source_width, source_height),
+        )
+        return False
+    scale = width / float(source_width)
+    try:
+        from PIL import Image, ImageDraw
+
+        with Image.open(dest) as opened:
+            image = opened.convert("RGB")
+        draw = ImageDraw.Draw(image)
+        for rect in rects:
+            x0 = int(round((rect[0] - origin_x) * scale))
+            y0 = int(round((rect[1] - origin_y) * scale))
+            x1 = int(round((rect[0] + rect[2] - origin_x) * scale))
+            y1 = int(round((rect[1] + rect[3] - origin_y) * scale))
+            x0 = max(0, min(x0, width - 1))
+            y0 = max(0, min(y0, height - 1))
+            x1 = max(0, min(x1, width))
+            y1 = max(0, min(y1, height))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            draw.rectangle((x0, y0, x1, y1), fill=(0, 0, 0))
+        _write_atomic(image, dest)
+    except Exception as exc:  # noqa: BLE001 - кадр без маски негоден
+        log.warning("Личные окна на кадре не закрыты: %s", exc)
+        return False
+    privacy.note_masked(len(rects))
+    log.info("На кадре закрыто личных окон: %d", len(rects))
+    return True
+
+
 def capture_screen(
     dest: Path,
     *,
@@ -376,13 +507,20 @@ def capture_screen(
     Снимок берётся нативно (Pillow, GDI). Если не вышло — пробуем скрипт
     PowerShell: он лежит рядом с модулем, и одна и та же логика нужна и
     сервису, и ручной проверке из консоли.
+
+    Личные окна (почта, диск, Discord) на кадре закрываются чёрным до
+    сохранения: в модель и в OCR уходит уже закрытый кадр. Если закрыть не
+    вышло — снимка не будет вовсе.
     """
-    global _capture_scale, _capture_origin
+    global _capture_scale, _capture_origin, _grab_pixels
     if not IS_WINDOWS:
         return None
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest = _free_name(dest)
+    # Размер кадра до уменьшения знает только нативный путь: снимок скриптом
+    # PowerShell идёт через отдельный процесс, и его геометрия нам неизвестна.
+    _grab_pixels = None
     if not _capture_native(
         dest, max_width=max_width, primary=primary, region=region
     ):
@@ -397,6 +535,14 @@ def capture_screen(
     else:
         _capture_origin = None
         _remember_scale(dest)
+    if not _privacy_mask(dest, region=region, primary=primary):
+        # Кадр остался незакрытым: отправлять его нельзя, и на диске он тоже
+        # лишний — из data/screenshots файлы уходят в Discord по прямой просьбе.
+        try:
+            dest.unlink()
+        except OSError:  # noqa: BLE001 - чистка не критична
+            pass
+        return None
     return dest
 
 
