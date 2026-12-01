@@ -4,16 +4,165 @@
 дешёвые варианты abliterated/uncensored-моделей, которые можно подключить к
 компаньону.
 
-Короткий вывод: **бесплатного нелокального варианта с нормальным API и
-abliterated-моделями нет.** Есть три близких варианта:
+> **Обновление 01.12.2026 (позже исходного вывода):** найден
+> **рабочий бесплатный нелокальный API** — `One AI API Key`
+> (`https://api.oneaiapikey.com/v1`): uncensored-модели с id, оканчивающимися
+> на `:free`, по **100 запросов и 3 000 000 токенов в сутки на аккаунт**,
+> без карты (вход через Google). Подробности — в разделе
+> «Каталог uncensoredapi.pages.dev» ниже. Также найден **One AI API Key** и
+> ещё три независимых free-хоста (`Inferway`, `Albastar`, `Unlid`).
 
-1. **Hugging Face Spaces с ZeroGPU** — реально бесплатно, но это чужие
+Короткий вывод (актуальный): **бесплатный нелокальный API с
+abliterated-моделями существует**, но это не один большой провайдер, а
+набор мелких хостов с дневными квотами. Есть четыре близких варианта:
+
+1. **One AI API Key** — 3M токенов/сутки, 100 запросов, `:free`-id для
+   DeepSeek V4.1 Flash, GLM-5.3, GLM-5.3 Flash, Qwen3.8-27B. Без карты.
+2. **Inferway** — 1.5M токенов/сутки на `inferway/qwen3.8-27b-uncensored`
+   для зарегистрированных (500K/сутки на IP для гостевого playground без
+   ключа).
+3. **Hugging Face Spaces с ZeroGPU** — реально бесплатно, но это чужие
    демо-приложения, а не API: нестабильны, живут на общей квоте, у части
    Spaces есть `api_name`, но тариф и очередь — HF ZeroGPU.
-2. **NanoGPT** — 28 uncensored/abliterated моделей с нормальным
-   OpenAI-совместимым API, но это pay-as-you-go, а не free.
-3. **Chutes** — uncensored-модели с TEE (доверенное исполнение), тоже
-   pay-as-you-go, free tier нет.
+4. **NanoGPT / Chutes** — uncensored с нормальным OpenAI-совместимым API,
+   но pay-as-you-go, free tier нет.
+
+## Каталог uncensoredapi.pages.dev: карта free-хостов
+
+`https://uncensoredapi.pages.dev` (автор — @pengsonal) — статический
+каталог на Cloudflare Pages, который агрегирует **все известные хосты
+uncensored/abliterated-моделей** с ценами и лимитами. Машиночитаемые
+данные лежат в `https://uncensoredapi.pages.dev/data.json`
+(`last_checked: 2026-11-28`, 10 моделей, 20 notes с методикой проверки).
+
+### Реально бесплатные API (free=true в data.json)
+
+| Хост | Base URL | Модели | Бесплатная квота |
+|---|---|---|---|
+| **One AI API Key** | `api.oneaiapikey.com/v1` | `dealignai-deepseek-v4.1-flash-uncensored-fp8:free`, `dealignai-glm-5.3-uncensored-fp8:free`, `dealignai-glm-5.3-flash-uncensored-fp8:free`, `qwen3.8-27b-uncensored:free` | **100 запросов + 3 000 000 токенов/сутки** на аккаунт, сброс 00:00 UTC; Google-вход, без карты; промо-полоса, пока действует |
+| **Inferway** | `api.inferway.ai/v1` | `inferway/qwen3.8-27b-uncensored` (ctx 262 144) | **1 500 000 токенов/сутки** (input+output, сброс 00:00 UTC) для зарегистрированных; **500 000 токенов/24 ч на IP** — гостевой playground без ключа; дальше $0.35/$2.10 |
+| **Albastar** | `api.albastov.com/v1` | `inkling-2-mini-uncensored`, `qwen3.8-27b-uncensored`, `qwen3.8-flash-next-abliterated` | **300 000 токенов/сутки** (сброс 00:00 UTC), но API-доступ выдаёт Albastar Corp — саморегистрация не работает |
+| **Unlid** | `api.unlid.ai/v1` | `glm-5.3-uncensored`, `qwen3.8-27b-abliterated`, `glm-5.3-flash-uncensored` | **$0.10** welcome-кредит (+$0.10 после нескольких сообщений в Playground); только для «обычных» почт (Gmail/Outlook/Proton/…) или .edu; одноразово |
+| **Outrun** | `api.outrun.to/v1` | `deepseek-v4.1-flash-1017-uncensored-3`, `glm-5.3-uncensored`, `glm-5.3-flash-uncensored`, `qwen3.8-27b-abliterated` | **$0.10** кредита новым аккаунтам, одноразово, на все модели |
+| **Venice** | `api.venice.ai/api/v1` | венice-uncensored | веб: 10 промптов/сутки; API — pay-per-use, free API нет |
+
+Топ-15 моделей из твита @orihimexweb3 и их хосты:
+
+| Модель | Хосты | Цена input/output за 1M |
+|---|---|---|
+| DeepSeek V4.1 Flash 1017 Uncensored | One AI (free), Outrun, AnonRouter, OpenUncensored, NanoGPT, Venice, Heabsy, Abliteration | от $0.12/$0.46 (AnonRouter) |
+| GLM-5.3 Uncensored | One AI (free), Outrun, Unlid, OpenUncensored, Refuseless, Inferway, AnonRouter, Arnict, NanoGPT, Heabsy, Abliteration, Venice, UncensuredAI | от $0.20/$0.20 (Outrun) |
+| Inkling 2 Mini Uncensored | Albastar (free), OrcaRouter, OpenUncensored | от $0.15/$0.60 |
+| Qwen3.8-27B Abliterated | Inferway (free), One AI (free), Albastar (free), Unlid, Outrun, OpenUncensored, Heabsy, NanoGPT, Featherless | от $0.35/$2.10 |
+| Qwen3.8-Flash-Next Abliterated | Albastar (free), OrcaRouter | — |
+| GLM-5.3 Flash Uncensored | One AI (free), Outrun, Unlid, OpenUncensored, Refuseless, Arnict, Inferway, Venice, AnonRouter, Heabsy, NanoGPT, UncensuredAI | — |
+| Hy4 Flash Uncensored | Lyber, OrcaRouter | $0.035/1M (самая дешёвая в списке) |
+| DeepSeek V4 Pro Qwen3.5 9B Heretic | NanoGPT, OpenUncensored, Featherless | $0.28/1M |
+| Gemma 4 31B ARA Heretic | Featherless | — |
+| Venice Uncensored | Venice | веб бесплатно (10/сутки) |
+
+### Важные оговорки из notes каталога
+
+- Хосты часто отдают **одноимённые uncensored-сборки**, а не ровно тот
+  GGUF, что в посте; id `:free` у One AI — это `dealignai` FP8-сборка на
+  базовом Flash, а не чекпоинт 1017.
+- Промо-полоса `:free` у One AI — **временная**: «while the promotion runs».
+  Это главный риск плана: лимит может исчезнуть без предупреждения.
+- **Ни у одного из этих хостов нет ZDR** (zero data retention) — партнёрский
+  хостинг, логи на стороне провайдера. Для приватных разговоров компаньона
+  это плохо.
+- AnonRouter: «добавление `:free` к платному id не создаёт бесплатный
+  маршрут» — бесплатных uncensored-маршрутов там нет.
+- Refuseless: публичный `GET /v1/models` отдавал только платные id, слухи о
+  `-free` не подтвердились.
+- Arnict: по собственной странице — предоплата от $1, free tier и «$5/мес»
+  не существуют.
+- OpenUncensored: кредиты от $10, pay-per-token, без trial.
+- Unbottled.ai: 20/40/90 бесплатных **чатовых** кредитов в месяц, но
+  использовать их через API не подтвердили.
+- Hugging Face Inference Providers был пуст для всех этих GGUF/safetensors.
+
+### Практический вывод по free-хостам
+
+`One AI API Key` — лучший из найденных: **3M токенов/сутки** на uncensored
+модели DeepSeek V4.1 Flash, GLM-5.3 и GLM-5.3 Flash, контекст 1M, OpenAI-
+совместимый `/v1`. Подключается к шлюзу LLMflare как `openai-compatible`
+(правок кода не нужно). Минус — промо-характер и отсутствие ZDR.
+
+## Как «гигантские» модели влезают в 8 ГБ: ternary-квантизация (Bonsai)
+
+Твит @Israfilv2 (11.11.2026) — это **Gemma 4 E4B heretic Q4_0** (4.8 ГБ) от
+`igorls`: abliterated-сборка Gemma 4 E4B (QAT-Q4_0, выбранная так, что
+abliteration ложится на уже квантованные веса), 4.8 ГБ в Q4_0 и 7.4 ГБ в
+Q8_0, Apache-2.0, запускается через Ollama одной командой. Но E4B — это
+MoE с ~4B активных параметров, то есть «гигантом» её назвать нельзя.
+
+Настоящий ответ на вопрос «фла��манские гиганты в 8 ГБ без потерь» —
+**ternary-трансформеры Prism ML (Bonsai)**:
+
+`prism-ml/Ternary-Bonsai-2-27B-gguf` — 27B-модель (Qwen3.8-27B) в
+**5.95 ГБ**:
+
+| Упаковка | Размер | Бит/вес | Что нужно |
+|---|---|---|---|
+| `PTQ1_0` | **5.95 ГБ** | 1.75 | форк llama.cpp PrismML (CUDA/Metal/CPU) |
+| `PQ2_0` | 7.21 ГБ | 2.13 | форк llama.cpp PrismML |
+| `Q2_0` | 7.63 ГБ | 2.25 | **обычный** llama.cpp с b11556+ |
+
+Заявленные характеристики (из README модели):
+
+- **9.3× меньше FP16**: 54 ГБ → 5.9 ГБ;
+- **98.2 % интеллекта FP16 сохранено** — среднее 84.78 по 14 thinking-бенчмаркам, против 72.59 у обычного IQ2_XXS при ~82 % от его размера, и в 0.4 пункта от UD-Q4_K_XL при трёхкратном размере;
+- **1.72 бита на вес по-настоящему на всю сеть** — эмбеддинги, attention,
+  MLP и LM head, без «высокоточных хаков» за低-bit ярлыком;
+- **~47 tok/s** на ноутбуке с Apple M5 Max;
+- контекст 262K на устройстве (гибридный attention Qwen3.8-27B, ~75 %
+  linear attention);
+- зрение отдельным паком `mmproj-Q8_0` (0.63 ГБ) / BF16 (0.93 ГБ).
+
+Поддержка форматов по бэкендам (из `BACKEND-SUPPORT.md`): CPU, Metal, CUDA,
+ROCm/HIP, Vulkan, SYCL — везде ✅ для Q1_0/PQ2_0/PTQ1_0/Q2_0.
+
+То есть «ужимали гигантские модели» — да, и это **переобучение под
+конкретный формат**: модель дообучают в ternary, а не жмут готовую модель
+постфактум. Именно поэтому потери нет: это тренировка, а не lossy
+квантизация.
+
+Продолжение линейки — `Ternary-Bonsai-2.5-27B` (659K скачиваний, 1009
+likes), `Ternary-Bonsai-2-9B` (2.1M), `Ternary-Bonsai-2-4B`, `Bonsai-27B-mlx-1bit`.
+Есть и abliterated-варианты: `OS-Software/Ternary-Bonsai-2-27B-Uncensored-Heretic-GGUF`,
+`AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-GGUF`,
+`BoldingBuilds/Ternary-Bonsai-2-27B-Abliterated-v2-PTQ1_0-GGUF` (5.95 ГБ),
+`Hikari07jp/Ternary-Bonsai-2-27B-Abliterated-GGUF`.
+
+**Для нашего случая это идеально:** abliterated 27B в 5.95 ГБ влезает в
+RTX 4060 8 ГБ вместе с mmproj для зрения.
+
+## LittleBit: sub-1-bit квантизация от Samsung
+
+Второй твит (@CrazyShyyt, 11.11.2026) — про бумагу **Samsung**
+«LittleBit: Ultra Low-Bit Quantization via Latent Factorization»:
+
+- arXiv: **2506.13771v5**, авторы Banseok Lee, Dongkyu Kim, Youngcheon You,
+  Youngmin Kim, опубликовано 30.05.2025;
+- цель — **0.1 бита на вес**, сокращение памяти примерно в **31×**;
+- ключевая идея — раскладывать веса в латентные факторы и квантовать уже
+  их, а не сами веса: так «интеллект» отделяется от размера;
+- проблема, которую решает: в sub-1-bit режиме обычная квантизация
+  «ломает» модель, а латентная факторизация сохраняет рассуждения.
+
+Продолжение — **LittleBit-2** (arXiv **2603.00042v2**, 09.02.2026, Banseok Lee
+и Youngmin Kim): «Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via
+Latent Geometry Alignment». Проблема, которую вскрыли: у стандартных
+сингулярных векторов высокая когерентность (spiky distribution) — худшая
+геометрия для бинарной квантизации; предлагается выравнивание латентной
+геометрии.
+
+Оговорка: твит — это пересказ популярного объяснения, а не первоисточник.
+Реального готового «LittleBit-весов» для llama.cpp в этом обзоре не
+найдено: 0.1 BPW — это бумага и, вероятно, research-прототип, не
+пользовательский формат моделей. Практически применимый аналог — ternary
+Bonsai (1.72 BPW, готовые веса, работает в llama.cpp).
 
 ## Hugging Face Spaces: бесплатно, но это демо, а не API
 
@@ -395,6 +544,9 @@ RTX 4060. Часть контекста уйдёт в RAM (32 ГБ), поэто�
 4. **Своя площадка: Modal ($30/мес кредитов) или Lightning AI (50 GPU-ч)** —
    поднимаем vLLM с GGUF-весами и получаем свой OpenAI-совместимый
    эндпоинт без чужих правил про контент.
+5. **Ternary-Bonsai-2-27B-Abliterated PTQ1_0 (5.95 ГБ)** — abliterated 27B
+   в трёхзначных весах, 98.2 % интеллекта FP16, влезает в RTX 4060 8 ГБ;
+   требует форк llama.cpp PrismML.
 
 Отдельно: любой из этих путей (кроме локального) не отменяет ToS самих
 провайдеров — у Chutes и NanoGPT есть собственные правила о контенте, а
@@ -434,3 +586,8 @@ NVIDIA, Groq, Cloudflare и OpenRouter прямо запрещают порно�
 | Groq | один API-ключ (`gsk_…`) | да, free plan |
 | Cloudflare Workers AI | account ID + API-токен | да, 10 000 нейронов/сутки |
 | OpenRouter | API-ключ | да, но 20 RPM / 50 RPD без покупок |
+| One AI API Key | API-ключ (Google-вход, без карты) | да, 3M токенов/сутки, uncensored-модели |
+| Inferway | API-ключ | да, 1.5M токенов/сутки на Qwen3.8-27B uncensored |
+
+Последние два подключаются как `openai-compatible` (нужен `baseUrl` +
+`apiKey`), то есть это тоже конфигурация, без правок кода.
