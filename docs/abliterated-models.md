@@ -260,6 +260,196 @@ RTX 4060 8 ГБ вместе с mmproj для зрения.
 - это независимый замер одного автора, а не официальный whitepaper PrismML,
   хотя методология описана подробно (sha256, frozen-судья, self-test).
 
+## Технологии сжатия: полная карта
+
+### 1. Ternary — веса в {-1, 0, +1} (Prism ML Bonsai)
+
+Единственная технология, где «почти без потерь» — не маркетинг, а следствие
+**переобучения модели в новом формате**. Все веса (эмбеддинги, attention,
+MLP, LM head) хранятся как тернарные цифры с одним FP16-масштабом на
+группу из 128 весов.
+
+Линейка Prism ML (Apache-2.0):
+
+| Модель | Формат | Размер | Покрытие |
+|---|---|---|---|
+| `Ternary-Bonsai-2-27B-gguf` | PTQ1_0 | 5.95 ГБ | Qwen3.8-27B |
+| | PQ2_0 | 7.21 ГБ | |
+| | Q2_0 | 7.63 ГБ | mainline llama.cpp, b11556+ |
+| `Ternary-Bonsai-2.5-27B-GGUF` | PTQ1_0 | 5.99 ГБ | + вариант `-mtp` 6.23 ГБ |
+| | PQ2_0 | 7.25 ГБ | + `-mtp` 7.49 ГБ |
+| | Q2_0 | 7.67 ГБ | + `-mtp` 7.91 ГБ |
+| **`Ternary-Bonsai-2-9B-gguf`** | **PTQ1_0** | **2.00 ГБ** | + mmproj 0.62 ГБ |
+| | PQ2_0 | 2.42 ГБ | |
+| | Q2_0 | 2.56 ГБ | |
+| `Ternary-Bonsai-8B-gguf` | Q2_0 | **2.03 GiB** (2.18 ГБ) | 8.19B параметров, ctx 65 536 |
+| `Ternary-Bonsai-2-4B-gguf` / `-2B` / `-1.7B` | Q2_0 | ~1–1.5 ГБ | |
+| `Bonsai-27B-mlx-1bit` / `Bonsai-8B-mlx-1bit` | MLX 1-bit | — | Apple Silicon |
+
+Формат Q2_0 (g128): один блок из 128 весов = 34 байта (2 байта FP16-scale
++ 32 байта 2-битных кодов) = **2.125 бита на вес**; четвёртая кодовая
+точка `q=3` зарезервирована и для тернарных весов не используется.
+Заявленное сокращение для 8B: 16.38 ГБ → 2.03 GiB, **86.7 % (7.5×)**.
+
+Скорости Bonsai-8B на Apple M4 Pro 48 ГБ (llama.cpp):
+
+| Бэкенд | PP512 (tok/s) | TG128 (tok/s) |
+|---|---|---|
+| Metal (GPU) | 455 | **76** |
+| NEON CPU (10 потоков) | 146 | **32** |
+
+Флаги: `-ngl 99 -fa 1` для Metal, `-ngl 0 -fa 1 -t 10` для CPU.
+
+Uncensored/abliterated-сборки ternary:
+
+| Репозиторий | Формат | Размер |
+|---|---|---|
+| `Hikari07jp/Ternary-Bonsai-2-27B-Abliterated-GGUF` | PQ2_0 | 7.21 ГБ |
+| `OS-Software/Ternary-Bonsai-2-27B-Uncensored-Heretic-GGUF` | PQ2_0 / PTQ1_0 | 7.21 / 5.95 ГБ |
+| `OS-Software/…Heretic-v2-GGUF` | — | 44K скачиваний |
+| `AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-GGUF` | — | 57K скачиваний |
+| `BoldingBuilds/Ternary-Bonsai-2-27B-Abliterated-v2-PTQ1_0-GGUF` | PTQ1_0 | 5.95 ГБ |
+| `BoldingBuilds/…Abliterated-v2-PQ2_0-MTP-GGUF` | PQ2_0 | 7.21 ГБ |
+| `BoldingBuilds/Ternary-Bonsai-2-27B-Abliterated-PQ2_0-GGUF` | PQ2_0 | 7.21 ГБ |
+| `dealignai/Bonsai-2-27B-1bit-CRACK-GGUF` | PTQ1_0 | 5.95 ГБ |
+| `kelsey1337/Ternary-Bonsai-2.5-27B-Uncensored-MTP-GGUF` | — | 40K скачиваний |
+| **`kabcnd/Ternary-Flint-40B-GGUF`** | Ternary (NonaCore) | **10.58 ГБ** — база `dima6312/Flint-40B-A2.5B-abliterated`, то есть **MoE 40B с 2.5B активных, abliterated** |
+
+Обрати внимание на Ternary-Flint-40B: это MoE — 40B суммарно, но лишь
+2.5B активных на токен, при этом abliterated. Размер 10.58 ГБ, но
+значительная часть весов experts никогда не активируется одновременно.
+
+### 2. MXFP4 / NVFP4 — 4-битные форматы с блочным масштабированием
+
+Микро-форматы FP4 (MXFP4: shared 8-bit scale на 32 веса; NVFP4: 16-bit
+scale на 16 весов + FP8 micro-scale). Требуют Blackwell/Ada или эмуляции.
+Uncensored-сборки в этих форматах:
+
+| Репозиторий | Формат | Размер |
+|---|---|---|
+| `Noobito45/Qwen3.8-9B-heretic-uncensored-NVFP4-GGUF` | NVFP4 | **5.18 ГБ** (+ mmproj 0.92 ГБ) |
+| `noctrex/Huihui-gpt-oss-120b-abliterated-MXFP4_MOE-GGUF` | MXFP4 MoE | 4 шарда, суммарно ~63 ГБ (120B) |
+| `noctrex/Qwen3.6-35B-A3B-uncensored-heretic-MXFP4_MOE-GGUF` | MXFP4 MoE | 20.27 ГБ + mmproj |
+| `noctrex/gemma-4-26B-A4B-it-uncensored-heretic-MXFP4_MOE-GGUF` | MXFP4 MoE | — |
+| `mradermacher/OpenAI-gpt-oss-20B-INSTRUCT-Heretic-Uncensored-MXFP4-i1-GGUF` | MXFP4 + i1 | 21K скачиваний |
+| `jan1k/Hermes3.6-35B-A3B-Uncensored-Genesis-NVFP4-GGUF` | NVFP4 | — |
+| `jan1k/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-NVFP4-GGUF` | NVFP4 | — |
+| `esatapedico/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-NVFP4-MTP-GGUF` | NVFP4 | — |
+| `Solstice-AI/DeepSeek-V4.1-Flash-1017-UNCENSORED-MXFP4-ds4-Protium-1.0-UltraOptimised-GGUF` | MXFP4 | — |
+| `tianrui6641/gemma-4-26b-a4b-gguf-mxfp4-moe` | MXFP4 MoE | 14.73 ГБ + mmproj 1.19 ГБ |
+| `cdiamond/Qwen3.8-27B-iMatrix-NVFP4-MTP-GGUF` | NVFP4 | 3.2M скачиваний |
+
+### 3. i-quants с importance matrix (llama.cpp, k-quants)
+
+Обычные GGUF-кванты, но с оптимизацией по матрице важности:
+`--imatrix file_name` + `--target-bpw` / `--target-size`. Позволяет задать
+целевой размер файла и получить лучшее качество на бит, чем у «слепых»
+квантов. Важно: `--allow-requantize` **сильно ухудшает качество** (это
+прямо написано в `tools/quantize/README.md`), поэтому abliterated-модель
+нужно редактировать **до** финальной квантизации, а не переквантовывать.
+
+### 4. CPU/RAM-оффлоуд: KTransformers (KT-Kernel)
+
+Это ровно то, что ты описал — «использование CPU или RAM». Идея: у MoE
+модели только часть экспертов активна на каждом токене, поэтомуExpert-веса
+можно держать в RAM и вычислять на CPU, а на GPU — только активных.
+
+Заявленные конфигурации из документации:
+
+| Модель | VRAM | RAM | Скорость |
+|---|---|---|---|
+| DeepSeek-V3/R1 671B | **14 ГБ** (Q4_K_M) | 382 ГБ DRAM | decode 8.73 → 13.69 tok/s; prefill 54 → 286 tok/s (AMX, 6 экспертов) |
+| DeepSeek-V3/R1 (BF16, онлайн-квант INT8 CPU / INT4 GPU) | 14 ГБ | 644 ГБ | prefill 185–286 tok/s |
+| Qwen3-Next-80B-A3B (512 экспертов) | **6 ГБ** | ~320 ГБ | — |
+| Kimi-K2.5 | 48 ГБ (2×4090) | 600 ГБ | — |
+| GLM-5.3-flash (321B, FP8) | — | **350 ГБ** (модель 306 GiB) | контекст 1M, мультимодальность |
+| DeepSeek-V4-Flash на одном Ascend NPU | 64 ГБ HBM | 229 ГБ | GPQA-Diamond 73.23 % |
+
+Сравнение с llama.cpp: prefill до **27.79×** быстрее, decode до **3.03×**
+(на одних и тех же 2×32 ядрах).
+
+Методы точности в KT-Kernel: `AMXINT4`, `AMXINT8`, `RAWINT4`, `FP8`,
+`FP8_PERCHANNEL`, `BF16`, `LLAMAFILE`. Важное предупреждение из
+документации: **AMXINT4 может вызывать «huge accuracy drop»** для
+некоторых моделей (например Qwen3-30B-A3B) — нужно выбирать формат
+осознанно.
+
+**Проблема для нас:** KT-Kernel требует **Linux x86-64** (в `install.md`
+Windows-пакет есть, но зачёркнут и помечен «we are working on the latest
+pypi package»). Гайд `AVX2-Tutorial` явно указывает **OS: Linux**, CPU с
+AVX2+FMA (Haswell 2013+/Zen+), GPU 24 ГБ+ VRAM. То есть на Windows без
+WSL это не заработает, а AGENTS.md требует Windows без WSL.
+
+### 5. CPU-оффлоуд в llama.cpp (проще, без KTransformers)
+
+В `llama-server` есть встроенные механизмы:
+
+- `-cmoe, --cpu-moe` — держать **все** веса MoE в CPU;
+- `-ncmoe, --n-cpu-moe N` — держать в CPU веса MoE первых N слоёв;
+- `-ncffn, --n-cpu-ffn N` — держать в CPU плотные FFN первых N слоёв;
+- `--moe-cache-mib N` — размер GPU-кэша для экспертов, остающихся в CPU;
+- `--moe-cache-cpu-share F` — доля промахов кэша, которые считает CPU
+  (0…1);
+- `-ot, --override-tensor` — точечное переопределение буфера тензора;
+- `-kvo / -nkvo` — оффлоуд KV-кэша;
+- `-ctk/-ctv` — типы KV-кэша: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1,
+  iq4_nl, q5_0, q5_1;
+- `-lzm, --lazy-mode` — читать строки больших тензоров с диска по требованию
+  (требует mmap), по умолчанию `auto` (включено для тензоров >4 GiB);
+- `--no-host` — обойти host-буфер, чтобы освободить память под VRAM.
+
+Это позволяет запускать модель целиком в RAM (32 ГБ) с частичным
+вычислением на GPU — без установки KTransformers.
+
+### 6. BitNet b1.58 — 1.58-битная тренировка с нуля
+
+Оригинальная работа Microsoft: веса — в {−1, +1}, активации — в
+8-битных гранулах. Модели учатся с нуля, а не квантуются. Практический
+уровень сейчас мал: `microsoft/bitnet-b1.58-2B-4T-gguf` (2B), `3B`,
+`1.7B`, `Bitnet-SmolLM-135M`. Есть `UlukaDev/bitnet-ternary-moe-gguf`
+(2B tq1_0, 1.11 ГБ). Для флагманов неприменимо — слишком маленькие.
+
+### 7. Квантизация MoE + переиспользование весов
+
+Общий принцип для MoE: активных параметров мало, поэтому «размер файла» и
+«размер вычислений» расходятся. Примеры в 8 ГБ:
+
+- `noctrex/Huihui-gpt-oss-120b-abliterated-MXFP4_MOE` — 120B в MXFP4, 4
+  шарда (4.58 + 19.55 + 19.58 + 19.67 = ~63 ГБ), но GPT-OSS-120B имеет
+  лишь ~5.1B активных;
+- `tianrui6641/gemma-4-26b-a4b-gguf-mxfp4-moe` — 26B/A4B, 14.73 ГБ;
+- `kabcnd/Ternary-Flint-40B-GGUF` — 40B/A2.5B abliterated, 10.58 ГБ.
+
+С `--cpu-moe` часть из них целиком влезает в 32 ГБ RAM пользователя.
+
+### 8. Дистилляция, а не сжатие
+
+Отдельно от квантизации: промпт-дистилляция (перегон большой модели в
+маленькую) и merge-модели (объединение нескольких). Это даёт качество,
+недостижимое квантизацией, но требует GPU-времени на обучение. Из
+релевантного: `kabcnd/Ternary-Flint-40B` — это **abliterated-версия
+Flint-40B-A2.5B**, где 40B — проквантованная/дистиллированная MoE.
+
+### Сводка: что реально доступно нам на RTX 4060 8 ГБ + 32 ГБ RAM
+
+| Модель | Файл | Размер | Комментарий |
+|---|---|---|---|
+| Bonsai-8B ternary | `Ternary-Bonsai-8B-Q2_0` | 2.18 ГБ | влезает с огромным запасом, быстро |
+| Bonsai-9B ternary | `PTQ1_0` | 2.00 ГБ | + mmproj 0.62 ГБ → зрение |
+| Bonsai-27B ternary | `PTQ1_0` | 5.95 ГБ | влезает, но контекст уйдёт в RAM |
+| Bonsai-27B ternary abliterated (Hikari) | `PQ2_0` | 7.21 ГБ | впритык, нужен короткий контекст |
+| Bonsai-27B ternary abliterated (BoldingBuilds) | `PTQ1_0` | 5.95 ГБ | без потери MMLU, качество ниже |
+| Qwen3.8-9B heretic uncensored NVFP4 | `nvfp4_q4_k_m` | 5.18 ГБ | + mmproj 0.92 ГБ → зрение |
+| Ternary-Flint-40B abliterated | `NonaCore-Q4_0` | 10.58 ГБ | не влезает в VRAM, но в RAM влезает легко |
+| Gemma 4 E4B heretic | `Q4_0` | 5.15 ГБ | QAT-matched, mainline llama.cpp |
+| Qwen3-VL-8B abliterated | `Q6_K` + mmproj | 6.73 + 0.75 ГБ | зрение |
+| Qwen3.5-9B abliterated | `Q6_K` | 7.36 ГБ | — |
+| Qwen3.5-4B abliterated | `Q8_0` | 4.48 ГБ | — |
+
+Идеальный кандидат, который я раньше не рассмотрел: **Qwen3.8-9B
+heretic-uncensored NVFP4 (5.18 ГБ) + mmproj (0.92 ГБ)** — это и текст, и
+зрение, и uncensored, и влезает в 4060 с запасом под KV-кэш.
+
 ## LittleBit: sub-1-bit квантизация от Samsung
 
 Второй твит (@CrazyShyyt, 11.11.2026) — про бумагу **Samsung**
