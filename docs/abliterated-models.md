@@ -689,6 +689,193 @@ openset-llm — отличная демонстрация, что «27B в 8 Г�
 RTX 4060 через форк PrismML (быстро, uncensored), а openset-llm оставить
 как CPU-fallback, если разрешим WSL2.
 
+## Технологии 2026: тяжёлые модели на дешёвых сборках (ресёрч 01.12.2026)
+
+Срез по четырём осям: новые форматы весов, новые рантаймы, аппаратная
+основа (unified memory), и исследования (arXiv + GitHub + HF, сбор 30.11–01.12.2026).
+
+### Ось 1. Форматы ниже 2 бит
+
+| Метод | Кто | Битность | Тип | Статус |
+|---|---|---|---|---|
+| **LittleBit / LittleBit-2** | Samsung Research | 0.1–1.0 BPW | QAT, latent factorization | arXiv 2506.13771v5 / 2603.00042v2 |
+| **NanoQuant** | SamsungLabs | <1 | **PTQ**, mixture-of-rank binary bases | ICML 2026, arXiv 2602.06694 |
+| ShamAN-Q | — | <1 | NanoQuant + Shampoo curvature | arXiv 2609.38521 (09.2026) |
+| BTC-LLM | — | <1 | learnable transformation + binary codebook | arXiv 2506.12040 |
+| ThinkBit | — | 2 | reasoning-aware выбор кодовых слов | arXiv 2610.34886 |
+| QTEA | — | ternary + sparse residual | PTQ | arXiv 2609.00224 |
+| Cross-block PTQ | — | ≤2 | восстановление соседних блоков | arXiv 2608.09595 |
+
+**NanoQuant** — самый практичный из новых: это **post-training**, без
+переобучения, только калибровка. Заявлено: sub-1-bit, до **10×** меньше
+FP16, до **3×** быстрее инференс за счёт бинарных GEMV/GEMM-ядер. Код:
+`github.com/SamsungLabs/NanoQuant` (Apache-2.0). Готовые веса:
+`arelath/Qwen3-8B-nanoquant-GGUF`, `arelath/Llama-3.2-1B-Instruct-nanoquant-GGUF`
+и ещё ~10 репозиториев. Лицензия самих моделей — CC-BY-NC-4.0.
+
+**LittleBit в готовом виде:** `LittleBitLLM/littlebit-qwen3-8b-0.55bpw`
+(safetensors 2.97 ГБ, 0.55 BPW, LittleBit-2 + QAT-дистилляция, обучено на
+1× H200), `LittleBitLLM/littlebit-qwen3-4b-gguf`, `Dedalo101/littlebit-qwen3-8b-lb1-v3`.
+Отдельная ветка: **`Haverbex/Qwen3.8-27B-LittleBit-0.1bit`** — 27B на базе
+**`orcarouter/Qwen3.8-27B-Uncensored`** (то есть LittleBit + uncensored),
+но это safetensors + кастомный загрузчик, не GGUF, и карточка прямо
+предупреждает: «performance retention не гарантируется», «поведенческие
+бэкдоры не проверены». Рантаймы под LittleBit пишутся активно:
+`GeniusDevam/littlebit.cpp` (AVX2/AVX-512F, WSL/Linux), `littlebit-gguf`
+(через 1-битный `Q1_0` в llama.cpp), `GritHat/littlebit-runtime`.
+
+**Критические оговорки к sub-1-bit (обязательно к прочтению):**
+
+- **Linger and Lose** (arXiv 2609.32902): «loss» и accuracy **прячут** гораздо
+  более крупную провалу — измеряли factual bits per parameter на синтетике,
+  и реальная ёмкость знаний падает заметно сильнее, чем показывают
+  стандартные метрики.
+- **Lost in the bf16 Cast** (arXiv 2610.07853): аудит релизов BitNet /
+  Falcon-E / BitCPM показал, что **экспорт тернарных моделей может
+  откатывать почти все изменения кода с низким learning rate** — то есть
+  «дообученная» модель в весах часто не лучше базовой.
+- **Post-Training Ternarization of Qwen3-4B** (arXiv 2609.01962): ярлык
+  «1.58-bit» **не описывает** фактически хранимое представление, реальный
+  бит-бюджет и поведение в рантайме.
+- Отсюда правило: sub-1-bit брать только с собственным замером на наших
+  промптах, а не по бумаге.
+
+Аппаратно-экзотические ветки: **Ankhdjet** (arXiv 2608.26206) — компилятор
+ternary compute-in-ROM (веса зашиты в маску ПЗУ на открытом PDK);
+**PENSA** (2611.10648) — FPGA-акселератор BitNet на AMD Alveo U50;
+**BitPrefill** (2611.26657) — W1.58A4 на tensor cores для compute-bound
+prefill; **SSR** (2610.08403) — sparse segment reduction для ternary GEMM.
+
+### Ось 2. Новые рантаймы (то, что можно поставить)
+
+| Проект | Суть | Windows | Лицензия | Ключевые цифры |
+|---|---|---|---|---|
+| **kindi** (`ahtx/kindi`, ★216) | собственный движок для дешёвых GPU; Bonsai 2/4/9/27B, Bonsai 2.5 27B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Nemotron 3.5 | **да**, нативно, tray-монитор | AGPL-3.0 | Bonsai 2.5 27B PTQ1_0 на RTX 3090: **85 → 152 tok/s** с MTP-головой; Bonsai 9B PTQ1_0 на GTX 1080 8 ГБ: 35 → 42 tok/s; Flash-Next на RTX 3060 12 ГБ: чтение промпта 361 → 870 tok/s; работает от 1 ГБ GPU (Quadro K420) до RTX 50 |
+| **moex** (`neerajdad123-byte/moe`, ★12) | CUDA-движок: expert-level VRAM-кэш + CPU-оффлоад + MTP | да (Windows 10/11) | MIT | **Qwen3.6-35B-A3B — 68–78 tok/s на 6 ГБ ноутбучной GPU**; ~1.9× к настроенному llama.cpp; TurboQuant KV (K 4-бит / V 3-бит); decode с 21.8k промптом 57–62 tok/s |
+| **malkin** (`kekzl/malkin`) | сервер только под AVX-512 VNNI+BF16 (Zen 4/5, EPYC) и Armv8.2 | нет | MIT | prompt reading на Ryzen 9800X3D: **4.13× llama.cpp** на Q8_0, 2.05× на Q4_K_M; lossless спекуляция с draft-моделью |
+| **spindle** (`WiseHax/spindle`) | чистый Rust, CPU, **разделение модели между двумя ПК по Wi-Fi** | да (AVX2) | MIT | Qwen3-30B-A3B (17.3 GiB Q4_K_M) — **~9 tok/s** на паре «16 ГБ десктоп + 8 ГБ ноутбук»; спекуляция без draft-модели (по n-граммам из истории) |
+| **quintrit** (`velurex-labs/quintrit`) | тернарные модели (1.60 бит/вес) на обычном CPU, Rust | есть примеры для Windows | Apache-2.0 | читает GGUF `I2_S` / `TQ1_0` / `TQ2_0` / `Q2_0`; ядра AVX2 / AVX-512 / NEON с runtime-dispatch; до 20 % меньше трафика памяти, чем 2.00-битное представление |
+| **littlebit.cpp / littlebit-gguf** | sub-1-bit LittleBit и LittleBit-2 | через WSL | MIT | AVX2/AVX-512F, direct inference на битах; llama.cpp-путь через новый 1-битный `Q1_0` |
+| **inkling2-mini-in-rs** | SSD-стриминг экспертов (LES), бит-в-бит совпадает с llama.cpp | — | MIT | «эксперты с SSD» на ноутбучной сборке |
+| **EagleBranch** | форк llama.cpp с TurboQuant 3-бит KV + EAGLE/MTP | да | — | — |
+| **Alperen012/TurboQuant** | слой сжатия KV поверх llama.cpp | да | — | −75…80 % VRAM на KV |
+| **Mference** (★124) | нативный Swift/Metal, стримит MoE-эксперты с SSD | только macOS | — | Qwen… на Mac без GPU-схемы |
+
+Подтверждено по исходникам llama.cpp (`ggml/src/ggml-quants.c`): форматы
+**`TQ1_0`, `TQ2_0`, `Q2_0`, `IQ1_S`** присутствуют в mainline — то есть
+тернарные и 2-битные GGUF уже официально поддерживаются, а не только
+в форках.
+
+### Ось 3. Unified memory: самый практичный «тяжёлый на дешёвой сборке»
+
+Отдельный и самый недооценённый класс решений — **мини-ПК с
+унифицированной памятью**. Референс: **AMD Strix Halo / Ryzen AI MAX+ 395**
+(до 128 ГБ unified memory, Radeon 8060S). Сводные измерения из
+`github.com/hogeheer499-commits/strix-halo-guide` (★375, 128 ГБ Beelink
+GTR9 Pro, Ubuntu 24.04, Vulkan/RADV):
+
+| Модель / квант | Результат |
+|---|---|
+| gpt-oss-120b | **55.6 t/s** |
+| Qwen3.8 27B Q4_K_M (через Ollama + MTP-драфт) | 20.4 t/s генерация, 292 t/s промпт |
+| Nemotron 3 Super 120B-A12B UD-IQ4_XS | 18.4 t/s |
+| Qwen3-Coder 30B-A3B Q4_K_S | ~101 t/s (лидер среди 30B-класса) |
+| Qwen3.6 35B-A3B UD-Q4_K_M | 62.6 t/s, 1059 t/s prompt |
+| LFM2.5 8B-A1B Q4_K_M | 169 t/s |
+| **DeepSeek V4 Flash 284B UD-IQ2_XXS** (90.86 ГБ) | **13.3 t/s** — доказательство ёмкости |
+| MiniMax-M2.7 140.8 ГБ | 1 узел не хватает, **2 узла по ROCm RPC работают** |
+| MTP/server-профили | 101–141 t/s (экспериментально) |
+
+Плюс: энергопотребление ~150 W стены, 1.6–2.0 J/токен; Windows-путь
+через LM Studio Vulkan (заявлено ~89 t/s на MS-S1-Max). Второй класс —
+**NVIDIA DGX Spark / GB10 (128 ГБ unified)**: `rikkarth/gemma-4-26b-a4b-nvfp4-dgx-spark`
+(vLLM), `LeonMarzollDev/local-llm-rtx-spark` (фикс unified-memory, скорость
+и качество Qwen3.8 27B).
+
+Вывод: если задача — «гнать 120–284B локально», то в 2026 году ответ не
+в квантизации, а в **128 ГБ unified memory + Vulkan/ROCm + UD-IQ2/IQ4**.
+
+### Ось 4. Исследования (arXiv, ноябрь 2026)
+
+**Иерархия памяти для MoE на дешёвых устройствах:**
+
+- **Tideway** (2611.14848) — phase-aware tiered memory management для MoE
+  на consumer-устройствах.
+- **StrataFlux** (2611.08363) — memory-hierarchy-native low-bit inference:
+  **восстанавливает точность, потерянную из-за low-bit, за счёт оффлоада
+  данных повышенной точности** (ключевая идея — точность покупается
+  иерархией памяти, а не битами).
+- **Norn** (2611.32295) — размещение весов и KV с учётом длины контекста.
+- **IsoMoE** (2611.27604) — placement-invariant hybrid CPU-GPU MoE с
+  **lossless 12-битными экспертами**: размещение экспертов меняет только
+  скорость, не вывод.
+- **CCAMoE** (2611.28550) — адаптивный оффлоад MoE, при котором draft-веса
+  не занимают дефицитную VRAM.
+- **DuoRate** (2610.13328) — две скорости точности на эксперт: «резидент»
+  против «на шаг декодирования».
+- **MixMoMo** (2611.33981) — мобильный GPU+NPU MoE со смешанной точностью.
+- **Multi-GPU MoE с адаптивным оффлоадом экспертов** (2611.10219),
+  **vExpert** (2611.06057), **перемежание конкурентных запросов** (2611.04794).
+
+**Флеш и SSD как третий уровень памяти:**
+
+- **LLM Inference in a Flash!** (2609.16161) — послойный стриминг весов с
+  flash.
+- **FLINT** (2608.25062) — 3D-стекированный NAND (HBF) как масштабируемый
+  уровень ёмкости.
+- **When Is High-Bandwidth Flash Cost-Effective for LLM Inference**
+  (2611.11036) — экономический расчёт: HBF выгоднее лишних GPU.
+- **NeuroPrefetcher** (2608.22643) — storage-aware префетчинг дельт.
+- **LeanStream** (2609.03079) — speculate-and-refine для on-device.
+- **TF-Engram** (2607.07388) — энграм-память на SSD.
+- **DUAL-BLADE** (2604.26557) — NVMe-direct оффлоад KV; **Swarm**
+  (2603.17803) — KV по нескольким SSD с учётом со-активаций.
+- **NORmal** (2610.40000) — ферроэлектрический NOR flash как main memory,
+  цель — 200B-класс агентов в смартфоне (исследовательская работа).
+- **Oído** (2610.13447) — open-vocabulary ASR на **$5 микроконтроллере**
+  без NPU.
+
+**KV-кэш (реальное узкое место на 8 ГБ):**
+
+CALFA-KV (1-бит, 2611.10511), FibQuant (универсальный VQ с random-access,
+2605.11478), GSRQ (sub-1-bit, 2607.01065), MeltKV (variable-bit packed VQ,
+2611.18652), OSCAR (2-бит с rotation, 2605.17757), Output-Aware Rotation
+for INT2 (2608.02691), LoopVQ (sub-1-bit, 2611.36264), H1B-KV,
+AnTKV, XQuant, NSNQuant, а также **TurboQuant (K4/V3)** в llama.cpp и
+`--kv8/--kv6/--kv5` в openset-llm.
+
+**Спекулятивное декодирование:** AdaTree (2611.38572), DMTP (2611.37561),
+Draft Calibration (2611.33111), LEGOSpec (2611.33004), KnapSpec
+(само-спекуляция через пропуск слоёв, 2602.20217), PackLoop (2611.30205),
+«Looped Models are Fast Multi-Token Predictors» (2611.33896),
+«Speculative Decoding Is Less Speculative Than You Think» (2611.27891).
+
+### Что применимо к нам конкретно
+
+Наш ПК: RTX 4060 8 ГБ, Ryzen 5 5600 (Zen 3, AVX2, **без AVX-512**),
+32 ГБ RAM, Windows без WSL.
+
+1. **kindi** — единственный из найденных, кто даёт нативный Windows,
+   работает с картами от 1 ГБ и умеет MTP-голову в тернарный пак
+   (Bonsai 2.5 27B: 85 → 152 tok/s на 3090). Минус: AGPL-3.0 и движок
+   не openai-совместим «из коробки» в привычном виде (нужно проверить).
+   **Наш Bonsai-2-27B PTQ1_0 + AtomicChat LoRA — прямое совпадение
+   профиля kindi.**
+2. **moex** — MIT, Windows, 35B-A3B на 6 ГБ GPU с CPU-оффлоадом; это
+   наш случай «тяжёлая MoE в 8 ГБ».
+3. **TurboQuant KV в llama.cpp** — освобождает VRAM под контекст; на 4060
+   это разница между 8k и 32k контекста.
+4. **`TQ1_0`/`TQ2_0`/`Q2_0` в mainline llama.cpp** — тернарные GGUF без
+   форка PrismML (в отличие от PTQ1_0/PQ2_0).
+5. **Unified memory Strix Halo 128 ГБ** — единственный найденный способ
+   реально получить 120–284B локально; цена вопроса — отдельная сборка.
+6. **LittleBit + uncensored 27B** (`Haverbex/Qwen3.8-27B-LittleBit-0.1bit`)
+   — концептуально самый «изощрённый» вариант, но пока нет GGUF, только
+   safetensors + кастомный загрузчик, и авторы сами не гарантируют
+   сохранение качества.
+7. **NanoQuant** — единственный sub-1-bit метод, доступный как PTQ без
+   дообучения; готовые GGUF есть, но только для 1–8B и лицензия NC.
+
 ## LittleBit: sub-1-bit квантизация от Samsung
 
 Второй твит (@CrazyShyyt, 11.11.2026) — про бумагу **Samsung**
