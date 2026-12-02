@@ -184,7 +184,6 @@ async function retryRequest(event, scope, body) {
     log(
       `http retry model=${scope.model} status=${response.status} attempt=${total} delay=${delay}ms url=${event.request.url}`,
     )
-    await discardBody(response)
     await sleep(delay, event.request.signal)
     try {
       const attemptRequest = new Request(event.request.url, {
@@ -195,6 +194,9 @@ async function retryRequest(event, scope, body) {
       })
       const next = await fetch(attemptRequest)
       if (isRetryableStatus(next.status)) {
+        // The previous body is only released once a replacement exists, so the response that is
+        // finally returned to OpenCode still carries its body.
+        await discardBody(response)
         response = next
         continue
       }
