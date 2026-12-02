@@ -44,6 +44,13 @@ const countersKey = Symbol.for("opencode.long-retry.counters")
 const counters = globalThis[countersKey] ?? new Map()
 globalThis[countersKey] = counters
 
+// Hook registrations are per location (per working directory): OpenCode keeps a separate hook
+// registry for every catalog it serves. A single shared slot would let the setup of one catalog
+// dispose the registration of another, and that catalog would lose the retry path completely.
+const registrationsKey = Symbol.for("opencode.long-retry.registrations")
+const registrations = globalThis[registrationsKey] ?? new Map()
+globalThis[registrationsKey] = registrations
+
 function log(message) {
   const line = `${new Date().toISOString()} [long-retry] ${message}\n`
   try {
@@ -215,28 +222,34 @@ async function retryRequest(event, scope, body) {
 export default {
   id: "long-retry",
   setup: async (ctx) => {
-    // The server may activate the same plugin more than once (one watcher per config root).
-    // Keep exactly one live registration so the hook is not called several times per retry.
-    const key = Symbol.for("opencode.long-retry.registration")
-    const previous = globalThis[key]
+    // The server may activate the same plugin more than once for the same location (one watcher per
+    // config root). Keep exactly one live registration per location so the hook is not called
+    // several times per retry, without touching the registrations of the other locations.
+    const location = ctx.location
+    const key = `${location?.directory ?? "?"}:${location?.workspaceID ?? "?"}`
+    const previous = registrations.get(key)
     if (previous) {
       try {
         await previous.dispose()
       } catch {
         // A stale registration is harmless; the new one replaces it anyway.
       }
+      registrations.delete(key)
     }
 
-    const registrations = []
+    const own = []
 
     // Layer 1: retry the provider request while the response status is retryable.
-    registrations.push(
+    own.push(
       await ctx.session.hook("http.response", async (event) => {
         try {
           const scope = {
             model: modelName(event?.model),
             agent: event?.agent,
             sessionID: event?.sessionID,
+          }
+          if (process.env.OPENCODE_LONG_RETRY_DEBUG) {
+            log(`http.response model=${scope.model} status=${event.response?.status} kind=${event?.kind}`)
           }
           if (!isRetryableStatus(event.response?.status)) return
           const body = event.request?.body ? new Uint8Array(await event.request.clone().arrayBuffer()) : undefined
@@ -249,7 +262,7 @@ export default {
     )
 
     // Layer 2: stretch pauses for failures raised outside the HTTP path.
-    registrations.push(
+    own.push(
       await ctx.session.hook("retry", async (event) => {
         if (!event?.decision?.retry) return
         const delay = delayFor(event.attempt)
@@ -259,17 +272,18 @@ export default {
       }),
     )
 
-    globalThis[key] = {
+    registrations.set(key, {
       dispose: async () => {
-        for (const registration of registrations) {
+        for (const registration of own) {
           try {
             await registration.dispose()
           } catch {
             // Disposal errors must not block the rest.
           }
         }
+        registrations.delete(key)
       },
-    }
-    log("setup: session.http.response + session.retry hooks registered")
+    })
+    log(`setup: session.http.response + session.retry hooks registered location=${key}`)
   },
 }

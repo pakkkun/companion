@@ -78,6 +78,67 @@ JS-текст лежит рядом как source-map. Контрольные э
 `%APPDATA%\ai.opencode.desktop\cli\2.4.3-x64\` заблокирована, пока открыт OpenCode Desktop,
 поэтому откат выполняется фоновой утилитой с `--wait-restore` после закрытия Desktop.
 
+## Почему ошибка всё равно доходила до сессии
+
+Два независимых дефекта, каждый из которых ломал ретраи по-своему. Найдено 02.12.2026
+после жалобы «всё ещё приходит service temporarily overloaded».
+
+### 1. Хуки в OpenCode живут per-location
+
+Реестр хуков — **location node** (`packages/core/src/plugin/hooks.ts`,
+`makeLocationNode`): у каждого рабочего каталога свой `PluginHooks.Service` со своим
+списком зарегистрированных хуков. Плагин грузится для каждого location отдельно.
+
+Плагин дедуплицировал регистрации через один слот в `globalThis`. Поэтому setup для
+второго каталога вызывал `dispose()` у регистрации **первого** каталога, и у него
+`hooks.has("session", "http.response")` становился `false`. OpenCode тогда вообще не
+оборачивал запрос (`packages/core/src/session/model-request.ts`: `hasHttpHooks` → `http`),
+и ответ провайдера сразу уходил в сессию как ошибка.
+
+Симптом: в журнале плагина ретраи есть, а `Failed to drain Session` с
+`AI.Error: Service temporarily overloaded` — тоже есть; они относятся к разным каталогам.
+Ровно это и наблюдалось: ретраи шли для `Documents\companion`, а падения — для
+`Desktop\universal-modder-main1`.
+
+Исправление: регистрации хранятся в `Map` по ключу «каталог + workspaceID», и setup
+заменяет только свою регистрацию. В журнале теперь видно, для какого каталога она жива:
+
+```
+setup: session.http.response + session.retry hooks registered location=C:\Users\zer0puck\Documents\companion:?
+setup: session.http.response + session.retry hooks registered location=C:\Users\zer0puck\Desktop\universal-modder-main1:?
+```
+
+### 2. NVIDIA отдаёт перегрузку как HTTP 503, а шлюз знал только про 529
+
+Прямой запрос к NVIDIA (минуя шлюз) при перегрузке даёт **HTTP 503** с телом:
+
+```json
+{"message":"Service temporarily overloaded","type":"Overloaded","code":503}
+```
+
+Шлюз LLMflare считал перегрузкой **только 529**, поэтому:
+
+- ключ не ротировался — запрос падал тем же ключом;
+- тело NVIDIA уходило клиенту как есть, и OpenCode показывал английский текст
+  «Service temporarily overloaded».
+
+Второй путь: NVIDIA иногда кладёт ту же ошибку **внутрь SSE-потока при статусе 200**
+(`data: {"error":{"message":"Service temporarily overloaded",...}}`). Статус 200 не
+retryable, поэтому ни шлюз, ни плагин ретраить не могли. В D1 такие запросы видны как
+статус 200 с нулевым выводом.
+
+Исправление в шлюзе (`/root/LLMflare`, ветка `chatbox/nvidia-upstream-key-pool`):
+
+- `markOverloadResponse()` помечает ответ NVIDIA как отказ по capacity (заголовок
+  `x-llm-overloaded: 1`) — по телу `Service temporarily overloaded` / `"type":"Overloaded"`;
+- пул считает такой ответ перегрузкой наравне с 529: ротирует ключ, ставит cooldown и
+  в конце отдаёт клиенту `503 upstream_overloaded` с `Retry-After` вместо сырого тела NVIDIA;
+- `detectStreamedError()` распознаёт перегрузку внутри SSE и превращает её в 503, чтобы
+  пул ротировал ключ, а клиент получил retryable-ответ.
+
+Регрессия: `test/overload-retry.test.ts` в шлюзе (3 теста: ротация ключа на 503,
+ответ клиенту при исчерпании пула, перегрузка внутри SSE). На старом коде падают все три.
+
 ## Проверка
 
 Тест-стенд: `Temp\opencode\retrybench` (фейковый провайдер отвечает 529
@@ -110,6 +171,15 @@ http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=529 attempt=2 d
 
 До установки плагина те же 529 приводили к `Failed to drain Session` — сессия падала.
 
+Живая проверка после исправления per-location дедупа: ретраи идут для обоих каталогов,
+падений `Failed to drain Session` в `opencode.log` нет:
+
+```
+18:07:33 setup: … hooks registered location=C:\Users\zer0puck\Documents\companion:?
+18:07:33 setup: … hooks registered location=C:\Users\zer0puck\Desktop\universal-modder-main1:?
+18:24:32 http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=503 attempt=3 delay=60000ms url=http://94.141.98.63:8080/v1/chat/completions
+```
+
 ## Что не покрыто
 
 - **One-shot вызовы** (заголовок сессии, компакция): у них отдельный лимит в 3 попытки
@@ -128,3 +198,5 @@ http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=529 attempt=2 d
 - `scripts/opencode/patch_cli_retry.py` — утилита патча/отката (патч признан бесполезным).
 - `Temp/opencode/retrybench/` — тест-стенд.
 - `docs/free-providers.md` — про 429/ротацию ключей NVIDIA на стороне шлюза.
+- Шлюз LLMflare (`/root/LLMflare`, ветка `chatbox/nvidia-upstream-key-pool`): `src/providers.ts`
+  (`markOverloadResponse`, `detectStreamedError`, пул), регрессия `test/overload-retry.test.ts`.
