@@ -5,30 +5,44 @@
 // (429/503/529/5xx/transport) does not kill a running agent while the user is away.
 //
 // The retry happens below the built-in schedule: OpenCode sees one attempt that keeps waiting, so
-// the built-in 10-attempt limit never applies. The ramp grows 15s -> 30s -> 1m -> 2m -> 5m ->
-// 10m -> 30m -> 1h and stays at 1h, so a session can wait for days.
+// the built-in 10-attempt limit never applies. The ramp grows 10s -> 20s -> 30s -> 1m -> 1.5m ->
+// 2m -> 3m -> 5m and stays at 5m, so an outage that is fixed in the meantime is picked up within
+// minutes instead of after an hour.
 //
 // Permanent failures (400/401/403/404) are never retried: they pass through untouched.
 //
 // Install: copy this file to <opencode config dir>/plugin/long-retry.js
 // (default: %USERPROFILE%\.config\opencode\plugin\long-retry.js). The server reloads it
 // automatically, no restart required.
+//
+// Tuning (environment variables, read on every call):
+//   OPENCODE_LONG_RETRY_DELAY_MS          fixed pause for every HTTP retry
+//   OPENCODE_LONG_RETRY_RAMP_MS           comma separated ramp, e.g. "10000,30000,60000"
+//   OPENCODE_LONG_RETRY_MAX_DELAY_MS      cap of the ramp (default 5m)
+//   OPENCODE_LONG_RETRY_MAX_ATTEMPTS      limit of HTTP retries per session+model (0 = no limit)
+//   OPENCODE_LONG_RETRY_RESET_MS          pause after which the ramp starts over (default 10m)
+//   OPENCODE_LONG_RETRY_SESSION_DELAY_MS  fixed pause for the transport-level retries
+//   OPENCODE_LONG_RETRY_SESSION_RAMP_MS   comma separated ramp of the transport-level retries
+//   OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS  cap of the transport-level ramp (default 30s)
 
 import { appendFileSync, existsSync, renameSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-const RAMP_MS = [
-  15_000,
-  30_000,
-  60_000,
-  120_000,
-  300_000,
-  600_000,
-  1_800_000,
-  3_600_000,
-]
-const MAX_DELAY_MS = 3_600_000
+// The HTTP layer retries without a limit, so the ramp is the only thing that grows. It stays short
+// enough to notice that the provider recovered, and long enough not to hammer it.
+const DEFAULT_RAMP_MS = [10_000, 20_000, 30_000, 60_000, 90_000, 120_000, 180_000, 300_000]
+const DEFAULT_MAX_DELAY_MS = 300_000
+
+// The transport layer is different: OpenCode allows only a few retries there (3 for timeouts), so a
+// long pause only adds silence without buying more attempts. It stays short.
+const DEFAULT_SESSION_RAMP_MS = [5_000, 10_000, 20_000, 30_000]
+const DEFAULT_MAX_SESSION_DELAY_MS = 30_000
+
+// A long outage leaves the ramp at its cap. When the last attempt is older than this, the ramp
+// starts over, so a provider that recovers in the meantime is noticed within seconds.
+const DEFAULT_RESET_MS = 600_000
+
 const MAX_LOG_BYTES = 1_048_576
 
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 529])
@@ -63,12 +77,45 @@ function log(message) {
   }
 }
 
-function delayFor(attempt) {
-  const override = Number(process.env.OPENCODE_LONG_RETRY_DELAY_MS)
-  if (Number.isFinite(override) && override > 0) return override
+/** A positive number from the environment, or undefined when it is unset or unusable. */
+function envNumber(name) {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** A comma separated list of positive numbers from the environment, or undefined. */
+function envList(name) {
+  const raw = process.env[name]
+  if (!raw) return undefined
+  const values = raw
+    .split(",")
+    .map((item) => Number(item.trim()))
+    .filter((value) => Number.isFinite(value) && value > 0)
+  return values.length ? values : undefined
+}
+
+function delayFromRamp(attempt, ramp, maxDelay) {
   const index = Math.max(1, attempt) - 1
-  if (index < RAMP_MS.length) return RAMP_MS[index]
-  return MAX_DELAY_MS
+  const value = index < ramp.length ? ramp[index] : maxDelay
+  return Math.min(value, maxDelay)
+}
+
+/** Pause before the next HTTP retry of a retryable status. */
+function delayFor(attempt) {
+  const fixed = envNumber("OPENCODE_LONG_RETRY_DELAY_MS")
+  if (fixed !== undefined) return fixed
+  const ramp = envList("OPENCODE_LONG_RETRY_RAMP_MS") ?? DEFAULT_RAMP_MS
+  const maxDelay = envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS
+  return delayFromRamp(attempt, ramp, maxDelay)
+}
+
+/** Pause before the next transport-level retry, which OpenCode only allows a few times. */
+function sessionDelayFor(attempt) {
+  const fixed = envNumber("OPENCODE_LONG_RETRY_SESSION_DELAY_MS")
+  if (fixed !== undefined) return fixed
+  const ramp = envList("OPENCODE_LONG_RETRY_SESSION_RAMP_MS") ?? DEFAULT_SESSION_RAMP_MS
+  const maxDelay = envNumber("OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS") ?? DEFAULT_MAX_SESSION_DELAY_MS
+  return delayFromRamp(attempt, ramp, maxDelay)
 }
 
 /** Optional cap on retries per session+model; 0 (default) means retry until the request is aborted. */
@@ -76,6 +123,33 @@ function maxAttempts() {
   const value = Number(process.env.OPENCODE_LONG_RETRY_MAX_ATTEMPTS)
   if (!Number.isFinite(value) || value <= 0) return Infinity
   return Math.floor(value)
+}
+
+/**
+ * The retry state of a session+model: how many retries happened and when the last one was.
+ *
+ * The state is stored as a plain number by the older versions of this plugin, so both shapes are
+ * accepted here.
+ */
+function counterState(key) {
+  const raw = counters.get(key)
+  if (raw && typeof raw === "object") return { count: Number(raw.count) || 0, last: Number(raw.last) || 0 }
+  return { count: Number.isFinite(raw) ? Number(raw) : 0, last: 0 }
+}
+
+/**
+ * The next attempt number of a session+model.
+ *
+ * The ramp starts over when the last attempt is old enough: an outage that lasted hours must not
+ * leave every later retry waiting for the cap.
+ */
+function nextAttempt(key) {
+  const state = counterState(key)
+  const resetAfter = envNumber("OPENCODE_LONG_RETRY_RESET_MS") ?? DEFAULT_RESET_MS
+  const stale = state.last > 0 && Date.now() - state.last > resetAfter
+  const total = (stale ? 0 : state.count) + 1
+  counters.set(key, { count: total, last: Date.now() })
+  return total
 }
 
 function isRetryableStatus(status) {
@@ -160,10 +234,11 @@ async function discardBody(response) {
 function retryAfterMs(response) {
   const raw = response?.headers?.get?.("retry-after")
   if (!raw) return 0
+  const cap = envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS
   const seconds = Number(raw)
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_DELAY_MS)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, cap)
   const date = Date.parse(raw)
-  if (Number.isFinite(date)) return Math.min(Math.max(0, date - Date.now()), MAX_DELAY_MS)
+  if (Number.isFinite(date)) return Math.min(Math.max(0, date - Date.now()), cap)
   return 0
 }
 
@@ -185,8 +260,7 @@ async function retryRequest(event, scope, body) {
       return response
     }
     attempt += 1
-    const total = (counters.get(counterKey) ?? 0) + 1
-    counters.set(counterKey, total)
+    const total = nextAttempt(counterKey)
     const delay = retryAfterMs(response) || delayFor(total)
     log(
       `http retry model=${scope.model} status=${response.status} attempt=${total} delay=${delay}ms url=${event.request.url}`,
@@ -261,11 +335,12 @@ export default {
       }),
     )
 
-    // Layer 2: stretch pauses for failures raised outside the HTTP path.
+    // Layer 2: keep the pauses of the failures raised outside the HTTP path short. OpenCode allows
+    // only a few of them, so a long pause would only add silence.
     own.push(
       await ctx.session.hook("retry", async (event) => {
         if (!event?.decision?.retry) return
-        const delay = delayFor(event.attempt)
+        const delay = sessionDelayFor(event.attempt)
         const name = event?.error?.name ?? event?.error?.type ?? "unknown"
         log(`session retry attempt=${event.attempt} error=${name} delay=${delay}ms`)
         event.decision = { retry: true, delay }
@@ -284,6 +359,10 @@ export default {
         registrations.delete(key)
       },
     })
-    log(`setup: session.http.response + session.retry hooks registered location=${key}`)
+    const effectiveRamp = envList("OPENCODE_LONG_RETRY_RAMP_MS") ?? DEFAULT_RAMP_MS
+    const effectiveSessionRamp = envList("OPENCODE_LONG_RETRY_SESSION_RAMP_MS") ?? DEFAULT_SESSION_RAMP_MS
+    log(
+      `setup: session.http.response + session.retry hooks registered location=${key} ramp=${effectiveRamp.join(",")} max=${envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS}ms session_ramp=${effectiveSessionRamp.join(",")} session_max=${envNumber("OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS") ?? DEFAULT_MAX_SESSION_DELAY_MS}ms`,
+    )
   },
 }

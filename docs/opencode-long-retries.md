@@ -41,14 +41,19 @@ HTTP-ошибок провайдера его нет.
 Что делает плагин:
 
 - переотправляет запрос с телом, сохранённым до первой отправки;
-- ждёт по лестнице: 15 с → 30 с → 1 мин → 2 мин → 5 мин → 10 мин → 30 мин → далее 1 час;
-  счётчик attempt общий для пары «сессия + модель», поэтому паузы растут и после
+- ждёт по лестнице: 10 с → 20 с → 30 с → 1 мин → 1,5 мин → 2 мин → 3 мин → далее 5 мин
+  (потолок — 5 минут, а не час: провайдер, который починился, подхватывается за минуты);
+- если последняя попытка была больше 10 минут назад, лестница начинается заново — долгая
+  авария не оставляет все последующие ретраи на потолке;
+- счётчик attempt общий для пары «сессия + модель», поэтому паузы растут и после
   переподключения, а не начинаются заново;
 - по умолчанию ретраит **без ограничения** количества попыток — до отмены запроса
   пользователем; ограничение задаётся `OPENCODE_LONG_RETRY_MAX_ATTEMPTS` (0/не задано — без
   лимита);
 - permanent-ошибки (400/401/403/404) не ретраятся: они проходят без изменений;
-- второй слой — хук `session.retry`, растягивающий паузу для сбоев вне HTTP-пути;
+- второй слой — хук `session.retry` для сбоев вне HTTP-пути; там паузы короткие
+  (5 с → 10 с → 20 с → 30 с), потому что OpenCode разрешает лишь несколько таких попыток, и
+  длинная пауза добавляла бы только тишину;
 - пишет журнал в `%USERPROFILE%\.config\opencode\plugin\long-retry.log` (ротация при 1 МБ).
 
 Переменные окружения:
@@ -56,7 +61,13 @@ HTTP-ошибок провайдера его нет.
 | Переменная | Смысл |
 | --- | --- |
 | `OPENCODE_LONG_RETRY_DELAY_MS` | фиксированная пауза вместо лестницы (для проверок) |
+| `OPENCODE_LONG_RETRY_RAMP_MS` | своя лестница через запятую, например `10000,30000,60000` |
+| `OPENCODE_LONG_RETRY_MAX_DELAY_MS` | потолок лестницы (по умолчанию 5 мин) |
+| `OPENCODE_LONG_RETRY_RESET_MS` | пауза, после которой лестница начинается заново (10 мин) |
 | `OPENCODE_LONG_RETRY_MAX_ATTEMPTS` | лимит попыток на пару «сессия + модель»; 0 — без лимита |
+| `OPENCODE_LONG_RETRY_SESSION_DELAY_MS` | фиксированная пауза второго слоя |
+| `OPENCODE_LONG_RETRY_SESSION_RAMP_MS` | лестница второго слоя через запятую |
+| `OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS` | потолок второго слоя (по умолчанию 30 с) |
 | `OPENCODE_LONG_RETRY_LOG` | путь к журналу |
 
 ## Почему не патч бинарника
@@ -139,6 +150,66 @@ retryable, поэтому ни шлюз, ни плагин ретраить не
 Регрессия: `test/overload-retry.test.ts` в шлюзе (3 теста: ротация ключа на 503,
 ответ клиенту при исчерпании пула, перегрузка внутри SSE). На старом коде падают все три.
 
+## Почему агент «зависал», хотя сабагенты работали
+
+Жалоба 03.12.2026: «другой агент сильно застрял, хотя его сабагенты работают». В журнале
+OpenCode — `Failed to drain Session` с `AI.Error: Timed out waiting for response headers`.
+
+Это **не** HTTP-ошибка: ответа не было вообще, поэтому хук `session.http.response` не
+срабатывал, и HTTP-слой плагина не мог помочь. Цепочка:
+
+1. OpenCode ждёт заголовки ответа не дольше `DEFAULT_TIMEOUT_MS = 300_000` мс
+   (`packages/core/src/provider.ts`; отдельно можно задать `headerTimeout` в опциях
+   провайдера). Настройка `timeout: false` в конфиге снимает потолок на весь запрос, но не на
+   фазу «до заголовков».
+2. Шлюз LLMflare держит соединение, пока upstream не ответит: до 150 с ожидания свободного
+   ключа в пуле (`POOL_MAX_WAIT_MS`), до 60 с Screening-цепочки (`SCREENING_MAX_WAIT_MS`), плюс
+   лестница описания выброшенных изображений (до 12 вызовов модели) и сам запрос к NVIDIA без
+   потолка на первый байт. Всё это вместе уходит далеко за 300 с.
+3. По истечении 300 с OpenCode получает `Timed out waiting for response headers`. Это
+   `Transport`-ошибка с кодом `Timeout`, а для таких ошибок встроенная политика даёт **всего
+   три ретрая** (`MAX_TIMEOUT_RETRIES = 3` в `packages/core/src/model-retry.ts`): четыре
+   попытки по 5 минут — и сессия падает.
+4. Сабагенты работали, потому что их запросы были без изображений: без Screening-цепочки и
+   без описания картинок шлюз отвечал за секунды.
+
+Итог: тишина в экране на десятки минут, а потом смерть сессии — ровно то, что наблюдалось.
+
+### Исправление 1: бюджет «до первого байта» на стороне шлюза
+
+Клиент, который не дождался заголовков, **не умеет ретраить** такой запрос: встроенная
+политика отдаёт его всего три раза. Значит, отвечать должен шлюз — и отвечать статусом, а не
+молчанием.
+
+В шлюзе (`/root/LLMflare`, ветка `chatbox/nvidia-upstream-key-pool`, коммит `12e16db`) весь
+вызов обёрнут бюджетом первого байта:
+
+- `CLIENT_FIRST_BYTE_BUDGET_MS = 240_000` (ниже 300-секундного лимита клиента) либо
+  `firstByteBudgetMs` в настройках провайдера (1 с … 600 с);
+- по истечении бюджета upstream отменяется, клиент получает `503 upstream_timeout` с
+  `Retry-After: 5` — статус, который и OpenCode, и плагин умеют ретраить;
+- бюджет не зависит от того, что upstream уважает отмену: зависший запрос просто
+  остаётся позади, а клиент уже получил ответ.
+
+Регрессия: `test/first-byte-budget.test.ts` в шлюзе (2 теста: зависший upstream → 503 с
+`Retry-After` и отменённый апстрим; нормальный ответ проходит без изменений).
+
+### Исправление 2: короткие паузы
+
+После того как шлюз отвечает статусом, дальше работает HTTP-слой плагина: он ретраит без
+ограничения количества попыток, поэтому сессия переживает любую аварию провайдера. Лестница
+пауз укорочена (потолок 5 минут вместо часа), а лестница второго слоя — 30 секунд вместо
+часа: встроенная политика всё равно даёт лишь несколько попыток, и длинная пауза там только
+добавляла тишины.
+
+### Что осталось за рамками
+
+- Сбой соединения **до** любого ответа (обрыв, ECONNRESET, таймаут) остаётся в зоне
+  встроенной политики OpenCode: 3 попытки для таймаутов, 10 для прочих транспортных ошибок.
+  Плагин может лишь сократить паузы между ними, но не увеличить их число — хук
+  `session.retry` вызывается только тогда, когда встроенная политика уже решила ретраить.
+  Поэтому шлюз обязан всегда отвечать статусом: это и делает бюджет первого байта.
+
 ## Проверка
 
 Тест-стенд: `Temp\opencode\retrybench` (фейковый провайдер отвечает 529
@@ -165,8 +236,8 @@ Get-Content "$bench\plugin.log"
 Живая проверка в OpenCode Desktop (шлюз LLMflare, модель `nvidia/moonshotai/kimi-k3.1-pro`):
 
 ```
-http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=529 attempt=1 delay=15000ms url=http://94.141.98.63:8080/v1/chat/completions
-http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=529 attempt=2 delay=30000ms url=http://94.141.98.63:8080/v1/chat/completions
+http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=503 attempt=1 delay=10000ms url=http://94.141.98.63:8080/v1/chat/completions
+http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=503 attempt=2 delay=20000ms url=http://94.141.98.63:8080/v1/chat/completions
 ```
 
 До установки плагина те же 529 приводили к `Failed to drain Session` — сессия падала.
@@ -177,7 +248,7 @@ http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=529 attempt=2 d
 ```
 18:07:33 setup: … hooks registered location=C:\Users\zer0puck\Documents\companion:?
 18:07:33 setup: … hooks registered location=C:\Users\zer0puck\Desktop\universal-modder-main1:?
-18:24:32 http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=503 attempt=3 delay=60000ms url=http://94.141.98.63:8080/v1/chat/completions
+18:24:32 http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=503 attempt=3 delay=30000ms url=http://94.141.98.63:8080/v1/chat/completions
 ```
 
 ## Что не покрыто
@@ -199,4 +270,5 @@ http retry model=llmflare/nvidia/moonshotai/kimi-k3.1-pro status=529 attempt=2 d
 - `Temp/opencode/retrybench/` — тест-стенд.
 - `docs/free-providers.md` — про 429/ротацию ключей NVIDIA на стороне шлюза.
 - Шлюз LLMflare (`/root/LLMflare`, ветка `chatbox/nvidia-upstream-key-pool`): `src/providers.ts`
-  (`markOverloadResponse`, `detectStreamedError`, пул), регрессия `test/overload-retry.test.ts`.
+  (`markOverloadResponse`, `detectStreamedError`, пул), регрессия `test/overload-retry.test.ts`;
+  `src/index.ts` (бюджет первого байта), регрессия `test/first-byte-budget.test.ts`.
