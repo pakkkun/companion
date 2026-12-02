@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -63,7 +65,14 @@ def apply(path: Path) -> int:
     if not backup.exists():
         shutil.copy2(path, backup)
         print(f"[backup] {backup}")
-    path.write_bytes(data.replace(NEEDLE, PATCHED))
+    # Write to a temporary file and swap it in, so a half-written executable is never staged.
+    temp = path.with_name(path.name + ".retry-new")
+    temp.write_bytes(data.replace(NEEDLE, PATCHED))
+    try:
+        os.replace(temp, path)
+    except PermissionError:
+        temp.unlink(missing_ok=True)
+        raise
     print(f"[patched] {path}")
     return 0
 
@@ -104,5 +113,55 @@ def main() -> int:
     return 1 if failures else 0
 
 
+def wait_and_apply(seconds: int, interval: float = 1.0) -> int:
+    """Patch every target as soon as the file is unlocked (the CLI only holds it while running)."""
+    deadline = time.monotonic() + seconds
+    pending = list(TARGETS)
+    while pending and time.monotonic() < deadline:
+        for path in list(pending):
+            try:
+                apply(path)
+                pending.remove(path)
+            except PermissionError:
+                print(f"[waiting] {path.name} is locked by the running CLI", flush=True)
+            except OSError as cause:
+                print(f"[fail] {path.name}: {cause}", flush=True)
+                pending.remove(path)
+        if pending:
+            time.sleep(interval)
+    for path in pending:
+        print(f"[timeout] {path.name} stayed locked for {seconds}s")
+    return 1 if pending else 0
+
+
+def wait_and_restore(seconds: int, interval: float = 1.0) -> int:
+    """Restore every target from its backup as soon as the file is unlocked."""
+    deadline = time.monotonic() + seconds
+    pending = list(TARGETS)
+    while pending and time.monotonic() < deadline:
+        for path in list(pending):
+            try:
+                restore(path)
+                pending.remove(path)
+            except PermissionError:
+                print(f"[waiting] {path.name} is locked by the running CLI", flush=True)
+            except OSError as cause:
+                print(f"[fail] {path.name}: {cause}", flush=True)
+                pending.remove(path)
+        if pending:
+            time.sleep(interval)
+    for path in pending:
+        print(f"[timeout] {path.name} stayed locked for {seconds}s")
+    return 1 if pending else 0
+
+
 if __name__ == "__main__":
+    if "--wait" in sys.argv:
+        index = sys.argv.index("--wait")
+        budget = int(sys.argv[index + 1]) if len(sys.argv) > index + 1 else 300
+        raise SystemExit(wait_and_apply(budget))
+    if "--wait-restore" in sys.argv:
+        index = sys.argv.index("--wait-restore")
+        budget = int(sys.argv[index + 1]) if len(sys.argv) > index + 1 else 300
+        raise SystemExit(wait_and_restore(budget))
     raise SystemExit(main())
