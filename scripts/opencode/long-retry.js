@@ -58,6 +58,12 @@ const countersKey = Symbol.for("opencode.long-retry.counters")
 const counters = globalThis[countersKey] ?? new Map()
 globalThis[countersKey] = counters
 
+// The ramp state has its own map: a plugin instance of the previous version may still be running
+// its retry loop and write the old counter format into the shared map.
+const rampKey = Symbol.for("opencode.long-retry.ramps")
+const ramps = globalThis[rampKey] ?? new Map()
+globalThis[rampKey] = ramps
+
 // Hook registrations are per location (per working directory): OpenCode keeps a separate hook
 // registry for every catalog it serves. A single shared slot would let the setup of one catalog
 // dispose the registration of another, and that catalog would lose the retry path completely.
@@ -102,11 +108,25 @@ function delayFromRamp(attempt, ramp, maxDelay) {
 
 /** Pause before the next HTTP retry of a retryable status. */
 function delayFor(attempt) {
-  const fixed = envNumber("OPENCODE_LONG_RETRY_DELAY_MS")
-  if (fixed !== undefined) return fixed
   const ramp = envList("OPENCODE_LONG_RETRY_RAMP_MS") ?? DEFAULT_RAMP_MS
   const maxDelay = envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS
   return delayFromRamp(attempt, ramp, maxDelay)
+}
+
+/**
+ * The pause before the next HTTP retry.
+ *
+ * The hint of the provider is a minimum, not a replacement: a provider that asks for a longer wait
+ * gets it, while a short hint does not collapse the whole ramp into a fixed few seconds.
+ */
+function httpDelay(attempt, response) {
+  const fixed = envNumber("OPENCODE_LONG_RETRY_DELAY_MS")
+  if (fixed !== undefined) return fixed
+  const ramp = delayFor(attempt)
+  const hint = retryAfterMs(response)
+  if (!hint) return ramp
+  const maxDelay = envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS
+  return Math.min(Math.max(hint, ramp), maxDelay)
 }
 
 /** Pause before the next transport-level retry, which OpenCode only allows a few times. */
@@ -127,14 +147,11 @@ function maxAttempts() {
 
 /**
  * The retry state of a session+model: how many retries happened and when the last one was.
- *
- * The state is stored as a plain number by the older versions of this plugin, so both shapes are
- * accepted here.
  */
 function counterState(key) {
-  const raw = counters.get(key)
-  if (raw && typeof raw === "object") return { count: Number(raw.count) || 0, last: Number(raw.last) || 0 }
-  return { count: Number.isFinite(raw) ? Number(raw) : 0, last: 0 }
+  const raw = ramps.get(key)
+  if (!raw || typeof raw !== "object") return { count: 0, last: 0 }
+  return { count: Number(raw.count) || 0, last: Number(raw.last) || 0 }
 }
 
 /**
@@ -148,7 +165,7 @@ function nextAttempt(key) {
   const resetAfter = envNumber("OPENCODE_LONG_RETRY_RESET_MS") ?? DEFAULT_RESET_MS
   const stale = state.last > 0 && Date.now() - state.last > resetAfter
   const total = (stale ? 0 : state.count) + 1
-  counters.set(key, { count: total, last: Date.now() })
+  ramps.set(key, { count: total, last: Date.now() })
   return total
 }
 
@@ -261,7 +278,7 @@ async function retryRequest(event, scope, body) {
     }
     attempt += 1
     const total = nextAttempt(counterKey)
-    const delay = retryAfterMs(response) || delayFor(total)
+    const delay = httpDelay(total, response)
     log(
       `http retry model=${scope.model} status=${response.status} attempt=${total} delay=${delay}ms url=${event.request.url}`,
     )
@@ -282,6 +299,7 @@ async function retryRequest(event, scope, body) {
         continue
       }
       counters.delete(counterKey)
+      ramps.delete(counterKey)
       return cloneResponse(next)
     } catch (error) {
       if (!isRetryableError(error)) throw error
@@ -290,6 +308,7 @@ async function retryRequest(event, scope, body) {
   }
 
   counters.delete(counterKey)
+  ramps.delete(counterKey)
   return response
 }
 
