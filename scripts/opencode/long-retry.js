@@ -24,8 +24,9 @@
 //   OPENCODE_LONG_RETRY_SESSION_DELAY_MS  fixed pause for the transport-level retries
 //   OPENCODE_LONG_RETRY_SESSION_RAMP_MS   comma separated ramp of the transport-level retries
 //   OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS  cap of the transport-level ramp (default 30s)
+//   OPENCODE_LONG_RETRY_WINDOW_MS         the header timeout of the client (default: the config)
 
-import { appendFileSync, existsSync, renameSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -42,6 +43,14 @@ const DEFAULT_MAX_SESSION_DELAY_MS = 30_000
 // A long outage leaves the ramp at its cap. When the last attempt is older than this, the ramp
 // starts over, so a provider that recovers in the meantime is noticed within seconds.
 const DEFAULT_RESET_MS = 600_000
+
+// The window of the client: how long it waits for the response headers. The retry loop has to fit
+// into it, because the HTTP hook runs inside that timeout.
+const DEFAULT_WINDOW_MS = 300_000
+// The margin between the end of the loop and the timeout of the client.
+const SAFETY_MARGIN_MS = 15_000
+// The least time a new attempt needs to be worth starting.
+const MIN_RETRY_WINDOW_MS = 30_000
 
 const MAX_LOG_BYTES = 1_048_576
 
@@ -259,11 +268,67 @@ function retryAfterMs(response) {
   return 0
 }
 
+/** The moment every request of this plugin instance started. */
+const requestStarts = new WeakMap()
+
+/** A signal that fires at the given moment, so an attempt cannot outlive the window. */
+function abortAt(deadline) {
+  const controller = new AbortController()
+  const delay = Math.max(0, deadline - Date.now())
+  const timer = setTimeout(() => controller.abort(new Error("retry window exhausted")), delay)
+  timer.unref?.()
+  return controller.signal
+}
+
+let configCache = { mtime: 0, providers: undefined }
+
+/**
+ * The header timeout of a provider, taken from the OpenCode config.
+ *
+ * The plugin has to know the window of the client: a retry loop that outlives it is reported as a
+ * timeout, and the session dies instead of waiting.
+ */
+function configHeaderTimeoutMs(providerID) {
+  if (!providerID) return undefined
+  const path = join(pluginDir, "..", "opencode.json")
+  let mtime = 0
+  try {
+    mtime = statSync(path).mtimeMs
+  } catch {
+    return undefined
+  }
+  if (mtime !== configCache.mtime) {
+    let providers
+    try {
+      providers = JSON.parse(readFileSync(path, "utf8"))?.provider
+    } catch {
+      providers = undefined
+    }
+    configCache = { mtime, providers }
+  }
+  const options = configCache.providers?.[providerID]?.options
+  const value = Number(options?.headerTimeout)
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** The window the client gives to the request, in milliseconds. */
+function windowMs(providerID) {
+  const override = envNumber("OPENCODE_LONG_RETRY_WINDOW_MS")
+  if (override !== undefined) return override
+  return configHeaderTimeoutMs(providerID) ?? DEFAULT_WINDOW_MS
+}
+
 /**
  * Re-sends the provider request while the response status is retryable.
  *
  * The request body is captured up front, because a Request body can only be read once and the
  * original request has already been sent by the time the response hook runs.
+ *
+ * The whole loop runs inside the header timeout of the client: the HTTP hook is a middleware of the
+ * request, so the timeout of the executor covers it. A loop that outlives that window turns a
+ * retryable answer into "Timed out waiting for response headers" and kills the session. The loop
+ * therefore stops before the window ends and hands the last answer back, so the built-in policy of
+ * OpenCode starts a fresh window.
  */
 async function retryRequest(event, scope, body) {
   const limit = maxAttempts()
@@ -271,16 +336,32 @@ async function retryRequest(event, scope, body) {
   let response = event.response
   let attempt = 0
 
+  const window = windowMs(scope.providerID)
+  const started = requestStarts.get(event.request)
+  // Without the start of the request the rest of the window is unknown, so the loop keeps to the
+  // default window instead of the configured one.
+  const deadline =
+    started === undefined
+      ? Date.now() + DEFAULT_WINDOW_MS - SAFETY_MARGIN_MS
+      : started + window - SAFETY_MARGIN_MS
+
   while (isRetryableStatus(response.status)) {
     if (attempt >= limit) {
       log(`giving up model=${scope.model} status=${response.status} attempts=${attempt}`)
       return response
     }
+    const remaining = deadline - Date.now()
+    if (remaining !== undefined && remaining < MIN_RETRY_WINDOW_MS) {
+      log(
+        `http retry window exhausted model=${scope.model} status=${response.status} remaining=${remaining}ms window=${window}ms`,
+      )
+      break
+    }
     attempt += 1
     const total = nextAttempt(counterKey)
     const delay = httpDelay(total, response)
     log(
-      `http retry model=${scope.model} status=${response.status} attempt=${total} delay=${delay}ms url=${event.request.url}`,
+      `http retry model=${scope.model} status=${response.status} attempt=${total} delay=${delay}ms remaining=${remaining}ms window=${window}ms url=${event.request.url}`,
     )
     await sleep(delay, event.request.signal)
     try {
@@ -288,7 +369,7 @@ async function retryRequest(event, scope, body) {
         method: event.request.method,
         headers: event.request.headers,
         body,
-        signal: event.request.signal,
+        signal: AbortSignal.any([event.request.signal, abortAt(deadline)]),
       })
       const next = await fetch(attemptRequest)
       if (isRetryableStatus(next.status)) {
@@ -302,6 +383,12 @@ async function retryRequest(event, scope, body) {
       ramps.delete(counterKey)
       return cloneResponse(next)
     } catch (error) {
+      // The window ran out while the attempt was in flight: the answer of the last attempt is
+      // handed back, so the built-in policy of OpenCode opens a fresh window.
+      if (Date.now() >= deadline) {
+        log(`http retry window exhausted model=${scope.model} attempt=${total} error=${describeError(error)}`)
+        break
+      }
       if (!isRetryableError(error)) throw error
       log(`http retry transport error model=${scope.model} attempt=${total} error=${describeError(error)}`)
     }
@@ -332,6 +419,18 @@ export default {
 
     const own = []
 
+    // Layer 0: remember when the request left. The retry loop has to fit into the header timeout
+    // of the client, and only the start of the request says how much of it is left.
+    own.push(
+      await ctx.session.hook("http.request", async (event) => {
+        try {
+          if (event?.request) requestStarts.set(event.request, Date.now())
+        } catch {
+          // The start time is an optimisation: without it the loop keeps to the default window.
+        }
+      }),
+    )
+
     // Layer 1: retry the provider request while the response status is retryable.
     own.push(
       await ctx.session.hook("http.response", async (event) => {
@@ -340,6 +439,7 @@ export default {
             model: modelName(event?.model),
             agent: event?.agent,
             sessionID: event?.sessionID,
+            providerID: event?.model?.providerID ?? event?.model?.provider,
           }
           if (process.env.OPENCODE_LONG_RETRY_DEBUG) {
             log(`http.response model=${scope.model} status=${event.response?.status} kind=${event?.kind}`)
@@ -381,7 +481,7 @@ export default {
     const effectiveRamp = envList("OPENCODE_LONG_RETRY_RAMP_MS") ?? DEFAULT_RAMP_MS
     const effectiveSessionRamp = envList("OPENCODE_LONG_RETRY_SESSION_RAMP_MS") ?? DEFAULT_SESSION_RAMP_MS
     log(
-      `setup: session.http.response + session.retry hooks registered location=${key} ramp=${effectiveRamp.join(",")} max=${envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS}ms session_ramp=${effectiveSessionRamp.join(",")} session_max=${envNumber("OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS") ?? DEFAULT_MAX_SESSION_DELAY_MS}ms`,
+      `setup: session.http.response + session.retry hooks registered location=${key} ramp=${effectiveRamp.join(",")} max=${envNumber("OPENCODE_LONG_RETRY_MAX_DELAY_MS") ?? DEFAULT_MAX_DELAY_MS}ms session_ramp=${effectiveSessionRamp.join(",")} session_max=${envNumber("OPENCODE_LONG_RETRY_MAX_SESSION_DELAY_MS") ?? DEFAULT_MAX_SESSION_DELAY_MS}ms window=${windowMs("llmflare")}ms`,
     )
   },
 }
