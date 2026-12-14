@@ -92,6 +92,80 @@ system-сообщение (`[Start a new Chat]`). Поэтому в пресет
 фактическому лимиту VRAM (8192–32768, см. `local-models.md`),
 `max_context_unlocked: true`.
 
+**Локальная модель: поле `model` живёт в пресете, а не в профиле.** Это
+неочевидно и ломает связку с роутером: для источника `custom` SillyTavern
+**не отправляет** поле `model` в теле запроса — ни из выбранной модели в UI, ни
+из connection-профиля. Роутер llama.cpp грузит модель именно по этому полю, и
+без него запрос уходит с именем модели по умолчанию (или вовсе без модели) и
+возвращает `{"error":{"message":"Bad Request"}}`.
+
+Поэтому в каждом локальном пресете в `custom_include_body` записано:
+
+```json
+{"chat_template_kwargs": {"enable_thinking": false}, "model": "gemma3-12b-antislop"}
+```
+
+Это работает: `custom_include_body` — это «сырое JSON, которое добавляется в
+тело запроса», и поле `model` попадает в запрос как есть. Проверено сквозным
+запросом через API SillyTavern — роутер ответил
+`"model": "gemma3-12b-antislop"`.
+
+Следствие: **пресет определяет модель, connection-профиль — endpoint и ключ.**
+Чтобы сменить модель, достаточно выбрать другой пресет; переключать профиль
+не нужно (все локальные профили указывают на один адрес `127.0.0.1:8080/v1`).
+
+Сквозная проверка (как это делает сам UI) — `Temp/opencode/st_check.py`:
+запрос в `/api/backends/chat-completions/generate` с `chat_completion_source:
+custom`, CSRF-токеном и cookie-сессией.
+
+```powershell
+python Temp\opencode\st_check.py gemma3-12b-antislop
+```
+
+Результат на 14.12.2026: `30.2 с`, корректная русская реплика в формате
+«действия в звёздочках + речь в кавычках», 28 ток/с генерации.
+
+## Управление SillyTavern
+
+Модуль `scripts/sillytavern/control.py` (тот же код у панели и в CLI):
+
+```powershell
+scripts\local-llm\llmctl.cmd st start     # запустить в фоне
+scripts\local-llm\llmctl.cmd st stop      # остановить
+scripts\local-llm\llmctl.cmd st restart   # перезапустить
+scripts\local-llm\llmctl.cmd st status    # работает ли, какой профиль выбран
+scripts\local-llm\llmctl.cmd st logs      # хвост лога
+```
+
+Лог пишется в `run/sillytavern.log` (каталог `LOCAL_LLM_DIR`, по умолчанию
+`%LOCALAPPDATA%\Temp\opencode\local-llm`).
+
+Остановить SillyTavern можно и вручную — это обычный процесс `node.exe` с
+`server.js --port 8000`; модуль ищет его по командной строке и убивает
+дерево процессов.
+
+## Панель управления
+
+`scripts/control-panel/panel.py` (обёртка `panel.cmd`) — локальная веб-панель
+на `http://127.0.0.1:8765`:
+
+```powershell
+scripts\control-panel\panel.cmd
+```
+
+Панель показывает состояние llama.cpp-роутера и SillyTavern, список моделей
+роутера с их статусом (`loaded` / `unloaded`), хвосты логов обоих сервисов и
+кнопки старта/стопа/перезапуска.
+
+Загрузка модели в роутере — обычным запросом: у llama.cpp нет эндпоинта
+`/models/load`, поэтому панель отправляет минимальный
+`/v1/chat/completions` с `max_tokens: 1`; роутер сам грузит названную модель
+и выгружает остальные (в VRAM живёт одна).
+
+Все запросы панели требуют токен, который выдаётся при старте и подставляется
+в страницу, — поэтому чужие локальные страницы не могут дёргать управление.
+
+
 ## Проверка
 
 Генерация через прокси SillyTavern (как это делает сам UI):

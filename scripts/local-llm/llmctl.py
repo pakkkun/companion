@@ -15,6 +15,7 @@ Usage:
     python llmctl.py status
     python llmctl.py logs [--lines 40]
     python llmctl.py autostart on|off|status
+    python llmctl.py st start|stop|restart|status|logs
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sillytavern"))
+import control as st_control  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -526,6 +530,9 @@ def main() -> int:
     logs_parser.add_argument("--lines", type=int, default=40)
     autostart_parser = sub.add_parser("autostart", help="run the server at logon")
     autostart_parser.add_argument("action", choices=["on", "off", "status"])
+    st_parser = sub.add_parser("st", help="manage the bundled SillyTavern instance")
+    st_parser.add_argument("action", choices=["start", "stop", "restart", "status", "logs"])
+    st_parser.add_argument("--lines", type=int, default=40)
 
     args = parser.parse_args()
 
@@ -576,6 +583,21 @@ def main() -> int:
         return 0
     if args.command == "autostart":
         return autostart(args.action)
+    if args.command == "st":
+        if args.action == "start":
+            print(st_control.start())
+        elif args.action == "stop":
+            print(st_control.stop())
+        elif args.action == "restart":
+            print(st_control.restart())
+        elif args.action == "status":
+            state = st_control.status()
+            print("status: " + ("running" if state["running"] else "stopped"))
+            print(f"url:    {state['url']}")
+            print(f"profile: {state['profile'] or '—'}")
+        elif args.action == "logs":
+            print(st_control.logs(args.lines))
+        return 0
     return 2
 
 
