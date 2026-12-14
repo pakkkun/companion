@@ -2,6 +2,7 @@
   {
     "label": "qwen35-4b-q4km",
     "file": "qwen35-4b-q4km.gguf",
+    "mmproj": "qwen35-4b-mmproj.gguf",
     "ngl": 99,
     "ctx": 8192,
     "note": "Qwen3.5 4B Q4_K_M, стоковая сборка из реестра Ollama"
@@ -9,6 +10,7 @@
   {
     "label": "gemma4-e4b-qat",
     "file": "gemma4-e4b-qat.gguf",
+    "mmproj": "gemma4-e4b-mmproj.gguf",
     "ngl": 99,
     "ctx": 8192,
     "note": "Gemma 4 E4B QAT Q4_0, стоковая сборка из реестра Ollama"
@@ -16,6 +18,7 @@
   {
     "label": "qwen35-9b-q4km",
     "file": "qwen35-9b-q4km.gguf",
+    "mmproj": "qwen35-9b-mmproj.gguf",
     "ngl": 99,
     "ctx": 8192,
     "note": "Qwen3.5 9B Q4_K_M, стоковая сборка из реестра Ollama"
@@ -23,9 +26,24 @@
   {
     "label": "qwen35-9b-unc",
     "file": "qwen35-9b-unc.gguf",
+    "mmproj": "qwen35-9b-mmproj.gguf",
     "ngl": 99,
     "ctx": 8192,
     "note": "Qwen3.5 9B Uncensored (HauhauCS, aggressive), abliterated"
+  },
+  {
+    "label": "qwen35-4b-unc",
+    "file": "qwen35-4b-unc.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "Qwen3.5 4B Uncensored (HauhauCS, aggressive), abliterated"
+  },
+  {
+    "label": "heretic-9b-q4km",
+    "file": "heretic-9b-q4km.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic Q4_K_M, abliterated"
   },
   {
     "label": "lfm25-24b-q4km",
