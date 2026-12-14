@@ -42,6 +42,16 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto)")
     parser.add_argument("--flash-attn", action="store_true", help="enable flash attention")
+    parser.add_argument(
+        "--mmproj",
+        default="",
+        help="vision projector file (without extension) in models/; without it the model cannot see images",
+    )
+    parser.add_argument(
+        "--no-mmproj-offload",
+        action="store_true",
+        help="keep the vision projector in RAM instead of VRAM (saves ~0.9 GB of VRAM)",
+    )
     args = parser.parse_args()
 
     model_path = MODELS_DIR / f"{args.model}.gguf"
@@ -64,10 +74,17 @@ def main() -> None:
         args.model,
         "--no-webui",
     ]
+    if args.mmproj:
+        projector_path = MODELS_DIR / f"{args.mmproj}.gguf"
+        if not projector_path.exists():
+            raise SystemExit(f"projector not found: {projector_path}")
+        command += ["--mmproj", str(projector_path)]
+        if args.no_mmproj_offload:
+            command += ["--no-mmproj-offload"]
     if args.threads:
         command += ["-t", str(args.threads)]
     if args.flash_attn:
-        command += ["-fa"]
+        command += ["-fa", "on"]
 
     environment = dict(os.environ)
     environment["LLAMA_CACHE"] = str(DEFAULT_DIR / "cache")

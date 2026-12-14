@@ -44,8 +44,12 @@ def http_request(url: str, accept: str | None = None, timeout: int = 120) -> url
     return urllib.request.Request(url, headers=headers)
 
 
-def resolve_ollama_blob(tag: str) -> tuple[str, str, int]:
-    """Returns (blob_url, sha256_digest, size) for an Ollama library tag."""
+def resolve_ollama_blob(tag: str, layer_kind: str = "model") -> tuple[str, str, int]:
+    """Returns (blob_url, sha256_digest, size) for an Ollama library tag.
+
+    layer_kind selects the manifest layer: the weights ("model") or the vision
+    projector ("projector"), which is a separate blob for multimodal models.
+    """
 
     if ":" not in tag:
         raise SystemExit(f"tag must look like model:variant, got {tag!r}")
@@ -54,12 +58,13 @@ def resolve_ollama_blob(tag: str) -> tuple[str, str, int]:
     with urllib.request.urlopen(http_request(url, MANIFEST_ACCEPT), timeout=60) as response:
         manifest = json.load(response)
 
+    media_type = f"application/vnd.ollama.image.{layer_kind}"
     layer = next(
-        (item for item in manifest.get("layers", []) if item.get("mediaType") == "application/vnd.ollama.image.model"),
+        (item for item in manifest.get("layers", []) if item.get("mediaType") == media_type),
         None,
     )
     if layer is None:
-        raise SystemExit(f"no model layer in manifest for {tag}")
+        raise SystemExit(f"no {layer_kind} layer in manifest for {tag}")
     return f"{REGISTRY}/{model}/blobs/{layer['digest']}", layer["digest"].split(":")[-1], int(layer["size"])
 
 
@@ -113,6 +118,12 @@ def main() -> None:
     parser.add_argument("--label", required=True, help="file name without extension")
     parser.add_argument("--dir", default=str(DEFAULT_DIR), help="target directory")
     parser.add_argument("--parts", type=int, default=6, help="parallel range connections")
+    parser.add_argument(
+        "--layer",
+        default="model",
+        choices=["model", "projector"],
+        help="manifest layer to fetch: model weights or the vision projector",
+    )
     args = parser.parse_args()
 
     target_dir = Path(args.dir)
@@ -126,7 +137,7 @@ def main() -> None:
     else:
         if not args.model:
             raise SystemExit("either --model or --url is required")
-        url, expected, size = resolve_ollama_blob(args.model)
+        url, expected, size = resolve_ollama_blob(args.model, args.layer)
 
     if target.exists():
         target.chmod(0o666)
