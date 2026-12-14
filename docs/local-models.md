@@ -218,13 +218,57 @@ python/curl/llama идут мимо него напрямую через дом�
    оттуда) и переносится на ПК. Перенос одним потоком даёт ~1.4 МБ/с,
    четырьмя параллельными чанками — ближе к потолку канала (~2.9 МБ/с).
 
+## Как этим управлять
+
+Сервер — отдельный процесс, а не часть OpenCode: OpenCode обращается к нему по
+HTTP. Поэтому его можно запускать, останавливать и проверять независимо, а
+пользоваться — из любого клиента.
+
+Менеджер (`scripts/local-llm/llmctl.py`, обёртка `llmctl.cmd`):
+
+```powershell
+scripts\local-llm\llmctl.cmd start        # запустить в фоне и дождаться готовности
+scripts\local-llm\llmctl.cmd status       # модель, порт, контекст, зрение, VRAM
+scripts\local-llm\llmctl.cmd stop         # остановить и освободить VRAM
+scripts\local-llm\llmctl.cmd restart      # перезапуск с прежними настройками
+scripts\local-llm\llmctl.cmd logs         # хвост лога сервера
+scripts\local-llm\llmctl.cmd autostart on # запускать при входе в систему
+```
+
+`start` запускает процесс отдельно (detached), поэтому он переживает закрытие
+терминала и сессии OpenCode. Состояние пишется в `run/server.json`, лог — в
+`run/server.log`, pid — в `run/server.pid`; `stop` убивает только свой процесс
+по pid из этого файла, а не все `llama-server.exe` на машине.
+
+### Засыпание вместо «забыл выключить»
+
+У сборки llama.cpp есть `--sleep-idle-seconds`: после стольких секунд простоя
+сервер выгружает модель из памяти и просыпается на первый же запрос. Проверено
+замером (Qwen3.5 4B, простой 25 с):
+
+| Состояние | VRAM | Время ответа |
+|---|---|---|
+| работает | 4195 МБ | 0.4 с |
+| после простоя | **1047 МБ** | — |
+| первый запрос после сна | 4108 МБ | **2.6 с** |
+
+Менеджер запускает сервер с `--sleep-idle 900` (15 минут), то есть в простое
+VRAM освобождается сама, а цена первого запроса — около 2.6 с. Задержку можно
+поменять: `llmctl.cmd start --sleep-idle 300`.
+
 ## Подключение к OpenCode
 
 Локальный сервер (со зрением, проектор в RAM, 6.6 ГБ VRAM):
 
 ```powershell
+scripts\local-llm\llmctl.cmd start
+```
+
+Это то же самое, что вручную:
+
+```powershell
 python scripts\local-llm\serve_local.py --model qwen35-9b-unc --ngl 99 --ctx 16384 `
-    --mmproj qwen35-9b-mmproj --no-mmproj-offload --flash-attn --port 8080
+    --mmproj qwen35-9b-mmproj --no-mmproj-offload --flash-attn --sleep-idle 900 --port 8080
 ```
 
 Без `--mmproj` модель принимает только текст, а запрос с картинкой не

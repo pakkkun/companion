@@ -52,6 +52,13 @@ def main() -> None:
         action="store_true",
         help="keep the vision projector in RAM instead of VRAM (saves ~0.9 GB of VRAM)",
     )
+    parser.add_argument(
+        "--sleep-idle",
+        type=int,
+        default=0,
+        help="seconds of idleness after which the server unloads the model (0 = never); "
+        "the next request wakes it up, so VRAM is freed while idle",
+    )
     args = parser.parse_args()
 
     model_path = MODELS_DIR / f"{args.model}.gguf"
@@ -85,6 +92,8 @@ def main() -> None:
         command += ["-t", str(args.threads)]
     if args.flash_attn:
         command += ["-fa", "on"]
+    if args.sleep_idle > 0:
+        command += ["--sleep-idle-seconds", str(args.sleep_idle)]
 
     environment = dict(os.environ)
     environment["LLAMA_CACHE"] = str(DEFAULT_DIR / "cache")
