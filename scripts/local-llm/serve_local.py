@@ -35,7 +35,7 @@ def find_exe(name: str) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True, help="model label, matches models/<label>.gguf")
+    parser.add_argument("--model", default="", help="model label, matches models/<label>.gguf (not needed in router mode)")
     parser.add_argument("--ngl", type=int, default=99, help="layers offloaded to the GPU (0 = CPU only)")
     parser.add_argument("--ctx", type=int, default=32768, help="context size")
     parser.add_argument("--port", type=int, default=8080)
@@ -65,7 +65,42 @@ def main() -> None:
         help="KV cache type for both K and V (f16, q8_0, q4_0, ...); q8_0 halves the "
         "cache and roughly doubles the context that fits in VRAM",
     )
+    parser.add_argument(
+        "--router",
+        action="store_true",
+        help="run in router mode: serve every model from --models-dir and load the "
+        "one requested by name, unloading the others when VRAM runs out",
+    )
+    parser.add_argument("--models-preset", default="", help="INI file with per-model settings (router mode)")
+    parser.add_argument("--models-max", type=int, default=1, help="how many models may stay loaded (router mode)")
+    parser.add_argument(
+        "--models-memory-margin",
+        type=int,
+        default=1024,
+        help="MiB of VRAM to keep free; models are unloaded until one fits (router mode)",
+    )
     args = parser.parse_args()
+
+    if args.router:
+        command = [
+            str(find_exe("llama-server")),
+            "--models-dir",
+            str(MODELS_DIR),
+            "--models-max",
+            str(args.models_max),
+            "--models-memory-margin",
+            str(args.models_memory_margin),
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--no-webui",
+        ]
+        if args.models_preset:
+            command += ["--models-preset", args.models_preset]
+        if args.sleep_idle > 0:
+            command += ["--sleep-idle-seconds", str(args.sleep_idle)]
+        return run(command, args.host, args.port)
 
     model_path = MODELS_DIR / f"{args.model}.gguf"
     if not model_path.exists():
@@ -103,6 +138,10 @@ def main() -> None:
     if args.kv_type:
         command += ["-ctk", args.kv_type, "-ctv", args.kv_type]
 
+    return run(command, args.host, args.port)
+
+
+def run(command: list[str], host: str, port: int) -> None:
     environment = dict(os.environ)
     environment["LLAMA_CACHE"] = str(DEFAULT_DIR / "cache")
 
@@ -111,7 +150,7 @@ def main() -> None:
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
     print(f"[serve] {' '.join(command)}", flush=True)
-    print(f"[serve] OpenAI-compatible endpoint: http://{args.host}:{args.port}/v1", flush=True)
+    print(f"[serve] OpenAI-compatible endpoint: http://{host}:{port}/v1", flush=True)
     try:
         raise SystemExit(
             subprocess.call(command, env=environment, creationflags=creation_flags)

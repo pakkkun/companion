@@ -35,14 +35,17 @@ Copy-Item data\sillytavern\default\config.yaml data\sillytavern\config.yaml
 
 ## Подключённые модели
 
-Три готовых пресета (Настройки → Chat Completion → Пресеты) и три профиля
-подключения (тот же раздел, список «Connection profiles»):
+Готовые пресеты (Настройки → Chat Completion → Пресеты) и профили подключения
+(тот же раздел, список «Connection profiles»):
 
 | Пресет | Endpoint | Модель |
 | --- | --- | --- |
 | `LLMflare - Kimi K3.1 Pro` | `http://94.141.98.63:8080/v1` | `NVIDIA/moonshotai/kimi-k3.1-pro` |
 | `LLMflare - MiniMax M3.1` | `http://94.141.98.63:8080/v1` | `NVIDIA/minimaxai/minimax-m3.1-flash` |
 | `Локальная - Qwen3.5 9B` | `http://127.0.0.1:8080/v1` | `qwen35-9b-unc` |
+| `Локальная - Gemma 3 12B Antislop` | `http://127.0.0.1:8080/v1` | `gemma3-12b-antislop` |
+| `Локальная - Prism RP 2 Small` | `http://127.0.0.1:8080/v1` | `prism-rp-2-small` |
+| `Локальная - Omega 12B Unslop` | `http://127.0.0.1:8080/v1` | `omega-12b-unslop` |
 
 Ключ LLMflare лежит в секретах SillyTavern (`api_key_custom`, id
 `llmflare-gateway`) — в `data/default-user/secrets.json`, не в репозитории.
@@ -50,6 +53,21 @@ Copy-Item data\sillytavern\default\config.yaml data\sillytavern\config.yaml
 
 По умолчанию выбран MiniMax: он отвечает за секунды. Kimi через бесплатный
 NIM-эндпоинт часто стоит в очереди (минуты), поэтому он не дефолт.
+
+### Локальные модели: сервер-роутер
+
+Локальный сервер запускается в режиме роутера
+(`llmctl.cmd start --router`): один адрес `http://127.0.0.1:8080/v1` на все
+модели, а нужную подгружает сам по полю `model`. Поэтому смена модели в
+SillyTavern — это переключение connection-профиля, а не перезапуск сервера.
+
+По умолчанию выбран профиль `Локальная - Gemma 3 12B Antislop` — победитель
+слепой RP-панели (см. `docs/anti-slop-models.md`). У локальных профилей
+`openai_max_context` выставлен по фактическому лимиту VRAM: 8192 у Gemma и
+Omega, 16384 у Prism, 32768 у Qwen 9B.
+
+Переключение модели не мгновенное: веса читаются с диска, первый запрос
+занимает 20–30 с. Дальше та же модель отвечает за доли секунды.
 
 ## Нюансы, найденные при настройке
 
@@ -70,8 +88,9 @@ system-сообщение (`[Start a new Chat]`). Поэтому в пресет
 `{"chat_template_kwargs": {"enable_thinking": false}}` — llama.cpp применяет её,
 и ответ приходит сразу. Рассуждения при этом не показываются.
 
-**Контекст.** Для LLMflare выставлено 262144, для локальной модели — 32768
-(столько реально влезает в VRAM, см. `local-models.md`), `max_context_unlocked: true`.
+**Контекст.** Для LLMflare выставлено 262144, для локальных моделей — по
+фактическому лимиту VRAM (8192–32768, см. `local-models.md`),
+`max_context_unlocked: true`.
 
 ## Проверка
 

@@ -29,6 +29,7 @@
     "mmproj": "qwen35-9b-mmproj.gguf",
     "ngl": 99,
     "ctx": 8192,
+    "service_ctx": 32768,
     "note": "Qwen3.5 9B Uncensored (HauhauCS, aggressive), abliterated"
   },
   {
@@ -43,6 +44,7 @@
     "file": "heretic-9b-q4km.gguf",
     "ngl": 99,
     "ctx": 8192,
+    "service_ctx": 16384,
     "note": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic Q4_K_M, abliterated"
   },
   {
@@ -57,6 +59,7 @@
     "file": "prism-rp-2-small.gguf",
     "ngl": 99,
     "ctx": 16384,
+    "service_ctx": 16384,
     "note": "Prism Roleplay 2 Small (VertexAGI), Qwen3-8B LoRA-merged, Q4_K_M"
   },
   {
@@ -65,6 +68,7 @@
     "mmproj": "gemma3-12b-antislop-mmproj",
     "ngl": 99,
     "ctx": 8192,
+    "service_ctx": 8192,
     "note": "Gemma 3 12B it antislop (sam-paech), удаление типовых слов и оборотов"
   },
   {
@@ -72,6 +76,7 @@
     "file": "omega-12b-unslop.gguf",
     "ngl": 99,
     "ctx": 8192,
+    "service_ctx": 8192,
     "note": "The Omega Directive M 12B Unslop v2.0 (ReadyArt), датасет без AI-слопа; требует temp 0.9-1.25"
   }
 ]
