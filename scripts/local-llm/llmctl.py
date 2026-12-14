@@ -42,13 +42,16 @@ LOG_FILE = RUN_DIR / "server.log"
 DEFAULT_PROFILE = {
     "model": "qwen35-9b-unc",
     "mmproj": "qwen35-9b-mmproj",
-    "ctx": 16384,
+    "ctx": 32768,
     "ngl": 99,
     "port": 8080,
     "host": "127.0.0.1",
     "sleep_idle": 900,
     "no_mmproj_offload": True,
     "flash_attn": True,
+    # f16 KV at 32k costs ~1 GB of VRAM; q8_0 halves it and is what makes 32k
+    # fit with a usable margin on an 8 GB card.
+    "kv_type": "q8_0",
 }
 
 
@@ -174,6 +177,8 @@ def start(args: argparse.Namespace) -> int:
         defaults["port"] = args.port
     if args.sleep_idle is not None:
         defaults["sleep_idle"] = args.sleep_idle
+    if getattr(args, "kv_type", None) is not None:
+        defaults["kv_type"] = args.kv_type
     if args.no_mmproj:
         defaults["mmproj"] = ""
     elif args.mmproj is not None:
@@ -207,6 +212,8 @@ def start(args: argparse.Namespace) -> int:
         command += ["--flash-attn"]
     if defaults["sleep_idle"] > 0:
         command += ["--sleep-idle", str(defaults["sleep_idle"])]
+    if defaults.get("kv_type"):
+        command += ["--kv-type", defaults["kv_type"]]
 
     log = LOG_FILE.open("a", encoding="utf-8")
     log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} start {' '.join(command)}\n")
@@ -234,6 +241,7 @@ def start(args: argparse.Namespace) -> int:
         "ctx": defaults["ctx"],
         "ngl": defaults["ngl"],
         "sleep_idle": defaults["sleep_idle"],
+        "kv_type": defaults.get("kv_type", ""),
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         "command": command,
     }
@@ -348,6 +356,10 @@ def main() -> int:
     start_parser.add_argument("--ngl", type=int)
     start_parser.add_argument("--port", type=int)
     start_parser.add_argument("--sleep-idle", type=int, help="unload after N idle seconds (0 = never)")
+    start_parser.add_argument(
+        "--kv-type",
+        help="KV cache type (f16, q8_0, ...); q8_0 halves the cache and buys twice the context",
+    )
 
     sub.add_parser("stop", help="stop the server")
     sub.add_parser("restart", help="stop then start with the previous settings")
@@ -377,6 +389,7 @@ def main() -> int:
             ngl=previous.get("ngl"),
             port=previous.get("port"),
             sleep_idle=previous.get("sleep_idle"),
+            kv_type=previous.get("kv_type"),
         )
         return start(restart_args)
     if args.command == "status":

@@ -59,6 +59,12 @@ def main() -> None:
         help="seconds of idleness after which the server unloads the model (0 = never); "
         "the next request wakes it up, so VRAM is freed while idle",
     )
+    parser.add_argument(
+        "--kv-type",
+        default="",
+        help="KV cache type for both K and V (f16, q8_0, q4_0, ...); q8_0 halves the "
+        "cache and roughly doubles the context that fits in VRAM",
+    )
     args = parser.parse_args()
 
     model_path = MODELS_DIR / f"{args.model}.gguf"
@@ -94,14 +100,22 @@ def main() -> None:
         command += ["-fa", "on"]
     if args.sleep_idle > 0:
         command += ["--sleep-idle-seconds", str(args.sleep_idle)]
+    if args.kv_type:
+        command += ["-ctk", args.kv_type, "-ctv", args.kv_type]
 
     environment = dict(os.environ)
     environment["LLAMA_CACHE"] = str(DEFAULT_DIR / "cache")
 
+    # llama-server is a console program: without CREATE_NO_WINDOW it allocates
+    # its own console window when the supervisor runs detached.
+    creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
     print(f"[serve] {' '.join(command)}", flush=True)
     print(f"[serve] OpenAI-compatible endpoint: http://{args.host}:{args.port}/v1", flush=True)
     try:
-        raise SystemExit(subprocess.call(command, env=environment))
+        raise SystemExit(
+            subprocess.call(command, env=environment, creationflags=creation_flags)
+        )
     except KeyboardInterrupt:
         print("[serve] stopped", flush=True)
 
