@@ -1,0 +1,37 @@
+[
+  {
+    "label": "qwen35-4b-q4km",
+    "file": "qwen35-4b-q4km.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "Qwen3.5 4B Q4_K_M, стоковая сборка из реестра Ollama"
+  },
+  {
+    "label": "gemma4-e4b-qat",
+    "file": "gemma4-e4b-qat.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "Gemma 4 E4B QAT Q4_0, стоковая сборка из реестра Ollama"
+  },
+  {
+    "label": "qwen35-9b-q4km",
+    "file": "qwen35-9b-q4km.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "Qwen3.5 9B Q4_K_M, стоковая сборка из реестра Ollama"
+  },
+  {
+    "label": "qwen35-9b-unc",
+    "file": "qwen35-9b-unc.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "Qwen3.5 9B Uncensored (HauhauCS, aggressive), abliterated"
+  },
+  {
+    "label": "lfm25-24b-q4km",
+    "file": "lfm25-24b-q4km.gguf",
+    "ngl": 20,
+    "ctx": 8192,
+    "note": "LFM2.5 24B-A2B Q4_K_M, сток; при -ngl 20 decode быстрее всего"
+  }
+]

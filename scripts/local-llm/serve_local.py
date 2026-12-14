@@ -1,0 +1,84 @@
+"""Starts llama-server with read-only weights and prints the OpenAI-compatible endpoint.
+
+The model file is never opened for writing; llama.cpp maps it read-only anyway.
+The weights themselves are additionally marked read-only on disk by fetch_gguf.py.
+
+Usage:
+    python serve_local.py --model qwen35-9b --ngl 99 --ctx 32768
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+DEFAULT_DIR = Path.home() / "AppData" / "Local" / "Temp" / "opencode" / "local-llm"
+MODELS_DIR = DEFAULT_DIR / "models"
+LLAMACPP_DIR = DEFAULT_DIR / "llamacpp"
+
+
+def find_exe(name: str) -> Path:
+    matches = sorted(LLAMACPP_DIR.rglob(f"{name}.exe"))
+    if not matches:
+        raise SystemExit(
+            f"{name}.exe not found under {LLAMACPP_DIR}. "
+            "Download a Windows CUDA build of llama.cpp there first."
+        )
+    return matches[0]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, help="model label, matches models/<label>.gguf")
+    parser.add_argument("--ngl", type=int, default=99, help="layers offloaded to the GPU (0 = CPU only)")
+    parser.add_argument("--ctx", type=int, default=32768, help="context size")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto)")
+    parser.add_argument("--flash-attn", action="store_true", help="enable flash attention")
+    args = parser.parse_args()
+
+    model_path = MODELS_DIR / f"{args.model}.gguf"
+    if not model_path.exists():
+        raise SystemExit(f"model not found: {model_path}")
+
+    command = [
+        str(find_exe("llama-server")),
+        "-m",
+        str(model_path),
+        "-ngl",
+        str(args.ngl),
+        "-c",
+        str(args.ctx),
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--alias",
+        args.model,
+        "--no-webui",
+    ]
+    if args.threads:
+        command += ["-t", str(args.threads)]
+    if args.flash_attn:
+        command += ["-fa"]
+
+    environment = dict(os.environ)
+    environment["LLAMA_CACHE"] = str(DEFAULT_DIR / "cache")
+
+    print(f"[serve] {' '.join(command)}", flush=True)
+    print(f"[serve] OpenAI-compatible endpoint: http://{args.host}:{args.port}/v1", flush=True)
+    try:
+        raise SystemExit(subprocess.call(command, env=environment))
+    except KeyboardInterrupt:
+        print("[serve] stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()
