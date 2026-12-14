@@ -78,5 +78,40 @@
     "ctx": 8192,
     "service_ctx": 8192,
     "note": "The Omega Directive M 12B Unslop v2.0 (ReadyArt), датасет без AI-слопа; требует temp 0.9-1.25"
+  },
+  {
+    "label": "gemma3-4b-antislop",
+    "file": "gemma3-4b-antislop.gguf",
+    "mmproj": "gemma3-4b-antislop-mmproj",
+    "ngl": 99,
+    "ctx": 8192,
+    "service_ctx": 16384,
+    "note": "Gemma 3 4B it antislop (sam-paech), та же FTPO-методика, но вчетверо дешевле по VRAM"
+  },
+  {
+    "label": "gemma4-e4b-unslop",
+    "file": "gemma4-e4b-unslop.gguf",
+    "mmproj": "gemma4-e4b-mmproj",
+    "ngl": 99,
+    "ctx": 8192,
+    "service_ctx": 8192,
+    "note": "Gemma 4 E4B vi unslop (i1-Q4_K_M), unslop-дообучение поверх Gemma 4 E4B"
+  },
+  {
+    "label": "tenet-qwen3-8b-unc-unslop",
+    "file": "tenet-qwen3-8b-unc-unslop.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "service_ctx": 32768,
+    "note": "Tenet Qwen3 8B Abliterated Unslop v2 (IQ4_XS): abliteration + unslop-дообучение, зрения нет"
+  },
+  {
+    "label": "qwen35-4b-antislop",
+    "file": "qwen35-4b-antislop.gguf",
+    "mmproj": "qwen35-4b-antislop-mmproj",
+    "ngl": 99,
+    "ctx": 8192,
+    "service_ctx": 32768,
+    "note": "Qwen3.5 4B antislop-es (ZeroByte), anti-slop обучен на испанском; зрение есть"
   }
 ]
