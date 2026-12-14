@@ -46,6 +46,10 @@ Copy-Item data\sillytavern\default\config.yaml data\sillytavern\config.yaml
 | `Локальная - Gemma 3 12B Antislop` | `http://127.0.0.1:8080/v1` | `gemma3-12b-antislop` |
 | `Локальная - Prism RP 2 Small` | `http://127.0.0.1:8080/v1` | `prism-rp-2-small` |
 | `Локальная - Omega 12B Unslop` | `http://127.0.0.1:8080/v1` | `omega-12b-unslop` |
+| `Локальная - Gemma 3 4B Antislop` | `http://127.0.0.1:8080/v1` | `gemma3-4b-antislop` |
+| `Локальная - Gemma 4 E4B Unslop` | `http://127.0.0.1:8080/v1` | `gemma4-e4b-unslop` |
+| `Локальная - Tenet Qwen3 8B Unslop` | `http://127.0.0.1:8080/v1` | `tenet-qwen3-8b-unc-unslop` |
+| `Локальная - Qwen3.5 4B Antislop` | `http://127.0.0.1:8080/v1` | `qwen35-4b-antislop` |
 
 Ключ LLMflare лежит в секретах SillyTavern (`api_key_custom`, id
 `llmflare-gateway`) — в `data/default-user/secrets.json`, не в репозитории.
@@ -64,10 +68,27 @@ SillyTavern — это переключение connection-профиля, а н
 По умолчанию выбран профиль `Локальная - Gemma 3 12B Antislop` — победитель
 слепой RP-панели (см. `docs/anti-slop-models.md`). У локальных профилей
 `openai_max_context` выставлен по фактическому лимиту VRAM: 8192 у Gemma и
-Omega, 16384 у Prism, 32768 у Qwen 9B.
+Omega, 16384 у Prism и Gemma 3 4B, 32768 у Qwen 9B и Qwen 4B.
 
 Переключение модели не мгновенное: веса читаются с диска, первый запрос
 занимает 20–30 с. Дальше та же модель отвечает за доли секунды.
+
+### Как добавить пресет новой модели
+
+`scripts/sillytavern/make_preset.py` создаёт пресет (и, по желанию,
+connection-профиль) из готового шаблона, подставляя имя модели, endpoint и
+контекст:
+
+```powershell
+python scripts\sillytavern\make_preset.py --model gemma3-4b-antislop `
+    --name "Локальная - Gemma 3 4B Antislop" --ctx 16384 --profile
+```
+
+Скрипт копирует шаблон `Локальная - Gemma 3 12B Antislop.json`, поэтому все
+настройки шаблона (пустые `new_chat_prompt`, `squash_system_messages`,
+`enable_thinking: false`) сохраняются. Модель прописывается и в
+`custom_model`, и в `custom_include_body` — второе и есть то, что реально
+доходит до роутера (см. нюанс ниже).
 
 ## Нюансы, найденные при настройке
 
