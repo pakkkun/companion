@@ -33,6 +33,7 @@ LLMCTL = REPO / "scripts" / "local-llm" / "llmctl.py"
 LLM_BASE = Path(os.environ.get("LOCAL_LLM_DIR", Path.home() / "AppData" / "Local" / "Temp" / "opencode" / "local-llm"))
 LLM_STATE = LLM_BASE / "run" / "server.json"
 LLM_LOG = LLM_BASE / "run" / "server.log"
+PANEL_TOKEN_FILE = LLM_BASE / "run" / "panel.token"
 ST_LOG = st_control.LOG_FILE
 
 LLAMA_PORT = 8080
@@ -108,9 +109,14 @@ PAGE = """<!DOCTYPE html>
 </div>
 <script>
 const token = "__TOKEN__";
+let warned = false;
 async function call(path, options = {}) {
   const response = await fetch(path, { headers: { "X-Panel-Token": token }, ...options });
-  if (!response.ok) { alert(await response.text()); return null; }
+  if (!response.ok) {
+    // A restart of the panel may change the token; one warning is enough.
+    if (!warned) { warned = true; alert(await response.text()); }
+    return null;
+  }
   return response.json();
 }
 async function act(target, action) {
@@ -132,7 +138,7 @@ async function refresh() {
   const st = state.sillytavern;
   document.getElementById("st-state").innerHTML = st.running ? '<span class="ok">работает</span>' : '<span class="down">остановлен</span>';
   document.getElementById("st-profile").textContent = st.profile || "—";
-  const rows = (state.models || []).map(m =>
+  const rows = (llama.models || []).map(m =>
     `<tr><td>${m.id}</td><td>${m.status}</td><td><button class="ghost" onclick="loadModel('${m.id}')">загрузить</button></td></tr>`).join("");
   document.getElementById("models").innerHTML = rows;
 }
@@ -349,13 +355,32 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
 
+def panel_token() -> str:
+    """Returns a stable token so a page opened before a restart keeps working."""
+
+    try:
+        if PANEL_TOKEN_FILE.exists():
+            token = PANEL_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if token:
+                return token
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(24)
+    try:
+        PANEL_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PANEL_TOKEN_FILE.write_text(token, encoding="utf-8")
+    except OSError:
+        pass
+    return token
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args()
 
-    Handler.token = secrets.token_urlsafe(24)
+    Handler.token = panel_token()
     server = HTTPServer((args.host, args.port), Handler)
     print(f"[panel] http://{args.host}:{args.port}", flush=True)
     try:

@@ -176,7 +176,7 @@ def build_router_preset(ctx_override: int | None, kv_type: str, ngl: int | None)
         if not label:
             continue
         model_path = MODELS_DIR / f"{label}.gguf"
-        if not model_path.exists():
+        if not complete(model_path, entry.get("size")):
             continue
         lines.append(f"\n[{label}]")
         lines.append(f"ctx-size = {ctx_override or entry.get('service_ctx') or entry.get('ctx') or 8192}")
@@ -190,7 +190,9 @@ def build_router_preset(ctx_override: int | None, kv_type: str, ngl: int | None)
             projector_path = MODELS_DIR / f"{mmproj}.gguf"
             if not projector_path.exists():
                 projector_path = MODELS_DIR / mmproj
-            if projector_path.exists():
+            # A half-downloaded projector makes llama.cpp refuse the model, so
+            # an incomplete file is ignored instead of breaking the preset.
+            if complete(projector_path, entry.get("mmproj_size"), 100_000_000):
                 lines.append(f"mmproj = {projector_path}")
                 lines.append("no-mmproj-offload = on")
 
@@ -198,6 +200,23 @@ def build_router_preset(ctx_override: int | None, kv_type: str, ngl: int | None)
     preset_path = RUN_DIR / "models.ini"
     preset_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return preset_path
+
+
+def complete(path: Path, expected: int | None, minimum: int = 1_000_000_000) -> bool:
+    """Checks that a weight file is fully downloaded.
+
+    The expected size comes from the registry; without it only the presence of
+    a plausible file is checked. A truncated GGUF makes llama.cpp fail to load
+    the model, and the reason is not obvious from the error.
+    """
+
+    try:
+        actual = path.stat().st_size
+    except OSError:
+        return False
+    if expected:
+        return actual == int(expected)
+    return actual > minimum
 
 
 def model_entries() -> list[dict]:
@@ -323,8 +342,10 @@ def start(args: argparse.Namespace) -> int:
 def start_router(args: argparse.Namespace, defaults: dict) -> int:
     """Starts llama-server in router mode: it loads the model named in the request."""
 
+    # In router mode the context is a per-model setting (models.ini), and any
+    # value on the command line would override every preset at once.
     preset_path = build_router_preset(
-        ctx_override=args.ctx,
+        ctx_override=None,
         kv_type=defaults.get("kv_type", ""),
         ngl=args.ngl,
     )
