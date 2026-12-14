@@ -51,5 +51,27 @@
     "ngl": 20,
     "ctx": 8192,
     "note": "LFM2.5 24B-A2B Q4_K_M, сток; при -ngl 20 decode быстрее всего"
+  },
+  {
+    "label": "prism-rp-2-small",
+    "file": "prism-rp-2-small.gguf",
+    "ngl": 99,
+    "ctx": 16384,
+    "note": "Prism Roleplay 2 Small (VertexAGI), Qwen3-8B LoRA-merged, Q4_K_M"
+  },
+  {
+    "label": "gemma3-12b-antislop",
+    "file": "gemma3-12b-antislop.gguf",
+    "mmproj": "gemma3-12b-antislop-mmproj",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "Gemma 3 12B it antislop (sam-paech), удаление типовых слов и оборотов"
+  },
+  {
+    "label": "omega-12b-unslop",
+    "file": "omega-12b-unslop.gguf",
+    "ngl": 99,
+    "ctx": 8192,
+    "note": "The Omega Directive M 12B Unslop v2.0 (ReadyArt), датасет без AI-слопа; требует temp 0.9-1.25"
   }
 ]
