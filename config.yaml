@@ -489,6 +489,17 @@ cognition:
   executive_enabled: true
   executive_min_confidence: 0.7
 
+  # Локальный обученный appraisal: офлайн-энкодер (hashing, без загрузок)
+  # плюс обученная голова. Артефакт создаётся командой `python -m companion
+  # cognition-train`; пока его нет, работает прежний fast path.
+  learned_appraisal_enabled: true
+  learned_appraisal_model: data/cognition/appraiser.pt
+  learned_appraisal_encoder: hashing:4096
+  learned_appraisal_min_confidence: 0.55
+  learned_appraisal_min_margin: 0.08
+  # Сколько потоков CPU отдавать энкодеру: два, чтобы не забирать машину.
+  learned_appraisal_threads: 2
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:

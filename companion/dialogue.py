@@ -25,6 +25,7 @@ from typing import Any
 from . import empathy
 from .autonomy.activities import describe_activity, recent_notes
 from .cognition.core import CognitiveCore
+from .cognition.dataset import log_appraisal
 from .cognition.executive import (
     ACTION_ANSWER,
     ACTION_REMEMBER,
@@ -321,7 +322,20 @@ class Dialogue:
             if config.cognition.fast_appraisal_enabled
             else None
         )
-        self.appraiser = Appraiser(router, fast)
+        learned = None
+        if config.cognition.learned_appraisal_enabled:
+            from .cognition.learned import LearnedAppraiser, LearnedConfig
+
+            learned = LearnedAppraiser(
+                LearnedConfig(
+                    model_path=config.root / config.cognition.learned_appraisal_model,
+                    encoder=config.cognition.learned_appraisal_encoder,
+                    min_confidence=config.cognition.learned_appraisal_min_confidence,
+                    min_margin=config.cognition.learned_appraisal_min_margin,
+                    threads=config.cognition.learned_appraisal_threads,
+                )
+            )
+        self.appraiser = Appraiser(router, fast, learned)
         self.cognition = CognitiveCore(config.cognition)
         self.executive = ExecutiveController(config.cognition)
         self.extractor = FactExtractor(router)
@@ -1744,6 +1758,18 @@ class Dialogue:
             self.conn,
             state,
             context=clamp(work.user_text, self.config.limits.emotion_context),
+        )
+        # Размеченное событие остаётся в истории: на нём учится локальный
+        # appraisal вместо keyword-правил. Пишем то, что уже решили, вместе с
+        # источником решения (learned / fast / model / heuristic).
+        await run_db(
+            log_appraisal,
+            self.conn,
+            text=work.user_text,
+            label=appraisal.label,
+            significance=appraisal.significance,
+            reason=appraisal.reason,
+            source=appraisal.source,
         )
         await stream.emit(
             "state",

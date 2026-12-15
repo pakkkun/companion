@@ -204,6 +204,50 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
                 ),
             ),
         ),
+        learned_appraisal_enabled=bool(
+            raw.get(
+                "learned_appraisal_enabled", default.learned_appraisal_enabled
+            )
+        ),
+        learned_appraisal_model=str(
+            raw.get("learned_appraisal_model", default.learned_appraisal_model)
+        ),
+        learned_appraisal_encoder=str(
+            raw.get("learned_appraisal_encoder", default.learned_appraisal_encoder)
+        ),
+        learned_appraisal_min_confidence=max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    raw.get(
+                        "learned_appraisal_min_confidence",
+                        default.learned_appraisal_min_confidence,
+                    )
+                ),
+            ),
+        ),
+        learned_appraisal_min_margin=max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    raw.get(
+                        "learned_appraisal_min_margin",
+                        default.learned_appraisal_min_margin,
+                    )
+                ),
+            ),
+        ),
+        learned_appraisal_threads=max(
+            1,
+            int(
+                raw.get(
+                    "learned_appraisal_threads",
+                    default.learned_appraisal_threads,
+                )
+            ),
+        ),
     )
 
 
@@ -808,6 +852,14 @@ class CognitionConfig:
     # не применяется и сложный случай уходит модели.
     executive_enabled: bool = True
     executive_min_confidence: float = 0.7
+    # Локальный обученный appraisal: маленький энкодер + своя голова.
+    # Модель не обязательна: если артефакта нет, работает прежний fast path.
+    learned_appraisal_enabled: bool = True
+    learned_appraisal_model: str = "data/cognition/appraiser.pt"
+    learned_appraisal_encoder: str = "hashing:4096"
+    learned_appraisal_min_confidence: float = 0.55
+    learned_appraisal_min_margin: float = 0.08
+    learned_appraisal_threads: int = 2
 
 
 @dataclass(frozen=True)

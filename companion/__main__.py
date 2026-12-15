@@ -325,6 +325,120 @@ def _add_quality_command(sub: Any) -> None:
     p_quality_regression.set_defaults(func=_quality_regression)
 
 
+def _add_cognition_train_command(sub: Any) -> None:
+    """Команда cognition-train: обучить локальную голову appraisal."""
+    p_train = sub.add_parser(
+        "cognition-train",
+        help="обучить локальный appraisal (энкодер + голова) на своих данных",
+    )
+    p_train.add_argument(
+        "--data",
+        action="append",
+        default=[],
+        help="JSONL с примерами (можно несколько раз); по умолчанию — корпус из data/cognition",
+    )
+    p_train.add_argument("--out", help="куда сохранить артефакт (по умолчанию из config.yaml)")
+    p_train.add_argument("--encoder", help="имя энкодера (по умолчанию из config.yaml)")
+    p_train.add_argument("--epochs", type=int, default=90)
+    p_train.add_argument("--lr", type=float, default=1e-3)
+    p_train.add_argument("--val-share", type=float, default=0.2)
+    p_train.add_argument("--seed", type=int, default=13)
+    p_train.add_argument(
+        "--min-per-label",
+        type=int,
+        default=3,
+        help="метки реже этого не участвуют: на трёх примерах не учатся",
+    )
+    p_train.add_argument("--threads", type=int, default=2)
+    p_train.add_argument(
+        "--trusted-precision",
+        type=float,
+        default=0.7,
+        help="какие метки доверять на живых репликах (точность на проверке)",
+    )
+    p_train.add_argument(
+        "--trusted-support",
+        type=int,
+        default=8,
+        help="минимум примеров метки, чтобы ей можно было доверять",
+    )
+    p_train.set_defaults(func=_cognition_train)
+
+
+def _cognition_train(args: argparse.Namespace) -> int:
+    """Обучить голову поверх замороженного энкодера и показать метрики."""
+    from .cognition.train import train
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    setup_logging(
+        cfg.service.log_level,
+        cfg.paths.logs_dir,
+        cfg.service.log_max_chars,
+        cfg.service.log_repeat_after,
+    )
+
+    out_path = (
+        Path(args.out)
+        if args.out
+        else cfg.root / cfg.cognition.learned_appraisal_model
+    )
+    encoder = args.encoder or cfg.cognition.learned_appraisal_encoder
+    data_dir = cfg.root / "data" / "cognition"
+    paths = [Path(item) for item in args.data]
+    if not paths:
+        paths = sorted(data_dir.glob("*.jsonl"))
+        # golden-set — проверочный, а не учебный: он не должен попасть в обучение.
+        paths = [path for path in paths if "golden" not in path.name]
+    if not paths:
+        print(f"Нет данных: положите JSONL в {data_dir} или укажите --data")
+        return 1
+
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        report = train(
+            conn=conn,
+            paths=paths,
+            out_path=out_path,
+            encoder=encoder,
+            epochs=args.epochs,
+            lr=args.lr,
+            val_share=args.val_share,
+            seed=args.seed,
+            min_per_label=args.min_per_label,
+            threads=args.threads,
+            trusted_min_precision=args.trusted_precision,
+            trusted_min_support=args.trusted_support,
+        )
+    finally:
+        conn.close()
+    if report is None:
+        print("Данных слишком мало: нужно хотя бы 8 примеров и 2 метки")
+        return 1
+
+    print(f"Примеров: {report.examples} (проверка: {report.val_examples})")
+    print(f"Меток: {report.labels}")
+    print(f"Accuracy: {report.accuracy:.3f}")
+    print(f"Macro-F1: {report.macro_f1:.3f}")
+    print(f"MAE значимости: {report.significance_mae:.3f}")
+    print(f"Артефакт: {report.path}")
+    print(
+        "Доверенные метки: "
+        + (", ".join(report.trusted_labels) if report.trusted_labels else "пока нет")
+    )
+    weakest = sorted(
+        report.per_label.items(), key=lambda item: item[1]["f1"]
+    )[:5]
+    for label, stats in weakest:
+        print(
+            f"  слабее всех: {label} — f1 {stats['f1']:.2f}, "
+            f"поддержка {int(stats['support'])}"
+        )
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Разбор командной строки: все подкоманды и их ключи."""
     parser = argparse.ArgumentParser(prog="companion", description="ИИ-компаньон")
@@ -341,6 +455,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_profile_command(sub)
     _add_audit_command(sub)
     _add_quality_command(sub)
+    _add_cognition_train_command(sub)
     return parser
 
 

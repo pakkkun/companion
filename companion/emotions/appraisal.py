@@ -18,6 +18,7 @@ from ..text import clamp
 from .core import EMOTIONS, heuristic_deltas
 
 if TYPE_CHECKING:
+    from ..cognition.learned import LearnedAppraiser
     from ..llm.router import Router
 
 log = logging.getLogger(__name__)
@@ -90,7 +91,7 @@ class Appraisal:
     label: str
     significance: float
     reason: str
-    source: str  # fast | model | heuristic
+    source: str  # learned | fast | model | heuristic
     user_arousal: float = 0.0
     user_valence: float = 0.0
     his_label: str = ""
@@ -134,16 +135,27 @@ def _user_signal(text: str) -> tuple[float, float]:
 class Appraiser:
     """Оценивает реплику пользователя. Модель — основной путь, эвристика — запасной."""
 
-    def __init__(self, router: Router, fast: FastAppraiser | None = None) -> None:
+    def __init__(
+        self,
+        router: Router,
+        fast: FastAppraiser | None = None,
+        learned: LearnedAppraiser | None = None,
+    ) -> None:
         self.router = router
         self.fast = fast
+        self.learned = learned
 
     async def evaluate(
         self, user_text: str, *, context: str = "", state_hint: str = "", use_model: bool = True
     ) -> Appraisal:
         user_arousal, user_valence = _user_signal(user_text)
-        if self.fast is not None:
-            event = self.fast.evaluate(user_text)
+        # Сначала обученная локальная модель: она понимает формулировку, а не
+        # только знакомое слово. Keyword-правила остаются запасным слоем на
+        # случай, если артефакта ещё нет или энкодер недоступен.
+        for model, source in ((self.learned, "learned"), (self.fast, "fast")):
+            if model is None:
+                continue
+            event = model.evaluate(user_text)
             if event is not None:
                 his_label, his_intensity = detect_his_state(user_text)
                 return Appraisal(
@@ -151,7 +163,7 @@ class Appraiser:
                     label=event.label,
                     significance=event.significance,
                     reason=event.reason,
-                    source="fast",
+                    source=source,
                     user_arousal=user_arousal,
                     user_valence=user_valence,
                     his_label=his_label,
