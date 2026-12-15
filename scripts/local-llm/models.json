@@ -6,7 +6,8 @@
     "ngl": 99,
     "ctx": 8192,
     "size": 2648593216,
-    "note": "Qwen3.5 4B Q4_K_M, стоковая сборка из реестра Ollama"
+    "note": "Qwen3.5 4B Q4_K_M, стоковая сборка из реестра Ollama; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "gemma4-e4b-qat",
@@ -15,7 +16,8 @@
     "ngl": 99,
     "ctx": 8192,
     "size": 5154939136,
-    "note": "Gemma 4 E4B QAT Q4_0, стоковая сборка из реестра Ollama"
+    "note": "Gemma 4 E4B QAT Q4_0, стоковая сборка из реестра Ollama; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "qwen35-9b-q4km",
@@ -50,7 +52,8 @@
     "ctx": 8192,
     "service_ctx": 16384,
     "size": 5780092768,
-    "note": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic Q4_K_M, abliterated"
+    "note": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic Q4_K_M, abliterated; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "lfm25-24b-q4km",
@@ -58,7 +61,8 @@
     "ngl": 20,
     "ctx": 8192,
     "size": 14526258464,
-    "note": "LFM2.5 24B-A2B Q4_K_M, сток; при -ngl 20 decode быстрее всего"
+    "note": "LFM2.5 24B-A2B Q4_K_M, сток; при -ngl 20 decode быстрее всего; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "prism-rp-2-small",
@@ -87,7 +91,8 @@
     "ctx": 8192,
     "service_ctx": 8192,
     "size": 5722233152,
-    "note": "The Omega Directive M 12B Unslop v2.0 (ReadyArt), датасет без AI-слопа; требует temp 0.9-1.25"
+    "note": "The Omega Directive M 12B Unslop v2.0 (ReadyArt), датасет без AI-слопа; требует temp 0.9-1.25; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "gemma3-4b-antislop",
@@ -108,7 +113,8 @@
     "ctx": 8192,
     "service_ctx": 8192,
     "size": 5331573024,
-    "note": "Gemma 4 E4B vi unslop (i1-Q4_K_M), unslop-дообучение поверх Gemma 4 E4B"
+    "note": "Gemma 4 E4B vi unslop (i1-Q4_K_M), unslop-дообучение поверх Gemma 4 E4B; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "tenet-qwen3-8b-unc-unslop",
@@ -117,7 +123,8 @@
     "ctx": 8192,
     "service_ctx": 32768,
     "size": 4884801152,
-    "note": "Tenet Qwen3 8B Abliterated Unslop v2 (IQ4_XS): abliteration + unslop-дообучение, зрения нет"
+    "note": "Tenet Qwen3 8B Abliterated Unslop v2 (IQ4_XS): abliteration + unslop-дообучение, зрения нет; файл лежит в models-archive, роутер его не сканирует",
+    "archived": true
   },
   {
     "label": "qwen35-4b-antislop",

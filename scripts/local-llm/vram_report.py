@@ -180,21 +180,24 @@ def server_usage() -> dict:
     for key in ("weights", "kv", "compute"):
         value = buffers.get(key)
         result[key] = round(value, 1) if value is not None else None
-    for key in ("model", "context", "compute", "self", "unaccounted"):
-        if key in breakdown:
-            result[key] = breakdown[key]
+    # The same numbers under the names of the breakdown table, so both the
+    # panel and the report can use either spelling.
+    result["model"] = result["weights"]
+    result["context"] = result["kv"]
     if breakdown:
         result["device"] = breakdown.get("device")
         result["card_total"] = breakdown.get("card_total")
         result["card_free_at_load"] = breakdown.get("card_free_at_load")
-        # The breakdown is the authoritative source: "self" is the part the
-        # server occupies, split into model + context + compute.
-        result["total"] = breakdown.get("self") or (
-            breakdown.get("model", 0) + breakdown.get("context", 0) + breakdown.get("compute", 0)
-        )
-    elif buffers.get("weights") is not None:
-        known = [value for value in buffers.values() if isinstance(value, (int, float)) and not isinstance(value, list)]
-        result["total"] = round(sum(known), 1)
+        result["self"] = breakdown.get("self")
+        result["unaccounted"] = breakdown.get("unaccounted")
+    # The total is summed from the buffers of the last load: the breakdown
+    # belongs to the instance that was fitted last, and the router fits a
+    # different model for every request.
+    components = [value for value in (buffers.get("weights"), buffers.get("kv"), buffers.get("compute")) if value]
+    if components:
+        result["total"] = round(sum(components), 1)
+    elif breakdown:
+        result["total"] = breakdown.get("self")
     result.update(_context(chunk))
     return result
 

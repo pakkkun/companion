@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -95,6 +96,8 @@ def process_alive(pid: int) -> bool:
 
     The service is a python process that supervises llama-server, so the image
     name is not fixed; tasklist is asked only whether the pid exists at all.
+    The answer is parsed as CSV instead of matching the message text, because
+    the "no tasks" wording depends on the locale of Windows.
     """
 
     if pid <= 0:
@@ -103,9 +106,12 @@ def process_alive(pid: int) -> bool:
         ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
+        errors="replace",
     )
-    output = (result.stdout or "").strip()
-    return bool(output) and "No tasks" not in output and "INFO:" not in output
+    for row in csv.reader((result.stdout or "").splitlines()):
+        if any(field.strip() == str(pid) for field in row):
+            return True
+    return False
 
 
 def server_pid() -> int:
@@ -242,10 +248,14 @@ def model_entries() -> list[dict]:
 
 def start(args: argparse.Namespace) -> int:
     pid = server_pid()
-    if pid:
+    if pid and process_alive(pid):
         print(f"already running (pid {pid})")
         print_status()
         return 0
+    if pid:
+        # A leftover pid file after a crash would block every start.
+        print(f"stale pid file (pid {pid}), the server is gone")
+        PID_FILE.unlink(missing_ok=True)
 
     defaults = dict(DEFAULT_PROFILE)
     # models.json holds benchmark settings (small context for speed runs); the
@@ -477,6 +487,10 @@ def tail(lines: int = 20) -> None:
 def print_status() -> None:
     pid = server_pid()
     state = read_state()
+    if pid and not process_alive(pid):
+        print("status: crashed (the pid file is stale, the server process is gone)")
+        PID_FILE.unlink(missing_ok=True)
+        return
     if not pid:
         print("status: stopped")
         used = vram_mb()
