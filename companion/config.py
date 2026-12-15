@@ -161,6 +161,34 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
         affect_gain=float(raw.get("affect_gain", default.affect_gain)),
         relationship_gain=float(raw.get("relationship_gain", default.relationship_gain)),
         personality_gain=float(raw.get("personality_gain", default.personality_gain)),
+        working_memory_capacity=max(
+            1, int(raw.get("working_memory_capacity", default.working_memory_capacity))
+        ),
+        salience_threshold=max(
+            0.0,
+            min(
+                1.0,
+                float(raw.get("salience_threshold", default.salience_threshold)),
+            ),
+        ),
+        salience_decay_minutes=max(
+            1.0,
+            float(
+                raw.get("salience_decay_minutes", default.salience_decay_minutes)
+            ),
+        ),
+        salience_activation_floor=max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    raw.get(
+                        "salience_activation_floor",
+                        default.salience_activation_floor,
+                    )
+                ),
+            ),
+        ),
     )
 
 
@@ -755,6 +783,12 @@ class CognitionConfig:
     affect_gain: float = 1.0
     relationship_gain: float = 1.0
     personality_gain: float = 1.0
+    # Рабочая память: сколько значимых событий может одновременно удерживать
+    # внимание и как быстро теряет активацию.
+    working_memory_capacity: int = 5
+    salience_threshold: float = 0.25
+    salience_decay_minutes: float = 90.0
+    salience_activation_floor: float = 0.05
 
 
 @dataclass(frozen=True)

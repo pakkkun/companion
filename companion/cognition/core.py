@@ -21,6 +21,8 @@ from .models import (
     CognitiveState,
     PersonalityKernel,
     RelationshipState,
+    SalientEvent,
+    WorkingMemory,
 )
 
 if TYPE_CHECKING:
@@ -181,7 +183,7 @@ class CognitiveCore:
         state = self.load(conn)
         relationship = state.relationship
         affect = state.affect
-        return (
+        summary = (
             "Отношение к нему сейчас: "
             f"доверие {_level(relationship.trust)}, "
             f"привязанность {_level(relationship.attachment)}, "
@@ -192,6 +194,50 @@ class CognitiveCore:
             f"энергия {_level(affect.energy)}, "
             f"потребность в контакте {_level(affect.social_need)}."
         )
+        active = [
+            event
+            for event in state.working_memory.events
+            if event.activation >= self.config.salience_activation_floor
+        ]
+        if active:
+            top = max(active, key=lambda event: event.activation)
+            summary += (
+                " Сейчас удерживает внимание: "
+                f"{top.summary or top.label} ({_level(top.activation)})."
+            )
+        if state.working_memory.current_goal:
+            summary += f" Текущая цель: {state.working_memory.current_goal}."
+        return summary
+
+    def set_goal(self, conn: sqlite3.Connection, goal: str) -> None:
+        """Поставить одну текущую цель исполнительного контроля."""
+        state = self.load(conn)
+        state.working_memory.current_goal = str(goal).strip()
+        state.updated_at = time.time()
+        self.save(conn, state)
+
+    def add_unresolved(self, conn: sqlite3.Connection, item: str) -> None:
+        """Оставить нерешённый вопрос в ограниченном рабочем пакете."""
+        text = str(item).strip()
+        if not text:
+            return
+        state = self.load(conn)
+        unresolved = state.working_memory.unresolved
+        if text not in unresolved:
+            unresolved.append(text)
+            del unresolved[:-self.config.working_memory_capacity]
+        state.updated_at = time.time()
+        self.save(conn, state)
+
+    def resolve_unresolved(self, conn: sqlite3.Connection, item: str) -> None:
+        """Убрать вопрос, который больше не требует внимания."""
+        text = str(item).strip()
+        state = self.load(conn)
+        state.working_memory.unresolved = [
+            value for value in state.working_memory.unresolved if value != text
+        ]
+        state.updated_at = time.time()
+        self.save(conn, state)
 
     def _decay_affect(
         self, state: AffectiveState, baseline: dict[str, float], now: float
@@ -244,6 +290,74 @@ class CognitiveCore:
             factor = 1.0 + (factor - 1.0) * 0.25
         return max(0.55, min(1.6, factor))
 
+    def _decay_working_memory(self, memory: WorkingMemory, now: float) -> None:
+        """Ослабить текущую активацию, не меняя долгосрочную значимость."""
+        tau = max(1.0, float(self.config.salience_decay_minutes))
+        floor = float(self.config.salience_activation_floor)
+        for event in memory.events:
+            elapsed_min = max(0.0, (now - event.updated_at) / 60.0)
+            event.activation *= math.exp(-elapsed_min / tau)
+        memory.events = [
+            event for event in memory.events if event.activation >= floor
+        ]
+
+    def _update_salience(
+        self,
+        state: CognitiveState,
+        *,
+        label: str,
+        summary: str,
+        significance: float,
+        now: float,
+    ) -> None:
+        """Положить событие в рабочую память, если оно этого заслуживает."""
+        if significance < self.config.salience_threshold:
+            return
+        text = " ".join(str(summary).split())[:180]
+        event_key = (label, text.casefold())
+        target = next(
+            (
+                event
+                for event in state.working_memory.events
+                if (event.label, event.summary.casefold()) == event_key
+            ),
+            None,
+        )
+        # Долгосрочная значимость и текущая активация не совпадают: сильное
+        # событие задевает сильнее, когда Зера уже напряжена или ей любопытно.
+        curiosity = state.personality.trait("curiosity", 0.5)
+        arousal = state.affect.norepinephrine
+        activation = max(
+            0.0,
+            min(
+                1.0,
+                significance * (0.8 + 0.2 * arousal) * (0.8 + 0.4 * curiosity),
+            ),
+        )
+        if target is None:
+            target = SalientEvent(
+                label=label,
+                summary=text,
+                significance=significance,
+                activation=activation,
+                created_at=now,
+                updated_at=now,
+            )
+            state.working_memory.events.append(target)
+        else:
+            target.significance = max(target.significance, significance)
+            target.activation = max(target.activation, activation)
+            target.updated_at = now
+        state.working_memory.events.sort(
+            key=lambda event: (
+                event.activation,
+                event.significance,
+                event.updated_at,
+            ),
+            reverse=True,
+        )
+        del state.working_memory.events[self.config.working_memory_capacity :]
+
     def apply_event(
         self,
         conn: sqlite3.Connection,
@@ -251,12 +365,14 @@ class CognitiveCore:
         label: str,
         significance: float,
         deltas: tuple[float, float, float],
+        summary: str = "",
         now: float | None = None,
     ) -> CognitiveReaction:
         """Обновить состояние и вернуть скорректированную эмоциональную реакцию."""
         moment = time.time() if now is None else float(now)
         state = self.load(conn)
         self._decay_affect(state.affect, self.config.affect_baseline, moment)
+        self._decay_working_memory(state.working_memory, moment)
         change = _AFFECT_CHANGES.get(label, _AffectChange())
         gain = self.config.affect_gain
         state.affect.dopamine = _clamp(
@@ -303,6 +419,13 @@ class CognitiveCore:
                 adjusted_deltas[2],
             )
 
+        self._update_salience(
+            state,
+            label=label,
+            summary=summary,
+            significance=adjusted_significance,
+            now=moment,
+        )
         state.updated_at = moment
         self.save(conn, state)
         return CognitiveReaction(

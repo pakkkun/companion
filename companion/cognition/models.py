@@ -120,12 +120,67 @@ class AffectiveState:
 
 
 @dataclass
+class SalientEvent:
+    """Событие, которое сейчас удерживает часть внимания."""
+
+    label: str
+    summary: str
+    significance: float
+    activation: float
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SalientEvent:
+        return cls(
+            label=str(data.get("label") or ""),
+            summary=str(data.get("summary") or ""),
+            significance=max(0.0, min(1.0, float(data.get("significance", 0.0) or 0.0))),
+            activation=max(0.0, min(1.0, float(data.get("activation", 0.0) or 0.0))),
+            created_at=float(data.get("created_at", 0.0) or 0.0),
+            updated_at=float(data.get("updated_at", 0.0) or 0.0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class WorkingMemory:
+    """Ограниченный пакет того, что доступно сознанию прямо сейчас."""
+
+    events: list[SalientEvent] = field(default_factory=list)
+    current_goal: str = ""
+    unresolved: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkingMemory:
+        return cls(
+            events=[
+                SalientEvent.from_dict(item)
+                for item in (data.get("events") or ())
+                if isinstance(item, dict)
+            ],
+            current_goal=str(data.get("current_goal") or ""),
+            unresolved=[str(item) for item in (data.get("unresolved") or ())],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "events": [event.to_dict() for event in self.events],
+            "current_goal": self.current_goal,
+            "unresolved": list(self.unresolved),
+        }
+
+
+@dataclass
 class CognitiveState:
     """Полное постоянное состояние когнитивного ядра."""
 
     personality: PersonalityKernel = field(default_factory=PersonalityKernel)
     relationship: RelationshipState = field(default_factory=RelationshipState)
     affect: AffectiveState = field(default_factory=AffectiveState)
+    working_memory: WorkingMemory = field(default_factory=WorkingMemory)
     updated_at: float = 0.0
 
     @classmethod
@@ -134,6 +189,7 @@ class CognitiveState:
             personality=PersonalityKernel.from_dict(data.get("personality") or {}),
             relationship=RelationshipState.from_dict(data.get("relationship") or {}),
             affect=AffectiveState.from_dict(data.get("affect") or {}),
+            working_memory=WorkingMemory.from_dict(data.get("working_memory") or {}),
             updated_at=float(data.get("updated_at", 0.0) or 0.0),
         )
 
@@ -142,6 +198,7 @@ class CognitiveState:
             "personality": self.personality.to_dict(),
             "relationship": self.relationship.to_dict(),
             "affect": self.affect.to_dict(),
+            "working_memory": self.working_memory.to_dict(),
             "updated_at": self.updated_at,
         }
 

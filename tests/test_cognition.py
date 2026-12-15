@@ -156,3 +156,82 @@ async def test_adaptive_thinking_keeps_an_ambiguous_message(db):
     )
     assert task is not None
     task.cancel()
+
+
+def test_significant_event_enters_working_memory(db):
+    core = CognitiveCore(load_config(REPO_ROOT).cognition)
+    core.apply_event(
+        db,
+        label="обида",
+        significance=0.8,
+        deltas=(-0.5, 0.0, -0.4),
+        summary="Ты забыл о нашей договорённости",
+        now=time.time(),
+    )
+    state = core.load(db)
+    assert len(state.working_memory.events) == 1
+    event = state.working_memory.events[0]
+    assert "договорённости" in event.summary
+    assert event.significance >= 0.8
+    assert event.activation > 0.0
+
+
+def test_routine_event_does_not_occupy_working_memory(db):
+    core = CognitiveCore(load_config(REPO_ROOT).cognition)
+    core.apply_event(
+        db,
+        label="спокойно",
+        significance=0.1,
+        deltas=(0.0, 0.0, 0.0),
+        summary="открой файл",
+        now=time.time(),
+    )
+    assert core.load(db).working_memory.events == []
+
+
+def test_working_memory_activation_decays_and_fades(db):
+    config = load_config(REPO_ROOT).cognition
+    core = CognitiveCore(config)
+    now = time.time()
+    core.apply_event(
+        db,
+        label="тревога",
+        significance=0.7,
+        deltas=(-0.2, 0.0, 0.4),
+        summary="я боюсь, что ты забудешь",
+        now=now,
+    )
+    activated = core.load(db).working_memory.events[0].activation
+    later = now + config.salience_decay_minutes * 60.0
+    state = core.load(db)
+    core._decay_working_memory(state.working_memory, later)
+    assert state.working_memory.events[0].activation < activated
+
+
+def test_working_memory_is_bounded(db):
+    config = load_config(REPO_ROOT).cognition
+    core = CognitiveCore(config)
+    now = time.time()
+    for index in range(config.working_memory_capacity + 3):
+        core.apply_event(
+            db,
+            label="тревога",
+            significance=0.5 + index / 20.0,
+            deltas=(-0.2, 0.0, 0.3),
+            summary=f"событие {index}",
+            now=now,
+        )
+    state = core.load(db)
+    assert len(state.working_memory.events) == config.working_memory_capacity
+    assert state.working_memory.events[0].summary == f"событие {config.working_memory_capacity + 2}"
+
+
+def test_current_goal_and_unresolved_items_survive_restart(db):
+    core = CognitiveCore(load_config(REPO_ROOT).cognition)
+    core.set_goal(db, "договориться о следующем проекте")
+    core.add_unresolved(db, "не поняла, что он имел в виду")
+    loaded = CognitiveCore(load_config(REPO_ROOT).cognition).load(db)
+    assert loaded.working_memory.current_goal == "договориться о следующем проекте"
+    assert loaded.working_memory.unresolved == ["не поняла, что он имел в виду"]
+    core.resolve_unresolved(db, "не поняла, что он имел в виду")
+    assert core.load(db).working_memory.unresolved == []

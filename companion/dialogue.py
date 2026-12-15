@@ -1653,6 +1653,7 @@ class Dialogue:
             label=appraisal.label,
             significance=appraisal.significance,
             deltas=appraisal.deltas,
+            summary=work.user_text,
             now=now,
         )
         appraisal.significance = reaction.significance

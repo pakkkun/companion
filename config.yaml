@@ -476,6 +476,14 @@ cognition:
   relationship_gain: 1.0
   personality_gain: 1.0
 
+  # Рабочая память: значимые события удерживают часть внимания, но не
+  # остаются в ней навсегда. Долгосрочная важность и текущая активация — разные
+  # величины: событие может быть важным, но больше не занимать её мысли.
+  working_memory_capacity: 5
+  salience_threshold: 0.25
+  salience_decay_minutes: 90
+  salience_activation_floor: 0.05
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:
