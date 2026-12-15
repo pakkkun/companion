@@ -807,15 +807,31 @@ class Dialogue:
 
     # --- одиночный чат --------------------------------------------------------
 
-    async def _start_thinking(self, channel: str, chat_id: str, user_text: str) -> Any:
+    async def _start_thinking(
+        self,
+        channel: str,
+        chat_id: str,
+        user_text: str,
+        *,
+        may_silence: bool = False,
+    ) -> Any:
         """Подумать о сообщении — параллельно оценке эмоции.
 
         Мысль — тоже вызов модели, поэтому запускаем её вместе с оценкой и
-        подбираем результат, когда он будет готов. Если мысль не нужна или не
-        включена — задачи нет, и ход идёт как раньше.
+        подбираем результат, когда он будет готов. В adaptive-режиме обычная
+        просьба или приветствие не получают отдельный вызов: для них отдельная
+        внутренняя мысль ничего не решает.
         """
         if not self.config.solo.enabled or not self.config.solo.think_before_reply:
             return None
+        policy = str(self.config.solo.think_policy or "always").strip().lower()
+        if policy == "never":
+            return None
+        if policy == "adaptive" and not may_silence:
+            fast = self.appraiser.fast
+            event = fast.evaluate(user_text) if fast is not None else None
+            if event is not None and event.significance < self.config.solo.think_min_significance:
+                return None
         try:
             return asyncio.create_task(
                 self.solo.think(
@@ -1394,7 +1410,9 @@ class Dialogue:
         with use_budget(budget):
             # Мысль начинается вместе с оценкой эмоции: обе зовут модель, и ждать
             # их по очереди — значит удвоить паузу перед ответом.
-            think_task = await self._start_thinking(channel, chat_id, user_text)
+            think_task = await self._start_thinking(
+                channel, chat_id, user_text, may_silence=may_silence
+            )
             try:
                 return await self._turn(
                     channel,

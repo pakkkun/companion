@@ -130,3 +130,29 @@ def test_relationship_state_is_rendered_for_the_model(db):
     summary = core.context_summary(db)
     assert "доверие" in summary
     assert "потребность в контакте" in summary
+
+
+class _ThoughtRouter:
+    async def structured(self, role, messages, schema=None, params=None):
+        return {"thought": "я подумала о его сообщении", "verdict": "answer", "place": ""}
+
+
+async def test_adaptive_thinking_skips_a_routine_request(db):
+    from companion.dialogue import Dialogue
+
+    config = load_config(REPO_ROOT)
+    dialogue = Dialogue(config, db, _ThoughtRouter())
+    task = await dialogue._start_thinking("web", "local", "открой файл с заметками")
+    assert task is None
+
+
+async def test_adaptive_thinking_keeps_an_ambiguous_message(db):
+    from companion.dialogue import Dialogue
+
+    config = load_config(REPO_ROOT)
+    dialogue = Dialogue(config, db, _ThoughtRouter())
+    task = await dialogue._start_thinking(
+        "web", "local", "мне сегодня очень тяжело"
+    )
+    assert task is not None
+    task.cancel()

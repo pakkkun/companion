@@ -392,6 +392,11 @@ class SoloConfig:
     enabled: bool = True
     # Думать перед ответом на сообщение.
     think_before_reply: bool = True
+    # always | adaptive | never. В adaptive отдельная мысль нужна только для
+    # значимого или неоднозначного события; обычная просьба и приветствие
+    # не оплачиваются ещё одним вызовом модели.
+    think_policy: str = "adaptive"
+    think_min_significance: float = 0.35
     # Сколько ждать её размышления, прежде чем ответить без него.
     think_timeout_seconds: float = 25.0
     # Сколько её последних мыслей подмешивать в промпт.
@@ -1931,6 +1936,10 @@ def _read_config(root: Path) -> AppConfig:
         solo=SoloConfig(
             enabled=bool(_sub(raw, "solo").get("enabled", True)),
             think_before_reply=bool(_sub(raw, "solo").get("think_before_reply", True)),
+            think_policy=str(_sub(raw, "solo").get("think_policy", "adaptive")),
+            think_min_significance=float(
+                _sub(raw, "solo").get("think_min_significance", 0.35)
+            ),
             think_timeout_seconds=float(
                 _sub(raw, "solo").get("think_timeout_seconds", 25.0)
             ),
