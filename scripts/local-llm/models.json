@@ -75,7 +75,7 @@
     "mmproj": "gemma3-12b-antislop-mmproj",
     "ngl": 99,
     "ctx": 8192,
-    "service_ctx": 8192,
+    "service_ctx": 32768,
     "size": 6008818432,
     "note": "Gemma 3 12B it antislop (sam-paech), удаление типовых слов и оборотов"
   },

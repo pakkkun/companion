@@ -184,9 +184,12 @@ def build_router_preset(ctx_override: int | None, kv_type: str, ngl: int | None)
         lines.append(f"ctx-size = {ctx_override or entry.get('service_ctx') or entry.get('ctx') or 8192}")
         lines.append(f"gpu-layers = {ngl or entry.get('ngl') or 99}")
         lines.append("flash-attn = on")
-        if kv_type:
-            lines.append(f"cache-type-k = {kv_type}")
-            lines.append(f"cache-type-v = {kv_type}")
+        # A model may ask for its own KV quantization: a bigger model with a
+        # long context needs q4_0 to keep both the context and the speed.
+        model_kv = entry.get("kv_type") or kv_type
+        if model_kv:
+            lines.append(f"cache-type-k = {model_kv}")
+            lines.append(f"cache-type-v = {model_kv}")
         mmproj = entry.get("mmproj", "")
         if mmproj:
             projector_path = MODELS_DIR / f"{mmproj}.gguf"
@@ -347,7 +350,7 @@ def start_router(args: argparse.Namespace, defaults: dict) -> int:
     # In router mode the context is a per-model setting (models.ini), and any
     # value on the command line would override every preset at once.
     preset_path = build_router_preset(
-        ctx_override=None,
+        ctx_override=getattr(args, "ctx_override", None),
         kv_type=defaults.get("kv_type", ""),
         ngl=args.ngl,
     )
@@ -530,6 +533,11 @@ def main() -> int:
     start_parser.add_argument("--mmproj", help="vision projector label (default: the one matching the model)")
     start_parser.add_argument("--no-mmproj", action="store_true", help="disable vision")
     start_parser.add_argument("--ctx", type=int)
+    start_parser.add_argument(
+        "--ctx-override",
+        type=int,
+        help="router: use this context for every model instead of the per-model value",
+    )
     start_parser.add_argument("--ngl", type=int)
     start_parser.add_argument("--port", type=int)
     start_parser.add_argument("--sleep-idle", type=int, help="unload after N idle seconds (0 = never)")
@@ -558,7 +566,14 @@ def main() -> int:
     )
 
     sub.add_parser("stop", help="stop the server")
-    sub.add_parser("restart", help="stop then start with the previous settings")
+    restart_parser = sub.add_parser("restart", help="stop then start with the previous settings")
+    restart_parser.add_argument("--ctx", type=int, help="override the context of the restarted server")
+    restart_parser.add_argument(
+        "--ctx-override",
+        type=int,
+        help="router: use this context for every model instead of the per-model value",
+    )
+    restart_parser.add_argument("--kv-type", help="override the KV cache type (f16, q8_0, q4_0, ...)")
     sub.add_parser("status", help="show model, port, context and VRAM")
     models_parser = sub.add_parser("models", help="list the models the server can serve")
     models_parser.add_argument("--port", type=int, default=DEFAULT_PROFILE["port"])
@@ -579,16 +594,21 @@ def main() -> int:
     if args.command == "restart":
         previous = read_state()
         stop()
+        # An explicit context or KV type wins over the remembered settings.
+        ctx = getattr(args, "ctx", None) or previous.get("ctx")
+        kv_type = getattr(args, "kv_type", None) or previous.get("kv_type")
+        ctx_override = getattr(args, "ctx_override", None)
         if previous.get("mode") == "router":
             restart_args = argparse.Namespace(
                 model=previous.get("model") or DEFAULT_PROFILE["model"],
                 mmproj=None,
                 no_mmproj=False,
-                ctx=previous.get("ctx"),
+                ctx=ctx,
+                ctx_override=ctx_override,
                 ngl=previous.get("ngl"),
                 port=previous.get("port"),
                 sleep_idle=previous.get("sleep_idle"),
-                kv_type=previous.get("kv_type"),
+                kv_type=kv_type,
                 router=True,
                 models_max=1,
                 models_memory_margin=1024,
@@ -601,11 +621,12 @@ def main() -> int:
             model=previous["model"],
             mmproj=previous.get("mmproj") or None,
             no_mmproj=not previous.get("mmproj"),
-            ctx=previous.get("ctx"),
+            ctx=ctx,
+            ctx_override=None,
             ngl=previous.get("ngl"),
             port=previous.get("port"),
             sleep_idle=previous.get("sleep_idle"),
-            kv_type=previous.get("kv_type"),
+            kv_type=kv_type,
         )
         return start(restart_args)
     if args.command == "status":
