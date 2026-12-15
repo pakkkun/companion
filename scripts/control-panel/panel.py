@@ -181,16 +181,6 @@ def run_llmctl(action: str, *extra: str) -> str:
     return (result.stdout or "") + (result.stderr or "")
 
 
-def http_ok(url: str, timeout: int = 3) -> bool:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            return response.status < 500
-    except urllib.error.HTTPError as error:
-        return error.code < 500
-    except Exception:
-        return False
-
-
 def llama_state() -> dict:
     state = {}
     if LLM_STATE.exists():
@@ -200,25 +190,32 @@ def llama_state() -> dict:
             state = {}
     models = []
     loaded = ""
-    if http_ok(f"http://127.0.0.1:{LLAMA_PORT}/models", timeout=5):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{LLAMA_PORT}/models", timeout=10) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            for item in payload.get("data", []):
-                value = (item.get("status") or {}).get("value", "?")
-                models.append({"id": item.get("id"), "status": value})
-                if value == "loaded":
-                    loaded = item.get("id")
-        except Exception:
-            pass
+    alive = False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{LLAMA_PORT}/models", timeout=10) as response:
+            alive = response.status < 500
+            payload = json.loads(response.read().decode("utf-8"))
+        for item in payload.get("data", []):
+            value = (item.get("status") or {}).get("value", "?")
+            models.append({"id": item.get("id"), "status": value})
+            if value == "loaded":
+                loaded = item.get("id")
+    except urllib.error.HTTPError as error:
+        alive = error.code < 500
+    except Exception:
+        alive = False
     return {
-        "running": bool(models) or state.get("started") is not None,
+        # The server is alive only if it answers on its port. The state file
+        # keeps the settings of the last run, so it cannot be used as a sign
+        # of life: after a crash it would report a running server forever.
+        "running": alive,
         "loaded": loaded,
         "url": f"http://127.0.0.1:{LLAMA_PORT}/v1",
         "vram": vram_report.gpu_usage(),
         "server_vram": vram_report.server_usage(),
         "models": models,
         "mode": state.get("mode", "single model"),
+        "since": state.get("started"),
     }
 
 
@@ -277,7 +274,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # The browser closed the tab while the answer was being written.
+            pass
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            self.close_connection = True
 
     def authorised(self) -> bool:
         return secrets.compare_digest(self.headers.get("X-Panel-Token", ""), self.token)

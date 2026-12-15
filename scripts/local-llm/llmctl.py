@@ -256,6 +256,7 @@ def start(args: argparse.Namespace) -> int:
         # A leftover pid file after a crash would block every start.
         print(f"stale pid file (pid {pid}), the server is gone")
         PID_FILE.unlink(missing_ok=True)
+        mark_stopped()
 
     defaults = dict(DEFAULT_PROFILE)
     # models.json holds benchmark settings (small context for speed runs); the
@@ -455,9 +456,26 @@ def list_models(port: int) -> None:
         print(f"  {item.get('id'):28} {status}")
 
 
+def mark_stopped() -> None:
+    """Clears the "started" mark so no client keeps reporting a dead server.
+
+    The state file keeps the settings of the last run (context, KV type, mode),
+    they are needed by `restart`, but the start time must disappear together
+    with the process.
+    """
+
+    state = read_state()
+    if not state:
+        return
+    state["started"] = None
+    state["stopped"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def stop(args: argparse.Namespace | None = None) -> int:
     pid = server_pid()
     if not pid:
+        mark_stopped()
         print("not running")
         return 0
     subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True)
@@ -468,6 +486,7 @@ def stop(args: argparse.Namespace | None = None) -> int:
             break
         time.sleep(0.5)
     PID_FILE.unlink(missing_ok=True)
+    mark_stopped()
     print(f"stopped (pid {pid})")
     used = vram_mb()
     if used is not None:
@@ -490,6 +509,7 @@ def print_status() -> None:
     if pid and not process_alive(pid):
         print("status: crashed (the pid file is stale, the server process is gone)")
         PID_FILE.unlink(missing_ok=True)
+        mark_stopped()
         return
     if not pid:
         print("status: stopped")
