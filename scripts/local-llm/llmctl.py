@@ -31,7 +31,9 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sillytavern"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import control as st_control  # noqa: E402
+import vram_report  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -466,7 +468,7 @@ def print_status() -> None:
         print("status: stopped")
         used = vram_mb()
         if used is not None:
-            print(f"vram:   {used} MB")
+            print(f"vram:   {used} MB (вся карта)")
         return
 
     port = int(state.get("port") or DEFAULT_PROFILE["port"])
@@ -481,7 +483,13 @@ def print_status() -> None:
     if info.get("input"):
         print(f"input:  {info['input']}")
     if used is not None:
-        print(f"vram:   {used} MB")
+        print(f"vram:   {used} MB (вся карта)")
+    server = vram_report.server_usage()
+    if server.get("total"):
+        print(
+            f"vram server: {server['total']} MB "
+            f"(веса {server['weights']}, KV {server['kv']}, compute {server['compute']})"
+        )
     if state.get("started"):
         print(f"since:  {state['started']}")
 
@@ -532,7 +540,14 @@ def main() -> int:
     start_parser.add_argument(
         "--router",
         action="store_true",
-        help="router mode: serve every model from models/ and load the one the client asks for",
+        default=True,
+        help="router mode (default): serve every model from models/ and load the one the client asks for",
+    )
+    start_parser.add_argument(
+        "--single-model",
+        dest="router",
+        action="store_false",
+        help="serve one fixed model instead of the router",
     )
     start_parser.add_argument("--models-max", type=int, default=1, help="router: models kept in VRAM at once")
     start_parser.add_argument(

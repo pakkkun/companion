@@ -24,7 +24,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sillytavern"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local-llm"))
 import control as st_control  # noqa: E402
+import vram_report  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -72,7 +74,10 @@ PAGE = """<!DOCTYPE html>
     <div class="row"><span>Состояние</span><span id="llama-state">—</span></div>
     <div class="row"><span>Модель загружена</span><span id="llama-model">—</span></div>
     <div class="row"><span>Endpoint</span><span id="llama-url">—</span></div>
-    <div class="row"><span>VRAM</span><span id="llama-vram">—</span></div>
+    <div class="row"><span>VRAM карты</span><span id="llama-vram">—</span></div>
+    <div class="row"><span>VRAM сервера</span><span id="llama-vram-server">—</span></div>
+    <div class="row"><span>Контекст сервера</span><span id="llama-ctx">—</span></div>
+    <p class="muted">VRAM карты — общий счётчик по всем программам. VRAM сервера — то, что llama.cpp занял сам: веса, KV-кэш контекста и compute-буфер.</p>
     <div class="actions">
       <button onclick="act('llama','start')">Запустить</button>
       <button onclick="act('llama','restart')">Перезапустить</button>
@@ -134,7 +139,15 @@ async function refresh() {
   document.getElementById("llama-state").innerHTML = llama.running ? '<span class="ok">работает</span>' : '<span class="down">остановлен</span>';
   document.getElementById("llama-model").textContent = llama.loaded || "—";
   document.getElementById("llama-url").textContent = llama.url;
-  document.getElementById("llama-vram").textContent = llama.vram ? llama.vram + " МБ" : "—";
+  document.getElementById("llama-vram").textContent = llama.vram
+    ? `карта: ${llama.vram.used} / ${llama.vram.total} МБ (свободно ${llama.vram.free})`
+    : "—";
+  const server = llama.server_vram;
+  document.getElementById("llama-vram-server").textContent = server && server.total
+    ? `веса ${server.weights ?? server.model} + KV ${server.kv ?? server.context} + compute ${server.compute} = ${server.total} МБ`
+    : "—";
+  const ctx = server && server.n_ctx ? `${server.n_ctx} токенов` : "";
+  document.getElementById("llama-ctx").textContent = ctx || "—";
   const st = state.sillytavern;
   document.getElementById("st-state").innerHTML = st.running ? '<span class="ok">работает</span>' : '<span class="down">остановлен</span>';
   document.getElementById("st-profile").textContent = st.profile || "—";
@@ -202,22 +215,11 @@ def llama_state() -> dict:
         "running": bool(models) or state.get("started") is not None,
         "loaded": loaded,
         "url": f"http://127.0.0.1:{LLAMA_PORT}/v1",
-        "vram": vram_mb(),
+        "vram": vram_report.gpu_usage(),
+        "server_vram": vram_report.server_usage(),
         "models": models,
         "mode": state.get("mode", "single model"),
     }
-
-
-def vram_mb() -> int | None:
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-        )
-        return int(result.stdout.strip().splitlines()[0])
-    except Exception:
-        return None
 
 
 def sillytavern_state() -> dict:

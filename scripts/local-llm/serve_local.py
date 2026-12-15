@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -95,6 +96,11 @@ def main() -> None:
             "--port",
             str(args.port),
             "--no-webui",
+            # Verbosity 4 makes llama.cpp report its own memory breakdown:
+            # model, KV cache and compute buffers per device. It is the only
+            # reliable way to tell how much VRAM the server itself uses.
+            "-lv",
+            "4",
         ]
         if args.models_preset:
             command += ["--models-preset", args.models_preset]
@@ -121,6 +127,8 @@ def main() -> None:
         "--alias",
         args.model,
         "--no-webui",
+        "-lv",
+        "4",
     ]
     if args.mmproj:
         projector_path = MODELS_DIR / f"{args.mmproj}.gguf"
@@ -151,12 +159,29 @@ def run(command: list[str], host: str, port: int) -> None:
 
     print(f"[serve] {' '.join(command)}", flush=True)
     print(f"[serve] OpenAI-compatible endpoint: http://{host}:{port}/v1", flush=True)
+
+    # The child gets a hidden console of its own, so its stdout would be lost.
+    # We redirect it to a file: llama.cpp reports its own buffer sizes there,
+    # which is the only reliable way to tell how much VRAM the server uses.
+    log_path = DEFAULT_DIR / "run" / "llama.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log = log_path.open("a", encoding="utf-8", errors="replace")
+    log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} llama-server {' '.join(command)}\n")
+    log.flush()
     try:
         raise SystemExit(
-            subprocess.call(command, env=environment, creationflags=creation_flags)
+            subprocess.call(
+                command,
+                env=environment,
+                creationflags=creation_flags,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
         )
     except KeyboardInterrupt:
         print("[serve] stopped", flush=True)
+    finally:
+        log.close()
 
 
 if __name__ == "__main__":
