@@ -535,6 +535,56 @@ python scripts\local-llm\serve_local.py --model qwen35-9b-unc --ngl 99 --ctx 163
 Модель доступна как `local/qwen35-9b-unc`. Сервер держит ~6.5 ГБ VRAM, пока
 работает; без него модель в OpenCode отвечает 503.
 
+### OpenCode переключает модель так же, как SillyTavern
+
+И OpenCode, и ST ходят в один и тот же роутер по OpenAI-совместимому API, а
+модель выбирается полем `model` в теле запроса. Роутер сам выгружает прежнюю
+модель и грузит новую — вручную ничего переключать не нужно. Разница только в
+том, кто это поле ставит: ST подставляет его через `custom_include_body`
+пресета, OpenCode — через `provider.local.models` в `opencode.json` (ключ
+модели = метка роутера).
+
+Проверено на живом сервере:
+
+| Запрос | Что сделал роутер | Время | decode |
+|---|---|---|---|
+| `model: qwen35-9b-unc` (была загружена 12B) | выгрузил 12B, загрузил 9B | 33.5 с | 35.1 tok/s |
+| `model: gemma3-12b-antislop` | выгрузил 9B, загрузил 12B | 219 с (первая загрузка) | 27.5 tok/s |
+| тот же запрос, модель уже в VRAM | ничего не грузил | 2–4 с | 27–30 tok/s |
+
+Цена переключения — время загрузки весов с диска: 20–35 с в нормальных
+условиях и несколько минут, когда свободной RAM мало (страничный кэш
+вытесняется, а модель читается с SSD). Поэтому в `opencode.json` у провайдера
+`local` стоит `"timeout": false` — первый запрос после смены модели не должен
+обрываться по таймауту.
+
+**Важно:** у `qwen35-9b-unc` и части других моделей включено «размышление» —
+модель пишет ход мысли в поле `reasoning_content`, а `content` остаётся
+пустым, пока не закончится размышление. С маленьким `max_tokens` (например,
+80) ответ приходит пустым, а `finish_reason` — `length`. Для нормальной
+работы нужен запас под размышление (`output: 8192` в конфиге OpenCode).
+
+В `opencode.json` провайдер `local` сейчас содержит все модели роутера:
+
+```json
+"local": {
+  "npm": "@ai-sdk/openai-compatible",
+  "name": "Local (llama.cpp)",
+  "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local", "timeout": false },
+  "models": {
+    "gemma3-12b-antislop": { "name": "Gemma 3 12B Antislop (локально, Q4_K_M, 32k)", "limit": { "context": 32768, "output": 8192 } },
+    "qwen35-9b-unc":       { "name": "Qwen3.5 9B Uncensored (локально, Q4_K_M, 32k)", "limit": { "context": 32768, "output": 8192 } },
+    "qwen35-9b-q4km":      { "name": "Qwen3.5 9B Q4_K_M (локально, сток)", "limit": { "context": 8192, "output": 8192 } },
+    "prism-rp-2-small":    { "name": "Prism Roleplay 2 Small (локально, 16k)", "limit": { "context": 16384, "output": 8192 } },
+    "gemma3-4b-antislop":  { "name": "Gemma 3 4B Antislop (локально, 16k)", "limit": { "context": 16384, "output": 8192 } },
+    "qwen35-4b-antislop":  { "name": "Qwen3.5 4B Antislop (локально, 32k)", "limit": { "context": 32768, "output": 8192 } }
+  }
+}
+```
+
+Список моделей в `opencode.json` читается при старте OpenCode — после правки
+нужно перезапустить клиент.
+
 ## Рекомендация
 
 **Основная локальная модель — Qwen3.5 9B Uncensored (HauhauCS, Q4_K_M,
