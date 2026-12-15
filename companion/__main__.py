@@ -327,6 +327,15 @@ def _add_quality_command(sub: Any) -> None:
 
 def _add_cognition_train_command(sub: Any) -> None:
     """Команда cognition-train: обучить локальную голову appraisal."""
+    p_outcomes = sub.add_parser(
+        "cognition-outcomes",
+        help="показать журнал решений и последствий: что она делала и что вышло",
+    )
+    p_outcomes.add_argument(
+        "--limit", type=int, default=5, help="сколько последних пар показать"
+    )
+    p_outcomes.set_defaults(func=_cognition_outcomes)
+
     p_train = sub.add_parser(
         "cognition-train",
         help="обучить локальный appraisal (энкодер + голова) на своих данных",
@@ -390,6 +399,39 @@ def _add_cognition_train_command(sub: Any) -> None:
         help="минимум примеров метки, чтобы ей можно было доверять",
     )
     p_train.set_defaults(func=_cognition_train)
+
+
+def _cognition_outcomes(args: argparse.Namespace) -> int:
+    """Показать, что она решала и как это обернулось."""
+    from .cognition.outcomes import pairs, stats
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        summary = stats(conn)
+        print(
+            f"Решений: {summary['decisions']}, "
+            f"с исходом: {summary['outcomes']}, "
+            f"средний исход: {summary['mean_score']}"
+        )
+        items = pairs(conn, limit=max(1, int(args.limit)))
+        if not items:
+            print("Исходов пока нет: они появляются после следующего его ответа.")
+            return 0
+        for item in items:
+            decision = item["decision"]
+            outcome = item["outcome"]
+            print(
+                f"- {decision.get('action')}: «{str(decision.get('reply') or '')[:70]}» "
+                f"→ исход {outcome.get('score')}"
+                + ("" if outcome.get("replied") else " (без ответа)")
+            )
+    finally:
+        conn.close()
+    return 0
 
 
 def _cognition_train(args: argparse.Namespace) -> int:
