@@ -182,7 +182,13 @@ def build_router_preset(ctx_override: int | None, kv_type: str, ngl: int | None)
             continue
         lines.append(f"\n[{label}]")
         lines.append(f"ctx-size = {ctx_override or entry.get('service_ctx') or entry.get('ctx') or 8192}")
-        lines.append(f"gpu-layers = {ngl or entry.get('ngl') or 99}")
+        # ngl 99 means "put everything on the GPU". Writing it explicitly would
+        # block llama.cpp from reducing the layer count when the KV cache does
+        # not fit, and the model would end up with its cache on the CPU, which
+        # is ten times slower. A smaller ngl is an explicit request and is kept.
+        model_ngl = entry.get("ngl") or 99
+        if ngl or model_ngl != 99:
+            lines.append(f"gpu-layers = {ngl or model_ngl}")
         lines.append("flash-attn = on")
         # A model may ask for its own KV quantization: a bigger model with a
         # long context needs q4_0 to keep both the context and the speed.
@@ -369,6 +375,10 @@ def start_router(args: argparse.Namespace, defaults: dict) -> int:
         "--host",
         defaults["host"],
     ]
+    # One user with one chat needs a single slot. The extra slots of the auto
+    # mode only reserve VRAM that the KV cache needs.
+    if getattr(args, "parallel", None):
+        command += ["--parallel", str(args.parallel)]
 
     log = LOG_FILE.open("a", encoding="utf-8")
     log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} start router {' '.join(command)}\n")
@@ -559,9 +569,15 @@ def main() -> int:
     )
     start_parser.add_argument("--models-max", type=int, default=1, help="router: models kept in VRAM at once")
     start_parser.add_argument(
+        "--parallel",
+        type=int,
+        default=1,
+        help="router: parallel slots (default 1, enough for one chat); every extra slot costs VRAM",
+    )
+    start_parser.add_argument(
         "--models-memory-margin",
         type=int,
-        default=1024,
+        default=512,
         help="router: MiB of VRAM kept free, older models are unloaded to make room",
     )
 
@@ -574,6 +590,16 @@ def main() -> int:
         help="router: use this context for every model instead of the per-model value",
     )
     restart_parser.add_argument("--kv-type", help="override the KV cache type (f16, q8_0, q4_0, ...)")
+    restart_parser.add_argument(
+        "--parallel",
+        type=int,
+        help="router: override the number of parallel slots",
+    )
+    restart_parser.add_argument(
+        "--models-memory-margin",
+        type=int,
+        help="router: MiB of VRAM kept free",
+    )
     sub.add_parser("status", help="show model, port, context and VRAM")
     models_parser = sub.add_parser("models", help="list the models the server can serve")
     models_parser.add_argument("--port", type=int, default=DEFAULT_PROFILE["port"])
@@ -598,6 +624,7 @@ def main() -> int:
         ctx = getattr(args, "ctx", None) or previous.get("ctx")
         kv_type = getattr(args, "kv_type", None) or previous.get("kv_type")
         ctx_override = getattr(args, "ctx_override", None)
+        parallel = getattr(args, "parallel", None) or previous.get("parallel") or 1
         if previous.get("mode") == "router":
             restart_args = argparse.Namespace(
                 model=previous.get("model") or DEFAULT_PROFILE["model"],
@@ -611,7 +638,8 @@ def main() -> int:
                 kv_type=kv_type,
                 router=True,
                 models_max=1,
-                models_memory_margin=1024,
+                models_memory_margin=getattr(args, "models_memory_margin", None) or 512,
+                parallel=parallel,
             )
             return start(restart_args)
         if not previous.get("model"):
@@ -627,6 +655,7 @@ def main() -> int:
             port=previous.get("port"),
             sleep_idle=previous.get("sleep_idle"),
             kv_type=kv_type,
+            parallel=parallel,
         )
         return start(restart_args)
     if args.command == "status":

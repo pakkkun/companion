@@ -42,10 +42,11 @@ MIB_PER_UNIT = {
 SIZE_RE = re.compile(r"(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>[KMG]i?B)", re.IGNORECASE)
 
 # | - CUDA0 (RTX 4060) |  8187 = 7107 + (  123 =     0 +       0 +     123) +         956 |
+# The "unaccounted" part is negative when the model does not fit into VRAM.
 BREAKDOWN_RE = re.compile(
     r"-\s*(?P<device>CUDA\d+)\s*\([^)]*\)\s*\|\s*"
     r"(?P<total>\d+)\s*=\s*(?P<free>\d+)\s*\+\s*\(\s*(?P<self>\d+)\s*=\s*"
-    r"(?P<model>\d+)\s*\+\s*(?P<context>\d+)\s*\+\s*(?P<compute>\d+)\s*\)\s*\+\s*(?P<unaccounted>\d+)"
+    r"(?P<model>\d+)\s*\+\s*(?P<context>\d+)\s*\+\s*(?P<compute>\d+)\s*\)\s*\+\s*(?P<unaccounted>-?\d+)"
 )
 
 

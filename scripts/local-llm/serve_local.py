@@ -75,6 +75,20 @@ def main() -> None:
     parser.add_argument("--models-preset", default="", help="INI file with per-model settings (router mode)")
     parser.add_argument("--models-max", type=int, default=1, help="how many models may stay loaded (router mode)")
     parser.add_argument(
+        "--parallel",
+        type=int,
+        default=0,
+        help="number of parallel slots (0 = auto); one user with one chat needs a single slot, "
+        "and every extra slot costs VRAM",
+    )
+    parser.add_argument(
+        "--fit-target",
+        type=int,
+        default=256,
+        help="MiB of VRAM that llama.cpp must leave free when it fits a model; a larger "
+        "margin makes it move layers to the CPU instead of using the whole card",
+    )
+    parser.add_argument(
         "--models-memory-margin",
         type=int,
         default=1024,
@@ -102,6 +116,10 @@ def main() -> None:
             "-lv",
             "4",
         ]
+        if args.parallel > 0:
+            command += ["--parallel", str(args.parallel)]
+        if args.fit_target > 0:
+            command += ["--fit-target", str(args.fit_target)]
         if args.models_preset:
             command += ["--models-preset", args.models_preset]
         if args.sleep_idle > 0:

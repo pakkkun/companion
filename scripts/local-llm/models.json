@@ -76,8 +76,9 @@
     "ngl": 99,
     "ctx": 8192,
     "service_ctx": 32768,
+    "kv_type": "q4_0",
     "size": 6008818432,
-    "note": "Gemma 3 12B it antislop (sam-paech), удаление типовых слов и оборотов"
+    "note": "Gemma 3 12B it antislop (sam-paech), удаление типовых слов и оборотов; на 32k KV держится в q4_0, иначе кэш не влезает в 8 ГБ"
   },
   {
     "label": "omega-12b-unslop",
