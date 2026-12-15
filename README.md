@@ -20,10 +20,12 @@
 | Ф6 Инструменты | реестр, шлюз безопасности, подтверждения, аудит, встроенные действия |
 | Ф7 Автономия | следующий шаг: свои активности, сон/пробуждение |
 | Ф9 Discord | канал под её собственным аккаунтом: вход, шлюз, ответы, подтверждения |
+| Ф10+ Когнитивное ядро | Personality Kernel, отношения, аффект и fast path без LLM |
 
 Спецификация: [`docs/implementation-plan.md`](docs/implementation-plan.md) — фазы Ф0…Ф12.
 Роли и каскад моделей: [`docs/model-routing.md`](docs/model-routing.md).
 Эмоции: [`docs/emotions-and-human-likeness.md`](docs/emotions-and-human-likeness.md).
+Когнитивная архитектура: [`docs/cognitive-architecture-plan.md`](docs/cognitive-architecture-plan.md).
 Discord-аккаунт: [`docs/discord-account.md`](docs/discord-account.md).
 
 ## Панель

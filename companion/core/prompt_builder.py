@@ -60,6 +60,9 @@ class ContextBundle:
     projects: str = ""
     # Чем она думала недавно — чтобы не повторяться и не забывать.
     thoughts: list[str] = field(default_factory=list)
+    # Текущее состояние отношений и внутреннего самочувствия. Это render
+    # когнитивного состояния, а не описание характера из промпта.
+    cognitive: str = ""
 
     def as_text(self) -> str:
         """Контекст одной строкой-блоком: то, что она знает прямо сейчас."""
@@ -108,6 +111,8 @@ class ContextBundle:
             lines.append(f"Что ты видела на экране недавно (прочитанное): {self.seen}")
         if self.activity:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
+        if self.cognitive:
+            lines.append(self.cognitive)
 
     def _as_text_her(self, lines: list[str]) -> None:
         """Её собственные дела, заметки и мысли."""
@@ -197,6 +202,7 @@ class ContextBundle:
             "knowledge": list(self.knowledge),
             "projects": self.projects,
             "thoughts": self.thoughts,
+            "cognitive": self.cognitive,
             "text": self.as_text(),
         }
 

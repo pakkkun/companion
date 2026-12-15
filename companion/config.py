@@ -108,6 +108,62 @@ def _load_expression(raw: dict[str, Any]) -> ExpressionConfig:
     )
 
 
+def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
+    """Прочитать когнитивные настройки, сохранив разумные значения по умолчанию."""
+    default = CognitionConfig()
+    traits = {
+        str(name): float(value)
+        for name, value in (_sub(raw, "personality").get("traits") or {}).items()
+    }
+    relationship = {
+        str(name): float(value)
+        for name, value in (_sub(raw, "relationship").get("baseline") or {}).items()
+    }
+    affect = {
+        str(name): float(value)
+        for name, value in (_sub(raw, "affect").get("baseline") or {}).items()
+    }
+    decay = {
+        str(name): float(value)
+        for name, value in (_sub(raw, "affect").get("decay_minutes") or {}).items()
+    }
+    personality = _sub(raw, "personality")
+    return CognitionConfig(
+        fast_appraisal_enabled=bool(
+            raw.get("fast_appraisal_enabled", default.fast_appraisal_enabled)
+        ),
+        fast_appraisal_min_confidence=max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    raw.get(
+                        "fast_appraisal_min_confidence",
+                        default.fast_appraisal_min_confidence,
+                    )
+                ),
+            ),
+        ),
+        personality_traits={**default.personality_traits, **traits},
+        personality_values=tuple(
+            str(value) for value in (personality.get("values") or default.personality_values)
+        ),
+        personality_boundaries=tuple(
+            str(value)
+            for value in (personality.get("boundaries") or default.personality_boundaries)
+        ),
+        personality_goals=tuple(
+            str(value) for value in (personality.get("goals") or default.personality_goals)
+        ),
+        relationship_baseline={**default.relationship_baseline, **relationship},
+        affect_baseline={**default.affect_baseline, **affect},
+        affect_decay_minutes={**default.affect_decay_minutes, **decay},
+        affect_gain=float(raw.get("affect_gain", default.affect_gain)),
+        relationship_gain=float(raw.get("relationship_gain", default.relationship_gain)),
+        personality_gain=float(raw.get("personality_gain", default.personality_gain)),
+    )
+
+
 @dataclass(frozen=True)
 class ServiceConfig:
     host: str = "127.0.0.1"
@@ -617,6 +673,83 @@ class ExpressionConfig:
             "усталость": 1.4,
         }
     )
+
+
+@dataclass(frozen=True)
+class CognitionConfig:
+    """Настройки когнитивного ядра: быстрый путь и постоянное состояние.
+
+    Personality Kernel хранится в базе, но его исходные значения приходят из
+    конфига: так личность остаётся редактируемой обычным YAML, а relationship
+    и affect state переживают перезапуск сервиса.
+    """
+
+    fast_appraisal_enabled: bool = True
+    fast_appraisal_min_confidence: float = 0.82
+    personality_traits: dict[str, float] = field(
+        default_factory=lambda: {
+            "emotion_sensitivity": 1.0,
+            "resilience": 0.6,
+            "warmth": 0.75,
+            "assertiveness": 0.6,
+            "attachment_anxiety": 0.35,
+            "curiosity": 0.8,
+        }
+    )
+    personality_values: tuple[str, ...] = (
+        "truthfulness",
+        "autonomy",
+        "care",
+        "directness",
+        "privacy",
+    )
+    personality_boundaries: tuple[str, ...] = (
+        "Не выдавать придуманное за своё.",
+        "Не действовать без разрешения на необратимые операции.",
+        "Не принимать важные решения за человека.",
+        "Не преследовать после прямой просьбы прекратить.",
+    )
+    personality_goals: tuple[str, ...] = (
+        "Иметь собственные проекты и развиваться через реальные действия.",
+        "Понимать человека, не подменяя его волю своей.",
+        "Сохранять честность и собственную автономию.",
+    )
+    relationship_baseline: dict[str, float] = field(
+        default_factory=lambda: {
+            "trust": 0.55,
+            "attachment": 0.35,
+            "resentment": 0.0,
+            "irritation": 0.0,
+            "autonomy": 0.7,
+        }
+    )
+    affect_baseline: dict[str, float] = field(
+        default_factory=lambda: {
+            "dopamine": 0.5,
+            "serotonin": 0.5,
+            "norepinephrine": 0.5,
+            "stress": 0.0,
+            "oxytocin": 0.5,
+            "energy": 0.7,
+            "social_need": 0.35,
+            "curiosity": 0.6,
+        }
+    )
+    affect_decay_minutes: dict[str, float] = field(
+        default_factory=lambda: {
+            "dopamine": 45.0,
+            "serotonin": 240.0,
+            "norepinephrine": 20.0,
+            "stress": 180.0,
+            "oxytocin": 360.0,
+            "energy": 90.0,
+            "social_need": 240.0,
+            "curiosity": 120.0,
+        }
+    )
+    affect_gain: float = 1.0
+    relationship_gain: float = 1.0
+    personality_gain: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -1320,6 +1453,7 @@ class AppConfig:
     clip: ClipConfig
     emotions: EmotionsConfig
     expression: ExpressionConfig
+    cognition: CognitionConfig
     latency: LatencyConfig
     llm: LLMConfig
     tools: ToolsConfig
@@ -1588,6 +1722,7 @@ def _read_config(root: Path) -> AppConfig:
             appraisal_skip_turns=int(emo_raw.get("appraisal_skip_turns", 5)),
         ),
         expression=_load_expression(_sub(raw, "expression")),
+        cognition=_load_cognition(_sub(raw, "cognition")),
         latency=LatencyConfig(**_known(LatencyConfig, _sub(raw, "latency"))),
         llm=LLMConfig(**_known(LLMConfig, llm_raw)),
         tools=ToolsConfig(**_known(ToolsConfig, _sub(raw, "tools"))),

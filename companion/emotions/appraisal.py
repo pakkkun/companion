@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..cognition.fast import FastAppraiser
 from ..config import load_limits
 from ..empathy import PERSON_LABELS, detect_his_state
 from ..text import clamp
@@ -89,7 +90,7 @@ class Appraisal:
     label: str
     significance: float
     reason: str
-    source: str  # model | heuristic
+    source: str  # fast | model | heuristic
     user_arousal: float = 0.0
     user_valence: float = 0.0
     his_label: str = ""
@@ -133,13 +134,29 @@ def _user_signal(text: str) -> tuple[float, float]:
 class Appraiser:
     """Оценивает реплику пользователя. Модель — основной путь, эвристика — запасной."""
 
-    def __init__(self, router: Router) -> None:
+    def __init__(self, router: Router, fast: FastAppraiser | None = None) -> None:
         self.router = router
+        self.fast = fast
 
     async def evaluate(
         self, user_text: str, *, context: str = "", state_hint: str = "", use_model: bool = True
     ) -> Appraisal:
         user_arousal, user_valence = _user_signal(user_text)
+        if self.fast is not None:
+            event = self.fast.evaluate(user_text)
+            if event is not None:
+                his_label, his_intensity = detect_his_state(user_text)
+                return Appraisal(
+                    deltas=event.deltas,
+                    label=event.label,
+                    significance=event.significance,
+                    reason=event.reason,
+                    source="fast",
+                    user_arousal=user_arousal,
+                    user_valence=user_valence,
+                    his_label=his_label,
+                    his_intensity=his_intensity,
+                )
         if not use_model:
             return self._heuristic(user_text, user_arousal, user_valence, "модель занята")
         prompt = (

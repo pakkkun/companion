@@ -24,6 +24,8 @@ from typing import Any
 
 from . import empathy
 from .autonomy.activities import describe_activity, recent_notes
+from .cognition.core import CognitiveCore
+from .cognition.fast import FastAppraiser
 from .config import AppConfig
 from .core.bus import DialogueStream
 from .core.clock import seconds_since
@@ -308,7 +310,13 @@ class Dialogue:
         self.system_prompt = build_system_prompt(self.persona)
         self._persona_stamps = persona_stamps(config)
         self.emotions = EmotionCore(config.emotions)
-        self.appraiser = Appraiser(router)
+        fast = (
+            FastAppraiser(config.cognition.fast_appraisal_min_confidence)
+            if config.cognition.fast_appraisal_enabled
+            else None
+        )
+        self.appraiser = Appraiser(router, fast)
+        self.cognition = CognitiveCore(config.cognition)
         self.extractor = FactExtractor(router)
         self.solo = SoloChat(config, conn, router)
         self.sessions = SessionRegistry(conn)
@@ -590,6 +598,7 @@ class Dialogue:
             thoughts=thought_texts(
                 self.conn, limit=self.config.solo.thoughts_in_prompt
             ),
+            cognitive=self.cognition.context_summary(self.conn),
         )
 
     def _nicknames(self) -> str:
@@ -1617,6 +1626,19 @@ class Dialogue:
             )
         now = time.time()
         work.now = now
+        # Когнитивное ядро обновляет личность, отношения и аффект и возвращает
+        # реакцию, уже скорректированную характером. LLM здесь не решает, насколько
+        # Зера должна замереть: это делают её устойчивые настройки и отношения.
+        reaction = await run_db(
+            self.cognition.apply_event,
+            self.conn,
+            label=appraisal.label,
+            significance=appraisal.significance,
+            deltas=appraisal.deltas,
+            now=now,
+        )
+        appraisal.significance = reaction.significance
+        appraisal.deltas = reaction.deltas
         # Явное примирение закрывает старую тему до того, как новая оценка
         # начнёт двигать состояние.
         if state.rumination and detects_resolution(work.model_text):
