@@ -70,7 +70,8 @@ def test_significant_unknown_word_becomes_a_question(db):
     questions = learner.questions()
     assert questions
     assert any(item["subject"] in {"ипотек", "стокгольм"} for item in questions)
-    assert "спросить" in learner.summary()
+    # Это не план действий, а то, что её занимает: решение остаётся за ней.
+    assert "тянет узнать" in learner.summary()
 
 
 def test_small_talk_does_not_ask_questions(db):

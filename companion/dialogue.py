@@ -632,13 +632,44 @@ class Dialogue:
             cognitive=self._cognitive_line(),
         )
 
-    def _learn_from_experience(self, conn: Any, **kwargs: Any) -> None:
+    def _learn_from_experience(self, conn: Any, **kwargs: Any) -> dict[str, Any]:
         """Отдать ученику понятий опыт этого хода.
 
         Обёртка нужна потому, что инструменты базы выполняют функцию в
         отдельном потоке и первым аргументом передают соединение.
         """
-        self.concepts.observe(**kwargs)
+        return self.concepts.observe(**kwargs)
+
+    def _questions_to_state(self, conn: Any, result: dict[str, Any]) -> None:
+        """Связать новые и закрытые вопросы с её состоянием.
+
+        Новый вопрос занимает внимание, поэтому он попадает в рабочую память
+        и поднимает любопытство. Закрытый — отпускает внимание и остывает.
+        Никакого внешнего сигнала «пора спросить» тут нет: это её настрой.
+        """
+        if not self.config.cognition.concepts_enabled:
+            return
+        opened = [str(item) for item in result.get("opened") or ()]
+        closed = [str(item) for item in result.get("closed") or ()]
+        for subject in opened:
+            question = next(
+                (
+                    item
+                    for item in self.concepts.open_questions()
+                    if item["subject"] == subject
+                ),
+                None,
+            )
+            text = question["text"] if question else f"Что такое «{subject}»?"
+            self.cognition.add_unresolved(self.conn, text)
+        for subject in closed:
+            for item in self.concepts.open_questions():
+                if item["subject"] == subject:
+                    self.cognition.resolve_unresolved(self.conn, item["text"])
+        pull = self.concepts.pull()
+        self.cognition.update_curiosity(
+            self.conn, pull=pull, answered=len(closed), now=time.time()
+        )
 
     def _cognitive_line(self) -> str:
         """Состояние ядра и то, что она поняла сама.
@@ -1814,7 +1845,7 @@ class Dialogue:
         # стало и насколько это было важно. Понятия и связи растут из её
         # собственной истории, а не из готового словаря.
         if self.config.cognition.concepts_enabled:
-            await run_db(
+            learned = await run_db(
                 self._learn_from_experience,
                 self.conn,
                 text=work.user_text,
@@ -1824,6 +1855,7 @@ class Dialogue:
                 arousal=float(appraisal.deltas[1]) if len(appraisal.deltas) > 1 else 0.0,
                 source="user",
             )
+            await run_db(self._questions_to_state, self.conn, result=learned or {})
         await stream.emit(
             "state",
             emotion=state.as_dict(),

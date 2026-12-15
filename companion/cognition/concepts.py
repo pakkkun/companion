@@ -237,6 +237,25 @@ _MEANING = re.compile(
     re.IGNORECASE,
 )
 
+# Слова, рядом с которыми непонятное почти наверняка про него самого.
+_PERSON_MARKERS = (
+    " он ",
+    " она ",
+    " его ",
+    " её ",
+    " ему ",
+    " ей ",
+    " мой ",
+    " моя ",
+    " мои ",
+    " моё ",
+    " наш ",
+    " наша ",
+    " ты ",
+    " тебя ",
+    " тебе ",
+)
+
 
 def _now() -> float:
     return time.time()
@@ -337,6 +356,14 @@ class OpenQuestion:
     source: str = "self"
     created: float = 0.0
     answered: bool = False
+    # Сколько раз она уже пыталась это узнать.
+    attempts: int = 0
+    # Когда она спрашивала в последний раз: чтобы не спрашивать подряд.
+    last_asked: float = 0.0
+    # «person» — это про него самого, «thing» — про мир: узнавать по-разному.
+    kind: str = "thing"
+    # Изучила ли она это сама (например, в интернете).
+    studied: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -359,6 +386,9 @@ class ConceptConfig:
     question_salience: float = 0.45
     match_threshold: float = 0.82
     web_weight: float = 0.35
+    # За сколько минут внимание к незакрытому вопросу угасает. Это не таймер,
+    # который заставляет её спросить, а забывчивость: неинтересное отпускает.
+    question_focus_minutes: float = 180.0
 
 
 class ConceptLearner:
@@ -503,7 +533,13 @@ class ConceptLearner:
         pairs = _token_pairs(text)
         words = [stem for stem, _ in pairs]
         if not words:
-            return {"new": [], "linked": 0, "questions": 0}
+            return {
+                "new": [],
+                "linked": 0,
+                "opened": [],
+                "closed": [],
+                "taught": [],
+            }
         surfaces: dict[str, str] = {}
         for stem, surface in pairs:
             surfaces.setdefault(stem, surface)
@@ -526,15 +562,24 @@ class ConceptLearner:
             elif concept.examples:
                 concept.examples[0] = " ".join(str(text or "").split())[:160]
         linked = self._link_window(words, weight)
+        answered_before = {
+            item.subject for item in self._questions if item.answered
+        }
         taught = self._extract_definitions(text, source)
-        questions = self._maybe_ask(
-            words, significance, new_keys, source, _proper_stems(text)
+        opened = self._maybe_ask(
+            words, significance, new_keys, source, _proper_stems(text), text
         )
+        closed = [
+            item.subject
+            for item in self._questions
+            if item.answered and item.subject not in answered_before
+        ]
         self.save()
         return {
             "new": new_keys,
             "linked": linked,
-            "questions": questions,
+            "opened": opened,
+            "closed": closed,
             "taught": taught,
         }
 
@@ -597,6 +642,10 @@ class ConceptLearner:
         concept.confidence = max(concept.confidence, float(confidence))
         concept.sources[source] = concept.sources.get(source, 0) + 1
         concept.last_seen = _now()
+        # Объяснение закрывает вопрос: ей больше не нужно это узнавать.
+        for item in self._questions:
+            if item.subject in {key, name}:
+                item.answered = True
         self.save()
         return True
 
@@ -617,16 +666,17 @@ class ConceptLearner:
         new_keys: list[str],
         source: str,
         proper: set[str],
-    ) -> int:
+        text: str = "",
+    ) -> list[str]:
         """Завести вопросы о непонятном и важном.
 
         Спрашивать имеет смысл про то, что похоже на имя или название: про
         обычные слова человек объяснять не обязан.
         """
+        opened: list[str] = []
         if significance < self.config.question_salience:
-            return 0
+            return opened
         asked = {item.subject for item in self._questions if not item.answered}
-        created = 0
         for word in new_keys:
             if word not in proper or word in asked:
                 continue
@@ -643,11 +693,20 @@ class ConceptLearner:
                     salience=float(significance),
                     source=source,
                     created=_now(),
+                    kind=self._kind_of(text),
                 )
             )
             asked.add(word)
-            created += 1
-        return created
+            opened.append(word)
+        return opened
+
+    @staticmethod
+    def _kind_of(text: str) -> str:
+        """Про него самого это или про мир: узнавать придётся по-разному."""
+        lowered = f" {str(text or '').casefold()} "
+        if any(marker in lowered for marker in _PERSON_MARKERS):
+            return "person"
+        return "thing"
 
     # --- чтение ----------------------------------------------------------
 
@@ -702,6 +761,86 @@ class ConceptLearner:
             )
         return result
 
+    def attention(self, question: OpenQuestion, *, now: float | None = None) -> float:
+        """Сколько внимания вопрос держит сейчас.
+
+        Это не таймер, который заставляет её спросить. Внимание угасает
+        само: если вопрос не волнует, он отпускает и больше не тянет.
+        Попытки без ответа тоже гасят интерес: дважды спросила — значит,
+        выяснила, что оттуда ответа не будет.
+        """
+        moment = time.time() if now is None else float(now)
+        age_min = max(0.0, (moment - float(question.created or moment)) / 60.0)
+        decay = math.exp(-age_min / max(1.0, float(self.config.question_focus_minutes)))
+        pull = float(question.salience) * decay
+        pull *= max(0.1, 1.0 - 0.35 * int(question.attempts))
+        if question.studied:
+            pull *= 0.6
+        return max(0.0, min(1.0, pull))
+
+    def open_questions(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """Незакрытые вопросы с тем, сколько внимания каждый держит.
+
+        Список — это не план действий. Здесь только то, что её занимает:
+        что она хочет понять и насколько сильно тянет прямо сейчас.
+        """
+        self.load()
+        moment = time.time() if now is None else float(now)
+        result: list[dict[str, Any]] = []
+        for item in self._questions:
+            if item.answered:
+                continue
+            pull = self.attention(item, now=moment)
+            if pull <= 0.01:
+                continue
+            result.append(
+                {
+                    "subject": item.subject,
+                    "text": item.text,
+                    "why": item.why,
+                    "kind": item.kind,
+                    "attempts": item.attempts,
+                    "studied": item.studied,
+                    "pull": round(pull, 3),
+                }
+            )
+        result.sort(key=lambda entry: -entry["pull"])
+        return result
+
+    def pull(self, *, now: float | None = None) -> float:
+        """Общее натяжение: насколько сильно её тянет узнать что-то сейчас."""
+        open_items = self.open_questions(now=now)
+        if not open_items:
+            return 0.0
+        return max(0.0, min(1.0, max(item["pull"] for item in open_items)))
+
+    def mark_asked(self, subject: str, *, now: float | None = None) -> bool:
+        """Она спросила: это её память о том, что она уже пыталась."""
+        self.load()
+        key = _stem(_normalize(subject).split()[-1]) if subject else ""
+        changed = False
+        for item in self._questions:
+            if item.subject == key or item.subject == _normalize(subject):
+                item.attempts += 1
+                item.last_asked = time.time() if now is None else float(now)
+                changed = True
+        if changed:
+            self.save()
+        return changed
+
+    def mark_studied(self, subject: str) -> bool:
+        """Она изучила это сама: вопрос не исчезает, но тянет слабее."""
+        self.load()
+        key = _stem(_normalize(subject).split()[-1]) if subject else ""
+        changed = False
+        for item in self._questions:
+            if item.subject == key or item.subject == _normalize(subject):
+                item.studied = True
+                changed = True
+        if changed:
+            self.save()
+        return changed
+
     def questions(self, *, limit: int = 5, unanswered_only: bool = True) -> list[dict[str, Any]]:
         self.load()
         items = [item for item in self._questions if not item.answered or not unanswered_only]
@@ -720,7 +859,11 @@ class ConceptLearner:
         return taught
 
     def summary(self) -> str:
-        """Короткая сводка о том, что она уже знает и что хочет спросить."""
+        """Короткая сводка о том, что она уже знает и что её занимает.
+
+        Это не план: здесь нет заготовленных действий. Есть её знания и то,
+        что сейчас тянет — а как она поступит, решает она сама.
+        """
         self.load()
         if not self._concepts:
             return ""
@@ -729,7 +872,7 @@ class ConceptLearner:
             for concept in self._concepts.values()
             if concept.definition or concept.confidence >= 0.5
         ][:6]
-        questions = [item for item in self._questions if not item.answered][:3]
+        pulling = self.open_questions()[:3]
         parts: list[str] = []
         if named:
             parts.append(
@@ -739,9 +882,12 @@ class ConceptLearner:
                     for concept in named
                 )
             )
-        if questions:
+        if pulling:
             parts.append(
-                "что хочу спросить: " + "; ".join(item.text for item in questions)
+                "что меня тянет узнать: "
+                + "; ".join(
+                    f"{item['text']} ({item['kind']})" for item in pulling
+                )
             )
         return "\n".join(parts)
 

@@ -198,8 +198,8 @@ def test_golden_set_against_the_trained_artifact():
     в конфиге обученный слой выключен и работает прежний fast path. Третьего
     состояния быть не должно: негодная модель в сервисе опаснее её отсутствия.
     """
-    from companion.config import load_config
     from companion.cognition.gate import decide, evaluate_golden
+    from companion.config import load_config
 
     cfg = load_config()
     model_path = cfg.root / cfg.cognition.learned_appraisal_model

@@ -1142,40 +1142,6 @@ class AutonomyLoop:
                 lines.append("  последнее сделанное: " + " / ".join(tail))
         return "\n".join(lines)
 
-    async def _maybe_study_concepts(self) -> dict[str, Any]:
-        """Изучить непонятное сама: поиск в интернете по открытым вопросам.
-
-        Выключено по умолчанию (`concepts_web_enabled: false`): чужие тексты —
-        это мнение других, а не её собственный опыт. Когда разрешено, она
-        берёт самые важные открытые вопросы и ищет по ним ответ.
-        """
-        if not self.config.cognition.concepts_web_enabled:
-            return {"acted": False}
-        from ..cognition.concepts import ConceptLearner
-
-        limit = max(0, int(self.config.cognition.concepts_web_max_questions))
-        if not limit:
-            return {"acted": False}
-        learner = ConceptLearner(self.conn)
-        questions = learner.questions(limit=limit)
-        if not questions:
-            return {"acted": False}
-        studied = 0
-        for question in questions:
-            subject = str(question.get("subject") or "").strip()
-            if not subject:
-                continue
-            result = await self._call_tool(
-                "concept.study",
-                {"subject": subject, "limit": 3},
-                self._tool_ctx(),
-            )
-            if result.get("ok"):
-                studied += 1
-        if not studied:
-            return {"acted": False}
-        return {"acted": True, "studied": studied}
-
     async def tick(self, *, force: bool = False) -> dict[str, Any]:
         """Один шаг автономии. Возвращает, что произошло."""
         result: dict[str, Any] = {"acted": False, "reason": ""}
@@ -1218,20 +1184,6 @@ class AutonomyLoop:
 
         # База знаний: разбирает она сама, когда ей нечем заняться.
         await self._tidy_knowledge()
-
-        # Непонятное: изучает сама, если это разрешено и есть открытые вопросы.
-        studied = await self._maybe_study_concepts()
-        if studied.get("acted"):
-            result.update(
-                {
-                    **lifecycle,
-                    "acted": True,
-                    "tool": "concept.study",
-                    "reason": f"изучила {studied.get('studied', 0)} вопросов",
-                    "result": studied,
-                }
-            )
-            return result
 
         # Свои образы: увидела узнаваемого персонажа — завела образ. Отдельным
         # шагом, а не одним из занятий: он дорогой (зрение плюс имя от модели)

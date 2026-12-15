@@ -194,7 +194,8 @@ class CognitiveCore:
             "внутри: "
             f"напряжение {_level(affect.stress)}, "
             f"энергия {_level(affect.energy)}, "
-            f"потребность в контакте {_level(affect.social_need)}."
+            f"потребность в контакте {_level(affect.social_need)}, "
+            f"любопытство {_level(affect.curiosity)}."
         )
         active = [
             event
@@ -209,7 +210,43 @@ class CognitiveCore:
             )
         if state.working_memory.current_goal:
             summary += f" Текущая цель: {state.working_memory.current_goal}."
+        if state.working_memory.unresolved:
+            summary += (
+                " Не даёт покоя: "
+                + "; ".join(state.working_memory.unresolved[:3])
+                + "."
+            )
         return summary
+
+    def update_curiosity(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        pull: float = 0.0,
+        answered: int = 0,
+        now: float = 0.0,
+    ) -> float:
+        """Любопытство — её состояние, а не расписание.
+
+        Оно растёт, когда её занимает незакрытый вопрос, и остывает, когда
+        вопрос закрыт или ей стало не до него. Никакого внешнего сигнала
+        «пора спросить» здесь нет: это внутренний настрой, который модель
+        затем либо учтёт, либо проигнорирует.
+        """
+        state = self.load(conn)
+        moment = float(now) or time.time()
+        trait = state.personality.trait("curiosity", 0.6)
+        target = max(0.0, min(1.0, 0.35 + 0.55 * float(pull) * (0.6 + 0.8 * trait)))
+        rate = 0.3
+        state.affect.curiosity += (target - state.affect.curiosity) * rate
+        if answered:
+            state.affect.curiosity = max(
+                0.0, state.affect.curiosity - 0.1 * min(3, int(answered))
+            )
+        state.affect.curiosity = max(0.0, min(1.0, state.affect.curiosity))
+        state.updated_at = moment
+        self.save(conn, state)
+        return state.affect.curiosity
 
     def set_goal(self, conn: sqlite3.Connection, goal: str) -> None:
         """Поставить одну текущую цель исполнительного контроля."""
