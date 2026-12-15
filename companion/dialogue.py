@@ -34,6 +34,7 @@ from .cognition.executive import (
     ExecutiveController,
 )
 from .cognition.fast import FastAppraiser
+from .cognition.outcomes import DecisionRecord, link_outcomes, log_decision
 from .config import AppConfig
 from .core.bus import DialogueStream
 from .core.clock import seconds_since
@@ -302,6 +303,10 @@ class _TurnWork:
     tool_notes: list[str] = field(default_factory=list)
     text: str = ""
     now: float = 0.0
+    # Решение исполнительного контроля: что она решила сделать в этом ходе.
+    decision_action: str = ""
+    decision_reason: str = ""
+    decision_confidence: float = 0.0
 
 class Dialogue:
     """Один объект на весь сервис: держит личность, состояние и доступ к моделям."""
@@ -1645,12 +1650,45 @@ class Dialogue:
             think_task=think_task,
         ):
             # Она решила промолчать: ход закончен, реплики не будет.
+            await run_db(self._log_turn_decision, self.conn, work=work)
             return stream
         if not await self._turn_generate(work, stream, owner=owner):
             # Модель молчала: отказ уже отправлен в поток.
+            await run_db(self._log_turn_decision, self.conn, work=work)
             return stream
         await self._turn_express(work, stream)
+        await run_db(self._log_turn_decision, self.conn, work=work)
         return stream
+
+    def _log_turn_decision(self, conn: Any, work: _TurnWork) -> None:
+        """Записать решение хода: позже к нему привяжется его последствие.
+
+        Это не логирование ради отладки: именно эти пары «действие → отклик»
+        нужны для обучения политики, дрейфа черт и модели последствий.
+        """
+        try:
+            appraisal = work.appraisal
+            state = self.cognition.load(conn)
+            log_decision(
+                conn,
+                DecisionRecord(
+                    channel=work.channel,
+                    chat_id=work.chat_id,
+                    user_text=work.user_text,
+                    action=work.decision_action or "answer",
+                    reason=work.decision_reason,
+                    confidence=work.decision_confidence,
+                    reply=work.text,
+                    label=str(getattr(appraisal, "label", "") or ""),
+                    significance=float(getattr(appraisal, "significance", 0.0) or 0.0),
+                    trust=state.relationship.trust,
+                    curiosity=state.affect.curiosity,
+                    energy=state.affect.energy,
+                    ts=work.now or time.time(),
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - журнал не должен ломать ход
+            log.debug("диалог: не записала решение хода: %s", exc)
 
     async def _turn_prepare(
         self,
@@ -1841,6 +1879,16 @@ class Dialogue:
             reason=appraisal.reason,
             source=appraisal.source,
         )
+        # Прошлое её решение получает исход: его текущая реплика — это отклик
+        # на то, что она сделала в предыдущем ходе.
+        await run_db(
+            link_outcomes,
+            self.conn,
+            channel=work.channel,
+            chat_id=work.chat_id,
+            valence=float(appraisal.deltas[0]) if appraisal.deltas else 0.0,
+            significance=appraisal.significance,
+        )
         # Ученик понятий принимает тот же опыт: что сказано, что из этого ей
         # стало и насколько это было важно. Понятия и связи растут из её
         # собственной истории, а не из готового словаря.
@@ -1906,6 +1954,9 @@ class Dialogue:
                 may_silence=may_silence,
                 addressed=bool(mention),
             )
+            work.decision_action = decision.action
+            work.decision_reason = decision.reason
+            work.decision_confidence = decision.confidence
             if decision.action == ACTION_REMEMBER and not may_silence:
                 # Прямая просьба «запомни» выполняется сразу и без модели:
                 # это дешёвое и однозначное действие.
