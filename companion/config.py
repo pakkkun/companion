@@ -189,6 +189,21 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
                 ),
             ),
         ),
+        executive_enabled=bool(
+            raw.get("executive_enabled", default.executive_enabled)
+        ),
+        executive_min_confidence=max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    raw.get(
+                        "executive_min_confidence",
+                        default.executive_min_confidence,
+                    )
+                ),
+            ),
+        ),
     )
 
 
@@ -789,6 +804,10 @@ class CognitionConfig:
     salience_threshold: float = 0.25
     salience_decay_minutes: float = 90.0
     salience_activation_floor: float = 0.05
+    # Исполнительный контроль: минимальная уверенность, ниже которой решение
+    # не применяется и сложный случай уходит модели.
+    executive_enabled: bool = True
+    executive_min_confidence: float = 0.7
 
 
 @dataclass(frozen=True)

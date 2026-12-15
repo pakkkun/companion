@@ -25,6 +25,12 @@ from typing import Any
 from . import empathy
 from .autonomy.activities import describe_activity, recent_notes
 from .cognition.core import CognitiveCore
+from .cognition.executive import (
+    ACTION_ANSWER,
+    ACTION_REMEMBER,
+    ACTION_SILENT,
+    ExecutiveController,
+)
 from .cognition.fast import FastAppraiser
 from .config import AppConfig
 from .core.bus import DialogueStream
@@ -317,6 +323,7 @@ class Dialogue:
         )
         self.appraiser = Appraiser(router, fast)
         self.cognition = CognitiveCore(config.cognition)
+        self.executive = ExecutiveController(config.cognition)
         self.extractor = FactExtractor(router)
         self.solo = SoloChat(config, conn, router)
         self.sessions = SessionRegistry(conn)
@@ -1778,6 +1785,37 @@ class Dialogue:
             absence_seconds=work.silence_seconds,
         )
         work.context = context
+        if self.config.cognition.executive_enabled:
+            # Исполнительный контроль решает поведение по состоянию, а не по
+            # одному промпту. Его решение — типизированное и проверяемое.
+            decision = self.executive.decide(
+                work.user_text,
+                appraisal=appraisal,
+                cognitive_state=await run_db(self.cognition.load, self.conn),
+                may_silence=may_silence,
+                addressed=bool(mention),
+            )
+            if decision.action == ACTION_REMEMBER and not may_silence:
+                # Прямая просьба «запомни» выполняется сразу и без модели:
+                # это дешёвое и однозначное действие.
+                await run_db(self.cognition.remember_explicit, self.conn, work.user_text)
+            # Обычное «ответить» не стоит отдельной строки в промпте: это и так
+            # её норма. В промпт попадают только решения, меняющие поведение.
+            if decision.action not in {ACTION_ANSWER, ACTION_SILENT}:
+                context.decision = decision.action
+                context.decision_reason = decision.reason
+            work.context = context
+            if decision.action == ACTION_SILENT and self._may_skip(
+                author_id, may_silence
+            ):
+                # Пустой шум в общем канале не стоит вызова модели. В личной
+                # беседе контроллер такого решения не принимает.
+                log.info(
+                    "Исполнительный контроль решил промолчать: %s",
+                    decision.reason,
+                )
+                await stream.finish(text="")
+                return False
         await stream.emit("context", context=context.to_dict())
 
         delay = compute_delay(

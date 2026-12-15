@@ -484,6 +484,11 @@ cognition:
   salience_decay_minutes: 90
   salience_activation_floor: 0.05
 
+  # Исполнительный контроль выбирает типизированное поведение до генерации:
+  # answer / ask / act / silent / defer / remember.
+  executive_enabled: true
+  executive_min_confidence: 0.7
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:

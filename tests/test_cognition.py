@@ -235,3 +235,14 @@ def test_current_goal_and_unresolved_items_survive_restart(db):
     assert loaded.working_memory.unresolved == ["не поняла, что он имел в виду"]
     core.resolve_unresolved(db, "не поняла, что он имел в виду")
     assert core.load(db).working_memory.unresolved == []
+
+
+def test_explicit_remember_request_is_saved_without_a_model(db):
+    from companion.memory.store import list_facts
+
+    core = CognitiveCore(load_config(REPO_ROOT).cognition)
+    fact_id = core.remember_explicit(db, "запомни, что я люблю крепкий кофе")
+    assert fact_id > 0
+    facts = list_facts(db, subject="user")
+    assert any("крепкий кофе" in fact["text"] for fact in facts)
+    assert not any("запомни" in fact["text"] for fact in facts)

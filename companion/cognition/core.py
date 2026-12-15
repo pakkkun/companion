@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..db.db import get_kv, set_kv
+from ..memory.store import add_fact
 from .models import (
     AffectiveState,
     CognitiveReaction,
@@ -238,6 +240,27 @@ class CognitiveCore:
         ]
         state.updated_at = time.time()
         self.save(conn, state)
+
+    def remember_explicit(self, conn: sqlite3.Connection, text: str) -> int:
+        """Запомнить то, о чём он прямо попросил, без вызова модели."""
+        cleaned = re.sub(
+            r"^\s*(?:пожалуйста\s+)?(?:запомни|запомнить|не забудь|не забывай)"
+            r"\s*(?:,?\s*(?:что|чтобы)?\s*)?",
+            "",
+            str(text or ""),
+            flags=re.IGNORECASE,
+        ).strip(" ,.!;:")
+        if len(cleaned) < 3:
+            return 0
+        return add_fact(
+            conn,
+            cleaned,
+            subject="user",
+            confidence=0.95,
+            importance=0.85,
+            pinned=True,
+            source="explicit_request",
+        )
 
     def _decay_affect(
         self, state: AffectiveState, baseline: dict[str, float], now: float

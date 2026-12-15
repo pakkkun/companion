@@ -17,6 +17,19 @@ from .persona import Persona
 
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 
+_DECISION_TEXT = {
+    "answer": "ответить ему прямо",
+    "ask": "сначала уточнить, что именно он просит",
+    "act": "выполнить действие инструментом, а потом честно сказать результат",
+    "silent": "не отвечать сейчас",
+    "defer": "разобраться в сложном смысле и ответить по существу",
+    "remember": "запомнить это и подтвердить",
+}
+
+
+def _decision_text(action: str) -> str:
+    return _DECISION_TEXT.get(action, action)
+
 
 @dataclass
 class ContextBundle:
@@ -63,6 +76,10 @@ class ContextBundle:
     # Текущее состояние отношений и внутреннего самочувствия. Это render
     # когнитивного состояния, а не описание характера из промпта.
     cognitive: str = ""
+    # Типизированное решение исполнительного контроля: что она собирается
+    # сделать с этим сообщением до того, как начала говорить.
+    decision: str = ""
+    decision_reason: str = ""
 
     def as_text(self) -> str:
         """Контекст одной строкой-блоком: то, что она знает прямо сейчас."""
@@ -113,6 +130,11 @@ class ContextBundle:
             lines.append(f"Чем ты занималась до этого: {self.activity}")
         if self.cognitive:
             lines.append(self.cognitive)
+        if self.decision:
+            lines.append(
+                "Твоё решение по этому сообщению уже принято: "
+                f"{_decision_text(self.decision)}. Причина: {self.decision_reason}."
+            )
 
     def _as_text_her(self, lines: list[str]) -> None:
         """Её собственные дела, заметки и мысли."""
@@ -203,6 +225,8 @@ class ContextBundle:
             "projects": self.projects,
             "thoughts": self.thoughts,
             "cognitive": self.cognitive,
+            "decision": self.decision,
+            "decision_reason": self.decision_reason,
             "text": self.as_text(),
         }
 

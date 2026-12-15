@@ -1,6 +1,7 @@
 """Когнитивное ядро: личность, отношения, аффект, память и быстрый путь."""
 
 from .core import CognitiveCore
+from .executive import ExecutiveController, ExecutiveDecision
 from .fast import FastAppraiser, FastEvent
 from .models import (
     AffectiveState,
@@ -17,6 +18,8 @@ __all__ = [
     "CognitiveCore",
     "CognitiveReaction",
     "CognitiveState",
+    "ExecutiveController",
+    "ExecutiveDecision",
     "FastAppraiser",
     "FastEvent",
     "PersonalityKernel",
