@@ -248,6 +248,32 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
                 )
             ),
         ),
+        concepts_enabled=bool(raw.get("concepts_enabled", default.concepts_enabled)),
+        concepts_max=max(100, int(raw.get("concepts_max", default.concepts_max))),
+        concepts_question_salience=max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    raw.get(
+                        "concepts_question_salience",
+                        default.concepts_question_salience,
+                    )
+                ),
+            ),
+        ),
+        concepts_web_enabled=bool(
+            raw.get("concepts_web_enabled", default.concepts_web_enabled)
+        ),
+        concepts_web_max_questions=max(
+            0,
+            int(
+                raw.get(
+                    "concepts_web_max_questions",
+                    default.concepts_web_max_questions,
+                )
+            ),
+        ),
     )
 
 
@@ -860,6 +886,15 @@ class CognitionConfig:
     learned_appraisal_min_confidence: float = 0.55
     learned_appraisal_min_margin: float = 0.08
     learned_appraisal_threads: int = 2
+    # Концептуальный ученик: модель, которая начинает с нуля и строит понятия
+    # из собственного опыта. Может спрашивать человека и изучать интернет.
+    concepts_enabled: bool = True
+    concepts_max: int = 2000
+    concepts_question_salience: float = 0.45
+    # Изучать интернет по открытым вопросам: выключено по умолчанию, потому
+    # что чужие тексты — это мнение других, а не её собственный опыт.
+    concepts_web_enabled: bool = False
+    concepts_web_max_questions: int = 3
 
 
 @dataclass(frozen=True)

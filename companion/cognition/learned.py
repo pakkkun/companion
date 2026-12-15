@@ -1,21 +1,26 @@
 """Обученный appraisal: локальный энкодер плюс своя голова.
 
 Это не keyword-правила и не облачная LLM. Текст превращается в вектор
-локальным энкодером, поверх вектора стоит небольшая обученная голова: метка
-эмоции и значимость события. Основной путь — маленький трансформер
-(rubert-tiny2, ~120 МБ); если его нельзя скачать, работает офлайн-энкодер на
-хешированных словах и n-граммах. Оба варианта живут на CPU, а артефакт головы
-занимает сотни килобайт, поэтому оценка идёт на каждую реплику.
+локальным энкодером, поверх вектора стоит небольшая обученная сеть: метка
+эмоции и значимость события. Есть три пути:
 
-Голова обучается на своих же appraisal-логах и на корпусе, собранном локальной
-моделью (`companion cognition-train`). Никакой встроенной цензуры здесь нет:
-модуль только описывает состояние, а не решает, что можно говорить.
+- собственная сеть `own` (~0.4 млн параметров): символьная свёртка плюс
+  хешированные слова и n-граммы. Обучается на CPU за минуты, не требует
+  словаря и скачиваний;
+- маленький трансформер (rubert-tiny2, ~120 МБ), если его удаётся скачать;
+- офлайн-хэши `hashing:4096` как запасной вариант.
+
+Артефакт компактный и версионируемый, поэтому оценка идёт на каждую реплику,
+а модель можно переобучить в фоне и подменить без перезапуска сервиса.
+Никакой встроенной цензуры здесь нет: модуль только описывает состояние,
+а не решает, что можно говорить.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 import zlib
@@ -26,10 +31,22 @@ from typing import Any
 from ..emotions.core import EMOTIONS, heuristic_deltas
 from .fast import FastEvent
 
-ARTIFACT_VERSION = 1
+ARTIFACT_VERSION = 2
 DEFAULT_ENCODER = "cointegrated/rubert-tiny2"
 HASHING_PREFIX = "hashing"
 HASHING_DIM = 4096
+OWN_PREFIX = "own"
+OWN_CHAR_DIM = 64
+OWN_HASH_DIM = 1024
+OWN_HIDDEN = 256
+OWN_FILTERS = 128
+OWN_CHAR_LENGTH = 160
+OWN_MIN_CORPUS = 8
+CHAR_PAD = "\x00"
+CHAR_UNK = "\x01"
+CHAR_BOS = "\x02"
+CHAR_EOS = "\x03"
+_SPECIAL_CHARS = (CHAR_PAD, CHAR_UNK, CHAR_BOS, CHAR_EOS)
 _WORD = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
 
 _REASONS: dict[str, str] = {
@@ -97,6 +114,150 @@ class AppraisalHead:
                 return self.label(hidden_state), self.significance(hidden_state).squeeze(-1)
 
         return _Head()
+
+
+class OwnAppraisalModel:
+    """Своя небольшая сеть: символьная свёртка плюс хешированные признаки.
+
+    Слова не хранятся в словаре: словесные и символьные n-граммы хешируются в
+    фиксированный вектор. Обучаются только символьные ядра, проекция и общая
+    голова, поэтому артефакт компактный, а словарь не растёт вместе с историей.
+    """
+
+    @staticmethod
+    def build(
+        char_vocab_size: int,
+        labels: int,
+        *,
+        hidden: int = OWN_HIDDEN,
+        char_dim: int = OWN_CHAR_DIM,
+        hash_dim: int = OWN_HASH_DIM,
+        filters: int = OWN_FILTERS,
+    ) -> Any:
+        import torch
+        from torch import nn
+
+        class _Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.char_embedding = nn.Embedding(
+                    char_vocab_size, char_dim, padding_idx=0
+                )
+                self.convs = nn.ModuleList(
+                    nn.Conv1d(char_dim, filters, kernel, padding=kernel // 2)
+                    for kernel in (3, 4, 5)
+                )
+                self.trunk = nn.Sequential(
+                    nn.Linear(filters * 3 + hash_dim, hidden),
+                    nn.GELU(),
+                    nn.Dropout(0.3),
+                )
+                self.label = nn.Linear(hidden, labels)
+                self.significance = nn.Linear(hidden, 1)
+
+            def forward(self, char_x: Any, hash_x: Any) -> tuple[Any, Any]:
+                embedded = self.char_embedding(char_x).transpose(1, 2)
+                features = torch.cat(
+                    [conv(embedded).max(dim=2).values for conv in self.convs],
+                    dim=1,
+                )
+                state = self.trunk(torch.cat([features, hash_x], dim=1))
+                return self.label(state), self.significance(state).squeeze(-1)
+
+        return _Model()
+
+
+def build_char_vocab(texts: list[str]) -> list[str]:
+    """Словарь символов: фиксированный алфавит плюс всё, что встретилось."""
+    chars: set[str] = set()
+    for text in texts:
+        chars.update(str(text).casefold())
+    chars.update(chr(code) for code in range(0x0400, 0x0500))
+    chars.update(
+        "abcdefghijklmnopqrstuvwxyz0123456789"
+        " .,!?;:-—–()[]{}<>\"'«»…/\\|@#$%^&*+=~`\n\t"
+    )
+    ordered = list(_SPECIAL_CHARS)
+    ordered.extend(sorted(chars.difference(_SPECIAL_CHARS)))
+    return ordered
+
+
+def encode_char_ids(
+    texts: list[str],
+    vocab: list[str],
+    *,
+    length: int = OWN_CHAR_LENGTH,
+) -> Any:
+    """Превратить тексты в матрицу индексов символов с BOS/EOS и паддингом."""
+    import torch
+
+    index = {char: position for position, char in enumerate(vocab)}
+    unknown = index.get(CHAR_UNK, 1)
+    bos = index.get(CHAR_BOS, 2)
+    eos = index.get(CHAR_EOS, 3)
+    width = max(3, int(length))
+    rows: list[list[int]] = []
+    for text in texts:
+        body = [index.get(char, unknown) for char in str(text).casefold()[: width - 2]]
+        row = [bos, *body, eos]
+        row.extend([0] * (width - len(row)))
+        rows.append(row)
+    if not rows:
+        return torch.zeros((0, width), dtype=torch.long)
+    return torch.tensor(rows, dtype=torch.long)
+
+
+def encode_hash_features(texts: list[str], *, dim: int = OWN_HASH_DIM) -> Any:
+    """Фиксированные хешированные признаки слов и n-грамм."""
+    import torch
+
+    encoder = _HashingEncoder(dim)
+    rows = [encoder._vector(str(text)) for text in texts]
+    if not rows:
+        return torch.zeros((0, encoder.dim))
+    return torch.tensor(rows, dtype=torch.float32)
+
+
+class OwnEncoder:
+    """Готовый собственный энкодер, восстановленный из артефакта."""
+
+    def __init__(
+        self,
+        vocab: list[str],
+        *,
+        length: int = OWN_CHAR_LENGTH,
+        hash_dim: int = OWN_HASH_DIM,
+        threads: int = 2,
+    ) -> None:
+        if not vocab:
+            raise ValueError("пустой словарь символов")
+        self.vocab = list(vocab)
+        self.length = max(3, int(length))
+        self.hash_dim = max(64, int(hash_dim))
+        self.threads = max(1, int(threads))
+
+    def encode(self, texts: list[str]) -> tuple[Any, Any]:
+        import torch
+
+        torch.set_num_threads(self.threads)
+        return (
+            encode_char_ids(texts, self.vocab, length=self.length),
+            encode_hash_features(texts, dim=self.hash_dim),
+        )
+
+
+def save_artifact(payload: dict[str, Any], path: Path) -> None:
+    """Атомарно записать артефакт: сервис никогда не увидит половину файла."""
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        torch.save(payload, temporary)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink(missing_ok=True)
 
 
 class _HashingEncoder:
@@ -217,92 +378,161 @@ class _Encoder:
 
 
 class LearnedAppraiser:
-    """Локальная обученная оценка события с правом сказать «не знаю»."""
+    """Локальная обученная оценка события с правом сказать «не знаю».
+
+    Поддерживает горячую подмену: если файл артефакта на диске изменился,
+    следующая оценка (или явный `reload()`) перечитывает его и атомарно
+    переключает ссылки. Если новый файл битый, остаётся работать старый.
+    """
 
     def __init__(self, config: LearnedConfig) -> None:
         self.config = config
         self._encoder = _Encoder(config.encoder, config.max_length, config.threads)
+        self._own: OwnEncoder | None = None
         self._head: Any = None
         self._labels: list[str] = []
         self._trusted: set[str] | None = None
-        self._lock = threading.Lock()
+        self._stamp: tuple[int, int] | None = None
+        self._artifact_version: int = 0
+        self._lock = threading.RLock()
 
     @property
     def ready(self) -> bool:
         return self._head is not None
 
-    def load(self) -> bool:
-        """Загрузить артефакт. Нет файла или зависимостей — просто выключиться."""
-        if self._head is not None:
-            return True
-        path = self.config.model_path
-        if not path.exists():
-            return False
-        try:
-            import torch
+    @property
+    def artifact_version(self) -> int:
+        return self._artifact_version
 
-            artifact = torch.load(path, map_location="cpu", weights_only=True)
-            if int(artifact.get("version", 0)) != ARTIFACT_VERSION:
-                return False
-            labels = [str(item) for item in artifact.get("labels") or ()]
-            labels = [label for label in labels if label in EMOTIONS]
-            if not labels:
-                return False
-            self._encoder = _Encoder(
-                str(artifact.get("encoder") or self.config.encoder),
-                self.config.max_length,
-                self.config.threads,
+    @staticmethod
+    def _stamp_of(path: Path) -> tuple[int, int] | None:
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        return (int(info.st_mtime_ns), int(info.st_size))
+
+    def load(self) -> bool:
+        """Загрузить артефакт (или подхватить изменившийся). Сбой не роняет сервис."""
+        with self._lock:
+            path = self.config.model_path
+            stamp = self._stamp_of(path)
+            if stamp is None:
+                return self._head is not None
+            if self._head is not None and stamp == self._stamp:
+                return True
+            try:
+                import torch
+
+                artifact = torch.load(path, map_location="cpu", weights_only=True)
+            except Exception:  # noqa: BLE001 - битый файл не должен ломать сервис
+                return self._head is not None
+            built = self._build(artifact)
+            if built is None:
+                return self._head is not None
+            head, labels, trusted, encoder, own, version = built
+            self._head = head
+            self._labels = labels
+            self._trusted = trusted
+            self._encoder = encoder
+            self._own = own
+            self._artifact_version = version
+            self._stamp = stamp
+            return True
+
+    def reload(self) -> bool:
+        """Принудительно перечитать артефакт с диска."""
+        with self._lock:
+            self._head = None
+            self._stamp = None
+            return self.load()
+
+    def _build(
+        self, artifact: dict[str, Any]
+    ) -> tuple[Any, list[str], set[str] | None, _Encoder, OwnEncoder | None, int] | None:
+        version = int(artifact.get("version", 0) or 0)
+        if version not in (1, ARTIFACT_VERSION):
+            return None
+        labels = [str(item) for item in artifact.get("labels") or ()]
+        labels = [label for label in labels if label in EMOTIONS]
+        if not labels:
+            return None
+        raw_trusted = artifact.get("trusted")
+        trusted = (
+            {str(label) for label in raw_trusted if str(label) in labels}
+            if raw_trusted is not None
+            else None
+        )
+        model_type = str(artifact.get("model_type") or "head")
+        if model_type == "own":
+            vocab = [str(item) for item in artifact.get("vocab") or ()]
+            if not vocab:
+                return None
+            own = OwnEncoder(
+                vocab,
+                length=int(artifact.get("char_length") or OWN_CHAR_LENGTH),
+                hash_dim=int(artifact.get("hash_dim") or OWN_HASH_DIM),
+                threads=self.config.threads,
             )
-            self._encoder.load()
-            dim = int(artifact.get("dim") or 0)
-            if dim <= 0:
-                return False
-            head = AppraisalHead.build(
-                dim, len(labels), int(artifact.get("hidden") or 256)
+            head = OwnAppraisalModel.build(
+                len(vocab),
+                len(labels),
+                hidden=int(artifact.get("hidden") or OWN_HIDDEN),
+                char_dim=int(artifact.get("char_dim") or OWN_CHAR_DIM),
+                hash_dim=own.hash_dim,
+                filters=int(artifact.get("filters") or OWN_FILTERS),
             )
             head.load_state_dict(artifact["state_dict"])
             head.eval()
-            self._head = head
-            self._labels = labels
-            raw_trusted = artifact.get("trusted")
-            self._trusted = (
-                {
-                    str(label)
-                    for label in raw_trusted
-                    if str(label) in labels
-                }
-                if raw_trusted is not None
-                else None
-            )
-            return True
-        except Exception:  # noqa: BLE001 - отсутствие модели не должно ломать сервис
-            return False
+            encoder = _Encoder("own", self.config.max_length, self.config.threads)
+            return head, labels, trusted, encoder, own, version
+        encoder = _Encoder(
+            str(artifact.get("encoder") or self.config.encoder),
+            self.config.max_length,
+            self.config.threads,
+        )
+        encoder.load()
+        dim = int(artifact.get("dim") or 0)
+        if dim <= 0:
+            return None
+        head = AppraisalHead.build(dim, len(labels), int(artifact.get("hidden") or 256))
+        head.load_state_dict(artifact["state_dict"])
+        head.eval()
+        return head, labels, trusted, encoder, None, version
 
-    def _predict(self, text: str) -> tuple[str, float, float, float] | None:
+    def _predict(
+        self, text: str
+    ) -> tuple[str, float, float, float, set[str] | None] | None:
         import torch
 
-        if not self.load():
-            return None
         with self._lock:
-            vector = self._encoder.encode([text])
-            with torch.inference_mode():
-                logits, significance = self._head(vector)
-                probs = torch.softmax(logits, dim=-1)[0]
-                top = torch.topk(probs, k=min(2, len(self._labels)))
-                first = int(top.indices[0])
-                confidence = float(top.values[0])
-                margin = (
-                    float(top.values[0] - top.values[1])
-                    if len(top.values) > 1
-                    else 1.0
-                )
-                value = float(significance[0].clamp(0.0, 1.0))
-        return (
-            self._labels[first],
-            confidence,
-            margin,
-            value,
-        )
+            if not self.load() or self._head is None:
+                return None
+            if self._own is not None:
+                char_x, hash_x = self._own.encode([text])
+                with torch.inference_mode():
+                    logits, significance = self._head(char_x, hash_x)
+            else:
+                vector = self._encoder.encode([text])
+                with torch.inference_mode():
+                    logits, significance = self._head(vector)
+            probs = torch.softmax(logits, dim=-1)[0]
+            top = torch.topk(probs, k=min(2, len(self._labels)))
+            first = int(top.indices[0])
+            confidence = float(top.values[0])
+            margin = (
+                float(top.values[0] - top.values[1])
+                if len(top.values) > 1
+                else 1.0
+            )
+            value = float(significance[0].clamp(0.0, 1.0))
+            return (
+                self._labels[first],
+                confidence,
+                margin,
+                value,
+                self._trusted,
+            )
 
     def evaluate(self, text: str) -> FastEvent | None:
         """Вернуть событие или None, если уверенность ниже порога."""
@@ -312,11 +542,11 @@ class LearnedAppraiser:
         predicted = self._predict(cleaned)
         if predicted is None:
             return None
-        label, confidence, margin, significance = predicted
+        label, confidence, margin, significance, trusted = predicted
         # Обученный слой говорит только о том, в чём проверка подтвердила
         # точность. Остальное — забота следующих слоёв: лучше промолчать,
         # чем уверенно назвать не ту эмоцию.
-        if self._trusted is not None and label not in self._trusted:
+        if trusted is not None and label not in trusted:
             return None
         if confidence < self.config.min_confidence:
             return None

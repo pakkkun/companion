@@ -40,18 +40,23 @@ def valid_text(text: str) -> bool:
     return MIN_TEXT <= len(text) <= MAX_TEXT
 
 
-def collect_from_db(conn: sqlite3.Connection) -> list[AppraisalExample]:
+def collect_from_db(
+    conn: sqlite3.Connection, *, include_legacy_emotions: bool = False
+) -> list[AppraisalExample]:
     """Собрать размеченные appraisal-события из локальной истории.
 
-    Два источника:
-    - `machine_observations(kind='emotion')` — старые записи: метка и контекст;
-    - `machine_observations(kind='appraisal')` — новые записи: метка, значимость,
-      повод и источник.
+    Основной источник — `machine_observations(kind='appraisal')`: это оценка
+    реплики, а не итоговое настроение. Старые `kind='emotion'` содержат эмоцию
+    после контекста, поэтому по умолчанию не участвуют: иначе классификатор
+    учится шуму. Их можно вернуть флагом для экспериментов.
     """
+    kinds = ("emotion", "appraisal") if include_legacy_emotions else ("appraisal",)
+    placeholders = ", ".join("?" for _ in kinds)
     out: list[AppraisalExample] = []
     rows = conn.execute(
         "SELECT payload FROM machine_observations "
-        "WHERE kind IN ('emotion', 'appraisal') ORDER BY rowid"
+        f"WHERE kind IN ({placeholders}) ORDER BY rowid",
+        kinds,
     )
     for (payload,) in rows:
         try:
@@ -130,11 +135,18 @@ def load_jsonl(path: Path) -> list[AppraisalExample]:
     return out
 
 
-def collect(paths: list[Path], conn: sqlite3.Connection | None = None) -> list[AppraisalExample]:
+def collect(
+    paths: list[Path],
+    conn: sqlite3.Connection | None = None,
+    *,
+    include_legacy_emotions: bool = False,
+) -> list[AppraisalExample]:
     """Объединить источники и убрать буквальные повторы текста."""
     items: list[AppraisalExample] = []
     if conn is not None:
-        items.extend(collect_from_db(conn))
+        items.extend(
+            collect_from_db(conn, include_legacy_emotions=include_legacy_emotions)
+        )
     for path in paths:
         items.extend(load_jsonl(path))
     seen: dict[str, AppraisalExample] = {}

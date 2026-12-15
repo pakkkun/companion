@@ -337,37 +337,13 @@ def _register_web_books(registry: Registry) -> None:
         return {"ok": True, "query": query, "search": used, "books": books}
 
 
-def _register_web_browser(registry: Registry) -> None:
+def _register_web_browser(registry: Registry) -> None:  # noqa: C901 - три близких инструмента
     """Поиск в интернете и чтение страницы браузером."""
 
-    @registry.tool(
-        "web.search",
-        "Искать в интернете. Поисковик — DuckDuckGo: он отдаёт выдачу браузеру, "
-        "а Google браузеру не доверяет. Возвращает заголовки, ссылки и короткие "
-        "описания; читать найденное — инструментом browser.read.",
-        {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "что ищем"},
-                "limit": {"type": "integer", "description": "сколько результатов, по умолчанию 8"},
-            },
-            "required": ["query"],
-        },
-        policy=READ,
-        tags=["autonomy"],
-    )
-    async def web_search(
-        query: str = "", limit: int = 8, ctx: Any = None, **_: Any
-    ) -> dict[str, Any]:
+    async def _search(tabs: Any, query: str, limit: int) -> dict[str, Any]:
         from ...browser import SEARCH_RESULTS_JS
 
-        tabs = _tabs(ctx)
-        if tabs is None or not getattr(tabs, "available", False):
-            return {"ok": False, "reason": "браузер не открыт"}
-        text = str(query or "").strip()
-        if not text:
-            return {"ok": False, "reason": "нечего искать"}
-        url = f"https://duckduckgo.com/?q={quote_plus(text)}"
+        url = f"https://duckduckgo.com/?q={quote_plus(query)}"
         # Рабочая вкладка: одна на всё время. Через PageReader каждая выдача
         # открывала и закрывала вкладку — окно дёргалось на глазах.
         tab = await tabs.scratch()
@@ -391,7 +367,97 @@ def _register_web_browser(registry: Registry) -> None:
                 "reason": "поиск ничего не вернул: страница не отрисовалась",
                 "url": url,
             }
-        return {"ok": True, "query": text, "url": url, "items": items}
+        return {"ok": True, "query": query, "url": url, "items": items}
+
+    @registry.tool(
+        "web.search",
+        "Искать в интернете. Поисковик — DuckDuckGo: он отдаёт выдачу браузеру, "
+        "а Google браузеру не доверяет. Возвращает заголовки, ссылки и короткие "
+        "описания; читать найденное — инструментом browser.read.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "что ищем"},
+                "limit": {"type": "integer", "description": "сколько результатов, по умолчанию 8"},
+            },
+            "required": ["query"],
+        },
+        policy=READ,
+        tags=["autonomy"],
+    )
+    async def web_search(
+        query: str = "", limit: int = 8, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        text = str(query or "").strip()
+        if not text:
+            return {"ok": False, "reason": "нечего искать"}
+        return await _search(tabs, text, limit)
+
+    @registry.tool(
+        "concept.study",
+        "Изучить непонятное слово или название: найти в интернете, с чем оно "
+        "связано, и запомнить. Это чужие сведения — она помечает их как web "
+        "и не считает их своими. Выключено, если в конфиге concepts_web_enabled: false.",
+        {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string", "description": "что изучаем"},
+                "limit": {"type": "integer", "description": "сколько результатов, по умолчанию 3"},
+            },
+            "required": ["subject"],
+        },
+        policy=READ,
+        tags=["autonomy", "learning"],
+    )
+    async def concept_study(
+        subject: str = "", limit: int = 3, ctx: Any = None, **_: Any
+    ) -> dict[str, Any]:
+        from ...cognition.concepts import ConceptLearner
+        from ...config import load_config
+
+        cfg = load_config()
+        if not cfg.cognition.concepts_web_enabled:
+            return {
+                "ok": False,
+                "reason": "изучение интернета выключено: concepts_web_enabled: false",
+            }
+        text = str(subject or "").strip()
+        if not text:
+            return {"ok": False, "reason": "нечего изучать"}
+        conn = (ctx or {}).get("conn")
+        if conn is None:
+            return {"ok": False, "reason": "нет доступа к памяти"}
+        tabs = _tabs(ctx)
+        if tabs is None or not getattr(tabs, "available", False):
+            return {"ok": False, "reason": "браузер не открыт"}
+        found = await _search(tabs, text, max(1, min(int(limit), 8)))
+        if not found.get("ok"):
+            return found
+        items = list(found.get("items") or [])
+        learner = ConceptLearner(conn)
+        learned: list[str] = []
+        for item in items:
+            title = str(item.get("title") or item.get("text") or "")
+            description = str(item.get("description") or item.get("snippet") or "")
+            body = " ".join(part for part in (title, description) if part).strip()
+            if not body:
+                continue
+            result = learner.learn_text(body, source="web")
+            learned.extend(str(word) for word in result.get("new") or [])
+            if title:
+                learner.teach(text, title, source="web", confidence=0.5)
+        stats = learner.stats()
+        return {
+            "ok": True,
+            "subject": text,
+            "results": len(items),
+            "new_words": len(set(learned)),
+            "concepts": stats["concepts"],
+            "note": "это пересказ интернета, а не её собственный опыт",
+        }
 
     @registry.tool(
         "web.read_page",

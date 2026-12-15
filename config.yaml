@@ -492,13 +492,28 @@ cognition:
   # Локальный обученный appraisal: офлайн-энкодер (hashing, без загрузок)
   # плюс обученная голова. Артефакт создаётся командой `python -m companion
   # cognition-train`; пока его нет, работает прежний fast path.
-  learned_appraisal_enabled: true
+  # Обученный appraisal: маленький энкодер + своя голова.
+  # Пока кандидат не проходит гейт (проверка на золотом наборе), слой выключен
+  # и работает прежний fast path: непроверенная модель в сервисе опаснее
+  # её отсутствия. Включать после `python -m companion cognition-train`.
+  learned_appraisal_enabled: false
   learned_appraisal_model: data/cognition/appraiser.pt
   learned_appraisal_encoder: hashing:4096
   learned_appraisal_min_confidence: 0.55
   learned_appraisal_min_margin: 0.08
   # Сколько потоков CPU отдавать энкодеру: два, чтобы не забирать машину.
   learned_appraisal_threads: 2
+
+  # Концептуальный ученик: модель, которая начинает с нуля и строит понятия
+  # из собственного опыта. Изначально у неё нет ни одного понятия.
+  concepts_enabled: true
+  concepts_max: 2000
+  # Насколько значимое событие должно быть, чтобы она завела вопрос.
+  concepts_question_salience: 0.45
+  # Изучать интернет по открытым вопросам. Выключено: чужие тексты — это
+  # мнение других, а не её собственный опыт. Включается осознанно.
+  concepts_web_enabled: false
+  concepts_web_max_questions: 3
 
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»

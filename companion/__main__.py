@@ -344,6 +344,33 @@ def _add_cognition_train_command(sub: Any) -> None:
     p_train.add_argument("--val-share", type=float, default=0.2)
     p_train.add_argument("--seed", type=int, default=13)
     p_train.add_argument(
+        "--resume",
+        help="стартовать с прошлого артефакта (если архитектура и метки совпали)",
+    )
+    p_train.add_argument(
+        "--include-legacy-emotions",
+        action="store_true",
+        help="добавить старые kind='emotion' (шумно: там эмоция после контекста)",
+    )
+    p_train.add_argument(
+        "--no-gate",
+        dest="gate",
+        action="store_false",
+        help="выпустить кандидата без проверки на золотом наборе",
+    )
+    p_train.add_argument(
+        "--min-answered",
+        type=int,
+        default=8,
+        help="сколько примеров золотого набора кандидат обязан решить",
+    )
+    p_train.add_argument(
+        "--min-accuracy",
+        type=float,
+        default=0.5,
+        help="точность на золотом наборе, ниже которой кандидат не выходит",
+    )
+    p_train.add_argument(
         "--min-per-label",
         type=int,
         default=3,
@@ -397,11 +424,12 @@ def _cognition_train(args: argparse.Namespace) -> int:
 
     conn = connect(cfg.paths.db_file)
     init_db(conn)
+    candidate_path = out_path.with_suffix(".candidate.pt")
     try:
         report = train(
             conn=conn,
             paths=paths,
-            out_path=out_path,
+            out_path=candidate_path,
             encoder=encoder,
             epochs=args.epochs,
             lr=args.lr,
@@ -411,6 +439,8 @@ def _cognition_train(args: argparse.Namespace) -> int:
             threads=args.threads,
             trusted_min_precision=args.trusted_precision,
             trusted_min_support=args.trusted_support,
+            resume_path=Path(args.resume) if args.resume else None,
+            include_legacy_emotions=bool(args.include_legacy_emotions),
         )
     finally:
         conn.close()
@@ -423,7 +453,6 @@ def _cognition_train(args: argparse.Namespace) -> int:
     print(f"Accuracy: {report.accuracy:.3f}")
     print(f"Macro-F1: {report.macro_f1:.3f}")
     print(f"MAE значимости: {report.significance_mae:.3f}")
-    print(f"Артефакт: {report.path}")
     print(
         "Доверенные метки: "
         + (", ".join(report.trusted_labels) if report.trusted_labels else "пока нет")
@@ -436,7 +465,73 @@ def _cognition_train(args: argparse.Namespace) -> int:
             f"  слабее всех: {label} — f1 {stats['f1']:.2f}, "
             f"поддержка {int(stats['support'])}"
         )
-    return 0
+
+    if not args.gate:
+        _promote(candidate_path, out_path)
+        print(f"Артефакт: {out_path}")
+        return 0
+
+    from .cognition.gate import decide, evaluate_golden
+    from .cognition.learned import metrics_path
+
+    golden = cfg.root / "tests" / "fixtures" / "appraisal_golden.jsonl"
+    candidate_report = evaluate_golden(
+        candidate_path,
+        golden,
+        min_confidence=cfg.cognition.learned_appraisal_min_confidence,
+        min_margin=cfg.cognition.learned_appraisal_min_margin,
+        threads=cfg.cognition.learned_appraisal_threads,
+    )
+    active_report = (
+        evaluate_golden(
+            out_path,
+            golden,
+            min_confidence=cfg.cognition.learned_appraisal_min_confidence,
+            min_margin=cfg.cognition.learned_appraisal_min_margin,
+            threads=cfg.cognition.learned_appraisal_threads,
+        )
+        if out_path.exists()
+        else None
+    )
+    decision = decide(
+        candidate_report,
+        active_report,
+        min_answered=args.min_answered,
+        min_accuracy=args.min_accuracy,
+    )
+    print(
+        "Гейт: кандидат решил "
+        f"{candidate_report.answered} из {candidate_report.total}, "
+        f"точен {candidate_report.correct} ({candidate_report.accuracy:.2f})"
+    )
+    if active_report is not None and active_report.loaded:
+        print(
+            "Гейт: активная модель — "
+            f"{active_report.answered} решений, точность {active_report.accuracy:.2f}"
+        )
+    if decision.passed:
+        _promote(candidate_path, out_path)
+        print(f"Артефакт: {out_path} (кандидат прошёл гейт)")
+        return 0
+    print("Кандидат отклонён гейтом, активная модель сохранена:")
+    for reason in decision.reasons:
+        print(f"  — {reason}")
+    candidate_path.unlink(missing_ok=True)
+    metrics_path(candidate_path).unlink(missing_ok=True)
+    return 3
+
+
+def _promote(candidate: Path, active: Path) -> None:
+    """Заменить действующий артефакт кандидатом — атомарно."""
+    import os
+
+    from .cognition.learned import metrics_path
+
+    active.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(candidate, active)
+    source_metrics = metrics_path(candidate)
+    if source_metrics.exists():
+        os.replace(source_metrics, metrics_path(active))
 
 
 def _build_parser() -> argparse.ArgumentParser:
