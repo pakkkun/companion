@@ -61,6 +61,7 @@ def test_dialogue_marks_the_hypothesis_she_actually_asked(db):
     from companion.dialogue import Dialogue, _TurnWork
 
     dialogue = Dialogue(load_config(), db, None)  # type: ignore[arg-type]
+    dialogue.concepts.observe("Он рассказал про Сарказм", significance=0.9)
     dialogue.concepts.teach("Сарказм", "шутка наоборот", source="self", confidence=0.5)
     VerificationLoop(db).register(dialogue.concepts)
     work = _TurnWork(
@@ -74,6 +75,8 @@ def test_dialogue_marks_the_hypothesis_she_actually_asked(db):
     assert len(awaiting) == 1
     assert awaiting[0]["channel"] == "web"
     assert awaiting[0]["chat_id"] == "c1"
+    question = dialogue.concepts.questions(limit=10, unanswered_only=False)[0]
+    assert question["attempts"] == 1
 
 
 def test_confirmation_releases_working_memory_and_curiosity(db):
@@ -111,6 +114,23 @@ def test_closed_question_is_removed_from_working_memory(db):
     dialogue.concepts.teach("Стокгольм", "город", source="user", confidence=0.9)
     dialogue._questions_to_state(db, {"opened": [], "closed": ["стокгольм"]})
     assert dialogue.cognition.load(db).working_memory.unresolved == []
+
+
+def test_explanation_on_another_topic_also_releases_its_question(db):
+    from companion.config import load_config
+    from companion.dialogue import Dialogue
+
+    dialogue = Dialogue(load_config(), db, None)  # type: ignore[arg-type]
+    dialogue.concepts.observe("Он переехал в Стокгольм", significance=0.9)
+    question = dialogue.concepts.questions(limit=10)[0]
+    dialogue.cognition.add_unresolved(db, question["text"])
+    state = dialogue.cognition.load(db)
+    state.affect.curiosity = 0.8
+    dialogue.cognition.save(db, state)
+    result = dialogue._verify_reply(db, "Стокгольм — это город")
+    assert result["status"] == "corrected_other"
+    assert dialogue.cognition.load(db).working_memory.unresolved == []
+    assert dialogue.cognition.load(db).affect.curiosity < 0.8
 
 
 def test_unasked_hypothesis_is_not_confirmed_by_random_yes(db):

@@ -24,7 +24,7 @@ from typing import Any
 
 from . import empathy
 from .autonomy.activities import describe_activity, recent_notes
-from .cognition.concepts import ConceptConfig, ConceptLearner
+from .cognition.concepts import ConceptConfig, ConceptLearner, _normalize, _stem
 from .cognition.core import CognitiveCore
 from .cognition.dataset import log_appraisal
 from .cognition.executive import (
@@ -677,14 +677,17 @@ class Dialogue:
             subjects = [str(item) for item in result.get("subjects") or ()]
             if result.get("subject"):
                 subjects.append(str(result["subject"]))
-            if status in {"confirmed", "corrected"}:
+            if status in {"confirmed", "corrected", "corrected_other"}:
                 # Подтверждение — реальный ответ на её вопрос: оно отпускает
                 # рабочую память и любопытство, а не только правит определение.
                 for subject in subjects:
                     for item in self.concepts.questions(
                         limit=1000, unanswered_only=False
                     ):
-                        if item["subject"].casefold() == subject.casefold():
+                        if item["subject"] in {
+                            subject.casefold(),
+                            _stem(_normalize(subject).split()[-1]) if subject else "",
+                        }:
                             self.cognition.resolve_unresolved(conn, item["text"])
                 self.cognition.update_curiosity(
                     conn,
@@ -1802,9 +1805,13 @@ class Dialogue:
             if work.text.strip() and self.config.cognition.concepts_enabled:
                 # Не побуждаем её спросить: лишь замечаем, какую из её
                 # собственных догадок она уже вынесла в разговор.
-                VerificationLoop(conn).note_reply(
+                asked = VerificationLoop(conn).note_reply(
                     work.text, channel=work.channel, chat_id=work.chat_id
                 )
+                for item in asked:
+                    # Гипотеза и открытый вопрос понятия — два вида памяти
+                    # об одном сомнении. Факт вопроса должен гасить обе.
+                    self.concepts.mark_asked(str(item.get("subject") or ""))
             if work.speech_candidates:
                 log_generation(
                     conn,
