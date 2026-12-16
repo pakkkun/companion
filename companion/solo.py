@@ -396,12 +396,16 @@ class SoloChat:
         from .cognition.inner_speech import extract_definitions
         from .cognition.thought_critic import predict_if_improved
 
+        origin = "definition" if extract_definitions(thought) else "free_thought"
+        from .cognition.verification import VerificationLoop
+
+        prior = VerificationLoop(self.conn).expected_confirmation(origin)
         learned_critic = predict_if_improved(
             self.config.root / self.config.cognition.thought_critic_model,
             {
                 "statement": thought,
-                "origin": "definition" if extract_definitions(thought) else "free_thought",
-                "confidence": min(0.5, confidence),
+                "origin": origin,
+                "confidence": min(0.5, confidence, prior),
                 "attempts": 0,
                 "evidence": basis,
                 "inquiry": question,

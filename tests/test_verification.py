@@ -426,6 +426,22 @@ def test_shadow_scores_are_evaluated_against_later_real_outcomes(db):
     assert stats["brier"] == 0.34
 
 
+def test_new_hypothesis_confidence_is_calibrated_by_prior_outcomes(db):
+    learner = ConceptLearner(db)
+    loop = VerificationLoop(db)
+    for index in range(4):
+        subject = f"Предмет{index}"
+        loop.register_statement(subject=subject, statement="Ошибочный вывод")
+        loop.note_reply(f"Верно ли, что {subject} — это ошибочный вывод?")
+        loop.resolve("нет", learner)
+    assert loop.expected_confirmation("free_thought") == 0.25
+    added = loop.register_statement(
+        subject="Новый предмет", statement="Новый вывод", confidence=0.5
+    )
+    assert added is not None
+    assert added["confidence"] == 0.25
+
+
 def test_verification_survives_reload(db):
     learner = ConceptLearner(db)
     _self_concept(learner)

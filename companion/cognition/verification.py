@@ -148,6 +148,22 @@ class VerificationLoop:
             ),
         )
 
+    def expected_confirmation(self, origin: str, *, min_resolved: int = 4) -> float:
+        """Сглаженная самомодель: чего ждать от следующей такой догадки."""
+        outcomes = self.outcome_stats()
+        specific = (outcomes["by_origin"].get(origin) or {})
+        source = (
+            specific
+            if specific.get("resolved", 0) >= min_resolved
+            else outcomes
+            if outcomes["resolved"] >= min_resolved
+            else None
+        )
+        if source is None:
+            return 0.5
+        # Beta(2,2)-сглаживание: четыре ошибки дают 0.25, а не ложный ноль.
+        return (float(source["confirmed"]) + 2.0) / (float(source["resolved"]) + 4.0)
+
     def register(
         self,
         learner: ConceptLearner,
@@ -163,6 +179,7 @@ class VerificationLoop:
         self.load()
         learner.load()
         now = time.time()
+        prior = self.expected_confirmation("definition")
         added: list[dict[str, Any]] = []
         for concept in learner.concepts.values():
             if not concept.definition or concept.sources.get("self", 0) <= 0:
@@ -185,7 +202,7 @@ class VerificationLoop:
                 statement=concept.definition,
                 origin="definition",
                 thought_id=int(thought_id),
-                confidence=min(0.5, float(concept.confidence)),
+                confidence=min(0.5, float(concept.confidence), prior),
                 created_at=current.created_at if current else now,
                 updated_at=now,
                 attempts=current.attempts if current else 0,
@@ -252,7 +269,10 @@ class VerificationLoop:
             subject=clean_subject,
             statement=clean_statement,
             thought_id=int(thought_id),
-            confidence=max(0.0, min(0.5, float(confidence))),
+            confidence=max(
+                0.0,
+                min(0.5, float(confidence), self.expected_confirmation("free_thought")),
+            ),
             created_at=current.created_at if current else now,
             updated_at=now,
             attempts=current.attempts if current else 0,
