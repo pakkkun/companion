@@ -76,6 +76,7 @@ class Hypothesis:
     confidence: float = 0.5
     source: str = "self"
     origin: str = "free_thought"
+    thought_id: int = 0
     created_at: float = 0.0
     updated_at: float = 0.0
     attempts: int = 0
@@ -148,7 +149,11 @@ class VerificationLoop:
         )
 
     def register(
-        self, learner: ConceptLearner, *, evidence: list[str] | None = None
+        self,
+        learner: ConceptLearner,
+        *,
+        evidence: list[str] | None = None,
+        thought_id: int = 0,
     ) -> list[dict[str, Any]]:
         """Забрать новые определения, которые она придумала сама.
 
@@ -179,6 +184,7 @@ class VerificationLoop:
                 subject=concept.name or concept.key,
                 statement=concept.definition,
                 origin="definition",
+                thought_id=int(thought_id),
                 confidence=min(0.5, float(concept.confidence)),
                 created_at=current.created_at if current else now,
                 updated_at=now,
@@ -203,6 +209,7 @@ class VerificationLoop:
         confidence: float = 0.5,
         evidence: list[str] | None = None,
         inquiry: str = "",
+        thought_id: int = 0,
     ) -> dict[str, Any] | None:
         """Сохранить обычный вывод как гипотезу, не создавая понятия из его слов.
 
@@ -244,6 +251,7 @@ class VerificationLoop:
         hypothesis = Hypothesis(
             subject=clean_subject,
             statement=clean_statement,
+            thought_id=int(thought_id),
             confidence=max(0.0, min(0.5, float(confidence))),
             created_at=current.created_at if current else now,
             updated_at=now,
@@ -436,6 +444,45 @@ class VerificationLoop:
                 origin: summarize([item for item in resolved if item.origin == origin])
                 for origin in origins
             },
+        }
+
+    def shadow_stats(self) -> dict[str, Any]:
+        """Проверить shadow-прогнозы на исходах, которые появились позже."""
+        self.load()
+        predictions: dict[int, float] = {}
+        rows = self.conn.execute(
+            "SELECT payload FROM machine_observations "
+            "WHERE kind='deliberation' ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+                thought_id = int(payload.get("thought_id") or 0)
+                score = float(
+                    (payload.get("learned_critic") or {})["confirmation_probability"]
+                )
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
+            if thought_id > 0 and 0.0 <= score <= 1.0:
+                predictions[thought_id] = score
+        resolved = {
+            int(item["thought_id"]): item
+            for item in self.resolved(limit=5000)
+            if int(item.get("thought_id") or 0) in predictions
+        }
+        pairs = [
+            (predictions[thought_id], 1.0 if item["status"] == "confirmed" else 0.0)
+            for thought_id, item in resolved.items()
+        ]
+        if not pairs:
+            return {"examples": 0, "brier": None, "accuracy": None}
+        return {
+            "examples": len(pairs),
+            "brier": round(sum((score - actual) ** 2 for score, actual in pairs) / len(pairs), 4),
+            "accuracy": round(
+                sum((score >= 0.5) == bool(actual) for score, actual in pairs) / len(pairs),
+                4,
+            ),
         }
 
     def self_assessment(self, *, min_resolved: int = 4) -> str:

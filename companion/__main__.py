@@ -481,6 +481,34 @@ def _cognition_outcomes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_verification_status(conn: Any) -> None:
+    """Состояние и реальные исходы гипотез, отдельно от остальной сводки."""
+    from .cognition.verification import VerificationLoop
+
+    verification = VerificationLoop(conn)
+    checks = verification.stats()
+    print(
+        f"Догадок на проверке: {checks['pending']} "
+        f"(спрошено вслух: {checks['awaiting']}), "
+        f"подтверждено: {checks['confirmed']}, "
+        f"отклонено: {checks['rejected']}"
+    )
+    outcomes = verification.outcome_stats()
+    if outcomes["resolved"]:
+        print(
+            f"Подтверждаемость гипотез: {outcomes['confirmation_rate']:.0%} "
+            f"({outcomes['confirmed']}/{outcomes['resolved']}), "
+            f"попыток в среднем: {outcomes['mean_attempts']}, "
+            f"с опорами: {outcomes['evidence_coverage']:.0%}"
+        )
+    shadow = verification.shadow_stats()
+    if shadow["examples"]:
+        print(
+            f"Shadow на новых исходах: accuracy {shadow['accuracy']:.0%}, "
+            f"Brier {shadow['brier']:.3f} ({shadow['examples']} проверок)"
+        )
+
+
 def _cognition_status(args: argparse.Namespace) -> int:
     """Сводка её состояния: понятия, вопросы, решения, схемы, appraisal."""
     from .cognition.concepts import ConceptLearner
@@ -512,24 +540,7 @@ def _cognition_status(args: argparse.Namespace) -> int:
         )
         schemas = load_schemas(conn)
         print(f"Схем последствий: {len(schemas)}")
-        from .cognition.verification import VerificationLoop
-
-        verification = VerificationLoop(conn)
-        checks = verification.stats()
-        print(
-            f"Догадок на проверке: {checks['pending']} "
-            f"(спрошено вслух: {checks['awaiting']}), "
-            f"подтверждено: {checks['confirmed']}, "
-            f"отклонено: {checks['rejected']}"
-        )
-        outcomes = verification.outcome_stats()
-        if outcomes["resolved"]:
-            print(
-                f"Подтверждаемость гипотез: {outcomes['confirmation_rate']:.0%} "
-                f"({outcomes['confirmed']}/{outcomes['resolved']}), "
-                f"попыток в среднем: {outcomes['mean_attempts']}, "
-                f"с опорами: {outcomes['evidence_coverage']:.0%}"
-            )
+        _print_verification_status(conn)
         reflection = conn.execute(
             "SELECT payload FROM machine_observations WHERE kind='deliberation' "
             "ORDER BY id DESC LIMIT 1"

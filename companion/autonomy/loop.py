@@ -1874,7 +1874,9 @@ class AutonomyLoop:
                 # проверяемой гипотезой, а не знанием, которое ждёт следующего хода.
                 verification = VerificationLoop(self.conn)
                 hypotheses = verification.register(
-                    learner, evidence=list(result.get("basis") or [])
+                    learner,
+                    evidence=list(result.get("basis") or []),
+                    thought_id=int(result.get("id") or 0),
                 )
                 if not learned["taught"]:
                     statement = verification.register_statement(
@@ -1883,6 +1885,7 @@ class AutonomyLoop:
                         confidence=float(result.get("confidence") or 0.5),
                         evidence=list(result.get("basis") or []),
                         inquiry=str(result.get("question") or ""),
+                        thought_id=int(result.get("id") or 0),
                     )
                     if statement is not None:
                         hypotheses.append(statement)

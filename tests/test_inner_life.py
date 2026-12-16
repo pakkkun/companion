@@ -157,6 +157,7 @@ async def test_her_own_inquiry_is_kept_with_the_hypothesis(db):
     hypothesis = result["learning"]["hypotheses"][0]
     assert hypothesis["inquiry"] == "Какой пробой я хочу начать?"
     assert hypothesis["question"] == ""
+    assert hypothesis["thought_id"] == result["id"]
 
 
 def test_the_thought_context_starts_with_her_world(db):

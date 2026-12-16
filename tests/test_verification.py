@@ -396,6 +396,36 @@ def test_self_assessment_waits_for_enough_real_evidence(db):
     assert "с опорами: 50%" in text
 
 
+def test_shadow_scores_are_evaluated_against_later_real_outcomes(db):
+    from companion.solo import save_reflection
+
+    learner = ConceptLearner(db)
+    loop = VerificationLoop(db)
+    for thought_id, subject, answer in (
+        (101, "Сарказм", "да"),
+        (102, "Стокгольм", "нет"),
+    ):
+        save_reflection(
+            db,
+            thought_id=thought_id,
+            topic=subject,
+            basis=[],
+            confidence=0.5,
+            question="",
+            source="own",
+            learned_critic={"confirmation_probability": 0.8},
+        )
+        loop.register_statement(
+            subject=subject, statement="Проверяемый вывод", thought_id=thought_id
+        )
+        loop.note_reply(f"Верно ли, что {subject} — это проверяемый вывод?")
+        loop.resolve(answer, learner)
+    stats = loop.shadow_stats()
+    assert stats["examples"] == 2
+    assert stats["accuracy"] == 0.5
+    assert stats["brier"] == 0.34
+
+
 def test_verification_survives_reload(db):
     learner = ConceptLearner(db)
     _self_concept(learner)
