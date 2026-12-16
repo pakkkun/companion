@@ -373,6 +373,16 @@ def _add_cognition_train_command(sub: Any) -> None:
     p_speech.add_argument("--min-examples", type=int, default=12)
     p_speech.set_defaults(func=_cognition_train_speech)
 
+    p_critic = sub.add_parser(
+        "cognition-train-critic",
+        help="обучить shadow-критика на исходах её гипотез",
+    )
+    p_critic.add_argument(
+        "--out", help="куда сохранить модель (по умолчанию из config.yaml)"
+    )
+    p_critic.add_argument("--min-examples", type=int, default=16)
+    p_critic.set_defaults(func=_cognition_train_critic)
+
     p_train = sub.add_parser(
         "cognition-train",
         help="обучить локальный appraisal (энкодер + голова) на своих данных",
@@ -574,12 +584,56 @@ def _cognition_status(args: argparse.Namespace) -> int:
                 else "не включена (нет подтверждённого улучшения)"
             )
         )
+        from .cognition.thought_critic import load_metrics as load_critic_metrics
+
+        critic_metrics = load_critic_metrics(
+            cfg.root / cfg.cognition.thought_critic_model
+        )
+        print(
+            "Shadow-критик мыслей: "
+            + (
+                "готов (только наблюдение)"
+                if critic_metrics.get("improved")
+                else "не включён (нет подтверждённого улучшения)"
+            )
+        )
         print(
             "Обученный appraisal: "
             + ("включён" if cfg.cognition.learned_appraisal_enabled else "выключен (гейт)")
         )
     finally:
         conn.close()
+    return 0
+
+
+def _cognition_train_critic(args: argparse.Namespace) -> int:
+    """Обучить shadow-критика только на завершённых проверках гипотез."""
+    from .cognition.thought_critic import train
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    out_path = (
+        Path(args.out) if args.out else cfg.root / cfg.cognition.thought_critic_model
+    )
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        report = train(conn, out_path, min_examples=args.min_examples)
+    finally:
+        conn.close()
+    if report is None:
+        print("Пока мало завершённых проверок гипотез.")
+        return 1
+    print(f"Исходов: {report.examples} (проверка: {report.val_examples})")
+    print(f"Accuracy: {report.accuracy:.3f}; наивно: {report.baseline_accuracy:.3f}")
+    print(f"Brier: {report.brier:.3f}; наивно: {report.baseline_brier:.3f}")
+    print(f"Артефакт: {report.path}")
+    print(
+        "Shadow-оценка включена."
+        if report.improved
+        else "Улучшение не доказано: оценка не используется."
+    )
     return 0
 
 

@@ -531,6 +531,10 @@ cognition:
   # основной диалоговый путь он не заменяет.
   speech_generator_enabled: false
 
+  # Shadow-критик гипотез: учится только на реальных confirmed/rejected.
+  # Даже после гейта добавляет оценку в журнал, но не управляет обучением.
+  thought_critic_model: data/cognition/thought_critic.json
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:

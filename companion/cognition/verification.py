@@ -370,6 +370,17 @@ class VerificationLoop:
             "rejected": sum(item.status == "rejected" for item in self._items.values()),
         }
 
+    def resolved(self, *, limit: int = 1000) -> list[dict[str, Any]]:
+        """Завершённые проверки по времени: обучающие метки для shadow-критика."""
+        self.load()
+        items = [
+            item
+            for item in self._items.values()
+            if item.status in {"confirmed", "rejected"}
+        ]
+        items.sort(key=lambda item: item.updated_at)
+        return [item.to_dict() for item in items[-max(1, int(limit)) :]]
+
     def outcome_stats(self) -> dict[str, Any]:
         """Качество гипотез по реальным исходам, а не по её уверенности."""
         self.load()

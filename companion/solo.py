@@ -208,7 +208,7 @@ def save_reflection(
     source: str,
     critique: dict[str, Any] | None = None,
     revised: bool = False,
-    learnable: bool = True,
+    learned_critic: dict[str, float] | None = None,
 ) -> None:
     """Сохранить не только текст, но и ход размышления.
 
@@ -225,7 +225,8 @@ def save_reflection(
         "source": source,
         "critique": critique or {},
         "revised": bool(revised),
-        "learnable": bool(learnable),
+        "learnable": bool((critique or {}).get("learnable", True)),
+        "learned_critic": learned_critic or {},
         "ts": time.time(),
     }
     conn.execute(
@@ -392,6 +393,20 @@ class SoloChat:
         thought_id = int(saved.get("id", 0))
         confidence = _confidence(data.get("confidence"))
         question = " ".join(str(data.get("question") or "").split()).strip()
+        from .cognition.inner_speech import extract_definitions
+        from .cognition.thought_critic import predict_if_improved
+
+        learned_critic = predict_if_improved(
+            self.config.root / self.config.cognition.thought_critic_model,
+            {
+                "statement": thought,
+                "origin": "definition" if extract_definitions(thought) else "free_thought",
+                "confidence": min(0.5, confidence),
+                "attempts": 0,
+                "evidence": basis,
+                "inquiry": question,
+            },
+        )
         save_reflection(
             self.conn,
             thought_id=thought_id,
@@ -402,7 +417,7 @@ class SoloChat:
             source=source,
             critique=critique.to_dict(),
             revised=revised,
-            learnable=critique.learnable,
+            learned_critic=learned_critic,
         )
         return {
             "ok": True,
@@ -417,6 +432,7 @@ class SoloChat:
             "critique": critique.to_dict(),
             "revised": revised,
             "learnable": critique.learnable,
+            "learned_critic": learned_critic,
         }
 
     async def _revise_thought(

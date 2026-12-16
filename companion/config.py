@@ -283,6 +283,9 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
         speech_generator_enabled=bool(
             raw.get("speech_generator_enabled", default.speech_generator_enabled)
         ),
+        thought_critic_model=str(
+            raw.get("thought_critic_model", default.thought_critic_model)
+        ),
     )
 
 
@@ -910,6 +913,8 @@ class CognitionConfig:
     consequences_model: str = "data/cognition/consequences.json"
     # Собственная модель качества речи: rerank её удачных формулировок.
     speech_quality_model: str = "data/cognition/speech_quality.json"
+    # Shadow-критик гипотез: обучается на реальных confirmed/rejected.
+    thought_critic_model: str = "data/cognition/thought_critic.json"
     # Базовый генератор речи: сначала только shadow-кандидаты в журнал.
     speech_generator_enabled: bool = False
 
