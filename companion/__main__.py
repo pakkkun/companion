@@ -363,6 +363,16 @@ def _add_cognition_train_command(sub: Any) -> None:
     )
     p_status.set_defaults(func=_cognition_status)
 
+    p_speech = sub.add_parser(
+        "cognition-train-speech",
+        help="обучить модель качества её собственной речи",
+    )
+    p_speech.add_argument(
+        "--out", help="куда сохранить модель (по умолчанию из config.yaml)"
+    )
+    p_speech.add_argument("--min-examples", type=int, default=12)
+    p_speech.set_defaults(func=_cognition_train_speech)
+
     p_train = sub.add_parser(
         "cognition-train",
         help="обучить локальный appraisal (энкодер + голова) на своих данных",
@@ -525,12 +535,57 @@ def _cognition_status(args: argparse.Namespace) -> int:
                 else "нет подтверждённого улучшения"
             )
         )
+        from .cognition.speech_model import load_metrics as load_speech_metrics
+
+        speech_metrics = load_speech_metrics(
+            cfg.root / cfg.cognition.speech_quality_model
+        )
+        print(
+            "Модель качества речи: "
+            + (
+                "готова для rerank"
+                if speech_metrics.get("improved")
+                else "не включена (нет подтверждённого улучшения)"
+            )
+        )
         print(
             "Обученный appraisal: "
             + ("включён" if cfg.cognition.learned_appraisal_enabled else "выключен (гейт)")
         )
     finally:
         conn.close()
+    return 0
+
+
+def _cognition_train_speech(args: argparse.Namespace) -> int:
+    """Обучить оценку качества её реплик по журналу speech_fidelity."""
+    from .cognition.speech_model import train
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    out_path = (
+        Path(args.out)
+        if args.out
+        else cfg.root / cfg.cognition.speech_quality_model
+    )
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        report = train(conn, out_path, min_examples=args.min_examples)
+    finally:
+        conn.close()
+    if report is None:
+        print("Пока мало реплик с диагностикой: сначала нужен живой журнал.")
+        return 1
+    print(f"Реплик: {report.examples} (проверка: {report.val_examples})")
+    print(f"MAE модели: {report.mae:.3f}")
+    print(f"MAE наивного прогноза: {report.baseline_mae:.3f}")
+    print(f"Артефакт: {report.path}")
+    if report.improved:
+        print("Модель лучше наивного прогноза: её можно использовать для rerank.")
+    else:
+        print("Модель не лучше наивного прогноза: rerank не включается.")
     return 0
 
 

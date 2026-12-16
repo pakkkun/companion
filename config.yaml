@@ -519,6 +519,10 @@ cognition:
   # Обучается командой `python -m companion cognition-train-consequences`.
   consequences_model: data/cognition/consequences.json
 
+  # Модель качества речи: rerank её собственных удачных формулировок.
+  # Обучается командой `python -m companion cognition-train-speech`.
+  speech_quality_model: data/cognition/speech_quality.json
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:

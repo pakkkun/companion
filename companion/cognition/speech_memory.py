@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .concepts import _tokens
@@ -89,17 +90,47 @@ def retrieve_examples(
     *,
     limit: int = 2,
     min_similarity: float = 0.4,
+    quality_model_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Найти похожие удачные выражения из её собственной истории."""
+    """Найти похожие удачные выражения из её собственной истории.
+
+    Если обученная модель качества доказала пользу, она участвует в
+    reranking. Без неё порядок остаётся прежним — похожесть и давность.
+    """
     candidates: list[tuple[float, SpeechExample]] = []
     for example in collect_examples(conn):
         similarity = _similarity(plan, example)
         if similarity >= min_similarity:
             candidates.append((similarity, example))
-    candidates.sort(key=lambda item: (-item[0], -item[1].ts))
+    quality = None
+    if quality_model_path is not None:
+        from .speech_model import SpeechQualityModel, load_metrics
+
+        if load_metrics(quality_model_path).get("improved"):
+            candidate_model = SpeechQualityModel.load(quality_model_path)
+            if candidate_model.ready:
+                quality = candidate_model
+    ranked: list[tuple[float, float, SpeechExample, float | None]] = []
+    for similarity, example in candidates:
+        if quality is None:
+            ranking = similarity
+            score = None
+        else:
+            score, _ = quality.predict(plan, example.reply)
+            # Похожесть отвечает за уместность, модель — за выразительность.
+            ranking = 0.6 * similarity + 0.4 * score
+        ranked.append((ranking, similarity, example, score))
+    ranked.sort(key=lambda item: (-item[0], -item[2].ts))
     result: list[dict[str, Any]] = []
-    for similarity, example in candidates[: max(1, int(limit))]:
-        result.append({**example.to_dict(), "similarity": round(similarity, 3)})
+    for ranking, similarity, example, score in ranked[: max(1, int(limit))]:
+        item = {
+            **example.to_dict(),
+            "similarity": round(similarity, 3),
+            "ranking": round(ranking, 3),
+        }
+        if score is not None:
+            item["quality"] = round(score, 3)
+        result.append(item)
     return result
 
 

@@ -2063,7 +2063,12 @@ class Dialogue:
             work.speech_plan = plan.to_dict()
             context.speech_plan = plan.render()
             context.speech_examples = render_examples(
-                retrieve_examples(self.conn, plan)
+                retrieve_examples(
+                    self.conn,
+                    plan,
+                    quality_model_path=self.config.root
+                    / self.config.cognition.speech_quality_model,
+                )
             )
             if decision.action == ACTION_REMEMBER and not may_silence:
                 # Прямая просьба «запомни» выполняется сразу и без модели:

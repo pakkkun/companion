@@ -277,6 +277,9 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
         consequences_model=str(
             raw.get("consequences_model", default.consequences_model)
         ),
+        speech_quality_model=str(
+            raw.get("speech_quality_model", default.speech_quality_model)
+        ),
     )
 
 
@@ -900,6 +903,8 @@ class CognitionConfig:
     concepts_web_max_questions: int = 3
     # Модель последствий: ожидаемый исход действия по журналу решений.
     consequences_model: str = "data/cognition/consequences.json"
+    # Собственная модель качества речи: rerank её удачных формулировок.
+    speech_quality_model: str = "data/cognition/speech_quality.json"
 
 
 @dataclass(frozen=True)
