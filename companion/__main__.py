@@ -492,6 +492,14 @@ def _cognition_status(args: argparse.Namespace) -> int:
         )
         schemas = load_schemas(conn)
         print(f"Схем последствий: {len(schemas)}")
+        from .cognition.verification import VerificationLoop
+
+        checks = VerificationLoop(conn).stats()
+        print(
+            f"Догадок на проверке: {checks['pending']}, "
+            f"подтверждено: {checks['confirmed']}, "
+            f"отклонено: {checks['rejected']}"
+        )
         core = CognitiveCore(cfg.cognition)
         print(core.context_summary(conn))
         print(

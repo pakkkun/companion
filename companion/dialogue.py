@@ -35,6 +35,7 @@ from .cognition.executive import (
 )
 from .cognition.fast import FastAppraiser
 from .cognition.outcomes import DecisionRecord, link_outcomes, log_decision
+from .cognition.verification import VerificationLoop
 from .config import AppConfig
 from .core.bus import DialogueStream
 from .core.clock import seconds_since
@@ -648,6 +649,14 @@ class Dialogue:
         """
         return self.concepts.observe(**kwargs)
 
+    def _verify_reply(self, conn: Any, text: str) -> dict[str, Any]:
+        """Проверить, не ответил ли он на её собственную догадку."""
+        try:
+            return VerificationLoop(conn).resolve(text, self.concepts)
+        except Exception as exc:  # noqa: BLE001 - проверка не должна ломать ход
+            log.debug("диалог: не проверила догадку: %s", exc)
+            return {"status": "none"}
+
     def _questions_to_state(self, conn: Any, result: dict[str, Any]) -> None:
         """Связать новые и закрытые вопросы с её состоянием.
 
@@ -678,6 +687,8 @@ class Dialogue:
         self.cognition.update_curiosity(
             self.conn, pull=pull, answered=len(closed), now=time.time()
         )
+        # Собственные определения — только гипотезы, пока он их не подтвердил.
+        VerificationLoop(conn).register(self.concepts)
 
     def _cognitive_line(self) -> str:
         """Состояние ядра и то, что она поняла сама.
@@ -705,6 +716,7 @@ class Dialogue:
             self._cognitive_line(),
             self._consequence_hint(),
             consolidation_summary(self.conn),
+            VerificationLoop(self.conn).summary(),
         ]
         return "\n".join(part for part in parts if part)
 
@@ -1926,6 +1938,10 @@ class Dialogue:
             reason=appraisal.reason,
             source=appraisal.source,
         )
+        # Если он отвечает на её догадку, сначала фиксируем его вердикт:
+        # подтверждение делает её знанием, поправка заменяет её определение.
+        if self.config.cognition.concepts_enabled:
+            await run_db(self._verify_reply, self.conn, text=work.user_text)
         # Прошлое её решение получает исход: его текущая реплика — это отклик
         # на то, что она сделала в предыдущем ходе.
         await run_db(
