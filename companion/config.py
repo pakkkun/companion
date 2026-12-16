@@ -523,6 +523,8 @@ class SoloConfig:
     think_timeout_seconds: float = 25.0
     # Сколько её последних мыслей подмешивать в промпт.
     thoughts_in_prompt: int = 3
+    # Одно исправление, если дешёвый анализ нашёл эхо, повтор или плохую опору.
+    thought_revision: bool = True
     # Может ли она снимать экран и смотреть на него.
     look_at_screen: bool = True
     # Как часто она думает сама с собой, минут. Мысль на каждый тик съедала бы
@@ -2099,6 +2101,7 @@ def _read_config(root: Path) -> AppConfig:
                 _sub(raw, "solo").get("think_timeout_seconds", 25.0)
             ),
             thoughts_in_prompt=int(_sub(raw, "solo").get("thoughts_in_prompt", 3)),
+            thought_revision=bool(_sub(raw, "solo").get("thought_revision", True)),
             look_at_screen=bool(_sub(raw, "solo").get("look_at_screen", True)),
             self_think_minutes=float(_sub(raw, "solo").get("self_think_minutes", 25.0)),
             panel_limit=int(_sub(raw, "solo").get("panel_limit", 40)),

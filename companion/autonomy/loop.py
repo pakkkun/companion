@@ -1856,14 +1856,36 @@ class AutonomyLoop:
             from ..cognition.inner_speech import digest_thought
             from ..cognition.verification import VerificationLoop
 
-            learner = ConceptLearner(self.conn)
-            learned = digest_thought(
-                self.conn, learner, str(result.get("thought") or "")
-            )
-            # Определение, придуманное во внутренней речи, сразу становится
-            # проверяемой гипотезой, а не знанием, которое ждёт следующего хода.
-            hypotheses = VerificationLoop(self.conn).register(learner)
-            result["learning"] = {**learned, "hypotheses": hypotheses}
+            if not result.get("learnable", True):
+                # Журнал сохраняет даже слабую попытку, но эхо не должно стать
+                # новым опытом и породить следующее эхо уже как её «знание».
+                result["learning"] = {
+                    "taught": [],
+                    "learned": False,
+                    "hypotheses": [],
+                    "skipped": "thought_quality",
+                }
+            else:
+                learner = ConceptLearner(self.conn)
+                learned = digest_thought(
+                    self.conn, learner, str(result.get("thought") or "")
+                )
+                # Определение, придуманное во внутренней речи, сразу становится
+                # проверяемой гипотезой, а не знанием, которое ждёт следующего хода.
+                verification = VerificationLoop(self.conn)
+                hypotheses = verification.register(
+                    learner, evidence=list(result.get("basis") or [])
+                )
+                if not learned["taught"]:
+                    statement = verification.register_statement(
+                        subject=str(topic or result.get("topic") or "без темы"),
+                        statement=str(result.get("thought") or ""),
+                        confidence=float(result.get("confidence") or 0.5),
+                        evidence=list(result.get("basis") or []),
+                    )
+                    if statement is not None:
+                        hypotheses.append(statement)
+                result["learning"] = {**learned, "hypotheses": hypotheses}
         except Exception as exc:  # noqa: BLE001 - мысль не должна ломать тик
             log.debug("автономия: не переварила мысль: %s", exc)
         await set_kv_async(self.conn, SELF_THINK_KEY, str(time.time()))

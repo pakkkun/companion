@@ -229,13 +229,23 @@ _STEM_ENDINGS = (
 )
 # «X — это Y», «X это Y», «X значит Y»: объяснение, данное человеком.
 _DEFINITION = re.compile(
-    r"(?P<subject>[\wЀ-ӿ ]{2,40}?)\s*(?:[-—–]|—|=|:)\s*это\s+(?P<definition>.{3,200})",
+    r"(?P<subject>[\wЀ-ӿ ]{2,40}?)\s*(?:[-—–]|—|=|:)\s*это\s+"
+    r"(?P<definition>[^.!?\n]{3,200})",
     re.IGNORECASE,
 )
 _MEANING = re.compile(
-    r"(?P<subject>[\wЀ-ӿ ]{2,40}?)\s+значит\s+(?P<definition>.{3,200})",
+    r"(?P<subject>[\wЀ-ӿ ]{2,40}?)\s+значит\s+(?P<definition>[^.!?\n]{3,200})",
     re.IGNORECASE,
 )
+_QUESTION_SUBJECTS = frozenset(
+    {"что", "как", "почему", "зачем", "когда", "где", "куда", "сколько", "какой"}
+)
+
+
+def _valid_definition_subject(subject: str) -> bool:
+    """Вопрос «что X значит» — не название понятия «что для него»."""
+    words = _normalize(subject).split()
+    return bool(words) and words[0] not in _QUESTION_SUBJECTS
 
 # Слова, рядом с которыми непонятное почти наверняка про него самого.
 _PERSON_MARKERS = (
@@ -655,7 +665,12 @@ class ConceptLearner:
             for match in pattern.finditer(str(text or "")):
                 subject = match.group("subject").strip()
                 definition = match.group("definition").strip()
-                if subject and definition and self.teach(subject, definition, source=source):
+                if (
+                    subject
+                    and definition
+                    and _valid_definition_subject(subject)
+                    and self.teach(subject, definition, source=source)
+                ):
                     taught.append(subject)
         return taught
 

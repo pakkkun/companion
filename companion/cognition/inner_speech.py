@@ -106,19 +106,22 @@ def digest_thought(
     for subject, definition in extract_definitions(text):
         if learner.teach(subject, definition, source="self", confidence=0.5):
             taught.append(subject)
-    learner.learn_text(text, source="self")
-    return {"taught": taught, "learned": True}
+    # Свободный вывод не разбирается на новые «понятия»: это создавало бы
+    # ассоциации из выдуманных слов. Обычная мысль уходит в VerificationLoop,
+    # а сюда возвращаются только явные определения с пониженной уверенностью.
+    # Даже при наличии определения весь остаток монолога не становится опытом.
+    return {"taught": taught, "learned": bool(taught)}
 
 
 def extract_definitions(text: str) -> list[tuple[str, str]]:
     """Определения из текста: «X — это Y» и «X значит Y»."""
-    from .concepts import _DEFINITION, _MEANING
+    from .concepts import _DEFINITION, _MEANING, _valid_definition_subject
 
     found: list[tuple[str, str]] = []
     for pattern in (_DEFINITION, _MEANING):
         for match in pattern.finditer(text):
             subject = match.group("subject").strip()
             definition = match.group("definition").strip()
-            if subject and definition:
+            if subject and definition and _valid_definition_subject(subject):
                 found.append((subject, definition))
     return found

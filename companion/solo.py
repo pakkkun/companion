@@ -206,6 +206,9 @@ def save_reflection(
     confidence: float,
     question: str,
     source: str,
+    critique: dict[str, Any] | None = None,
+    revised: bool = False,
+    learnable: bool = True,
 ) -> None:
     """Сохранить не только текст, но и ход размышления.
 
@@ -220,6 +223,9 @@ def save_reflection(
         "confidence": _confidence(confidence),
         "question": clamp(" ".join(str(question or "").split()), 300, tail=""),
         "source": source,
+        "critique": critique or {},
+        "revised": bool(revised),
+        "learnable": bool(learnable),
         "ts": time.time(),
     }
     conn.execute(
@@ -321,6 +327,57 @@ class SoloChat:
         # Тему она называет сама, если её не задали: в панели видно, над чем
         # она думает, — а не одну и ту же строку про него.
         chosen = str(data.get("topic") or "").strip() or topic
+        basis = _basis(data.get("basis"))
+        previous = thought_texts(self.conn, limit=3)
+        from .cognition.reflection import critique_thought
+
+        critique = critique_thought(
+            thought,
+            topic=topic or chosen,
+            context=context,
+            basis=basis,
+            previous=previous,
+        )
+        revised = False
+        if not critique.learnable and self.config.solo.thought_revision:
+            candidate = await self._revise_thought(
+                topic=topic or chosen,
+                context=context,
+                thought=thought,
+                basis=basis,
+                critique=critique.problems,
+                previous=previous,
+            )
+            candidate_text = str(candidate.get("thought") or "").strip()
+            if candidate_text:
+                # Исправление проходит ту же хронологическую проверку. Сломанная
+                # поправка отбрасывается, а исходная мысль не исчезает.
+                candidate_claim = unsupported_period(candidate_text, timeline)
+                if candidate_claim:
+                    candidate_text = await self._repair_period(
+                        candidate_text, candidate_claim, timeline
+                    )
+            if candidate_text:
+                candidate_basis = _basis(candidate.get("basis"))
+                candidate_topic = str(candidate.get("topic") or "").strip() or chosen
+                candidate_critique = critique_thought(
+                    candidate_text,
+                    topic=topic or candidate_topic,
+                    context=context,
+                    basis=candidate_basis,
+                    previous=previous,
+                )
+                if candidate_critique.learnable and candidate_critique.score > critique.score:
+                    data = candidate
+                    thought = candidate_text
+                    chosen = candidate_topic
+                    basis = candidate_basis
+                    critique = candidate_critique
+                    revised = True
+                    verdict = str(data.get("verdict") or VERDICT_ANSWER).strip().lower()
+                    if verdict not in VERDICTS:
+                        verdict = VERDICT_ANSWER
+                    place = str(data.get("place") or "").strip()
 
         saved = self.note(
             thought,
@@ -333,7 +390,6 @@ class SoloChat:
             image=image,
         )
         thought_id = int(saved.get("id", 0))
-        basis = _basis(data.get("basis"))
         confidence = _confidence(data.get("confidence"))
         question = " ".join(str(data.get("question") or "").split()).strip()
         save_reflection(
@@ -344,6 +400,9 @@ class SoloChat:
             confidence=confidence,
             question=question,
             source=source,
+            critique=critique.to_dict(),
+            revised=revised,
+            learnable=critique.learnable,
         )
         return {
             "ok": True,
@@ -355,7 +414,47 @@ class SoloChat:
             "basis": basis,
             "confidence": confidence,
             "question": question,
+            "critique": critique.to_dict(),
+            "revised": revised,
+            "learnable": critique.learnable,
         }
+
+    async def _revise_thought(
+        self,
+        *,
+        topic: str,
+        context: str,
+        thought: str,
+        basis: list[str],
+        critique: tuple[str, ...],
+        previous: list[str],
+    ) -> dict[str, Any]:
+        """Один шаг самокоррекции после дешёвой независимой критики."""
+        prompt = (
+            f"Тема: {topic}\n"
+            f"Что известно: {context or 'ничего дополнительного'}\n"
+            f"Первая мысль: {thought}\n"
+            f"Её опоры: {'; '.join(basis) or 'не названы'}\n"
+            f"Независимая проверка нашла: {'; '.join(critique)}\n"
+            f"Недавние мысли: {'; '.join(previous) or 'нет'}\n\n"
+            "Исправь мысль один раз. Не пересказывай вопрос и не ограничивайся "
+            "«хочу понять»: сделай новый вывод из известного, предложи проверяемую "
+            "интерпретацию либо честно назови конкретный пробел. Не выдумывай факты "
+            "и опоры. Если данных для вывода нет, так и скажи, а в question оставь "
+            "точный следующий вопрос. Верни все поля по прежней схеме."
+        )
+        try:
+            return await self.router.structured(
+                "thinking",
+                [
+                    {"role": "system", "content": self._think_system()},
+                    {"role": "user", "content": prompt},
+                ],
+                THOUGHT_SCHEMA,
+            )
+        except Exception as exc:  # noqa: BLE001 - исходная мысль остаётся доступной
+            log.info("Исправление мысли не сложилось (%s): %s", type(exc).__name__, exc)
+            return {}
 
     def _think_system(self) -> str:
         from .core.persona import load_persona

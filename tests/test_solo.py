@@ -205,6 +205,78 @@ async def test_old_model_without_reflection_gets_honest_defaults(db, cfg):
 
 
 @pytest.mark.asyncio
+async def test_question_echo_is_revised_before_it_can_be_learned(db, cfg):
+    class RevisionRouter(FakeRouter):
+        def __init__(self):
+            super().__init__()
+            self.responses = iter(
+                [
+                    {
+                        "thought": "Я хочу понять, что такое Стокгольм.",
+                        "verdict": "skip",
+                        "place": "",
+                        "topic": "Стокгольм",
+                        "basis": ["Он переехал в Стокгольм"],
+                        "confidence": 0.9,
+                        "question": "Что такое Стокгольм?",
+                    },
+                    {
+                        "thought": "Кажется, Стокгольм — это город, но как ему там живётся, я не знаю.",
+                        "verdict": "skip",
+                        "place": "",
+                        "topic": "Стокгольм",
+                        "basis": ["Он переехал в Стокгольм"],
+                        "confidence": 0.45,
+                        "question": "Как ему там живётся?",
+                    },
+                ]
+            )
+
+        async def structured(self, role: str, messages, schema=None, params=None):
+            self.calls.append(role)
+            return next(self.responses)
+
+    router = RevisionRouter()
+    result = await SoloChat(cfg, db, router).think(
+        topic="Что такое Стокгольм?", context="Он переехал в Стокгольм"
+    )
+    assert router.calls == ["thinking", "thinking"]
+    assert result["revised"] is True
+    assert result["learnable"] is True
+    assert "город" in result["thought"]
+    assert result["confidence"] == 0.45
+
+
+@pytest.mark.asyncio
+async def test_unfixed_echo_is_visible_but_not_learnable(db, cfg):
+    router = FakeRouter(
+        {
+            "thought": "Я хочу понять, что такое Стокгольм.",
+            "verdict": "skip",
+            "place": "",
+            "topic": "Стокгольм",
+            "basis": ["Он переехал в Стокгольм"],
+            "confidence": 0.9,
+            "question": "Что такое Стокгольм?",
+        }
+    )
+    result = await SoloChat(cfg, db, router).think(
+        topic="Что такое Стокгольм?", context="Он переехал в Стокгольм"
+    )
+    assert router.calls == ["thinking", "thinking"]
+    assert result["ok"] is True
+    assert result["learnable"] is False
+    assert last_thought(db)["text"] == result["thought"]
+    payload = json.loads(
+        db.execute(
+            "SELECT payload FROM machine_observations WHERE kind='deliberation'"
+        ).fetchone()["payload"]
+    )
+    assert payload["learnable"] is False
+    assert payload["critique"]["problems"]
+
+
+@pytest.mark.asyncio
 async def test_think_does_not_invent_a_thought_when_the_model_fails(db, cfg):
     """Модель не ответила — мысли нет. Выдумывать свои размышления нельзя."""
     solo = SoloChat(cfg, db, BrokenRouter())

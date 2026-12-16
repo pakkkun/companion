@@ -17,11 +17,11 @@ import json
 import re
 import sqlite3
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ..db.db import get_kv, set_kv
-from .concepts import Concept, ConceptLearner, _normalize, _stem
+from .concepts import ConceptLearner, _normalize, _stem, _tokens
 
 STATE_KEY = "cognition.verifications"
 
@@ -75,6 +75,7 @@ class Hypothesis:
     created_at: float = 0.0
     updated_at: float = 0.0
     attempts: int = 0
+    evidence: list[str] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -124,7 +125,9 @@ class VerificationLoop:
             ),
         )
 
-    def register(self, learner: ConceptLearner) -> list[dict[str, Any]]:
+    def register(
+        self, learner: ConceptLearner, *, evidence: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Забрать новые определения, которые она придумала сама.
 
         Чужие объяснения сюда не попадают: их уже подтвердил человек. Своя
@@ -137,7 +140,10 @@ class VerificationLoop:
         for concept in learner.concepts.values():
             if not concept.definition or concept.sources.get("self", 0) <= 0:
                 continue
-            if concept.sources.get("user", 0) > 0:
+            # Упоминание человеком — ещё не подтверждение её определения.
+            # Пропускаем только объяснение, которое действительно получено от
+            # человека с высокой уверенностью; повтор уже проверен ниже.
+            if concept.sources.get("user", 0) > 0 and concept.confidence >= 0.9:
                 continue
             key = _stem(concept.key)
             if not key:
@@ -154,12 +160,74 @@ class VerificationLoop:
                 created_at=current.created_at if current else now,
                 updated_at=now,
                 attempts=current.attempts if current else 0,
+                evidence=[
+                    " ".join(str(item or "").split()).strip()[:240]
+                    for item in (evidence or [])[:3]
+                    if str(item or "").strip()
+                ],
             )
             self._items[key] = hypothesis
             added.append(hypothesis.to_dict())
         if added:
             self.save()
         return added
+
+    def register_statement(
+        self,
+        *,
+        subject: str,
+        statement: str,
+        confidence: float = 0.5,
+        evidence: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Сохранить обычный вывод как гипотезу, не создавая понятия из его слов.
+
+        Внутренняя речь вольна предполагать. Но пока человек не подтвердил вывод,
+        «синдром», «тайна» и прочие новые слова не должны становиться её знанием
+        и влиять на следующие ассоциации. Гипотеза видна и доступна проверке.
+        """
+        self.load()
+        clean_subject = " ".join(str(subject or "").split()).strip()[:120]
+        clean_statement = " ".join(str(statement or "").split()).strip()[:500]
+        if not clean_subject or not clean_statement:
+            return None
+        subject_words = clean_subject.split()
+        if subject_words[0].casefold() in {"что", "как", "почему", "зачем"}:
+            # Тема может быть вопросом «Что такое Стокгольм в контексте…».
+            # Предмет — первое содержательное слово после вопросительной
+            # конструкции, а не вся тема и не случайный хвост про контекст.
+            content = [
+                token
+                for token in _tokens(clean_subject)
+                if token not in {"так", "значит"}
+            ]
+            if content:
+                clean_subject = content[0]
+        key = _stem(_normalize(clean_subject).split()[-1])
+        if not key:
+            return None
+        current = self._items.get(key)
+        if current is not None and current.statement == clean_statement:
+            return None
+        if current is not None and current.status == "confirmed":
+            return None
+        now = time.time()
+        hypothesis = Hypothesis(
+            subject=clean_subject,
+            statement=clean_statement,
+            confidence=max(0.0, min(0.5, float(confidence))),
+            created_at=current.created_at if current else now,
+            updated_at=now,
+            attempts=current.attempts if current else 0,
+            evidence=[
+                " ".join(str(item or "").split()).strip()[:240]
+                for item in (evidence or [])[:3]
+                if str(item or "").strip()
+            ],
+        )
+        self._items[key] = hypothesis
+        self.save()
+        return hypothesis.to_dict()
 
     def pending(self, *, limit: int = 5) -> list[dict[str, Any]]:
         self.load()
@@ -245,18 +313,18 @@ class VerificationLoop:
         candidate.updated_at = time.time()
         candidate.attempts += 1
         concept = learner.concepts.get(candidate.key)
-        if concept is not None:
-            if kind == "confirmed":
-                _confirm_concept(concept)
-            else:
-                concept.confidence = min(float(concept.confidence), 0.2)
-                concept.sources["rejected"] = concept.sources.get("rejected", 0) + 1
+        if kind == "confirmed":
+            # Подтверждена может быть и свободная гипотеза, для которой понятия
+            # ещё не было. Только теперь её слова становятся знанием человека.
+            learner.teach(
+                candidate.subject,
+                candidate.statement,
+                source="user",
+                confidence=0.9,
+            )
+        elif concept is not None:
+            concept.confidence = min(float(concept.confidence), 0.2)
+            concept.sources["rejected"] = concept.sources.get("rejected", 0) + 1
             learner.save()
         self.save()
         return {"status": kind, "subject": candidate.subject}
-
-
-def _confirm_concept(concept: Concept) -> None:
-    """Подтверждение человеком — не ещё одна её догадка, а его свидетельство."""
-    concept.confidence = max(0.9, float(concept.confidence))
-    concept.sources["user"] = concept.sources.get("user", 0) + 1

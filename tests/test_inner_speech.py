@@ -91,23 +91,46 @@ def test_thought_definitions_are_her_own_guess(db):
     result = digest_thought(
         db,
         learner,
-        "Кажется, Сарказм — это когда говорят обратное тому, что думают.",
+        "Кажется, Сарказм — это когда говорят обратное тому, что думают. "
+        "Возможно, рядом скрывается выдуманный синдром.",
     )
     assert result["taught"]
+    assert set(learner.concepts) == {"сарказм"}
     concept = learner.concepts.get("сарказм")
     assert concept is not None
     assert concept.confidence <= 0.5
     assert concept.sources.get("self", 0) >= 1
 
 
-def test_plain_thought_does_not_teach_definitions(db):
+def test_plain_thought_waits_for_verification_instead_of_making_concepts(db):
     learner = ConceptLearner(db)
     result = digest_thought(db, learner, "Мне было интересно это обдумать.")
     assert result["taught"] == []
-    assert result["learned"] is True
+    assert result["learned"] is False
+    assert learner.concepts == {}
 
 
 def test_extract_definitions_finds_both_forms():
     found = extract_definitions("Сарказм — это шутка наоборот. Ирония значит то же самое.")
     subjects = {subject for subject, _ in found}
     assert "Сарказм" in subjects
+    assert "Ирония" in subjects
+    definitions = dict(found)
+    assert definitions["Сарказм"] == "шутка наоборот"
+
+
+def test_question_about_meaning_is_not_a_definition():
+    found = extract_definitions(
+        "Я хочу понять, что для него значит Стокгольм, потому что переезд важен."
+    )
+    assert found == []
+
+
+def test_learner_also_rejects_question_as_a_concept(db):
+    learner = ConceptLearner(db)
+    learner.observe("Я хочу понять, что для него значит Стокгольм.")
+    assert "что" not in learner.concepts
+    assert all(
+        concept.key != "него" or not concept.definition
+        for concept in learner.concepts.values()
+    )

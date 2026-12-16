@@ -88,6 +88,37 @@ async def test_her_own_definition_becomes_a_hypothesis_immediately(db):
     assert VerificationLoop(db).stats()["pending"] == 1
 
 
+async def test_unfixed_echo_does_not_reenter_concept_learning(db):
+    """Слабая попытка видна, но не становится новым опытом."""
+
+    class EchoRouter(_Router):
+        async def structured(self, role: str, messages, schema=None, params=None):
+            return {
+                "thought": "Я хочу понять, что такое Стокгольм.",
+                "verdict": "skip",
+                "place": "",
+                "topic": "Стокгольм",
+                "basis": ["Он переехал в Стокгольм"],
+                "confidence": 0.9,
+                "question": "Что такое Стокгольм?",
+            }
+
+    from companion.cognition.concepts import ConceptLearner
+
+    ConceptLearner(db).observe("Он переехал в Стокгольм", significance=0.9)
+    before = len(ConceptLearner(db).concepts)
+    loop = _loop(db, EchoRouter())
+    result = await loop._maybe_think(around=False)
+    assert result["learnable"] is False
+    assert result["learning"] == {
+        "taught": [],
+        "learned": False,
+        "hypotheses": [],
+        "skipped": "thought_quality",
+    }
+    assert len(ConceptLearner(db).concepts) == before
+
+
 def test_the_thought_context_starts_with_her_world(db):
     """Сначала её проекты, его компьютер — в самом конце."""
     from companion.autonomy.projects import create_project
