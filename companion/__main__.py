@@ -336,6 +336,18 @@ def _add_cognition_train_command(sub: Any) -> None:
     )
     p_outcomes.set_defaults(func=_cognition_outcomes)
 
+    p_consequences = sub.add_parser(
+        "cognition-train-consequences",
+        help="обучить модель последствий на журнале решений и исходов",
+    )
+    p_consequences.add_argument(
+        "--out", help="куда сохранить модель (по умолчанию из config.yaml)"
+    )
+    p_consequences.add_argument(
+        "--min-examples", type=int, default=12, help="минимум пар для обучения"
+    )
+    p_consequences.set_defaults(func=_cognition_train_consequences)
+
     p_train = sub.add_parser(
         "cognition-train",
         help="обучить локальный appraisal (энкодер + голова) на своих данных",
@@ -431,6 +443,38 @@ def _cognition_outcomes(args: argparse.Namespace) -> int:
             )
     finally:
         conn.close()
+    return 0
+
+
+def _cognition_train_consequences(args: argparse.Namespace) -> int:
+    """Обучить предиктор «действие → исход» и показать, лучше ли он наивного."""
+    from .cognition.consequences import train
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    out_path = (
+        Path(args.out)
+        if args.out
+        else cfg.root / cfg.cognition.consequences_model
+    )
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        report = train(conn, out_path, min_examples=args.min_examples)
+    finally:
+        conn.close()
+    if report is None:
+        print("Пока мало данных: журнал решений и исходов почти пуст.")
+        return 1
+    print(f"Пар: {report.examples} (проверка: {report.val_examples})")
+    print(f"MAE модели: {report.mae:.3f}")
+    print(f"MAE наивного прогноза: {report.baseline_mae:.3f}")
+    print(f"Артефакт: {report.path}")
+    if report.improved:
+        print("Модель лучше наивного прогноза: её можно использовать в решениях.")
+    else:
+        print("Модель не лучше наивного прогноза: использовать её в решениях рано.")
     return 0
 
 

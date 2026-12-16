@@ -515,6 +515,10 @@ cognition:
   concepts_web_enabled: false
   concepts_web_max_questions: 3
 
+  # Модель последствий: ожидаемый исход действия по журналу решений.
+  # Обучается командой `python -m companion cognition-train-consequences`.
+  consequences_model: data/cognition/consequences.json
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:

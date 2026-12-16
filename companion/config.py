@@ -274,6 +274,9 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
                 )
             ),
         ),
+        consequences_model=str(
+            raw.get("consequences_model", default.consequences_model)
+        ),
     )
 
 
@@ -895,6 +898,8 @@ class CognitionConfig:
     # что чужие тексты — это мнение других, а не её собственный опыт.
     concepts_web_enabled: bool = False
     concepts_web_max_questions: int = 3
+    # Модель последствий: ожидаемый исход действия по журналу решений.
+    consequences_model: str = "data/cognition/consequences.json"
 
 
 @dataclass(frozen=True)

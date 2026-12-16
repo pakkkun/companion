@@ -344,6 +344,9 @@ class Dialogue:
         self.appraiser = Appraiser(router, fast, learned)
         self.cognition = CognitiveCore(config.cognition)
         self.executive = ExecutiveController(config.cognition)
+        # Модель последствий: ленивая, подхватывается при обновлении файла.
+        self._consequences: Any = None
+        self._consequences_stamp = 0
         # Ученик понятий: начинает с нуля и строит картину мира из опыта.
         self.concepts = ConceptLearner(
             conn,
@@ -634,7 +637,7 @@ class Dialogue:
             thoughts=thought_texts(
                 self.conn, limit=self.config.solo.thoughts_in_prompt
             ),
-            cognitive=self._cognitive_line(),
+            cognitive=self._cognitive_block(),
         )
 
     def _learn_from_experience(self, conn: Any, **kwargs: Any) -> dict[str, Any]:
@@ -693,6 +696,44 @@ class Dialogue:
         if not learned:
             return core
         return f"{core}\n{learned}" if core else learned
+
+    def _cognitive_block(self) -> str:
+        """Её состояние, её понятия и её ожидание исхода."""
+        parts = [self._cognitive_line(), self._consequence_hint()]
+        return "\n".join(part for part in parts if part)
+
+    def _consequence_hint(self) -> str:
+        """Что обычно выходило из её действий: её ожидание, а не правило.
+
+        Показывается только если модель последствий честно лучше наивного
+        прогноза. Иначе ожидание было бы выдумкой, а не опытом.
+        """
+        from .cognition.consequences import ConsequenceModel, load_metrics
+
+        path = self.config.root / self.config.cognition.consequences_model
+        if not path.exists():
+            return ""
+        metrics = load_metrics(path)
+        if not metrics.get("improved"):
+            return ""
+        stamp = path.stat().st_mtime_ns
+        if self._consequences is None or self._consequences_stamp != stamp:
+            self._consequences = ConsequenceModel.load(path)
+            self._consequences_stamp = stamp
+        model = self._consequences
+        if not model.ready:
+            return ""
+        state = self.cognition.load(self.conn)
+        base = {
+            "trust": state.relationship.trust,
+            "curiosity": state.affect.curiosity,
+            "energy": state.affect.energy,
+        }
+        parts: list[str] = []
+        for action in ("answer", "ask", "silent"):
+            score, _ = model.predict({**base, "action": action})
+            parts.append(f"{action}: {score:+.2f}")
+        return "По её прошлому опыту (ожидание исхода): " + ", ".join(parts)
 
     def _nicknames(self) -> str:
         """Как к нему можно обратиться: и по имени, и по кличке.
