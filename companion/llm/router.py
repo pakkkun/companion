@@ -1706,6 +1706,10 @@ def _failure_hint(failed: list[ModelSpec]) -> str:
     hosts = {spec.base_url.rstrip("/") for spec in failed}
     if len(hosts) == 1:
         return f" Проверь шлюз {next(iter(hosts))}: он один на все модели роли."
+    if len(hosts) > 1:
+        # Последняя ошибка может быть локальной, но это не должно скрывать
+        # отказ внешнего шлюза раньше по каскаду.
+        return " Проверь шлюзы " + ", ".join(sorted(hosts)) + ": все пути роли отказали."
     return ""
 
 

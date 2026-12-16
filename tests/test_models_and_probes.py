@@ -372,7 +372,7 @@ def test_all_models_benched_still_tried(cfg):
     """
     router = Router(cfg)
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    for alias in ["llm-minimax", "llm-ultra", "llm-vl", "llm-bolt"]:
+    for alias in ["llm-minimax", "llm-ultra", "llm-vl", "llm-bolt", "local-dialog"]:
         router.probes[alias] = ProbeResult(ok=False, probed_at=now)
 
     aliases = [spec.alias for spec in router.chain("dialog", personal=True)]

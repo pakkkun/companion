@@ -47,6 +47,9 @@ def test_inner_speech_has_a_local_fallback_without_an_external_key():
     assert provider["base_url"].startswith("http://127.0.0.1:")
     assert provider["api_key_default"] == "local"
     assert thinking["timeouts_ms"]["local-thinker"] > thinking["timeout_ms"]
+    dialog = cfg.role_models()["dialog"]
+    assert dialog["fallbacks"][-1] == "local-dialog"
+    assert dialog["timeouts_ms"]["local-dialog"] > dialog["timeout_ms"]
 
 
 def test_privacy_switch_allows_recorded_trial_models():

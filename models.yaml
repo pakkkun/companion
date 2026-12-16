@@ -104,13 +104,21 @@ models:
     provider: local
     caps: { context: 32768, output: 2048, vision: false, tools: false }
 
+  # Последний запас основного диалога: больше и устойчивее мыслителя, всё ещё
+  # полностью локально. Нужен, чтобы живой опыт не зависел от внешнего ключа.
+  local-dialog:
+    id: qwen35-9b-unc
+    provider: local
+    caps: { context: 32768, output: 4096, vision: false, tools: true }
+
 roles:
   dialog:
     primary: llm-minimax
     # Запас — та же VL-модель, что и у зрения: она включена на шлюзе и умеет
     # и текст, и инструменты. Запасной llm-ultra на шлюзе выключен, и с ним
     # любой сбой minimax заканчивался фразой «модель недоступна».
-    fallbacks: [llm-vl]
+    fallbacks: [llm-vl, local-dialog]
+    timeouts_ms: { local-dialog: 240000 }
     # Кого переспросить, если основная модель отказалась от взрослой темы.
     # Раньше это был deepseek; теперь откровенные темы держит minimax.
     adult_fallback: llm-minimax

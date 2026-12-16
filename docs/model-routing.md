@@ -68,6 +68,19 @@ trial-запросов и использует их для улучшения м
 выглядела бы живой, а на деле молча выпадала бы из каскада. Появится ключ — добавь
 модель и вставь её в роль.
 
+### Локальный последний запас (17 декабря 2026)
+
+Провайдер `local` указывает на `http://127.0.0.1:8080/v1` и не требует внешнего
+ключа. Он обслуживается `scripts/local-llm/llmctl.py` и выгружает модели при
+простое. `local-dialog` (`qwen35-9b-unc`) стоит последним в `dialog`,
+`local-thinker` (`qwen35-4b-antislop`) — последним в `thinking`. Внешние модели
+по-прежнему приоритетны.
+
+Живой прогон без `LLMFLARE_API_KEY` подтвердил текстовый ответ local-dialog.
+Лимит 220 токенов оказался пустым из-за рассуждений, с рабочим лимитом модель
+отвечает. Это проверка базового текста, а не доказательство tool-calling:
+инструменты локального диалога требуют отдельной пробы.
+
 ---
 
 ## 5. Роли в `models.yaml` (сейчас)
@@ -76,7 +89,7 @@ trial-запросов и использует их для улучшения м
 roles:
   dialog:
     primary: llm-minimax
-    fallbacks: [llm-vl]
+    fallbacks: [llm-vl, local-dialog]
     adult_fallback: llm-minimax   # кого переспросить на взрослой теме
 
   appraisal:
@@ -85,7 +98,7 @@ roles:
 
   autonomy:  { primary: llm-minimax, fallbacks: [llm-vl] }
   summary:   { primary: llm-minimax, fallbacks: [llm-vl] }
-  thinking:  { primary: llm-minimax, fallbacks: [llm-vl] }
+  thinking:  { primary: llm-minimax, fallbacks: [llm-vl, local-thinker] }
 
   vision:
     primary: llm-minimax          # короткий вопрос про экран: 13–21 с
