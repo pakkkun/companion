@@ -161,6 +161,12 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
         affect_gain=float(raw.get("affect_gain", default.affect_gain)),
         relationship_gain=float(raw.get("relationship_gain", default.relationship_gain)),
         personality_gain=float(raw.get("personality_gain", default.personality_gain)),
+        personality_drift_apply_enabled=bool(
+            raw.get(
+                "personality_drift_apply_enabled",
+                default.personality_drift_apply_enabled,
+            )
+        ),
         working_memory_capacity=max(
             1, int(raw.get("working_memory_capacity", default.working_memory_capacity))
         ),
@@ -882,6 +888,8 @@ class CognitionConfig:
     affect_gain: float = 1.0
     relationship_gain: float = 1.0
     personality_gain: float = 1.0
+    # Разрешить canary-применение дрейфа после независимых доказательств.
+    personality_drift_apply_enabled: bool = False
     # Рабочая память: сколько значимых событий может одновременно удерживать
     # внимание и как быстро теряет активацию.
     working_memory_capacity: int = 5

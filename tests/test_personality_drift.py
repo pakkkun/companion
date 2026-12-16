@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 
 import pytest
 
 from companion.cognition.core import CognitiveCore
+from companion.cognition.outcomes import DecisionRecord, log_decision
 from companion.cognition.personality_drift import (
+    DriftProposal,
+    apply_canary,
     latest,
     log_proposal,
     propose,
+    review_canary,
 )
 from companion.config import load_config
 from companion.db.db import connect, init_db
@@ -71,5 +77,106 @@ def test_logging_proposal_does_not_change_personality(tmp_path: Path):
         log_proposal(conn, proposal)
         assert core.load(conn).personality.trait("curiosity") == before
         assert latest(conn)["mode"] == "shadow"
+    finally:
+        conn.close()
+
+
+def _three_proposals(conn, *, independent: bool = True) -> None:
+    counts = (16, 20, 24) if independent else (16, 16, 16)
+    for count in counts:
+        log_proposal(
+            conn,
+            DriftProposal(
+                trait="curiosity",
+                current=0.8,
+                suggested=0.825,
+                confidence=0.75,
+                reason="устойчивый эффект",
+                evidence={"decision_count": count},
+            ),
+        )
+
+
+def _outcomes(conn, scores: list[float]) -> None:
+    for score in scores:
+        decision_id = log_decision(
+            conn,
+            DecisionRecord(
+                channel="web",
+                chat_id="c1",
+                user_text="опыт",
+                action="answer",
+                ts=time.time(),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO machine_observations(ts, kind, payload) "
+            "VALUES (datetime('now'), 'outcome', ?)",
+            (json.dumps({"decision_id": decision_id, "score": score, "ts": time.time()}),),
+        )
+
+
+def test_canary_requires_explicit_permission(tmp_path: Path):
+    conn = connect(tmp_path / "canary.db")
+    init_db(conn)
+    try:
+        core = CognitiveCore(load_config().cognition)
+        before = core.load(conn).personality.trait("curiosity")
+        _three_proposals(conn)
+        result = apply_canary(conn, core, baseline=before, enabled=False)
+        assert not result["applied"]
+        assert core.load(conn).personality.trait("curiosity") == before
+    finally:
+        conn.close()
+
+
+def test_canary_rejects_repeated_evidence(tmp_path: Path):
+    conn = connect(tmp_path / "canary.db")
+    init_db(conn)
+    try:
+        core = CognitiveCore(load_config().cognition)
+        before = core.load(conn).personality.trait("curiosity")
+        _three_proposals(conn, independent=False)
+        result = apply_canary(conn, core, baseline=before, enabled=True)
+        assert not result["applied"]
+        assert core.load(conn).personality.trait("curiosity") == before
+    finally:
+        conn.close()
+
+
+def test_canary_applies_half_step_and_rolls_back_on_worse_outcomes(tmp_path: Path):
+    conn = connect(tmp_path / "canary.db")
+    init_db(conn)
+    try:
+        core = CognitiveCore(load_config().cognition)
+        before = core.load(conn).personality.trait("curiosity")
+        _three_proposals(conn)
+        result = apply_canary(conn, core, baseline=before, enabled=True)
+        assert result["applied"]
+        assert core.load(conn).personality.trait("curiosity") == pytest.approx(before + 0.0125)
+        assert not apply_canary(conn, core, baseline=before, enabled=True)["applied"]
+        _outcomes(conn, [-0.5] * 8)
+        reviewed = review_canary(conn, core)
+        assert reviewed["degraded"]
+        assert reviewed["canary"]["status"] == "rolled_back"
+        assert core.load(conn).personality.trait("curiosity") == before
+    finally:
+        conn.close()
+
+
+def test_canary_completes_without_rollback_when_outcomes_do_not_degrade(tmp_path: Path):
+    conn = connect(tmp_path / "canary.db")
+    init_db(conn)
+    try:
+        core = CognitiveCore(load_config().cognition)
+        before = core.load(conn).personality.trait("curiosity")
+        _three_proposals(conn)
+        apply_canary(conn, core, baseline=before, enabled=True)
+        _outcomes(conn, [0.2] * 8)
+        reviewed = review_canary(conn, core)
+        assert reviewed["reviewed"]
+        assert not reviewed["degraded"]
+        assert reviewed["canary"]["status"] == "completed"
+        assert core.load(conn).personality.trait("curiosity") == pytest.approx(before + 0.0125)
     finally:
         conn.close()

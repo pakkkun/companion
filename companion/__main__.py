@@ -361,6 +361,12 @@ def _add_cognition_train_command(sub: Any) -> None:
         "cognition-drift",
         help="предложить shadow-дрейф личности по устойчивым исходам",
     )
+    p_drift.add_argument(
+        "--apply", action="store_true", help="разрешить canary, если включён конфиг"
+    )
+    p_drift.add_argument(
+        "--review", action="store_true", help="проверить исходы активного canary"
+    )
     p_drift.set_defaults(func=_cognition_drift)
 
     p_status = sub.add_parser(
@@ -488,9 +494,14 @@ def _cognition_outcomes(args: argparse.Namespace) -> int:
 
 
 def _cognition_drift(args: argparse.Namespace) -> int:
-    """Показать и записать предложение дрейфа, не меняя Personality Kernel."""
+    """Shadow-предложение и защищённый canary дрейфа личности."""
     from .cognition.core import CognitiveCore
-    from .cognition.personality_drift import from_journal, log_proposal
+    from .cognition.personality_drift import (
+        apply_canary,
+        from_journal,
+        log_proposal,
+        review_canary,
+    )
     from .db.db import connect, init_db
 
     load_env()
@@ -499,16 +510,27 @@ def _cognition_drift(args: argparse.Namespace) -> int:
     init_db(conn)
     try:
         core = CognitiveCore(cfg.cognition)
+        if args.review:
+            print(review_canary(conn, core))
+            return 0
         current = core.load(conn).personality.trait("curiosity", 0.6)
         baseline = float(cfg.cognition.personality_traits.get("curiosity", 0.6))
         proposal = from_journal(conn, current=current, baseline=baseline)
         if proposal is None:
-            print("Устойчивых оснований для дрейфа пока нет: характер не меняется.")
-            return 0
-        log_proposal(conn, proposal)
-        print(f"Shadow: {proposal.trait} {proposal.current:.3f} → {proposal.suggested:.3f}")
-        print(f"Уверенность: {proposal.confidence:.2f}. {proposal.reason}.")
-        print("Предложение записано; Personality Kernel не изменён.")
+            print("Новых устойчивых оснований для дрейфа нет.")
+        else:
+            log_proposal(conn, proposal)
+            print(f"Shadow: {proposal.trait} {proposal.current:.3f} → {proposal.suggested:.3f}")
+            print(f"Уверенность: {proposal.confidence:.2f}. {proposal.reason}.")
+            print("Предложение записано; Personality Kernel пока не изменён.")
+        if args.apply:
+            result = apply_canary(
+                conn,
+                core,
+                baseline=baseline,
+                enabled=cfg.cognition.personality_drift_apply_enabled,
+            )
+            print(result)
     finally:
         conn.close()
     return 0
@@ -539,6 +561,23 @@ def _print_verification_status(conn: Any) -> None:
         print(
             f"Shadow на новых исходах: accuracy {shadow['accuracy']:.0%}, "
             f"Brier {shadow['brier']:.3f} ({shadow['examples']} проверок)"
+        )
+
+
+def _print_drift_status(conn: Any) -> None:
+    from .cognition.personality_drift import canary_latest, latest
+
+    drift = latest(conn)
+    if drift:
+        print(
+            f"Shadow-дрейф {drift.get('trait')}: "
+            f"{drift.get('current')} → {drift.get('suggested')} (не применён)"
+        )
+    canary = canary_latest(conn)
+    if canary:
+        print(
+            f"Canary {canary.get('trait')}: {canary.get('status')}, "
+            f"{canary.get('previous')} → {canary.get('value')}"
         )
 
 
@@ -592,14 +631,7 @@ def _cognition_status(args: argparse.Namespace) -> int:
                     print(f"  — осталось непонятно: {data['question']}")
         core = CognitiveCore(cfg.cognition)
         print(core.context_summary(conn))
-        from .cognition.personality_drift import latest as latest_drift
-
-        drift = latest_drift(conn)
-        if drift:
-            print(
-                f"Shadow-дрейф {drift.get('trait')}: "
-                f"{drift.get('current')} → {drift.get('suggested')} (не применён)"
-            )
+        _print_drift_status(conn)
         from .cognition.consequences import load_metrics
 
         consequence_metrics = load_metrics(cfg.root / cfg.cognition.consequences_model)
