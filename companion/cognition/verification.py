@@ -70,6 +70,9 @@ class Hypothesis:
     subject: str
     statement: str
     status: str = "pending"
+    # Как именно завершилась проверка. При corrected исходная догадка
+    # отклонена, а новое определение человека хранится отдельно.
+    resolution: str = ""
     confidence: float = 0.5
     source: str = "self"
     origin: str = "free_thought"
@@ -108,6 +111,7 @@ class VerificationLoop:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
         self._items: dict[str, Hypothesis] = {}
+        self._history: list[Hypothesis] = []
         self._loaded = False
 
     def load(self) -> None:
@@ -125,6 +129,9 @@ class VerificationLoop:
             hypothesis = Hypothesis.from_dict(item)
             if hypothesis.key:
                 self._items[hypothesis.key] = hypothesis
+        self._history = [
+            Hypothesis.from_dict(item) for item in data.get("history") or []
+        ]
 
     def save(self) -> None:
         self.load()
@@ -132,7 +139,10 @@ class VerificationLoop:
             self.conn,
             STATE_KEY,
             json.dumps(
-                {"hypotheses": [item.to_dict() for item in self._items.values()]},
+                {
+                    "hypotheses": [item.to_dict() for item in self._items.values()],
+                    "history": [item.to_dict() for item in self._history[-5000:]],
+                },
                 ensure_ascii=False,
             ),
         )
@@ -370,23 +380,33 @@ class VerificationLoop:
             "rejected": sum(item.status == "rejected" for item in self._items.values()),
         }
 
+    def _record_outcome(self, item: Hypothesis) -> None:
+        """Добавить неизменяемый исход; новые версии не переписывают историю."""
+        self._history.append(Hypothesis.from_dict(item.to_dict()))
+        del self._history[:-5000]
+
     def resolved(self, *, limit: int = 1000) -> list[dict[str, Any]]:
         """Завершённые проверки по времени: обучающие метки для shadow-критика."""
         self.load()
-        items = [
-            item
-            for item in self._items.values()
-            if item.status in {"confirmed", "rejected"}
-        ]
+        # До появления history в KV были только текущие элементы. Сохраняем
+        # такие legacy-исходы и не дублируем уже журналированные.
+        items = list(self._history)
+        seen = {
+            (item.subject, item.statement, item.status, item.updated_at)
+            for item in items
+        }
+        for item in self._items.values():
+            key = (item.subject, item.statement, item.status, item.updated_at)
+            if item.status in {"confirmed", "rejected"} and key not in seen:
+                items.append(item)
+                seen.add(key)
         items.sort(key=lambda item: item.updated_at)
         return [item.to_dict() for item in items[-max(1, int(limit)) :]]
 
     def outcome_stats(self) -> dict[str, Any]:
         """Качество гипотез по реальным исходам, а не по её уверенности."""
         self.load()
-        resolved = [
-            item for item in self._items.values() if item.status in {"confirmed", "rejected"}
-        ]
+        resolved = [Hypothesis.from_dict(item) for item in self.resolved(limit=5000)]
 
         def summarize(items: list[Hypothesis]) -> dict[str, Any]:
             confirmed = sum(item.status == "confirmed" for item in items)
@@ -500,9 +520,13 @@ class VerificationLoop:
                 if candidate is not None and key == candidate.key:
                     matches_candidate = True
             if corrected and matches_candidate and candidate is not None:
-                candidate.status = "confirmed"
+                # Человек подтвердил новое объяснение, а не исходную догадку.
+                # Для обучения критика это отклонение старого вывода с явной
+                # поправкой, иначе ошибка превращалась бы в пример успеха.
+                candidate.status = "rejected"
+                candidate.resolution = "corrected"
                 candidate.updated_at = time.time()
-                candidate.confidence = 0.9
+                self._record_outcome(candidate)
                 self.save()
                 return {"status": "corrected", "subjects": corrected}
             if corrected:
@@ -524,6 +548,7 @@ class VerificationLoop:
         ):
             return {"status": "none"}
         candidate.status = kind
+        candidate.resolution = kind
         candidate.updated_at = time.time()
         concept = learner.concepts.get(candidate.key)
         if kind == "confirmed":
@@ -539,5 +564,6 @@ class VerificationLoop:
             concept.confidence = min(float(concept.confidence), 0.2)
             concept.sources["rejected"] = concept.sources.get("rejected", 0) + 1
             learner.save()
+        self._record_outcome(candidate)
         self.save()
         return {"status": kind, "subject": candidate.subject}

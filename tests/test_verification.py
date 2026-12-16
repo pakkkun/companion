@@ -244,6 +244,12 @@ def test_correction_replaces_her_guess(db):
     assert concept.confidence == pytest.approx(0.9)
     assert concept.sources["user"] == 1
     assert loop.pending() == []
+    resolved = loop.resolved()
+    assert len(resolved) == 1
+    assert resolved[0]["status"] == "rejected"
+    assert resolved[0]["resolution"] == "corrected"
+    assert loop.outcome_stats()["confirmed"] == 0
+    assert loop.outcome_stats()["rejected"] == 1
 
 
 def test_correction_for_other_topic_does_not_close_pending(db):
@@ -344,6 +350,29 @@ def test_outcome_stats_use_only_real_resolutions(db):
     assert stats["evidence_coverage"] == 0.5
     assert stats["by_origin"]["definition"]["confirmed"] == 1
     assert stats["by_origin"]["free_thought"]["rejected"] == 1
+
+
+def test_new_hypothesis_does_not_erase_previous_outcome_history(db):
+    learner = ConceptLearner(db)
+    loop = VerificationLoop(db)
+    loop.register_statement(subject="Стокгольм", statement="Это синдром.")
+    loop.note_reply("Верно ли, что Стокгольм — это синдром?")
+    loop.resolve("нет", learner)
+    assert loop.outcome_stats()["rejected"] == 1
+
+    loop.register_statement(subject="Стокгольм", statement="Это город.")
+    assert loop.stats()["pending"] == 1
+    assert loop.outcome_stats()["rejected"] == 1
+    loop.note_reply("Верно ли, что Стокгольм — это город?")
+    loop.resolve("да", learner)
+
+    history = loop.resolved()
+    assert len(history) == 2
+    assert [item["status"] for item in history] == ["rejected", "confirmed"]
+    assert loop.outcome_stats()["resolved"] == 2
+    assert loop.outcome_stats()["confirmation_rate"] == 0.5
+    reloaded = VerificationLoop(db)
+    assert len(reloaded.resolved()) == 2
 
 
 def test_self_assessment_waits_for_enough_real_evidence(db):
