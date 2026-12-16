@@ -139,6 +139,26 @@ async def test_rejected_hypothesis_is_reflected_once_and_replaced(db):
     assert VerificationLoop(db).rejected_to_reflect() == []
 
 
+async def test_her_own_inquiry_is_kept_with_the_hypothesis(db):
+    class CuriousRouter(_Router):
+        async def structured(self, role: str, messages, schema=None, params=None):
+            return {
+                "thought": "Холст даёт мне спокойное место для новой пробы.",
+                "verdict": "skip",
+                "place": "",
+                "topic": "свой холст",
+                "basis": [],
+                "confidence": 0.4,
+                "question": "Какой пробой я хочу начать?",
+            }
+
+    loop = _loop(db, CuriousRouter())
+    result = await loop._maybe_think(force=True, around=False)
+    hypothesis = result["learning"]["hypotheses"][0]
+    assert hypothesis["inquiry"] == "Какой пробой я хочу начать?"
+    assert hypothesis["question"] == ""
+
+
 def test_the_thought_context_starts_with_her_world(db):
     """Сначала её проекты, его компьютер — в самом конце."""
     from companion.autonomy.projects import create_project

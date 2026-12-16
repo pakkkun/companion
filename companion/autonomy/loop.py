@@ -1882,6 +1882,7 @@ class AutonomyLoop:
                         statement=str(result.get("thought") or ""),
                         confidence=float(result.get("confidence") or 0.5),
                         evidence=list(result.get("basis") or []),
+                        inquiry=str(result.get("question") or ""),
                     )
                     if statement is not None:
                         hypotheses.append(statement)

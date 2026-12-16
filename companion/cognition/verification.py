@@ -76,6 +76,8 @@ class Hypothesis:
     updated_at: float = 0.0
     attempts: int = 0
     evidence: list[str] = field(default_factory=list)
+    # Вопрос, который возник у неё при размышлении. Он ещё не задан человеку.
+    inquiry: str = ""
     # Гипотеза не равна заданному вопросу. Эти поля связывают короткий ответ
     # с фактической репликой, в которой она его действительно спросила.
     asked_at: float = 0.0
@@ -188,6 +190,7 @@ class VerificationLoop:
         statement: str,
         confidence: float = 0.5,
         evidence: list[str] | None = None,
+        inquiry: str = "",
     ) -> dict[str, Any] | None:
         """Сохранить обычный вывод как гипотезу, не создавая понятия из его слов.
 
@@ -238,6 +241,7 @@ class VerificationLoop:
                 for item in (evidence or [])[:3]
                 if str(item or "").strip()
             ],
+            inquiry=" ".join(str(inquiry or "").split()).strip()[:300],
         )
         self._items[key] = hypothesis
         self.save()
@@ -344,9 +348,13 @@ class VerificationLoop:
         items = self.pending(limit=limit)
         if not items:
             return ""
-        return "Есть догадки, которые я хочу проверить: " + "; ".join(
-            f"{item['subject']} — {item['statement']}" for item in items
-        )
+        parts: list[str] = []
+        for item in items:
+            text = f"{item['subject']} — {item['statement']}"
+            if item.get("inquiry"):
+                text += f" (её собственный вопрос: {item['inquiry']})"
+            parts.append(text)
+        return "Есть догадки, которые я хочу проверить: " + "; ".join(parts)
 
     def stats(self) -> dict[str, int]:
         self.load()

@@ -259,13 +259,16 @@ def test_free_thought_becomes_a_hypothesis_without_polluting_concepts(db):
         statement="Возможно, она имела в виду синдром, а не город.",
         confidence=0.8,
         evidence=["Она сама задала вопрос про Стокгольм"],
+        inquiry="Она имела в виду город или синдром?",
     )
     assert added is not None
     assert added["subject"] == "стокгольм"
     assert added["confidence"] == 0.5
     assert added["evidence"] == ["Она сама задала вопрос про Стокгольм"]
+    assert added["inquiry"] == "Она имела в виду город или синдром?"
     assert learner.concepts == {}
     assert loop.stats()["pending"] == 1
+    assert "Она имела в виду город или синдром?" in loop.summary()
 
 
 def test_confirmed_free_thought_only_then_becomes_knowledge(db):

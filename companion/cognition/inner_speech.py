@@ -49,6 +49,8 @@ def choose_topic(
             f"«{item['statement']}». Её опоры: {evidence}. "
             "Что она приняла за основание и как теперь пересмотреть вывод?"
         )
+        if item.get("inquiry"):
+            context += f" Раньше её собственный вопрос был: {item['inquiry']}."
         return InnerTopic(
             topic=f"Почему её догадка о «{item['subject']}» оказалась неверной?",
             context=context,
