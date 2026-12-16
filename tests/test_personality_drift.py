@@ -180,3 +180,42 @@ def test_canary_completes_without_rollback_when_outcomes_do_not_degrade(tmp_path
         assert core.load(conn).personality.trait("curiosity") == pytest.approx(before + 0.0125)
     finally:
         conn.close()
+
+
+def _loop(conn):
+    from companion.autonomy.loop import AutonomyLoop
+
+    loop = AutonomyLoop.__new__(AutonomyLoop)
+    loop.conn = conn
+    loop.config = load_config()
+    return loop
+
+
+async def test_autonomy_reviews_drift_only_after_new_outcomes(tmp_path: Path):
+    conn = connect(tmp_path / "drift_tick.db")
+    init_db(conn)
+    try:
+        loop = _loop(conn)
+        assert not (await loop._maybe_personality_drift())["checked"]
+        _outcomes(conn, [0.1] * 4)
+        assert (await loop._maybe_personality_drift())["checked"]
+        assert not (await loop._maybe_personality_drift())["checked"]
+    finally:
+        conn.close()
+
+
+async def test_autonomy_rolls_back_canary_without_cli(tmp_path: Path):
+    conn = connect(tmp_path / "drift_tick.db")
+    init_db(conn)
+    try:
+        core = CognitiveCore(load_config().cognition)
+        before = core.load(conn).personality.trait("curiosity")
+        _three_proposals(conn)
+        apply_canary(conn, core, baseline=before, enabled=True)
+        _outcomes(conn, [-0.5] * 8)
+        result = await _loop(conn)._maybe_personality_drift()
+        assert result["checked"]
+        assert result["reviewed"]["degraded"]
+        assert core.load(conn).personality.trait("curiosity") == before
+    finally:
+        conn.close()

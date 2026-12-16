@@ -74,6 +74,8 @@ PLAN_DETAIL_LIMIT = 400
 
 # Когда она последний раз думала сама с собой.
 SELF_THINK_KEY = "solo:last_self_think"
+# Последний номер исхода, на котором пересматривались доказательства дрейфа.
+PERSONALITY_DRIFT_KEY = "cognition:personality_drift_review"
 
 # Как часто повторяются прочие поводы: двинула проект, нечем заняться.
 LIFE_PROGRESS_COOLDOWN = 60.0
@@ -1142,6 +1144,54 @@ class AutonomyLoop:
                 lines.append("  последнее сделанное: " + " / ".join(tail))
         return "\n".join(lines)
 
+    async def _maybe_personality_drift(self) -> dict[str, Any]:
+        """Пересмотреть дрейф только на новых исходах, без ручного CLI."""
+        try:
+            from ..cognition.outcomes import stats as journal_stats
+
+            outcomes = int(journal_stats(self.conn)["outcomes"])
+            previous = int(float(await get_kv_async(self.conn, PERSONALITY_DRIFT_KEY, "0")))
+            if outcomes - previous < 4:
+                return {"checked": False, "reason": "пока мало новых исходов"}
+            from ..cognition.core import CognitiveCore
+            from ..cognition.personality_drift import (
+                apply_canary,
+                from_journal,
+                latest,
+                log_proposal,
+                review_canary,
+            )
+
+            core = CognitiveCore(self.config.cognition)
+            reviewed = review_canary(self.conn, core)
+            baseline = float(self.config.cognition.personality_traits.get("curiosity", 0.6))
+            current = core.load(self.conn).personality.trait("curiosity", baseline)
+            proposal = from_journal(self.conn, current=current, baseline=baseline)
+            logged = False
+            if proposal is not None:
+                existing = latest(self.conn)
+                old_count = int(
+                    ((existing or {}).get("evidence") or {}).get("decision_count") or -1
+                )
+                if proposal.evidence["decision_count"] != old_count:
+                    log_proposal(self.conn, proposal)
+                    logged = True
+            applied: dict[str, Any] = {"applied": False}
+            if self.config.cognition.personality_drift_apply_enabled:
+                applied = apply_canary(
+                    self.conn, core, baseline=baseline, enabled=True
+                )
+            await set_kv_async(self.conn, PERSONALITY_DRIFT_KEY, str(outcomes))
+            return {
+                "checked": True,
+                "reviewed": reviewed,
+                "proposed": logged,
+                "applied": applied,
+            }
+        except Exception as exc:  # noqa: BLE001 - самоизменение не должно ломать тик
+            log.info("Пересмотр дрейфа не удался (%s): %s", type(exc).__name__, exc)
+            return {"checked": False, "reason": "ошибка пересмотра дрейфа"}
+
     async def tick(self, *, force: bool = False) -> dict[str, Any]:
         """Один шаг автономии. Возвращает, что произошло."""
         result: dict[str, Any] = {"acted": False, "reason": ""}
@@ -1161,11 +1211,13 @@ class AutonomyLoop:
         # Мысль про себя — отдельным шагом: она не мешает ни разговору,
         # ни инициативе, ни бюджету дел.
         thought = await self._maybe_think(force=force, around=around)
+        drift = await self._maybe_personality_drift()
 
         lifecycle = {
             **self.lifecycle.tick(around=around),
             "wrote_first": wrote,
             "thought": thought.get("thought", False),
+            "personality_drift": drift,
         }
 
         paused = self._tick_pause(lifecycle, force=force, around=around)
