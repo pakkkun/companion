@@ -50,6 +50,9 @@ def test_inner_speech_has_a_local_fallback_without_an_external_key():
     dialog = cfg.role_models()["dialog"]
     assert dialog["fallbacks"][-1] == "local-dialog"
     assert dialog["timeouts_ms"]["local-dialog"] > dialog["timeout_ms"]
+    autonomy = cfg.role_models()["autonomy"]
+    assert autonomy["fallbacks"][-1] == "local-dialog"
+    assert cfg.model_alias("local-dialog")["caps"]["json_schema"] is True
 
 
 def test_privacy_switch_allows_recorded_trial_models():

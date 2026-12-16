@@ -51,6 +51,32 @@ def test_validate_json_rejects_garbage():
         validate_json("просто текст без json", SCHEMA)
 
 
+async def test_json_schema_capability_enables_guided_structured_output():
+    class CaptureClient(OpenAICompatClient):
+        async def complete(self, messages, params=None):
+            self.captured = params
+            return '{"mood": "спокойно", "intensity": 0.2}'
+
+    spec = ModelSpec("local", "id", "openai_chat", "zero_retention", "http://local", {"json_schema": True})
+    client = CaptureClient(spec, "key")
+    result = await client.structured([], SCHEMA, retries=0)
+    assert result["mood"] == "спокойно"
+    assert client.captured["response_format"]["type"] == "json_schema"
+    assert client.captured["response_format"]["json_schema"]["schema"] == SCHEMA
+
+
+async def test_without_json_schema_capability_response_format_is_removed():
+    class CaptureClient(OpenAICompatClient):
+        async def complete(self, messages, params=None):
+            self.captured = params
+            return '{"mood": "спокойно", "intensity": 0.2}'
+
+    spec = ModelSpec("remote", "id", "openai_chat", "standard", "https://x", {})
+    client = CaptureClient(spec, "key")
+    await client.structured([], SCHEMA, {"response_format": {"type": "json_object"}}, retries=0)
+    assert "response_format" not in client.captured
+
+
 def test_spec_safety_flags():
     safe = ModelSpec("a", "id-a", "openai_chat", "zero_retention", "https://x", {})
     unsafe = ModelSpec("b", "id-b", "openai_chat", "standard", "https://x", {})

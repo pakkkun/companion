@@ -425,7 +425,20 @@ class OpenAICompatClient(BaseClient):
         """Та же схема-в-промпт, но без попытки включить json_schema у провайдера:
         у бесплатных тарифов она либо не поддержана, либо молча ломает ответ."""
         params = dict(params or {})
-        params.pop("response_format", None)
+        if self.spec.caps.get("json_schema"):
+            # Локальный llama.cpp умеет guided JSON. Внешние free-tier шлюзы
+            # по-прежнему получают схему только текстом: там response_format
+            # либо не поддержан, либо молча ломает ответ.
+            params["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "structured_response",
+                    "strict": True,
+                    "schema": schema,
+                },
+            }
+        else:
+            params.pop("response_format", None)
         return await super().structured(messages, schema, params, retries=retries)
 
 
