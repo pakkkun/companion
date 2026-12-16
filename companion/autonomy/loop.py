@@ -1849,6 +1849,17 @@ class AutonomyLoop:
             return {"thought": False, "reason": "модель не ответила"}
         if not result.get("ok"):
             return {"thought": False, "reason": str(result.get("reason") or "не получилось")}
+        # Мысль возвращается в обучение: её собственные выводы становятся
+        # её понятиями (source="self"), а не фактами от человека.
+        try:
+            from ..cognition.concepts import ConceptLearner
+            from ..cognition.inner_speech import digest_thought
+
+            digest_thought(
+                self.conn, ConceptLearner(self.conn), str(result.get("thought") or "")
+            )
+        except Exception as exc:  # noqa: BLE001 - мысль не должна ломать тик
+            log.debug("автономия: не переварила мысль: %s", exc)
         await set_kv_async(self.conn, SELF_THINK_KEY, str(time.time()))
         log.info("Автономия: подумала про себя — %s", str(result.get("thought", ""))[:120])
         return {"thought": True, **result}
@@ -1899,6 +1910,28 @@ class AutonomyLoop:
         last = last_thought(self.conn)
         if last:
             parts.append(f"Ты уже думала: {str(last.get('text') or '')[:200]}")
+        # Её собственная тема: то, что её тянет узнать, понятие без смысла
+        # или недавнее действие с плохим исходом. Ничего не навязываем:
+        # если такой темы нет, думать не о чем.
+        try:
+            from ..cognition.concepts import ConceptLearner
+            from ..cognition.core import CognitiveCore
+            from ..cognition.inner_speech import choose_topic
+
+            learner = ConceptLearner(self.conn)
+            inner = choose_topic(
+                self.conn,
+                core=CognitiveCore(self.config.cognition),
+                learner=learner,
+            )
+            if inner is not None:
+                parts.insert(0, inner.context)
+                return inner.topic, "; ".join(parts)
+            learned = learner.summary()
+            if learned:
+                parts.append(learned)
+        except Exception as exc:  # noqa: BLE001 - её опыт не должен ломать мысль
+            log.debug("автономия: не выбрала тему из опыта: %s", exc)
         return "", "; ".join(parts)
 
     async def _maybe_write_first(self, *, force: bool = False, around: bool = True) -> dict[str, Any]:
