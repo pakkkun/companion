@@ -767,11 +767,13 @@ class Dialogue:
         """Её состояние, её понятия, её ожидание и её выводы из опыта."""
         from .cognition.consolidation import summary as consolidation_summary
 
+        verification = VerificationLoop(self.conn)
         parts = [
             self._cognitive_line(),
             self._consequence_hint(),
             consolidation_summary(self.conn),
-            VerificationLoop(self.conn).summary(),
+            verification.summary(),
+            verification.self_assessment(),
         ]
         return "\n".join(part for part in parts if part)
 

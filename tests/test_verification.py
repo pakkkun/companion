@@ -162,6 +162,24 @@ def test_open_question_does_not_authorize_a_boolean_answer(db):
     assert loop.resolve("да", learner) == {"status": "none"}
 
 
+def test_one_yes_cannot_confirm_two_awaiting_hypotheses(db):
+    learner = ConceptLearner(db)
+    loop = VerificationLoop(db)
+    loop.register_statement(subject="Сарказм", statement="Это похвала.")
+    loop.register_statement(subject="Стокгольм", statement="Это синдром.")
+    asked = loop.note_reply(
+        "Верно ли, что сарказм — это похвала, а Стокгольм — это синдром?",
+        channel="web",
+        chat_id="c1",
+    )
+    assert len(asked) == 2
+    assert loop.resolve("да", learner, channel="web", chat_id="c1") == {
+        "status": "none"
+    }
+    assert loop.stats()["pending"] == 2
+    assert loop.stats()["confirmed"] == 0
+
+
 def test_short_answer_must_be_in_the_same_conversation(db):
     learner = ConceptLearner(db)
     _self_concept(learner)
@@ -326,6 +344,27 @@ def test_outcome_stats_use_only_real_resolutions(db):
     assert stats["evidence_coverage"] == 0.5
     assert stats["by_origin"]["definition"]["confirmed"] == 1
     assert stats["by_origin"]["free_thought"]["rejected"] == 1
+
+
+def test_self_assessment_waits_for_enough_real_evidence(db):
+    learner = ConceptLearner(db)
+    loop = VerificationLoop(db)
+    outcomes = ["confirmed", "rejected", "confirmed", "rejected"]
+    for index, expected in enumerate(outcomes):
+        subject = f"Предмет{index}"
+        loop.register_statement(
+            subject=subject,
+            statement=f"Вывод {index}",
+            evidence=["опора"] if index % 2 == 0 else [],
+        )
+        loop.note_reply(f"Верно ли, что {subject} — это вывод {index}?")
+        loop.resolve("да" if expected == "confirmed" else "нет", learner)
+        if index == 1:
+            assert loop.self_assessment() == ""
+    text = loop.self_assessment()
+    assert "подтверждено 2 из 4" in text
+    assert "свободные выводы: 2/4" in text
+    assert "с опорами: 50%" in text
 
 
 def test_verification_survives_reload(db):

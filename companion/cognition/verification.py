@@ -418,19 +418,49 @@ class VerificationLoop:
             },
         }
 
-    def _candidate(self, text: str) -> Hypothesis | None:
+    def self_assessment(self, *, min_resolved: int = 4) -> str:
+        """Самомодель из подтверждений, без самооценки и готовых решений."""
+        outcomes = self.outcome_stats()
+        if outcomes["resolved"] < max(1, int(min_resolved)):
+            return ""
+        parts = [
+            "По прошлым проверкам моих догадок: "
+            f"подтверждено {outcomes['confirmed']} из {outcomes['resolved']}"
+        ]
+        origin_parts: list[str] = []
+        labels = {"definition": "определения", "free_thought": "свободные выводы"}
+        for origin, item in outcomes["by_origin"].items():
+            if item["resolved"] >= 2:
+                origin_parts.append(
+                    f"{labels.get(origin, origin)}: {item['confirmed']}/{item['resolved']}"
+                )
+        if origin_parts:
+            parts.append("; ".join(origin_parts))
+        parts.append(f"с опорами: {outcomes['evidence_coverage']:.0%}")
+        return ". ".join(parts) + "."
+
+    def _candidate(
+        self, text: str, *, channel: str = "", chat_id: str = ""
+    ) -> Hypothesis | None:
         pending = [item for item in self._items.values() if item.status == "pending"]
         if not pending:
             return None
         mentioned = [item for item in pending if self._mentioned(item, text)]
         if mentioned:
             return max(mentioned, key=lambda item: item.updated_at)
-        # Без явного предмета подходит только последняя реально заданная
-        # гипотеза. Случайная незаданная догадка не выбирается по свежести.
+        # Без явного предмета подходит ровно одна ожидающая гипотеза в этом
+        # разговоре. Несколько вопросов + «да» неоднозначны: угадывать нельзя.
         awaiting = [item for item in pending if item.asked_at > 0]
-        if not awaiting:
+        if channel:
+            awaiting = [
+                item
+                for item in awaiting
+                if not item.channel
+                or (item.channel == channel and item.chat_id == chat_id)
+            ]
+        if len(awaiting) != 1:
             return None
-        return max(awaiting, key=lambda item: item.asked_at)
+        return awaiting[0]
 
     @staticmethod
     def _answer_kind(text: str) -> str:
@@ -454,7 +484,7 @@ class VerificationLoop:
         """Принять его ответ на догадку. Молчание/другая тема ничего не меняют."""
         self.load()
         learner.load()
-        candidate = self._candidate(text)
+        candidate = self._candidate(text, channel=channel, chat_id=chat_id)
         # Поправка важнее «нет»: человек не просто отверг, а объяснил сам.
         # Явное новое объяснение принимается и если подходящей гипотезы не было.
         from .inner_speech import extract_definitions
