@@ -119,6 +119,26 @@ async def test_unfixed_echo_does_not_reenter_concept_learning(db):
     assert len(ConceptLearner(db).concepts) == before
 
 
+async def test_rejected_hypothesis_is_reflected_once_and_replaced(db):
+    from companion.cognition.concepts import ConceptLearner
+    from companion.cognition.verification import VerificationLoop
+
+    learner = ConceptLearner(db)
+    verification = VerificationLoop(db)
+    verification.register_statement(subject="Сарказм", statement="Это похвала.")
+    verification.note_reply("Верно ли, что сарказм — это похвала?")
+    verification.resolve("нет", learner)
+    loop = _loop(db, _Router())
+    topic, context = loop._think_topic()
+    assert loop._active_inner_topic.source == "verification"
+    assert "отклонена" in context
+    result = await loop._maybe_think(force=True, around=False)
+    assert result["ok"] is True
+    # Новый вывод о том же предмете занял место старого отклонения: следующий
+    # тик не обязан бесконечно возвращаться к одной и той же ошибке.
+    assert VerificationLoop(db).rejected_to_reflect() == []
+
+
 def test_the_thought_context_starts_with_her_world(db):
     """Сначала её проекты, его компьютер — в самом конце."""
     from companion.autonomy.projects import create_project

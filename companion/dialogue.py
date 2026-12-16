@@ -670,9 +670,39 @@ class Dialogue:
     ) -> dict[str, Any]:
         """Проверить, не ответил ли он на её собственную догадку."""
         try:
-            return VerificationLoop(conn).resolve(
+            result = VerificationLoop(conn).resolve(
                 text, self.concepts, channel=channel, chat_id=chat_id
             )
+            status = str(result.get("status") or "none")
+            subjects = [str(item) for item in result.get("subjects") or ()]
+            if result.get("subject"):
+                subjects.append(str(result["subject"]))
+            if status in {"confirmed", "corrected"}:
+                # Подтверждение — реальный ответ на её вопрос: оно отпускает
+                # рабочую память и любопытство, а не только правит определение.
+                for subject in subjects:
+                    for item in self.concepts.questions(
+                        limit=1000, unanswered_only=False
+                    ):
+                        if item["subject"].casefold() == subject.casefold():
+                            self.cognition.resolve_unresolved(conn, item["text"])
+                self.cognition.update_curiosity(
+                    conn,
+                    pull=self.concepts.pull(),
+                    answered=max(1, len(subjects)),
+                    now=time.time(),
+                )
+            elif status == "rejected" and subjects:
+                # Ошибка — новый внутренний повод для переосмысления, а не
+                # внешняя команда немедленно задать следующий вопрос.
+                subject = subjects[0]
+                self.cognition.add_unresolved(
+                    conn, f"Почему догадка о «{subject}» оказалась неверной?"
+                )
+                self.cognition.update_curiosity(
+                    conn, pull=max(0.65, self.concepts.pull()), now=time.time()
+                )
+            return result
         except Exception as exc:  # noqa: BLE001 - проверка не должна ломать ход
             log.debug("диалог: не проверила догадку: %s", exc)
             return {"status": "none"}
@@ -700,7 +730,9 @@ class Dialogue:
             text = question["text"] if question else f"Что такое «{subject}»?"
             self.cognition.add_unresolved(self.conn, text)
         for subject in closed:
-            for item in self.concepts.open_questions():
+            # open_questions уже исключает отвеченные: искать закрытый вопрос
+            # там означало никогда не снять его с рабочей памяти.
+            for item in self.concepts.questions(limit=1000, unanswered_only=False):
                 if item["subject"] == subject:
                     self.cognition.resolve_unresolved(self.conn, item["text"])
         pull = self.concepts.pull()

@@ -82,6 +82,9 @@ class Hypothesis:
     question: str = ""
     channel: str = ""
     chat_id: str = ""
+    # Отклонённая догадка должна один раз стать материалом переосмысления,
+    # а не бесконечно выбираться как самая свежая ошибка.
+    reflected_at: float = 0.0
 
     @property
     def key(self) -> str:
@@ -200,14 +203,19 @@ class VerificationLoop:
         subject_words = clean_subject.split()
         if subject_words[0].casefold() in {"что", "как", "почему", "зачем"}:
             # Тема может быть вопросом «Что такое Стокгольм в контексте…».
-            # Предмет — первое содержательное слово после вопросительной
+            # Если предмет выделен кавычками, он точнее любого эвристического
+            # выбора из остальных слов вопроса.
+            quoted = re.search(r"[«\"]([^»\"]{1,80})[»\"]", clean_subject)
+            # Иначе предмет — первое содержательное слово после вопросительной
             # конструкции, а не вся тема и не случайный хвост про контекст.
             content = [
                 token
                 for token in _tokens(clean_subject)
                 if token not in {"так", "значит"}
             ]
-            if content:
+            if quoted:
+                clean_subject = quoted.group(1).strip()
+            elif content:
                 clean_subject = content[0]
         key = _stem(_normalize(clean_subject).split()[-1])
         if not key:
@@ -308,6 +316,28 @@ class VerificationLoop:
     def awaiting(self, *, limit: int = 5) -> list[dict[str, Any]]:
         """Только те догадки, на вопрос о которых ещё не получен ответ."""
         return [item for item in self.pending(limit=limit) if item["asked_at"] > 0]
+
+    def rejected_to_reflect(self, *, limit: int = 1) -> list[dict[str, Any]]:
+        """Новые отклонения, которые она ещё не переосмыслила."""
+        self.load()
+        items = [
+            item
+            for item in self._items.values()
+            if item.status == "rejected" and item.reflected_at <= 0
+        ]
+        items.sort(key=lambda item: item.updated_at, reverse=True)
+        return [item.to_dict() for item in items[: max(1, int(limit))]]
+
+    def mark_reflected(self, subject: str) -> bool:
+        """Отметить переосмысление, не стирая сам факт прошлой ошибки."""
+        self.load()
+        key = _stem(_normalize(subject).split()[-1]) if subject else ""
+        item = self._items.get(key)
+        if item is None or item.status != "rejected":
+            return False
+        item.reflected_at = time.time()
+        self.save()
+        return True
 
     def summary(self, *, limit: int = 2) -> str:
         """Показать её сомнения, не превращая их в инструкцию."""

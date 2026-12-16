@@ -1888,9 +1888,26 @@ class AutonomyLoop:
                 result["learning"] = {**learned, "hypotheses": hypotheses}
         except Exception as exc:  # noqa: BLE001 - мысль не должна ломать тик
             log.debug("автономия: не переварила мысль: %s", exc)
+        self._mark_inner_reflection(result)
         await set_kv_async(self.conn, SELF_THINK_KEY, str(time.time()))
         log.info("Автономия: подумала про себя — %s", str(result.get("thought", ""))[:120])
         return {"thought": True, **result}
+
+    def _mark_inner_reflection(self, result: dict[str, Any]) -> None:
+        """Не дать одной отклонённой догадке стать бесконечным циклом."""
+        active_topic = getattr(self, "_active_inner_topic", None)
+        if (
+            active_topic is None
+            or active_topic.source != "verification"
+            or not result.get("learnable", True)
+        ):
+            return
+        try:
+            from ..cognition.verification import VerificationLoop
+
+            VerificationLoop(self.conn).mark_reflected(active_topic.reference)
+        except Exception as exc:  # noqa: BLE001 - отметка не должна ломать тик
+            log.debug("автономия: не отметила переосмысление: %s", exc)
 
     def _think_topic(self) -> tuple[str, str]:
         """О чём ей думать и что она об этом знает.
@@ -1902,6 +1919,7 @@ class AutonomyLoop:
         from ..autonomy.projects import list_projects
         from ..memory.knowledge import list_records
 
+        self._active_inner_topic = None
         parts: list[str] = []
         # Сначала её мир: проекты, заметки, дела. То, что он делает, — фон в
         # конце: пока оно было первым, каждая мысль сводилась к нему.
@@ -1953,6 +1971,7 @@ class AutonomyLoop:
                 learner=learner,
             )
             if inner is not None:
+                self._active_inner_topic = inner
                 parts.insert(0, inner.context)
                 return inner.topic, "; ".join(parts)
             learned = learner.summary()

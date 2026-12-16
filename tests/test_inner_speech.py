@@ -41,6 +41,23 @@ def test_open_question_becomes_her_topic(db):
     assert "Стокгольм" in topic.topic
 
 
+def test_rejected_hypothesis_becomes_one_reflection_topic(db):
+    from companion.cognition.verification import VerificationLoop
+
+    learner = ConceptLearner(db)
+    verification = VerificationLoop(db)
+    verification.register_statement(subject="Стокгольм", statement="Это синдром.")
+    verification.note_reply("Верно ли, что Стокгольм — это синдром?")
+    verification.resolve("нет", learner)
+    topic = choose_topic(db, core=_core(), learner=learner)
+    assert topic is not None
+    assert topic.source == "verification"
+    assert topic.reference.casefold() == "стокгольм"
+    assert "отклонена" in topic.context
+    assert verification.mark_reflected(topic.reference)
+    assert choose_topic(db, core=_core(), learner=ConceptLearner(db)) is None
+
+
 def test_unnamed_but_frequent_concept_becomes_topic(db):
     learner = ConceptLearner(db, ConceptConfig(question_salience=1.0))
     for _ in range(3):

@@ -28,6 +28,7 @@ class InnerTopic:
     topic: str
     context: str
     source: str
+    reference: str = ""
 
 
 def choose_topic(
@@ -37,6 +38,24 @@ def choose_topic(
     learner: ConceptLearner,
 ) -> InnerTopic | None:
     """Выбрать тему из её состояния. Ничего не навязывать: пусто — значит пусто."""
+    from .verification import VerificationLoop
+
+    rejected = VerificationLoop(conn).rejected_to_reflect(limit=1)
+    if rejected:
+        item = rejected[0]
+        evidence = "; ".join(item.get("evidence") or []) or "опоры не были записаны"
+        context = (
+            f"Её догадка о «{item['subject']}» отклонена: "
+            f"«{item['statement']}». Её опоры: {evidence}. "
+            "Что она приняла за основание и как теперь пересмотреть вывод?"
+        )
+        return InnerTopic(
+            topic=f"Почему её догадка о «{item['subject']}» оказалась неверной?",
+            context=context,
+            source="verification",
+            reference=str(item["subject"]),
+        )
+
     questions = learner.open_questions()
     if questions:
         top = questions[0]
