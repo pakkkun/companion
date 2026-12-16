@@ -357,6 +357,12 @@ def _add_cognition_train_command(sub: Any) -> None:
     )
     p_consolidate.set_defaults(func=_cognition_consolidate)
 
+    p_status = sub.add_parser(
+        "cognition-status",
+        help="что она знает, что её занимает и что она вывела из опыта",
+    )
+    p_status.set_defaults(func=_cognition_status)
+
     p_train = sub.add_parser(
         "cognition-train",
         help="обучить локальный appraisal (энкодер + голова) на своих данных",
@@ -450,6 +456,48 @@ def _cognition_outcomes(args: argparse.Namespace) -> int:
                 f"→ исход {outcome.get('score')}"
                 + ("" if outcome.get("replied") else " (без ответа)")
             )
+    finally:
+        conn.close()
+    return 0
+
+
+def _cognition_status(args: argparse.Namespace) -> int:
+    """Сводка её состояния: понятия, вопросы, решения, схемы, appraisal."""
+    from .cognition.concepts import ConceptLearner
+    from .cognition.consolidation import load_schemas
+    from .cognition.core import CognitiveCore
+    from .cognition.outcomes import stats
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        learner = ConceptLearner(conn)
+        learned = learner.stats()
+        print(
+            f"Понятий: {learned['concepts']} "
+            f"(с объяснением: {learned['named']}), "
+            f"связей: {learned['associations']}"
+        )
+        questions = learner.open_questions()
+        print(f"Что её занимает: {len(questions)} вопросов")
+        for item in questions[:5]:
+            print(f"  — {item['text']} (тянет {item['pull']})")
+        journal = stats(conn)
+        print(
+            f"Решений: {journal['decisions']}, с исходом: {journal['outcomes']}, "
+            f"средний исход: {journal['mean_score']}"
+        )
+        schemas = load_schemas(conn)
+        print(f"Схем последствий: {len(schemas)}")
+        core = CognitiveCore(cfg.cognition)
+        print(core.context_summary(conn))
+        print(
+            "Обученный appraisal: "
+            + ("включён" if cfg.cognition.learned_appraisal_enabled else "выключен (гейт)")
+        )
     finally:
         conn.close()
     return 0
