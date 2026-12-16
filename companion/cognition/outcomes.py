@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 DECISION_KIND = "decision"
@@ -50,6 +50,8 @@ class DecisionRecord:
     curiosity: float = 0.0
     energy: float = 0.0
     ts: float = 0.0
+    # Контрфактики shadow-советника: что ожидалось от других действий.
+    policy: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +68,7 @@ class DecisionRecord:
             "curiosity": round(self.curiosity, 3),
             "energy": round(self.energy, 3),
             "ts": self.ts or time.time(),
+            "policy": self.policy,
         }
 
 

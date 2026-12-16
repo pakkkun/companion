@@ -35,6 +35,7 @@ from .cognition.executive import (
 )
 from .cognition.fast import FastAppraiser
 from .cognition.outcomes import DecisionRecord, link_outcomes, log_decision
+from .cognition.policy import PolicyAdvisor
 from .cognition.verification import VerificationLoop
 from .config import AppConfig
 from .core.bus import DialogueStream
@@ -308,6 +309,8 @@ class _TurnWork:
     decision_action: str = ""
     decision_reason: str = ""
     decision_confidence: float = 0.0
+    # Контрфактики shadow-советника: фактическое решение не переписывается.
+    policy_advice: dict[str, Any] = field(default_factory=dict)
 
 class Dialogue:
     """Один объект на весь сервис: держит личность, состояние и доступ к моделям."""
@@ -348,6 +351,8 @@ class Dialogue:
         # Модель последствий: ленивая, подхватывается при обновлении файла.
         self._consequences: Any = None
         self._consequences_stamp = 0
+        # Shadow-советник: оценивает варианты, но не управляет решением.
+        self.policy = PolicyAdvisor(config.root / config.cognition.consequences_model)
         # Ученик понятий: начинает с нуля и строит картину мира из опыта.
         self.concepts = ConceptLearner(
             conn,
@@ -1744,6 +1749,7 @@ class Dialogue:
                     curiosity=state.affect.curiosity,
                     energy=state.affect.energy,
                     ts=work.now or time.time(),
+                    policy=work.policy_advice,
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - журнал не должен ломать ход
@@ -2010,16 +2016,31 @@ class Dialogue:
         if self.config.cognition.executive_enabled:
             # Исполнительный контроль решает поведение по состоянию, а не по
             # одному промпту. Его решение — типизированное и проверяемое.
+            cognitive_state = await run_db(self.cognition.load, self.conn)
             decision = self.executive.decide(
                 work.user_text,
                 appraisal=appraisal,
-                cognitive_state=await run_db(self.cognition.load, self.conn),
+                cognitive_state=cognitive_state,
                 may_silence=may_silence,
                 addressed=bool(mention),
             )
             work.decision_action = decision.action
             work.decision_reason = decision.reason
             work.decision_confidence = decision.confidence
+            # Советник оценивает альтернативы для журнала, но фактическое
+            # решение исполнительного контроля остаётся прежним.
+            advice = self.policy.advise(
+                {
+                    "label": appraisal.label,
+                    "significance": appraisal.significance,
+                    "trust": cognitive_state.relationship.trust,
+                    "curiosity": cognitive_state.affect.curiosity,
+                    "energy": cognitive_state.affect.energy,
+                    "confidence": decision.confidence,
+                },
+                current_action=decision.action,
+            )
+            work.policy_advice = advice.to_dict() if advice is not None else {}
             if decision.action == ACTION_REMEMBER and not may_silence:
                 # Прямая просьба «запомни» выполняется сразу и без модели:
                 # это дешёвое и однозначное действие.

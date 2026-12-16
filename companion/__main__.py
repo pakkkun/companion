@@ -502,6 +502,17 @@ def _cognition_status(args: argparse.Namespace) -> int:
         )
         core = CognitiveCore(cfg.cognition)
         print(core.context_summary(conn))
+        from .cognition.consequences import load_metrics
+
+        consequence_metrics = load_metrics(cfg.root / cfg.cognition.consequences_model)
+        print(
+            "Модель последствий: "
+            + (
+                "готова (можно оценивать варианты)"
+                if consequence_metrics.get("improved")
+                else "нет подтверждённого улучшения"
+            )
+        )
         print(
             "Обученный appraisal: "
             + ("включён" if cfg.cognition.learned_appraisal_enabled else "выключен (гейт)")
