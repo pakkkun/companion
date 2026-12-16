@@ -76,6 +76,12 @@ class Hypothesis:
     updated_at: float = 0.0
     attempts: int = 0
     evidence: list[str] = field(default_factory=list)
+    # Гипотеза не равна заданному вопросу. Эти поля связывают короткий ответ
+    # с фактической репликой, в которой она его действительно спросила.
+    asked_at: float = 0.0
+    question: str = ""
+    channel: str = ""
+    chat_id: str = ""
 
     @property
     def key(self) -> str:
@@ -229,11 +235,79 @@ class VerificationLoop:
         self.save()
         return hypothesis.to_dict()
 
+    @staticmethod
+    def _mentioned(item: Hypothesis, text: str) -> bool:
+        plain = re.sub(r"[^\w\s-]", " ", _normalize(text))
+        normalized = f" {' '.join(plain.split())} "
+        if item.key and f" {item.key} " in normalized:
+            return True
+        statement_words = set(_tokens(item.statement))
+        reply_words = set(_tokens(text))
+        # Длинная свободная мысль может быть перефразирована в вопросе.
+        # Одного общего слова мало, нужен заметный словарный след.
+        return (
+            len(statement_words) >= 2
+            and len(statement_words & reply_words) >= 2
+            and len(statement_words & reply_words) / len(statement_words) >= 0.3
+        )
+
+    @staticmethod
+    def _is_binary_question(text: str) -> bool:
+        """Можно ли на этот вопрос содержательно ответить просто «да/нет»."""
+        normalized = _normalize(text).strip(" ?！？!.,;:")
+        normalized = re.sub(r"[^\w\s-]", " ", normalized)
+        normalized = " ".join(normalized.split())
+        if re.search(r"\bверно\b|\bправда\b|\bправильно\b|\bтак\s+ли\b", normalized):
+            return True
+        if re.search(r"\bли\b", normalized):
+            return True
+        # «Что такое X?» запрашивает объяснение, а не подтверждение уже
+        # сформулированной догадки; «да» здесь не имеет проверяющего смысла.
+        return bool(
+            re.match(
+                r"^(?:я\s+права|ты\s+(?:считаешь|думаешь|согласен)|это\b)",
+                normalized,
+            )
+        )
+
+    def note_reply(
+        self, text: str, *, channel: str = "", chat_id: str = ""
+    ) -> list[dict[str, Any]]:
+        """Запомнить, какую гипотезу она действительно спросила вслух.
+
+        Метод не решает, что пора спрашивать: он вызывается уже после её
+        собственной реплики. Без знака вопроса и связи с предметом никакого
+        ожидания ответа не возникает.
+        """
+        self.load()
+        clean = " ".join(str(text or "").split()).strip()
+        if ("?" not in clean and "？" not in clean) or not self._is_binary_question(clean):
+            return []
+        now = time.time()
+        asked: list[dict[str, Any]] = []
+        for item in self._items.values():
+            if item.status != "pending" or not self._mentioned(item, clean):
+                continue
+            item.asked_at = now
+            item.updated_at = now
+            item.question = clean[:500]
+            item.channel = channel
+            item.chat_id = chat_id
+            item.attempts += 1
+            asked.append(item.to_dict())
+        if asked:
+            self.save()
+        return asked
+
     def pending(self, *, limit: int = 5) -> list[dict[str, Any]]:
         self.load()
         items = [item for item in self._items.values() if item.status == "pending"]
         items.sort(key=lambda item: item.updated_at, reverse=True)
         return [item.to_dict() for item in items[: max(1, int(limit))]]
+
+    def awaiting(self, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Только те догадки, на вопрос о которых ещё не получен ответ."""
+        return [item for item in self.pending(limit=limit) if item["asked_at"] > 0]
 
     def summary(self, *, limit: int = 2) -> str:
         """Показать её сомнения, не превращая их в инструкцию."""
@@ -248,6 +322,10 @@ class VerificationLoop:
         self.load()
         return {
             "pending": sum(item.status == "pending" for item in self._items.values()),
+            "awaiting": sum(
+                item.status == "pending" and item.asked_at > 0
+                for item in self._items.values()
+            ),
             "confirmed": sum(item.status == "confirmed" for item in self._items.values()),
             "rejected": sum(item.status == "rejected" for item in self._items.values()),
         }
@@ -256,15 +334,15 @@ class VerificationLoop:
         pending = [item for item in self._items.values() if item.status == "pending"]
         if not pending:
             return None
-        normalized = f" {_normalize(text)} "
-        mentioned = [
-            item
-            for item in pending
-            if item.key and f" {item.key} " in normalized
-        ]
+        mentioned = [item for item in pending if self._mentioned(item, text)]
         if mentioned:
             return max(mentioned, key=lambda item: item.updated_at)
-        return max(pending, key=lambda item: item.updated_at)
+        # Без явного предмета подходит только последняя реально заданная
+        # гипотеза. Случайная незаданная догадка не выбирается по свежести.
+        awaiting = [item for item in pending if item.asked_at > 0]
+        if not awaiting:
+            return None
+        return max(awaiting, key=lambda item: item.asked_at)
 
     @staticmethod
     def _answer_kind(text: str) -> str:
@@ -277,14 +355,20 @@ class VerificationLoop:
             return "rejected"
         return ""
 
-    def resolve(self, text: str, learner: ConceptLearner) -> dict[str, Any]:
+    def resolve(
+        self,
+        text: str,
+        learner: ConceptLearner,
+        *,
+        channel: str = "",
+        chat_id: str = "",
+    ) -> dict[str, Any]:
         """Принять его ответ на догадку. Молчание/другая тема ничего не меняют."""
         self.load()
         learner.load()
         candidate = self._candidate(text)
-        if candidate is None:
-            return {"status": "none"}
         # Поправка важнее «нет»: человек не просто отверг, а объяснил сам.
+        # Явное новое объяснение принимается и если подходящей гипотезы не было.
         from .inner_speech import extract_definitions
 
         corrections = extract_definitions(str(text or ""))
@@ -295,9 +379,9 @@ class VerificationLoop:
                 if learner.teach(subject, definition, source="user", confidence=0.9):
                     corrected.append(subject)
                 key = _stem(_normalize(subject).split()[-1])
-                if key == candidate.key:
+                if candidate is not None and key == candidate.key:
                     matches_candidate = True
-            if corrected and matches_candidate:
+            if corrected and matches_candidate and candidate is not None:
                 candidate.status = "confirmed"
                 candidate.updated_at = time.time()
                 candidate.confidence = 0.9
@@ -306,12 +390,23 @@ class VerificationLoop:
             if corrected:
                 # Это объяснение другой темы, а не ответ на текущую догадку.
                 return {"status": "corrected_other", "subjects": corrected}
+        if candidate is None:
+            return {"status": "none"}
         kind = self._answer_kind(text)
         if not kind:
             return {"status": "none"}
+        # «Да» имеет смысл только после её фактического вопроса и в том же
+        # разговоре. Явная поправка выше не ограничивается этим правилом.
+        if candidate.asked_at <= 0:
+            return {"status": "none"}
+        if (
+            channel
+            and candidate.channel
+            and (channel != candidate.channel or chat_id != candidate.chat_id)
+        ):
+            return {"status": "none"}
         candidate.status = kind
         candidate.updated_at = time.time()
-        candidate.attempts += 1
         concept = learner.concepts.get(candidate.key)
         if kind == "confirmed":
             # Подтверждена может быть и свободная гипотеза, для которой понятия

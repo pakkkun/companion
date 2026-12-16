@@ -665,10 +665,14 @@ class Dialogue:
         """
         return self.concepts.observe(**kwargs)
 
-    def _verify_reply(self, conn: Any, text: str) -> dict[str, Any]:
+    def _verify_reply(
+        self, conn: Any, text: str, channel: str = "", chat_id: str = ""
+    ) -> dict[str, Any]:
         """Проверить, не ответил ли он на её собственную догадку."""
         try:
-            return VerificationLoop(conn).resolve(text, self.concepts)
+            return VerificationLoop(conn).resolve(
+                text, self.concepts, channel=channel, chat_id=chat_id
+            )
         except Exception as exc:  # noqa: BLE001 - проверка не должна ломать ход
             log.debug("диалог: не проверила догадку: %s", exc)
             return {"status": "none"}
@@ -1763,6 +1767,12 @@ class Dialogue:
                     policy=work.policy_advice,
                 ),
             )
+            if work.text.strip() and self.config.cognition.concepts_enabled:
+                # Не побуждаем её спросить: лишь замечаем, какую из её
+                # собственных догадок она уже вынесла в разговор.
+                VerificationLoop(conn).note_reply(
+                    work.text, channel=work.channel, chat_id=work.chat_id
+                )
             if work.speech_candidates:
                 log_generation(
                     conn,
@@ -1976,7 +1986,13 @@ class Dialogue:
         # Если он отвечает на её догадку, сначала фиксируем его вердикт:
         # подтверждение делает её знанием, поправка заменяет её определение.
         if self.config.cognition.concepts_enabled:
-            await run_db(self._verify_reply, self.conn, text=work.user_text)
+            await run_db(
+                self._verify_reply,
+                self.conn,
+                text=work.user_text,
+                channel=work.channel,
+                chat_id=work.chat_id,
+            )
         # Прошлое её решение получает исход: его текущая реплика — это отклик
         # на то, что она сделала в предыдущем ходе.
         await run_db(

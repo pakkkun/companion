@@ -28,6 +28,13 @@ def _self_concept(learner: ConceptLearner) -> None:
     )
 
 
+def _ask(loop: VerificationLoop, subject: str = "Сарказм") -> None:
+    asked = loop.note_reply(
+        f"Верно ли я понимаю, что такое {subject}?", channel="web", chat_id="c1"
+    )
+    assert asked
+
+
 def test_only_own_guesses_become_pending(db):
     learner = ConceptLearner(db)
     _self_concept(learner)
@@ -49,12 +56,87 @@ def test_user_mention_does_not_confirm_her_later_definition(db):
     assert added[0]["evidence"] == ["Он переехал"]
 
 
+def test_dialogue_marks_the_hypothesis_she_actually_asked(db):
+    from companion.config import load_config
+    from companion.dialogue import Dialogue, _TurnWork
+
+    dialogue = Dialogue(load_config(), db, None)  # type: ignore[arg-type]
+    dialogue.concepts.teach("Сарказм", "шутка наоборот", source="self", confidence=0.5)
+    VerificationLoop(db).register(dialogue.concepts)
+    work = _TurnWork(
+        channel="web",
+        chat_id="c1",
+        user_text="расскажи",
+        text="Верно ли, что сарказм — это шутка наоборот?",
+    )
+    dialogue._log_turn_decision(db, work)
+    awaiting = VerificationLoop(db).awaiting()
+    assert len(awaiting) == 1
+    assert awaiting[0]["channel"] == "web"
+    assert awaiting[0]["chat_id"] == "c1"
+
+
+def test_unasked_hypothesis_is_not_confirmed_by_random_yes(db):
+    learner = ConceptLearner(db)
+    _self_concept(learner)
+    loop = VerificationLoop(db)
+    loop.register(learner)
+    assert loop.resolve("да, верно", learner) == {"status": "none"}
+    assert learner.concepts["сарказм"].confidence == pytest.approx(0.5)
+    assert loop.awaiting() == []
+
+
+def test_statement_without_question_does_not_create_expectation(db):
+    learner = ConceptLearner(db)
+    _self_concept(learner)
+    loop = VerificationLoop(db)
+    loop.register(learner)
+    assert loop.note_reply("Я думаю о сарказме.") == []
+    assert loop.resolve("да", learner) == {"status": "none"}
+
+
+def test_open_question_does_not_authorize_a_boolean_answer(db):
+    learner = ConceptLearner(db)
+    _self_concept(learner)
+    loop = VerificationLoop(db)
+    loop.register(learner)
+    assert loop.note_reply("Что такое сарказм?") == []
+    assert loop.awaiting() == []
+    assert loop.resolve("да", learner) == {"status": "none"}
+
+
+def test_short_answer_must_be_in_the_same_conversation(db):
+    learner = ConceptLearner(db)
+    _self_concept(learner)
+    loop = VerificationLoop(db)
+    loop.register(learner)
+    _ask(loop)
+    assert loop.resolve("да", learner, channel="discord", chat_id="c1") == {
+        "status": "none"
+    }
+    assert loop.stats()["pending"] == 1
+    assert loop.resolve("да", learner, channel="web", chat_id="c1")["status"] == "confirmed"
+
+
+def test_new_statement_must_be_asked_again(db):
+    learner = ConceptLearner(db)
+    loop = VerificationLoop(db)
+    first = loop.register_statement(subject="Стокгольм", statement="Это город.")
+    assert first is not None
+    _ask(loop, "Стокгольм")
+    second = loop.register_statement(subject="Стокгольм", statement="Это синдром.")
+    assert second is not None
+    assert second["asked_at"] == 0
+    assert loop.resolve("да", learner) == {"status": "none"}
+
+
 def test_confirmation_turns_guess_into_knowledge(db):
     learner = ConceptLearner(db)
     _self_concept(learner)
     loop = VerificationLoop(db)
     loop.register(learner)
-    result = loop.resolve("да, верно", learner)
+    _ask(loop)
+    result = loop.resolve("да, верно", learner, channel="web", chat_id="c1")
     assert result["status"] == "confirmed"
     assert learner.concepts["сарказм"].confidence == pytest.approx(0.9)
     assert learner.concepts["сарказм"].sources["user"] == 1
@@ -66,7 +148,8 @@ def test_rejection_does_not_leave_a_fact_confident(db):
     _self_concept(learner)
     loop = VerificationLoop(db)
     loop.register(learner)
-    result = loop.resolve("нет", learner)
+    _ask(loop)
+    result = loop.resolve("нет", learner, channel="web", chat_id="c1")
     assert result["status"] == "rejected"
     assert learner.concepts["сарказм"].confidence == pytest.approx(0.2)
     assert learner.concepts["сарказм"].sources["rejected"] == 1
@@ -137,7 +220,8 @@ def test_confirmed_free_thought_only_then_becomes_knowledge(db):
         evidence=["Контекст переезда"],
     )
     assert learner.concepts == {}
-    result = loop.resolve("да, верно", learner)
+    _ask(loop, "Стокгольм")
+    result = loop.resolve("да, верно", learner, channel="web", chat_id="c1")
     assert result["status"] == "confirmed"
     concept = learner.concepts["стокгольм"]
     assert concept.definition == "Стокгольм здесь назван как город."
@@ -152,7 +236,8 @@ def test_rejected_free_thought_still_creates_no_concept(db):
         subject="Что такое Стокгольм",
         statement="Возможно, это синдром.",
     )
-    assert loop.resolve("нет", learner)["status"] == "rejected"
+    _ask(loop, "Стокгольм")
+    assert loop.resolve("нет", learner, channel="web", chat_id="c1")["status"] == "rejected"
     assert learner.concepts == {}
 
 
@@ -161,7 +246,9 @@ def test_verification_survives_reload(db):
     _self_concept(learner)
     loop = VerificationLoop(db)
     loop.register(learner)
+    _ask(loop)
     again = VerificationLoop(db)
     assert again.stats()["pending"] == 1
-    again.resolve("нет", learner)
+    assert again.awaiting()
+    again.resolve("нет", learner, channel="web", chat_id="c1")
     assert VerificationLoop(db).stats()["rejected"] == 1

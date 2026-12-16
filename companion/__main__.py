@@ -506,7 +506,8 @@ def _cognition_status(args: argparse.Namespace) -> int:
 
         checks = VerificationLoop(conn).stats()
         print(
-            f"Догадок на проверке: {checks['pending']}, "
+            f"Догадок на проверке: {checks['pending']} "
+            f"(спрошено вслух: {checks['awaiting']}), "
             f"подтверждено: {checks['confirmed']}, "
             f"отклонено: {checks['rejected']}"
         )
