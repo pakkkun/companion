@@ -357,6 +357,12 @@ def _add_cognition_train_command(sub: Any) -> None:
     )
     p_consolidate.set_defaults(func=_cognition_consolidate)
 
+    p_drift = sub.add_parser(
+        "cognition-drift",
+        help="предложить shadow-дрейф личности по устойчивым исходам",
+    )
+    p_drift.set_defaults(func=_cognition_drift)
+
     p_status = sub.add_parser(
         "cognition-status",
         help="что она знает, что её занимает и что она вывела из опыта",
@@ -481,6 +487,33 @@ def _cognition_outcomes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cognition_drift(args: argparse.Namespace) -> int:
+    """Показать и записать предложение дрейфа, не меняя Personality Kernel."""
+    from .cognition.core import CognitiveCore
+    from .cognition.personality_drift import from_journal, log_proposal
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        core = CognitiveCore(cfg.cognition)
+        current = core.load(conn).personality.trait("curiosity", 0.6)
+        baseline = float(cfg.cognition.personality_traits.get("curiosity", 0.6))
+        proposal = from_journal(conn, current=current, baseline=baseline)
+        if proposal is None:
+            print("Устойчивых оснований для дрейфа пока нет: характер не меняется.")
+            return 0
+        log_proposal(conn, proposal)
+        print(f"Shadow: {proposal.trait} {proposal.current:.3f} → {proposal.suggested:.3f}")
+        print(f"Уверенность: {proposal.confidence:.2f}. {proposal.reason}.")
+        print("Предложение записано; Personality Kernel не изменён.")
+    finally:
+        conn.close()
+    return 0
+
+
 def _print_verification_status(conn: Any) -> None:
     """Состояние и реальные исходы гипотез, отдельно от остальной сводки."""
     from .cognition.verification import VerificationLoop
@@ -559,6 +592,14 @@ def _cognition_status(args: argparse.Namespace) -> int:
                     print(f"  — осталось непонятно: {data['question']}")
         core = CognitiveCore(cfg.cognition)
         print(core.context_summary(conn))
+        from .cognition.personality_drift import latest as latest_drift
+
+        drift = latest_drift(conn)
+        if drift:
+            print(
+                f"Shadow-дрейф {drift.get('trait')}: "
+                f"{drift.get('current')} → {drift.get('suggested')} (не применён)"
+            )
         from .cognition.consequences import load_metrics
 
         consequence_metrics = load_metrics(cfg.root / cfg.cognition.consequences_model)
