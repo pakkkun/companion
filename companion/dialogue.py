@@ -37,6 +37,11 @@ from .cognition.fast import FastAppraiser
 from .cognition.outcomes import DecisionRecord, link_outcomes, log_decision
 from .cognition.policy import PolicyAdvisor
 from .cognition.speech import SpeechPlan, build_plan, log_fidelity
+from .cognition.speech_generator import (
+    BasicSpeechGenerator,
+    SpeechCandidate,
+    log_generation,
+)
 from .cognition.speech_memory import render_examples, retrieve_examples
 from .cognition.verification import VerificationLoop
 from .config import AppConfig
@@ -315,6 +320,8 @@ class _TurnWork:
     policy_advice: dict[str, Any] = field(default_factory=dict)
     # План речи: что должно сохраниться при формулировании.
     speech_plan: dict[str, Any] = field(default_factory=dict)
+    # Shadow-кандидаты базового носителя речи.
+    speech_candidates: list[dict[str, Any]] = field(default_factory=list)
 
 class Dialogue:
     """Один объект на весь сервис: держит личность, состояние и доступ к моделям."""
@@ -1756,6 +1763,16 @@ class Dialogue:
                     policy=work.policy_advice,
                 ),
             )
+            if work.speech_candidates:
+                log_generation(
+                    conn,
+                    plan=SpeechPlan.from_dict(work.speech_plan),
+                    candidates=[
+                        SpeechCandidate(**item) for item in work.speech_candidates
+                    ],
+                    channel=work.channel,
+                    chat_id=work.chat_id,
+                )
             if work.speech_plan and work.text.strip():
                 log_fidelity(
                     conn,
@@ -2070,6 +2087,14 @@ class Dialogue:
                     / self.config.cognition.speech_quality_model,
                 )
             )
+            if self.config.cognition.speech_generator_enabled:
+                generator = BasicSpeechGenerator(
+                    self.conn,
+                    self.config.root / self.config.cognition.speech_quality_model,
+                )
+                work.speech_candidates = [
+                    candidate.to_dict() for candidate in generator.generate(plan)
+                ]
             if decision.action == ACTION_REMEMBER and not may_silence:
                 # Прямая просьба «запомни» выполняется сразу и без модели:
                 # это дешёвое и однозначное действие.

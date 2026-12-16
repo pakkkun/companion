@@ -280,6 +280,9 @@ def _load_cognition(raw: dict[str, Any]) -> CognitionConfig:
         speech_quality_model=str(
             raw.get("speech_quality_model", default.speech_quality_model)
         ),
+        speech_generator_enabled=bool(
+            raw.get("speech_generator_enabled", default.speech_generator_enabled)
+        ),
     )
 
 
@@ -905,6 +908,8 @@ class CognitionConfig:
     consequences_model: str = "data/cognition/consequences.json"
     # Собственная модель качества речи: rerank её удачных формулировок.
     speech_quality_model: str = "data/cognition/speech_quality.json"
+    # Базовый генератор речи: сначала только shadow-кандидаты в журнал.
+    speech_generator_enabled: bool = False
 
 
 @dataclass(frozen=True)

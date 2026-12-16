@@ -523,6 +523,10 @@ cognition:
   # Обучается командой `python -m companion cognition-train-speech`.
   speech_quality_model: data/cognition/speech_quality.json
 
+  # Базовый генератор речи: сначала только shadow-кандидаты в журнал,
+  # основной диалоговый путь он не заменяет.
+  speech_generator_enabled: false
+
 emotions:
   # Базовая линия — не ноль, а «спокойное состояние персонажа»
   baseline:
