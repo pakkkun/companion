@@ -1,0 +1,74 @@
+"""Retrieval удачной речи: опираться на свой опыт, а не на чужой шаблон."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from companion.cognition.speech import SpeechPlan, log_fidelity
+from companion.cognition.speech_memory import (
+    collect_examples,
+    render_examples,
+    retrieve_examples,
+)
+from companion.db.db import connect, init_db
+
+
+def _fill(conn) -> None:
+    good = SpeechPlan(intent="answer", focus="обида", tone="тепло", uncertainty=0.5)
+    log_fidelity(
+        conn,
+        plan=good,
+        reply="Кажется, обида есть, но я хочу понять тебя.",
+        channel="web",
+        chat_id="c1",
+    )
+    bad = SpeechPlan(intent="answer", focus="радость", uncertainty=0.5)
+    log_fidelity(conn, plan=bad, reply="Понятно.", channel="web", chat_id="c1")
+
+
+def test_collect_keeps_only_good_replies(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        _fill(conn)
+        examples = collect_examples(conn)
+        assert len(examples) == 1
+        assert examples[0].focus == "обида"
+    finally:
+        conn.close()
+
+
+def test_retrieve_finds_similar_successful_expression(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        _fill(conn)
+        plan = SpeechPlan(intent="answer", focus="обида", tone="тепло", uncertainty=0.5)
+        found = retrieve_examples(conn, plan)
+        assert len(found) == 1
+        assert found[0]["similarity"] >= 0.4
+        assert "хочу понять" in found[0]["reply"]
+        assert render_examples(found)
+    finally:
+        conn.close()
+
+
+def test_retrieve_returns_nothing_for_unrelated_topic(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        _fill(conn)
+        plan = SpeechPlan(intent="act", focus="совершенно другая тема", tone="холодно")
+        assert retrieve_examples(conn, plan) == []
+    finally:
+        conn.close()
+
+
+def test_empty_history_is_quiet(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        plan = SpeechPlan(intent="answer", focus="обида")
+        assert retrieve_examples(conn, plan) == []
+    finally:
+        conn.close()

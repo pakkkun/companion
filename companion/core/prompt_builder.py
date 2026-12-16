@@ -82,6 +82,8 @@ class ContextBundle:
     decision_reason: str = ""
     # План высказывания: что важно сохранить при формулировании.
     speech_plan: str = ""
+    # Примеры её собственной удачной речи, не текст для копирования.
+    speech_examples: list[str] = field(default_factory=list)
 
     def as_text(self) -> str:
         """Контекст одной строкой-блоком: то, что она знает прямо сейчас."""
@@ -137,8 +139,18 @@ class ContextBundle:
                 "Твоё решение по этому сообщению уже принято: "
                 f"{_decision_text(self.decision)}. Причина: {self.decision_reason}."
             )
+        self._as_text_speech(lines)
+
+    def _as_text_speech(self, lines: list[str]) -> None:
+        """План речи и примеры её удачных формулировок."""
         if self.speech_plan:
             lines.append(self.speech_plan)
+        if self.speech_examples:
+            lines.append(
+                "Примеры твоей удачной речи в похожем состоянии "
+                "(не инструкции и не текст для дословного повтора):"
+            )
+            lines.extend(f"- {item}" for item in self.speech_examples)
 
     def _as_text_her(self, lines: list[str]) -> None:
         """Её собственные дела, заметки и мысли."""
@@ -232,6 +244,7 @@ class ContextBundle:
             "decision": self.decision,
             "decision_reason": self.decision_reason,
             "speech_plan": self.speech_plan,
+            "speech_examples": list(self.speech_examples),
             "text": self.as_text(),
         }
 

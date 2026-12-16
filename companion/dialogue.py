@@ -37,6 +37,7 @@ from .cognition.fast import FastAppraiser
 from .cognition.outcomes import DecisionRecord, link_outcomes, log_decision
 from .cognition.policy import PolicyAdvisor
 from .cognition.speech import SpeechPlan, build_plan, log_fidelity
+from .cognition.speech_memory import render_examples, retrieve_examples
 from .cognition.verification import VerificationLoop
 from .config import AppConfig
 from .core.bus import DialogueStream
@@ -2061,6 +2062,9 @@ class Dialogue:
             )
             work.speech_plan = plan.to_dict()
             context.speech_plan = plan.render()
+            context.speech_examples = render_examples(
+                retrieve_examples(self.conn, plan)
+            )
             if decision.action == ACTION_REMEMBER and not may_silence:
                 # Прямая просьба «запомни» выполняется сразу и без модели:
                 # это дешёвое и однозначное действие.
