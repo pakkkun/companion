@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -40,36 +41,81 @@ def port() -> int:
 
 
 def alive(pid: int) -> bool:
+    """Checks that the pid is still running.
+
+    The answer of tasklist is parsed as CSV: the "no tasks" wording depends on
+    the locale of Windows, and a Russian system would report a dead process as
+    alive.
+    """
+
     if pid <= 0:
         return False
     result = subprocess.run(
         ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
+        errors="replace",
     )
-    output = (result.stdout or "").strip()
-    return bool(output) and "No tasks" not in output and "INFO:" not in output
+    for row in csv.reader((result.stdout or "").splitlines()):
+        if any(field.strip() == str(pid) for field in row):
+            return True
+    return False
 
 
 def process_ids() -> list[int]:
-    """Finds the node process of this SillyTavern instance."""
+    """Finds the node process of this SillyTavern instance.
 
+    The lookup goes through PowerShell and CIM: wmic is deprecated and is
+    missing from current Windows builds, and without it the stop button would
+    silently do nothing.
+    """
+
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+        "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"
+    )
     result = subprocess.run(
-        ["wmic", "process", "where", "name='node.exe'", "get", "ProcessId,CommandLine"],
+        ["powershell", "-NoProfile", "-Command", script],
         capture_output=True,
         text=True,
-        encoding="utf-8",
         errors="replace",
     )
     pids = []
     for line in (result.stdout or "").splitlines():
-        if "server.js" not in line:
+        pid_text, _, command = line.strip().partition("|")
+        if not pid_text.isdigit():
             continue
-        if f"--port {port()}" not in line:
+        if "server.js" not in command or f"--port {port()}" not in command:
             continue
-        for token in line.split():
-            if token.isdigit():
-                pids.append(int(token))
+        pids.append(int(pid_text))
+    return pids
+
+
+def wrapper_ids() -> list[int]:
+    """Finds the python wrappers that launched this SillyTavern instance.
+
+    The wrapper waits for node, so it usually exits with it. It is killed
+    explicitly anyway: a wrapper left behind keeps the console and the log
+    handle open.
+    """
+
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+        "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    pids = []
+    for line in (result.stdout or "").splitlines():
+        pid_text, _, command = line.strip().partition("|")
+        if not pid_text.isdigit():
+            continue
+        if "sillytavern" in command.lower() and "serve.py" in command.lower():
+            pids.append(int(pid_text))
     return pids
 
 
@@ -128,13 +174,16 @@ def start() -> str:
 
 def stop() -> str:
     stopped = []
-    for pid in process_ids():
+    for pid in process_ids() + wrapper_ids():
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True)
         stopped.append(pid)
     for _ in range(30):
         if not any(alive(pid) for pid in stopped):
             break
         time.sleep(0.5)
+    left = process_ids()
+    if left:
+        return f"остановлено: {stopped}, но остались процессы: {left}"
     return f"остановлено: {stopped}" if stopped else "SillyTavern не была запущена"
 
 

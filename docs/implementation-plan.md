@@ -2841,3 +2841,34 @@ local-dialog. Лимит 220 дал пустую строку из-за reasonin
 ### Проверка
 
 28 конфигурационных тестов, ruff чист. Полный pytest обязателен перед коммитом.
+
+## 62. Guided JSON и fallback автономии (17 декабря 2026)
+
+### Оценка архитектуры
+
+Текстовый fallback работал, но сырой JSON был 2/3 — ниже гейта. Причина: клиент
+безусловно удалял response_format для всех провайдеров, хотя локальный llama.cpp
+поддерживает guided JSON Schema.
+
+### Что сделано
+
+- `OpenAICompatClient.structured` включает guided `response_format` только при
+  `caps.json_schema`; остальные провайдеры сохраняют прежнее поведение.
+- Capability добавлена local-dialog и local-thinker.
+- Unit-тесты подтверждают и включение схемы, и удаление response_format без
+  capability.
+- `local-dialog` добавлен последним в `autonomy` с отдельным таймаутом.
+- Обновлён model-routing.
+
+### Живые проверки
+
+```text
+Tool plan: 3/3
+JSON без guided: 2/3 — не прошло
+JSON с guided: 3/3 — прошло
+Решения автономии с repair: 3/3
+Router.structured(autonomy): local-dialog, валидное решение
+```
+
+Первый запуск после idle остановки честно показал отказ обоих шлюзов; после
+перезапуска fallback ответил. 52 связанных теста, ruff чист.

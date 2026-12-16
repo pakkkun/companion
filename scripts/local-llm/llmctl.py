@@ -62,6 +62,41 @@ DEFAULT_PROFILE = {
 }
 
 
+def stray_servers() -> list[tuple[int, str]]:
+    """Returns the llama-server processes of this installation.
+
+    The server is started as a child of the python wrapper, but llama.cpp can
+    leave an instance behind when the wrapper dies: the process survives,
+    keeps the port and the VRAM, and a later "stop" has no pid file to work
+    with. The processes are therefore looked up by their own path, and only
+    the ones from this installation are touched.
+    """
+
+    script = (
+        "Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | "
+        "ForEach-Object { \"$($_.Id)|$($_.Path)\" }"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    found: list[tuple[int, str]] = []
+    for line in (result.stdout or "").splitlines():
+        pid_text, _, path = line.strip().partition("|")
+        if not pid_text.isdigit():
+            continue
+        path = path.strip()
+        if path and Path(path).is_relative_to(BASE):
+            found.append((int(pid_text), path))
+    return found
+
+
+def kill_process_tree(pid: int) -> None:
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True)
+
+
 def model_defaults(label: str) -> dict:
     """Returns the per-model defaults recorded in models.json."""
 
@@ -257,6 +292,18 @@ def start(args: argparse.Namespace) -> int:
         print(f"stale pid file (pid {pid}), the server is gone")
         PID_FILE.unlink(missing_ok=True)
         mark_stopped()
+
+    # An orphan from an earlier session keeps the port, so the new server
+    # could not bind it. Such leftovers are ours and are cleaned up first.
+    leftovers = stray_servers()
+    if leftovers:
+        print(f"cleaning up leftover llama-server processes: {leftovers}")
+        for leftover_pid, _ in leftovers:
+            kill_process_tree(leftover_pid)
+        for _ in range(30):
+            if not stray_servers():
+                break
+            time.sleep(0.5)
 
     defaults = dict(DEFAULT_PROFILE)
     # models.json holds benchmark settings (small context for speed runs); the
@@ -474,20 +521,38 @@ def mark_stopped() -> None:
 
 def stop(args: argparse.Namespace | None = None) -> int:
     pid = server_pid()
-    if not pid:
-        mark_stopped()
-        print("not running")
-        return 0
-    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True)
-    # The server reloads nothing on exit, but the pid file must not point at a
-    # reused pid, so it is removed only after the process is really gone.
+    stopped: list[int] = []
+    if pid:
+        kill_process_tree(pid)
+        # The server reloads nothing on exit, but the pid file must not point
+        # at a reused pid, so it is removed only after the process is gone.
+        for _ in range(30):
+            if not process_alive(pid):
+                break
+            time.sleep(0.5)
+        stopped.append(pid)
+
+    # The python wrapper is not enough: llama.cpp can leave an instance
+    # running after the wrapper dies. Such an orphan keeps the port and the
+    # VRAM, so it is killed by its own path.
+    for stray_pid, _ in stray_servers():
+        kill_process_tree(stray_pid)
+        stopped.append(stray_pid)
+
     for _ in range(30):
-        if not process_alive(pid):
+        if not stray_servers():
             break
         time.sleep(0.5)
+
     PID_FILE.unlink(missing_ok=True)
     mark_stopped()
-    print(f"stopped (pid {pid})")
+    if stopped:
+        print(f"stopped (pid {', '.join(str(item) for item in stopped)})")
+    else:
+        print("not running")
+    left = stray_servers()
+    if left:
+        print(f"WARNING: llama-server is still alive: {left}")
     used = vram_mb()
     if used is not None:
         print(f"vram now: {used} MB")
@@ -512,7 +577,14 @@ def print_status() -> None:
         mark_stopped()
         return
     if not pid:
-        print("status: stopped")
+        leftovers = stray_servers()
+        if leftovers:
+            print("status: stopped (but orphan llama-server processes are alive)")
+            for leftover_pid, path in leftovers:
+                print(f"  pid {leftover_pid}: {path}")
+            print("  run 'llmctl stop' to kill them")
+        else:
+            print("status: stopped")
         used = vram_mb()
         if used is not None:
             print(f"vram:   {used} MB (вся карта)")

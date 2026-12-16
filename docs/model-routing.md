@@ -78,8 +78,13 @@ trial-запросов и использует их для улучшения м
 
 Живой прогон без `LLMFLARE_API_KEY` подтвердил текстовый ответ local-dialog.
 Лимит 220 токенов оказался пустым из-за рассуждений, с рабочим лимитом модель
-отвечает. Это проверка базового текста, а не доказательство tool-calling:
-инструменты локального диалога требуют отдельной пробы.
+отвечает. `local-dialog` также стоит последним в `autonomy`.
+
+У локальных моделей включена capability `json_schema`: клиент отправляет guided
+`response_format` только им, внешние free-tier пути не меняются. Сырой JSON без
+guided дал 2/3, с guided — 3/3. Tool-plan дал 3/3, фактические решения автономии
+с исправлением — 3/3, вызов `Router.structured("autonomy")` через fallback тоже
+вернул валидное решение.
 
 ---
 
@@ -96,7 +101,7 @@ roles:
     primary: llm-minimax
     fallbacks: [llm-vl]
 
-  autonomy:  { primary: llm-minimax, fallbacks: [llm-vl] }
+  autonomy:  { primary: llm-minimax, fallbacks: [llm-vl, local-dialog] }
   summary:   { primary: llm-minimax, fallbacks: [llm-vl] }
   thinking:  { primary: llm-minimax, fallbacks: [llm-vl, local-thinker] }
 
