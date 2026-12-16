@@ -698,8 +698,14 @@ class Dialogue:
         return f"{core}\n{learned}" if core else learned
 
     def _cognitive_block(self) -> str:
-        """Её состояние, её понятия и её ожидание исхода."""
-        parts = [self._cognitive_line(), self._consequence_hint()]
+        """Её состояние, её понятия, её ожидание и её выводы из опыта."""
+        from .cognition.consolidation import summary as consolidation_summary
+
+        parts = [
+            self._cognitive_line(),
+            self._consequence_hint(),
+            consolidation_summary(self.conn),
+        ]
         return "\n".join(part for part in parts if part)
 
     def _consequence_hint(self) -> str:

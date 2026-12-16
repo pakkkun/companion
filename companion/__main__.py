@@ -348,6 +348,15 @@ def _add_cognition_train_command(sub: Any) -> None:
     )
     p_consequences.set_defaults(func=_cognition_train_consequences)
 
+    p_consolidate = sub.add_parser(
+        "cognition-consolidate",
+        help="консолидация: извлечь схемы последствий из журнала опыта",
+    )
+    p_consolidate.add_argument(
+        "--min-support", type=int, default=4, help="минимум примеров для схемы"
+    )
+    p_consolidate.set_defaults(func=_cognition_consolidate)
+
     p_train = sub.add_parser(
         "cognition-train",
         help="обучить локальный appraisal (энкодер + голова) на своих данных",
@@ -441,6 +450,37 @@ def _cognition_outcomes(args: argparse.Namespace) -> int:
                 f"→ исход {outcome.get('score')}"
                 + ("" if outcome.get("replied") else " (без ответа)")
             )
+    finally:
+        conn.close()
+    return 0
+
+
+def _cognition_consolidate(args: argparse.Namespace) -> int:
+    """Перечитать опыт и показать, какие схемы она из него извлекла."""
+    from .cognition.consolidation import consolidate, load_schemas
+    from .db.db import connect, init_db
+
+    load_env()
+    cfg = load_config()
+    conn = connect(cfg.paths.db_file)
+    init_db(conn)
+    try:
+        result = consolidate(conn, min_support=args.min_support)
+        print(
+            f"Эпизодов: {result['examples']}, кандидатов: {result['candidates']}, "
+            f"принято: {len(result['accepted'])}"
+        )
+        for schema in result["accepted"]:
+            print(
+                f"- {schema['action']} при {schema['label']}, "
+                f"{schema['bucket_name']}={schema['bucket_value']}: "
+                f"исход {schema['expected']:+.2f} "
+                f"({schema['support']} примеров, доказательств: {len(schema['evidence'])})"
+            )
+        if not result["accepted"]:
+            print("Пока нет схем: мало повторяющегося опыта или схемы не предсказывают.")
+        else:
+            print(f"Всего схем в памяти: {len(load_schemas(conn))}")
     finally:
         conn.close()
     return 0

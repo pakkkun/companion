@@ -230,6 +230,7 @@ def pairs(conn: sqlite3.Connection, *, limit: int = 100) -> list[dict[str, Any]]
             decision = json.loads(decision_row["payload"])
         except (TypeError, json.JSONDecodeError):
             continue
+        decision["id"] = decision_id
         result.append({"decision": decision, "outcome": outcome})
     return result
 
