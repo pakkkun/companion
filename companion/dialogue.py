@@ -36,6 +36,7 @@ from .cognition.executive import (
 from .cognition.fast import FastAppraiser
 from .cognition.outcomes import DecisionRecord, link_outcomes, log_decision
 from .cognition.policy import PolicyAdvisor
+from .cognition.speech import SpeechPlan, build_plan, log_fidelity
 from .cognition.verification import VerificationLoop
 from .config import AppConfig
 from .core.bus import DialogueStream
@@ -311,6 +312,8 @@ class _TurnWork:
     decision_confidence: float = 0.0
     # Контрфактики shadow-советника: фактическое решение не переписывается.
     policy_advice: dict[str, Any] = field(default_factory=dict)
+    # План речи: что должно сохраниться при формулировании.
+    speech_plan: dict[str, Any] = field(default_factory=dict)
 
 class Dialogue:
     """Один объект на весь сервис: держит личность, состояние и доступ к моделям."""
@@ -1752,6 +1755,14 @@ class Dialogue:
                     policy=work.policy_advice,
                 ),
             )
+            if work.speech_plan and work.text.strip():
+                log_fidelity(
+                    conn,
+                    plan=SpeechPlan.from_dict(work.speech_plan),
+                    reply=work.text,
+                    channel=work.channel,
+                    chat_id=work.chat_id,
+                )
         except Exception as exc:  # noqa: BLE001 - журнал не должен ломать ход
             log.debug("диалог: не записала решение хода: %s", exc)
 
@@ -2041,6 +2052,15 @@ class Dialogue:
                 current_action=decision.action,
             )
             work.policy_advice = advice.to_dict() if advice is not None else {}
+            # Сначала — что важно выразить, потом — как это прозвучит.
+            plan = build_plan(
+                user_text=work.user_text,
+                appraisal=appraisal,
+                cognitive_state=cognitive_state,
+                action=decision.action,
+            )
+            work.speech_plan = plan.to_dict()
+            context.speech_plan = plan.render()
             if decision.action == ACTION_REMEMBER and not may_silence:
                 # Прямая просьба «запомни» выполняется сразу и без модели:
                 # это дешёвое и однозначное действие.
@@ -2429,6 +2449,9 @@ class Dialogue:
             await stream.finish(text="", emotion=state.as_dict())
             return
 
+        # Сохраняем именно финальный текст: план и исход должны относиться
+        # к тому, что человек действительно получил, а не к черновику модели.
+        work.text = text
         # 5. сохраняем её реплику вместе с состоянием в момент произнесения
         await run_db(
             self._remember_reply, work.channel, work.chat_id, text, state

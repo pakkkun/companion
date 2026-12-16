@@ -80,6 +80,8 @@ class ContextBundle:
     # сделать с этим сообщением до того, как начала говорить.
     decision: str = ""
     decision_reason: str = ""
+    # План высказывания: что важно сохранить при формулировании.
+    speech_plan: str = ""
 
     def as_text(self) -> str:
         """Контекст одной строкой-блоком: то, что она знает прямо сейчас."""
@@ -135,6 +137,8 @@ class ContextBundle:
                 "Твоё решение по этому сообщению уже принято: "
                 f"{_decision_text(self.decision)}. Причина: {self.decision_reason}."
             )
+        if self.speech_plan:
+            lines.append(self.speech_plan)
 
     def _as_text_her(self, lines: list[str]) -> None:
         """Её собственные дела, заметки и мысли."""
@@ -227,6 +231,7 @@ class ContextBundle:
             "cognitive": self.cognitive,
             "decision": self.decision,
             "decision_reason": self.decision_reason,
+            "speech_plan": self.speech_plan,
             "text": self.as_text(),
         }
 

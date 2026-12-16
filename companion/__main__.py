@@ -505,6 +505,18 @@ def _cognition_status(args: argparse.Namespace) -> int:
         from .cognition.consequences import load_metrics
 
         consequence_metrics = load_metrics(cfg.root / cfg.cognition.consequences_model)
+        from .cognition.speech import recent_reports
+
+        speech = recent_reports(conn, limit=20)
+        if speech:
+            scores = [float(item.get("report", {}).get("score") or 0.0) for item in speech]
+            warnings = sum(
+                len(item.get("report", {}).get("warnings") or []) for item in speech
+            )
+            print(
+                f"Соответствие речи состоянию: {sum(scores) / len(scores):.2f} "
+                f"({len(speech)} реплик, предупреждений: {warnings})"
+            )
         print(
             "Модель последствий: "
             + (
