@@ -132,7 +132,12 @@ def propose(
 def from_journal(
     conn: Any, *, current: float, baseline: float, limit: int = 200
 ) -> DriftProposal | None:
-    return propose(pairs(conn, limit=limit), current=current, baseline=baseline)
+    proposal = propose(pairs(conn, limit=limit), current=current, baseline=baseline)
+    if proposal is not None:
+        # Для независимости предложений важен весь журнал, а не размер окна
+        # анализа. Иначе после 200 исходов evidence_count замирал навсегда.
+        proposal.evidence["decision_count"] = int(journal_stats(conn)["outcomes"])
+    return proposal
 
 
 def log_proposal(conn: Any, proposal: DriftProposal) -> int:

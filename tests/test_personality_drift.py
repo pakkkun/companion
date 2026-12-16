@@ -13,6 +13,7 @@ from companion.cognition.outcomes import DecisionRecord, log_decision
 from companion.cognition.personality_drift import (
     DriftProposal,
     apply_canary,
+    from_journal,
     latest,
     log_proposal,
     propose,
@@ -77,6 +78,42 @@ def test_logging_proposal_does_not_change_personality(tmp_path: Path):
         log_proposal(conn, proposal)
         assert core.load(conn).personality.trait("curiosity") == before
         assert latest(conn)["mode"] == "shadow"
+    finally:
+        conn.close()
+
+
+def test_evidence_independence_uses_full_journal_not_analysis_window(tmp_path: Path):
+    conn = connect(tmp_path / "long_drift.db")
+    init_db(conn)
+    try:
+        for index in range(201):
+            high = index % 2 == 0
+            recent = index >= 185
+            curiosity = (0.8 if high else 0.2) if recent else 0.5
+            score = (0.6 if high else -0.2) if recent else 0.0
+            decision_id = log_decision(
+                conn,
+                DecisionRecord(
+                    channel="web",
+                    chat_id="c1",
+                    user_text="опыт",
+                    action="answer",
+                    curiosity=curiosity,
+                    ts=float(index + 1),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO machine_observations(ts, kind, payload) "
+                "VALUES (datetime('now'), 'outcome', ?)",
+                (
+                    json.dumps(
+                        {"decision_id": decision_id, "score": score, "ts": index + 1}
+                    ),
+                ),
+            )
+        proposal = from_journal(conn, current=0.82, baseline=0.82, limit=16)
+        assert proposal is not None
+        assert proposal.evidence["decision_count"] == 201
     finally:
         conn.close()
 
