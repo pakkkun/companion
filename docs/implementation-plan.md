@@ -2558,3 +2558,31 @@ VerificationLoop только statement и evidence. Неопределённо�
 
 60 связанных тестов, включая различие `inquiry` и пустого `question` до реальной
 реплики. Ruff чист.
+
+## 51. Метрики подтверждаемости гипотез (16 декабря 2026)
+
+### Оценка архитектуры
+
+Контур умеет проверять мысли, но без агрегированных исходов нельзя увидеть,
+какие из них действительно помогают: явные определения или свободные выводы.
+Уверенность генератора для этого непригодна.
+
+### Что сделано
+
+- `Hypothesis.origin`: `definition` или `free_thought`.
+- `VerificationLoop.outcome_stats`: resolved, confirmed/rejected, confirmation
+  rate, mean attempts, evidence coverage и разрез по origin.
+- Pending не засчитывается ни как успех, ни как ошибка.
+- `cognition-status` выводит метрики только после реальных исходов.
+
+### Проверка
+
+38 связанных тестов. В сценарии confirmed+rejected+pending получены:
+`resolved=2`, `confirmation_rate=0.5`, `mean_attempts=1.0`,
+`evidence_coverage=0.5`, отдельные исходы definition/free_thought. Ruff чист.
+
+### Следующий шаг
+
+Обучить shadow-критика на отложенных resolved-гипотезах и выпускать его только
+после превосходства над наивным большинством; без улучшения текущая критика не
+меняется.

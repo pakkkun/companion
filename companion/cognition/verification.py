@@ -72,6 +72,7 @@ class Hypothesis:
     status: str = "pending"
     confidence: float = 0.5
     source: str = "self"
+    origin: str = "free_thought"
     created_at: float = 0.0
     updated_at: float = 0.0
     attempts: int = 0
@@ -167,6 +168,7 @@ class VerificationLoop:
             hypothesis = Hypothesis(
                 subject=concept.name or concept.key,
                 statement=concept.definition,
+                origin="definition",
                 confidence=min(0.5, float(concept.confidence)),
                 created_at=current.created_at if current else now,
                 updated_at=now,
@@ -366,6 +368,43 @@ class VerificationLoop:
             ),
             "confirmed": sum(item.status == "confirmed" for item in self._items.values()),
             "rejected": sum(item.status == "rejected" for item in self._items.values()),
+        }
+
+    def outcome_stats(self) -> dict[str, Any]:
+        """Качество гипотез по реальным исходам, а не по её уверенности."""
+        self.load()
+        resolved = [
+            item for item in self._items.values() if item.status in {"confirmed", "rejected"}
+        ]
+
+        def summarize(items: list[Hypothesis]) -> dict[str, Any]:
+            confirmed = sum(item.status == "confirmed" for item in items)
+            rejected = sum(item.status == "rejected" for item in items)
+            total = len(items)
+            return {
+                "resolved": total,
+                "confirmed": confirmed,
+                "rejected": rejected,
+                "confirmation_rate": round(confirmed / total, 3) if total else None,
+            }
+
+        origins = sorted({item.origin for item in resolved})
+        return {
+            **summarize(resolved),
+            "mean_attempts": (
+                round(sum(item.attempts for item in resolved) / len(resolved), 2)
+                if resolved
+                else 0.0
+            ),
+            "evidence_coverage": (
+                round(sum(bool(item.evidence) for item in resolved) / len(resolved), 3)
+                if resolved
+                else 0.0
+            ),
+            "by_origin": {
+                origin: summarize([item for item in resolved if item.origin == origin])
+                for origin in origins
+            },
         }
 
     def _candidate(self, text: str) -> Hypothesis | None:

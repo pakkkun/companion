@@ -504,13 +504,22 @@ def _cognition_status(args: argparse.Namespace) -> int:
         print(f"Схем последствий: {len(schemas)}")
         from .cognition.verification import VerificationLoop
 
-        checks = VerificationLoop(conn).stats()
+        verification = VerificationLoop(conn)
+        checks = verification.stats()
         print(
             f"Догадок на проверке: {checks['pending']} "
             f"(спрошено вслух: {checks['awaiting']}), "
             f"подтверждено: {checks['confirmed']}, "
             f"отклонено: {checks['rejected']}"
         )
+        outcomes = verification.outcome_stats()
+        if outcomes["resolved"]:
+            print(
+                f"Подтверждаемость гипотез: {outcomes['confirmation_rate']:.0%} "
+                f"({outcomes['confirmed']}/{outcomes['resolved']}), "
+                f"попыток в среднем: {outcomes['mean_attempts']}, "
+                f"с опорами: {outcomes['evidence_coverage']:.0%}"
+            )
         reflection = conn.execute(
             "SELECT payload FROM machine_observations WHERE kind='deliberation' "
             "ORDER BY id DESC LIMIT 1"

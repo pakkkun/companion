@@ -301,6 +301,33 @@ def test_rejected_free_thought_still_creates_no_concept(db):
     assert learner.concepts == {}
 
 
+def test_outcome_stats_use_only_real_resolutions(db):
+    learner = ConceptLearner(db)
+    _self_concept(learner)
+    loop = VerificationLoop(db)
+    loop.register(learner)
+    loop.note_reply("Верно ли, что сарказм — это шутка наоборот?")
+    loop.resolve("да", learner)
+    loop.register_statement(
+        subject="Стокгольм",
+        statement="Это синдром.",
+        evidence=["Её собственная догадка"],
+    )
+    loop.note_reply("Верно ли, что Стокгольм — это синдром?")
+    loop.resolve("нет", learner)
+    loop.register_statement(subject="Не проверенное", statement="Пока неизвестно.")
+
+    stats = loop.outcome_stats()
+    assert stats["resolved"] == 2
+    assert stats["confirmed"] == 1
+    assert stats["rejected"] == 1
+    assert stats["confirmation_rate"] == 0.5
+    assert stats["mean_attempts"] == 1.0
+    assert stats["evidence_coverage"] == 0.5
+    assert stats["by_origin"]["definition"]["confirmed"] == 1
+    assert stats["by_origin"]["free_thought"]["rejected"] == 1
+
+
 def test_verification_survives_reload(db):
     learner = ConceptLearner(db)
     _self_concept(learner)
