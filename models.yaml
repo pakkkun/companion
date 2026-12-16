@@ -19,6 +19,16 @@ providers:
     # явный allow_non_zero_retention ниже.
     privacy: free_tier
 
+  # Локальный llama.cpp: запасной носитель внутренней речи без внешнего ключа.
+  # Сервис запускается scripts/local-llm/llmctl.py и выгружает веса при простое.
+  # Если он остановлен, соединение быстро отклоняется; другие роли сюда не ходят.
+  local:
+    transport: http
+    protocol: openai_chat
+    base_url: http://127.0.0.1:8080/v1
+    api_key_default: local
+    privacy: zero_retention
+
   # --- Запасные прямые провайдеры -------------------------------------------
   # Ключей сейчас нет, поэтому моделей на них нет: пустая модель в ролях
   # выглядела бы живой, а на деле молча выпадала бы из каскада. Появится
@@ -86,6 +96,13 @@ models:
     id: NVIDIA/nvidia/nemotron-3.5-bolt-e4b
     provider: llmflare
     caps: { context: 131072, output: 8192, vision: false, tools: true }
+
+  # Маленькая локальная модель: не заменяет основной диалог, но не даёт
+  # внутренней жизни исчезнуть, когда внешний шлюз или ключ недоступны.
+  local-thinker:
+    id: qwen35-4b-antislop
+    provider: local
+    caps: { context: 32768, output: 2048, vision: false, tools: false }
 
 roles:
   dialog:
@@ -286,10 +303,13 @@ roles:
     # Одиночный чат: мысли вслух перед ответом. Отдельная роль, чтобы у
     # размышления был свой бюджет: иначе они съедали бы бюджет диалога.
     primary: llm-minimax
-    fallbacks: [llm-vl]
+    # Последний запас локальный: без него отсутствие ключа останавливало не
+    # только ответ человеку, но и её собственные размышления.
+    fallbacks: [llm-vl, local-thinker]
     requires: [structured]
-    params: { temperature: 0.7 }
+    params: { temperature: 0.7, max_tokens: 1200 }
     timeout_ms: 60000
+    timeouts_ms: { local-thinker: 180000 }
     retries: 1
 
 budgets:

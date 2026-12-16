@@ -1854,10 +1854,16 @@ class AutonomyLoop:
         try:
             from ..cognition.concepts import ConceptLearner
             from ..cognition.inner_speech import digest_thought
+            from ..cognition.verification import VerificationLoop
 
-            digest_thought(
-                self.conn, ConceptLearner(self.conn), str(result.get("thought") or "")
+            learner = ConceptLearner(self.conn)
+            learned = digest_thought(
+                self.conn, learner, str(result.get("thought") or "")
             )
+            # Определение, придуманное во внутренней речи, сразу становится
+            # проверяемой гипотезой, а не знанием, которое ждёт следующего хода.
+            hypotheses = VerificationLoop(self.conn).register(learner)
+            result["learning"] = {**learned, "hypotheses": hypotheses}
         except Exception as exc:  # noqa: BLE001 - мысль не должна ломать тик
             log.debug("автономия: не переварила мысль: %s", exc)
         await set_kv_async(self.conn, SELF_THINK_KEY, str(time.time()))

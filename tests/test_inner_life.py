@@ -64,6 +64,30 @@ async def test_she_thinks_even_when_he_is_away(db):
     assert result["topic"] == "свой проект"
 
 
+async def test_her_own_definition_becomes_a_hypothesis_immediately(db):
+    """Вывод из монолога проверяем, а не ждём случайного следующего хода."""
+
+    class DefinitionRouter(_Router):
+        async def structured(self, role: str, messages, schema=None, params=None):
+            return {
+                "thought": "Кажется, Холст — это место для спокойной пробы.",
+                "verdict": "skip",
+                "place": "",
+                "topic": "свой холст",
+                "basis": [],
+                "confidence": 0.4,
+                "question": "Верно ли я понимаю свой проект?",
+            }
+
+    loop = _loop(db, DefinitionRouter())
+    result = await loop._maybe_think(around=False)
+    assert result["ok"] is True
+    assert result["learning"]["hypotheses"]
+    from companion.cognition.verification import VerificationLoop
+
+    assert VerificationLoop(db).stats()["pending"] == 1
+
+
 def test_the_thought_context_starts_with_her_world(db):
     """Сначала её проекты, его компьютер — в самом конце."""
     from companion.autonomy.projects import create_project

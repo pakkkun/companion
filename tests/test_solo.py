@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 
@@ -163,6 +164,44 @@ async def test_think_saves_the_thought_and_the_verdict(db, cfg):
     stored = last_thought(db)
     assert stored["verdict"] == VERDICT_ANSWER
     assert stored["source"] == "own"
+
+
+@pytest.mark.asyncio
+async def test_think_preserves_basis_doubt_and_next_question(db, cfg):
+    router = FakeRouter(
+        {
+            "thought": "Кажется, холст — это способ спокойно попробовать новое.",
+            "verdict": VERDICT_SKIP,
+            "place": "",
+            "topic": "свой холст",
+            "basis": ["её проекты: холст"],
+            "confidence": 0.35,
+            "question": "Что именно я хочу попробовать?",
+        }
+    )
+    result = await SoloChat(cfg, db, router).think(
+        topic="свой холст", context="её проекты: холст"
+    )
+    assert result["basis"] == ["её проекты: холст"]
+    assert result["confidence"] == 0.35
+    assert result["question"] == "Что именно я хочу попробовать?"
+    payload = json.loads(
+        db.execute(
+            "SELECT payload FROM machine_observations WHERE kind='deliberation'"
+        ).fetchone()["payload"]
+    )
+    assert payload["thought_id"] == result["id"]
+    assert payload["basis"] == result["basis"]
+    assert payload["confidence"] == 0.35
+
+
+@pytest.mark.asyncio
+async def test_old_model_without_reflection_gets_honest_defaults(db, cfg):
+    result = await SoloChat(cfg, db, FakeRouter()).think(topic="что-то")
+    assert result["ok"] is True
+    assert result["basis"] == []
+    assert result["confidence"] == 0.5
+    assert result["question"] == ""
 
 
 @pytest.mark.asyncio

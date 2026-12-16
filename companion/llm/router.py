@@ -1128,7 +1128,9 @@ class Router:
                 budget.check()
                 budget.note_attempt()
             self._check_budget(role)
-            attempt_timeout_ms = timeout_ms
+            # Холодный старт локальной модели дольше ответа удалённой. Как и
+            # в других вызовах, собственный поводок модели важнее общего.
+            attempt_timeout_ms = _model_timeout(spec, role_spec, timeout_ms)
             if budget is not None:
                 attempt_timeout_ms = max(1, int(budget.clamp(timeout_ms / 1000.0) * 1000))
             if spec.protocol == "systemone":

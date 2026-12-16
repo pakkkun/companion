@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -47,8 +49,23 @@ THOUGHT_SCHEMA: dict[str, Any] = {
         # Тема мысли: если её не задали, она выбирает сама. Без этого поля
         # каждая мысль выходила «о нём» — тема была зашита в код.
         "topic": {"type": "string", "description": "о чём эта мысль, своими словами"},
+        "basis": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "до трёх опор из контекста; не выдуманные факты",
+        },
+        "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "уверенность именно в выводе, а не уверенный тон",
+        },
+        "question": {
+            "type": "string",
+            "description": "что осталось непонятно и о чём стоит подумать дальше",
+        },
     },
-    "required": ["thought", "verdict", "place"],
+    "required": ["thought", "verdict", "place", "basis", "confidence", "question"],
 }
 
 # Куда складываются снимки экрана: они личные, поэтому вне git.
@@ -159,6 +176,59 @@ def thought_texts(conn: sqlite3.Connection, limit: int = 3) -> list[str]:
     return [clamp(str(row.get("text") or ""), 300) for row in reversed(rows)]
 
 
+def _confidence(value: Any) -> float:
+    """Собственная оценка вывода, ограниченная диапазоном 0..1."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.5
+    return max(0.0, min(1.0, number))
+
+
+def _basis(value: Any) -> list[str]:
+    """Опоры, которые назвала сама модель; это не автоматически факты."""
+    if not isinstance(value, list):
+        return []
+    result: list[str] = []
+    for item in value[:3]:
+        text = " ".join(str(item or "").split()).strip()
+        if text:
+            result.append(clamp(text, 240, tail=""))
+    return result
+
+
+def save_reflection(
+    conn: sqlite3.Connection,
+    *,
+    thought_id: int,
+    topic: str,
+    basis: list[str],
+    confidence: float,
+    question: str,
+    source: str,
+) -> None:
+    """Сохранить не только текст, но и ход размышления.
+
+    `basis` — заявленные моделью опоры, а не подтверждённые системой факты.
+    Такое разделение позволяет позже проверить, из чего вырос вывод, вместо
+    того чтобы принимать красивый внутренний монолог за понимание.
+    """
+    payload = {
+        "thought_id": int(thought_id),
+        "topic": clamp(topic, MAX_TOPIC, tail=""),
+        "basis": basis,
+        "confidence": _confidence(confidence),
+        "question": clamp(" ".join(str(question or "").split()), 300, tail=""),
+        "source": source,
+        "ts": time.time(),
+    }
+    conn.execute(
+        "INSERT INTO machine_observations(ts, kind, payload) "
+        "VALUES (datetime('now'), 'deliberation', ?)",
+        (json.dumps(payload, ensure_ascii=False),),
+    )
+
+
 class SoloChat:
     """Её одиночный чат: мысли, решения и то, что она видела на экране."""
 
@@ -262,13 +332,29 @@ class SoloChat:
             chat_id=chat_id,
             image=image,
         )
+        thought_id = int(saved.get("id", 0))
+        basis = _basis(data.get("basis"))
+        confidence = _confidence(data.get("confidence"))
+        question = " ".join(str(data.get("question") or "").split()).strip()
+        save_reflection(
+            self.conn,
+            thought_id=thought_id,
+            topic=chosen,
+            basis=basis,
+            confidence=confidence,
+            question=question,
+            source=source,
+        )
         return {
             "ok": True,
-            "id": saved.get("id", 0),
+            "id": thought_id,
             "thought": thought,
             "verdict": verdict,
             "place": place,
             "topic": chosen,
+            "basis": basis,
+            "confidence": confidence,
+            "question": question,
         }
 
     def _think_system(self) -> str:
@@ -313,6 +399,14 @@ class SoloChat:
             "Отдельно реши, стоит ли отвечать на это сообщение: answer — да, стоит, "
             "skip — промолчать, ответ не нужен. Отдельно скажи, где и когда собираешься "
             "писать, если писать. Не выдумывай события: опирайся только на то, что перечислено."
+        )
+        lines.append(
+            "Отдели известное от вывода. В basis перепиши до трёх опор из раздела "
+            "«Что известно», на которые действительно опирается мысль. Если опоры "
+            "нет, оставь список пустым и не выдумывай её. В confidence оцени вывод "
+            "числом от 0 до 1: это сомнение, а не сила уверенного тона. В question "
+            "запиши одну незакрытую неопределённость или то, что хочешь проверить "
+            "дальше; если неопределённости нет, оставь пустую строку."
         )
         lines.append(
             "Сроков не выдумывай: называй только те, что видны в строке «Сколько прошло». "

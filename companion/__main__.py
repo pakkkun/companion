@@ -510,6 +510,22 @@ def _cognition_status(args: argparse.Namespace) -> int:
             f"подтверждено: {checks['confirmed']}, "
             f"отклонено: {checks['rejected']}"
         )
+        reflection = conn.execute(
+            "SELECT payload FROM machine_observations WHERE kind='deliberation' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if reflection is not None:
+            try:
+                data = json.loads(reflection["payload"])
+            except json.JSONDecodeError:
+                data = {}
+            if data:
+                print(
+                    f"Последнее размышление: {data.get('topic') or 'без темы'}; "
+                    f"уверенность {float(data.get('confidence') or 0.0):.2f}"
+                )
+                if data.get("question"):
+                    print(f"  — осталось непонятно: {data['question']}")
         core = CognitiveCore(cfg.cognition)
         print(core.context_summary(conn))
         from .cognition.consequences import load_metrics

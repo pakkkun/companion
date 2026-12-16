@@ -38,6 +38,17 @@ def test_every_role_alias_exists_in_models():
             assert model["id"], f"{role}/{alias}: пустой id"
 
 
+def test_inner_speech_has_a_local_fallback_without_an_external_key():
+    cfg = load_config(REPO_ROOT)
+    thinking = cfg.role_models()["thinking"]
+    assert thinking["fallbacks"][-1] == "local-thinker"
+    model = cfg.model_alias("local-thinker")
+    provider = cfg.models["providers"][model["provider"]]
+    assert provider["base_url"].startswith("http://127.0.0.1:")
+    assert provider["api_key_default"] == "local"
+    assert thinking["timeouts_ms"]["local-thinker"] > thinking["timeout_ms"]
+
+
 def test_privacy_switch_allows_recorded_trial_models():
     """Личные каналы пускают free_tier осознанно.
 
