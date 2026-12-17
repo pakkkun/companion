@@ -322,6 +322,10 @@ class _TurnWork:
     speech_plan: dict[str, Any] = field(default_factory=dict)
     # Shadow-кандидаты базового носителя речи.
     speech_candidates: list[dict[str, Any]] = field(default_factory=list)
+    # Текст считается сказанным только после сохранения финальной реплики.
+    # Черновик, отброшенный как дубликат, не должен порождать опыт и вопросы.
+    delivered: bool = False
+
 
 class Dialogue:
     """Один объект на весь сервис: держит личность, состояние и доступ к моделям."""
@@ -1794,7 +1798,7 @@ class Dialogue:
                     action=work.decision_action or "answer",
                     reason=work.decision_reason,
                     confidence=work.decision_confidence,
-                    reply=work.text,
+                    reply=work.text if work.delivered else "",
                     label=str(getattr(appraisal, "label", "") or ""),
                     significance=float(getattr(appraisal, "significance", 0.0) or 0.0),
                     trust=state.relationship.trust,
@@ -1804,7 +1808,7 @@ class Dialogue:
                     policy=work.policy_advice,
                 ),
             )
-            if work.text.strip() and self.config.cognition.concepts_enabled:
+            if work.delivered and work.text.strip() and self.config.cognition.concepts_enabled:
                 # Не побуждаем её спросить: лишь замечаем, какую из её
                 # собственных догадок она уже вынесла в разговор.
                 asked = VerificationLoop(conn).note_reply(
@@ -1823,9 +1827,9 @@ class Dialogue:
                     ],
                     channel=work.channel,
                     chat_id=work.chat_id,
-                    actual_reply=work.text,
+                    actual_reply=work.text if work.delivered else "",
                 )
-            if work.speech_plan and work.text.strip():
+            if work.delivered and work.speech_plan and work.text.strip():
                 log_fidelity(
                     conn,
                     plan=SpeechPlan.from_dict(work.speech_plan),
@@ -2549,6 +2553,7 @@ class Dialogue:
         await run_db(
             self._remember_reply, work.channel, work.chat_id, text, state
         )
+        work.delivered = True
         await stream.finish(
             text=text, emotion=state.as_dict(), model=self._turn_model
         )

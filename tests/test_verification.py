@@ -69,6 +69,7 @@ def test_dialogue_marks_the_hypothesis_she_actually_asked(db):
         chat_id="c1",
         user_text="расскажи",
         text="Верно ли, что сарказм — это шутка наоборот?",
+        delivered=True,
     )
     dialogue._log_turn_decision(db, work)
     awaiting = VerificationLoop(db).awaiting()
@@ -77,6 +78,45 @@ def test_dialogue_marks_the_hypothesis_she_actually_asked(db):
     assert awaiting[0]["chat_id"] == "c1"
     question = dialogue.concepts.questions(limit=10, unanswered_only=False)[0]
     assert question["attempts"] == 1
+
+
+def test_undelivered_draft_does_not_ask_a_question_or_create_speech_experience(db):
+    import json
+
+    from companion.config import load_config
+    from companion.dialogue import Dialogue, _TurnWork
+
+    dialogue = Dialogue(load_config(), db, None)  # type: ignore[arg-type]
+    dialogue.concepts.observe("Он рассказал про Сарказм", significance=0.9)
+    dialogue.concepts.teach("Сарказм", "шутка наоборот", source="self", confidence=0.5)
+    VerificationLoop(db).register(dialogue.concepts)
+    text = "Верно ли, что сарказм — это шутка наоборот?"
+    work = _TurnWork(
+        channel="web",
+        chat_id="c1",
+        user_text="расскажи",
+        text=text,
+        speech_plan={"intent": "answer", "focus": "сарказм"},
+        speech_candidates=[{"text": text, "source": "retrieval", "quality": 0.8}],
+        delivered=False,
+    )
+    dialogue._log_turn_decision(db, work)
+    assert VerificationLoop(db).awaiting() == []
+    decision = json.loads(
+        db.execute(
+            "SELECT payload FROM machine_observations WHERE kind='decision'"
+        ).fetchone()["payload"]
+    )
+    assert decision["reply"] == ""
+    candidate = json.loads(
+        db.execute(
+            "SELECT payload FROM machine_observations WHERE kind='speech_candidate'"
+        ).fetchone()["payload"]
+    )
+    assert "shadow_evaluation" not in candidate
+    assert db.execute(
+        "SELECT COUNT(*) FROM machine_observations WHERE kind='speech_fidelity'"
+    ).fetchone()[0] == 0
 
 
 def test_confirmation_releases_working_memory_and_curiosity(db):
