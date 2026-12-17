@@ -71,6 +71,29 @@ def test_empty_reply_has_zero_fidelity():
     assert report.score == 0.0
 
 
+def test_natural_greeting_can_match_evidence_without_repeating_inner_focus():
+    plan = SpeechPlan(
+        intent="answer",
+        focus="он заглянул",
+        evidence=("Привет! Как ты себя чувствуешь сегодня?",),
+    )
+    report = evaluate(plan, "Привет. Сегодня спокойно. Что делаешь?")
+    assert report.evidence_overlap >= 0.2
+    assert report.topic_overlap == report.evidence_overlap
+    assert not report.warnings
+
+
+def test_unrelated_reply_does_not_pass_through_user_evidence():
+    plan = SpeechPlan(
+        intent="answer",
+        focus="он заглянул",
+        evidence=("Привет! Как ты себя чувствуешь сегодня?",),
+    )
+    report = evaluate(plan, "Совершенно посторонняя фраза.")
+    assert report.topic_overlap == 0.0
+    assert report.warnings
+
+
 def test_unconfirmed_autobiographical_activities_are_flagged():
     plan = SpeechPlan(intent="answer", focus="приветствие")
     report = evaluate(

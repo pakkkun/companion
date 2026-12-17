@@ -22,11 +22,11 @@ import numpy as np
 from .concepts import _HashingEncoder
 from .speech import SpeechPlan, recent_reports, unsupported_activities
 
-ARTIFACT_VERSION = 2
+ARTIFACT_VERSION = 3
 INTENTS = ("answer", "ask", "act", "silent", "defer", "remember")
 TONES = ("спокойно", "тепло", "сдержанно", "коротко и бережно")
 HASH_DIM = 256
-NUMERIC_DIM = 5
+NUMERIC_DIM = 6
 DIM = 1 + len(INTENTS) + len(TONES) + NUMERIC_DIM + HASH_DIM
 
 
@@ -58,6 +58,7 @@ def vectorize(plan: SpeechPlan, reply: str) -> np.ndarray:
     row[offset + 2] = _overlap(plan.focus, reply)
     row[offset + 3] = 1.0 if reply.strip() else 0.0
     row[offset + 4] = 1.0 if unsupported_activities(plan, reply) else 0.0
+    row[offset + 5] = _overlap(" ".join(plan.evidence), reply)
     row[offset + NUMERIC_DIM : offset + NUMERIC_DIM + HASH_DIM] = _HashingEncoder(
         HASH_DIM
     )._vector(reply)

@@ -156,6 +156,7 @@ class FidelityReport:
 
     score: float
     topic_overlap: float
+    evidence_overlap: float = 0.0
     hedge_missing: bool = False
     compression: bool = False
     empty: bool = False
@@ -234,14 +235,29 @@ def evaluate(plan: SpeechPlan, reply: str) -> FidelityReport:
     )
     if hedge_missing:
         warnings.append("нет оговорки при неуверенности")
-    plan_words = set(_tokens(plan.focus))
     reply_words = set(_tokens(text))
+    plan_words = set(_tokens(plan.focus))
     meaningful = {word for word in plan_words if len(word) >= 4}
-    overlap = (
-        len(meaningful & reply_words) / len(meaningful) if meaningful else 1.0
+    focus_overlap = (
+        len(meaningful & reply_words) / len(meaningful) if meaningful else 0.0
     )
-    if meaningful and overlap < 0.2:
-        warnings.append("фокус состояния почти не отражён в реплике")
+    evidence_words = set(_tokens(" ".join(plan.evidence)))
+    evidence_meaningful = {word for word in evidence_words if len(word) >= 4}
+    evidence_overlap = (
+        len(evidence_meaningful & reply_words) / len(evidence_meaningful)
+        if evidence_meaningful
+        else 0.0
+    )
+    # Внутренний фокус не обязан повторяться дословно: на «он заглянул»
+    # естественный ответ — «привет», то есть связь с исходной репликой тоже
+    # является сохранением темы, а не потерей мысли.
+    overlap = (
+        max(focus_overlap, evidence_overlap)
+        if meaningful or evidence_meaningful
+        else 1.0
+    )
+    if (meaningful or evidence_meaningful) and overlap < 0.2:
+        warnings.append("фокус и исходная реплика почти не отражены в ответе")
     compression = (
         len(plan.evidence) > 0
         and len(plan.evidence[0]) >= 180
@@ -263,6 +279,7 @@ def evaluate(plan: SpeechPlan, reply: str) -> FidelityReport:
     return FidelityReport(
         score=round(score, 3),
         topic_overlap=round(overlap, 3),
+        evidence_overlap=round(evidence_overlap, 3),
         hedge_missing=hedge_missing,
         compression=compression,
         warnings=tuple(warnings),
