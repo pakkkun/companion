@@ -109,6 +109,44 @@ bias/refusal-метрик.
 - Собственные размышления студента не становятся ground truth.
 - Лицензия учителя не заменяет лицензии исходных датасетов.
 
+## Воспроизводимый data gate
+
+`embodiment.distillation` не доверяет `success=true` в отчёте. Каждая candidate
+траектория заново исполняется в новом SimpleWorld с записанными seed и episode ID.
+Начальное наблюдение, каждое before/after, accepted, reason и все физические события
+должны совпасть. Цель затем проверяется независимо на повторённых событиях. Отчёты
+без seed/world provenance отбраковываются, а не дополняются предположениями.
+
+В JSONL попадают только accepted actions из траекторий с воспроизведённой целью.
+Неуспешные команды могут остаться в прошлом контексте восстановления, но не
+становятся target. Порядок messages общий для teacher inference и экспорта: system,
+прошлые transitions, текущее observation. Старый контекст имеет
+`context_loss_masked=true`; обучающая цель — только текущий canonical action JSON.
+Свободные teacher reasoning в корпус не входят.
+
+Validation и test задаются явными целыми episode ID. Они обязаны существовать,
+не пересекаться и содержать accepted targets; шаги одного эпизода не попадают в
+разные split. Дубликаты удаляются, manifest содержит SHA256 отчёта и JSONL, rejects,
+split counts и оставшиеся resource/pilot gates. `data_gate_passed=true` не запускает
+обучение: `training_start_allowed` остаётся false.
+
+```powershell
+python scripts/export_verified_trajectories.py `
+  --report data/simulation/teacher-bakeoff-provenance.json `
+  --validation-episode EPISODE_ID --test-episode EPISODE_ID
+```
+
+Первый расширенный отчёт без per-result seed остаётся только историческим bakeoff.
+Для JSONL нужен новый provenance-отчёт. Реальный прогон нового отчёта дал пять
+воспроизведённых траекторий и 14 accepted targets: 8 train / 2 validation / 4 test,
+3/1/1 эпизода соответственно. Один LLMBadOutput исключён, rejected после replay нет.
+Validation — teacher-inspect-21-llm-vl, test — teacher-energy-transfer-27-llm-vl.
+
+Артефакт вне git: `data/distillation/pilot-smoke/trajectories.jsonl`, SHA256
+`eca82937734352873064ea11216e8c3f9f08643e6bd00fc9e1942c3680e63b1f`.
+Даже успешный data gate на этом маленьком corpus — smoke, не достаточная
+статистическая база для обучения или масштабирования.
+
 ## Гейты
 
 1. Teacher bakeoff на 500–1000 парных RU/EN задач с известным результатом:

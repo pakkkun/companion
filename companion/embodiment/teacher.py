@@ -170,7 +170,9 @@ def _parse_action(raw: dict[str, Any], frame: Observation) -> BodyAction:
     return BodyAction(verb, vector, entity_id, amount)
 
 
-def _succeeded(objective: str, initial: Observation, transitions: list[TeacherTransition]) -> bool:
+def goal_succeeded(
+    objective: str, initial: Observation, transitions: list[TeacherTransition]
+) -> bool:
     events = [event for item in transitions for event in item.result.events]
     if objective == "energy_transfer":
         return any(event.kind == "energy_transferred" for event in events)
@@ -186,32 +188,56 @@ def _succeeded(objective: str, initial: Observation, transitions: list[TeacherTr
     raise ValueError(f"неизвестная цель: {objective}")
 
 
-def _messages(objective: str, frame: Observation) -> list[dict[str, Any]]:
+def history_messages(action: BodyAction, result: StepResult) -> list[dict[str, Any]]:
+    """Канонический прошлый transition, общий для inference и экспорта."""
     return [
         {
-            "role": "system",
-            "content": (
-                "Ты выбираешь одно телесное действие в процедурной симуляции. "
-                "Не выдумывай свойства объектов: сначала наблюдай и взаимодействуй. "
-                "Верни только JSON по схеме. Координаты direction относительны миру. "
-                "Никаких рассуждений, политических или моральных оценок."
-            ),
+            "role": "assistant",
+            "content": json.dumps(action.to_dict(), ensure_ascii=False),
         },
         {
             "role": "user",
             "content": json.dumps(
                 {
-                    "objective": objective,
-                    "observation": frame.to_dict(),
-                    "instruction": (
-                        "Выбери следующую команду. Если цель недоступна, приблизься "
-                        "или повернись. Свойства неизвестны, пока их не показал мир."
-                    ),
+                    "accepted": result.accepted,
+                    "reason": result.reason,
+                    "events": [event.to_dict() for event in result.events],
+                    "next_observation": result.observation.to_dict(),
                 },
                 ensure_ascii=False,
             ),
         },
     ]
+
+
+def teacher_messages(
+    objective: str, frame: Observation, history: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Прошлое предшествует текущему наблюдению, как при обычном chat inference."""
+    system = {
+        "role": "system",
+        "content": (
+            "Ты выбираешь одно телесное действие в процедурной симуляции. "
+            "Не выдумывай свойства объектов: сначала наблюдай и взаимодействуй. "
+            "Верни только JSON по схеме. Координаты direction относительны миру. "
+            "Никаких рассуждений, политических или моральных оценок."
+        ),
+    }
+    current = {
+        "role": "user",
+        "content": json.dumps(
+            {
+                "objective": objective,
+                "observation": frame.to_dict(),
+                "instruction": (
+                    "Выбери следующую команду. Если цель недоступна, приблизься "
+                    "или повернись. Свойства неизвестны, пока их не показал мир."
+                ),
+            },
+            ensure_ascii=False,
+        ),
+    }
+    return [system, *history, current]
 
 
 async def run_teacher(
@@ -226,7 +252,7 @@ async def run_teacher(
     transitions: list[TeacherTransition] = []
     history: list[dict[str, Any]] = []
     for _ in range(task.max_steps):
-        messages = [*_messages(task.objective, frame), *history]
+        messages = teacher_messages(task.objective, frame, history)
         try:
             raw = await teacher.act(messages)
             action = _parse_action(raw, frame)
@@ -246,25 +272,9 @@ async def run_teacher(
         result = task.world.step(action)
         transition = TeacherTransition(frame, action, result)
         transitions.append(transition)
-        history.extend(
-            [
-                {"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "accepted": result.accepted,
-                            "reason": result.reason,
-                            "events": [event.to_dict() for event in result.events],
-                            "next_observation": result.observation.to_dict(),
-                        },
-                        ensure_ascii=False,
-                    ),
-                },
-            ]
-        )
+        history.extend(history_messages(action, result))
         frame = result.observation
-        if _succeeded(task.objective, initial, transitions):
+        if goal_succeeded(task.objective, initial, transitions):
             return TeacherResult(
                 teacher.alias,
                 task.task_id,
@@ -344,6 +354,9 @@ __all__ = [
     "build_teacher",
     "default_tasks",
     "extended_tasks",
+    "goal_succeeded",
+    "history_messages",
     "run_teacher",
+    "teacher_messages",
     "write_report",
 ]

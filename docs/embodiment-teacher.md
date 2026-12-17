@@ -31,6 +31,13 @@ Smoke перед расширением: Nemotron 2/2, Qwen4 1/2, MiniMax два
 benchmark native RGB vision. Зрительные тензоры и политические/bias audits будут
 отдельными гейтами.
 
+Повторный provenance-bakeoff после выравнивания порядка history→current дал Nemotron
+5/6, mean 4.0 шага и 92.6 s на результат. В energy-transfer-17 после трёх физических
+transitions ответ не содержал JSON (LLMBadOutput). Пять успешных эпизодов имеют seed
+и воспроизведены data gate. Этот результат не скрывается за прежним 6/6: hosted
+вариативность и latency остаются рисками teacher. Отчёт:
+`data/simulation/teacher-bakeoff-provenance.json`.
+
 ## Правила корпуса
 
 - teacher не получает hidden object properties;

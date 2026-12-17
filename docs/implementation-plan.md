@@ -3229,3 +3229,39 @@ pilot-выбор, не универсальный benchmark и не native RGB p
 - TeacherResult получил seed/world_id для будущего независимого replay/data gate.
 
 Полный pytest и ruff обязательны перед коммитом.
+
+## 77. Replay-gated trajectory export (17 декабря 2026)
+
+- `distillation.replay_teacher_result` требует per-result seed/world_id и повторяет
+  все transitions в новом SimpleWorld. Сверяются initial/before/after, accepted,
+  reason, events и физическая цель; malformed provenance отклоняется.
+- Teacher history теперь идёт перед текущим observation. Те же teacher_messages и
+  history_messages используются при экспорте, поэтому train/inference порядок общий.
+- JSONL содержит только accepted target actions из воспроизведённых успешных
+  траекторий. Rejected transitions остаются лишь контекстом восстановления.
+- Прошлый контекст получает context_loss_masked=true, target_only — текущий action;
+  свободные teacher thoughts не сохраняются.
+- Validation/test назначаются явными episode IDs; unknown/overlap/empty split —
+  ошибка. Дубликаты удаляются, JSONL и report получают SHA256 в manifest.
+- data_gate_passed не равен разрешению обучения: training_start_allowed=false до
+  resource/pilot gates. Старый отчёт без seed не используется для JSONL.
+- Добавлены scripts/export_verified_trajectories.py и 7 тестов data gate, включая
+  tamper, wrong goal, missing seed, dedup и chronological messages.
+- Новый Nemotron provenance-bakeoff: 5/6, 4.0 шага, 92.6s; один LLMBadOutput. Пять
+  успешных replay без расхождений дали 14 targets (8 train/2 validation/4 test,
+  3/1/1 episodes). Артефакт data/distillation/pilot-smoke вне git, dataset SHA256
+  eca82937734352873064ea11216e8c3f9f08643e6bd00fc9e1942c3680e63b1f.
+  Обучение не запускалось. Полный pytest обязателен перед коммитом.
+
+## 78. Исследование Lumine 2 (17 декабря 2026)
+
+По запросу пользователя отдельный subagent проверил X-пост, preprint, репозиторий,
+model/data cards и SASH docs. Вердикт: веса 9B, runtime и 41TB dataset не переносим;
+они не соответствуют архитектуре и ресурсам. AAA-результаты принадлежат авторам и
+имеют qualitative/human-intervention оговорки, независимо не воспроизводились.
+
+Потенциально полезна только пара «короткая recent history + редкие проверенные
+эпизоды» с masked loss на старом контексте. SQLite и world model не заменяются
+контекстом. Условный будущий эксперимент: paired 24 episodes, +4 verified successes
+минимум в двух классах и стоимость не хуже 20%, иначе отбраковка. Источники и
+критерии сохранены в docs/research-lumine2.md; архитектура по посту не менялась.
