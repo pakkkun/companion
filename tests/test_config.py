@@ -60,8 +60,8 @@ def test_inner_speech_has_a_local_fallback_without_an_external_key():
 def test_distillation_teacher_is_separate_from_dialogue():
     cfg = load_config(REPO_ROOT)
     teacher = cfg.role_models()["distill_teacher"]
-    assert teacher["primary"] == "llm-qwen4"
-    assert teacher["fallbacks"] == ["llm-minimax", "llm-vl"]
+    assert teacher["primary"] == "llm-vl"
+    assert teacher["fallbacks"] == ["llm-qwen4", "llm-minimax"]
     assert cfg.model_alias("llm-qwen4")["caps"]["vision"] is True
     assert "llm-qwen4" not in cfg.role_models()["dialog"]["fallbacks"]
 

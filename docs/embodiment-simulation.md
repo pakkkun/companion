@@ -82,6 +82,28 @@ LiveStep хранит latency_ms и interrupted. `metrics()` возвращае�
 mean/p95/max latency. Это метрики планировщика, а не обещание задержки будущего
 vision или MuJoCo backend.
 
+## Визуальный replay
+
+`--replay` экспортирует выбранный episode в один автономный HTML без сервера, CDN
+и внешних зависимостей:
+
+```powershell
+python -m companion.embodiment --steps 20 --seed 7 --hz 20 `
+  --db data/simulation/experience.db --episode demo-7 `
+  --replay data/simulation/replay.html
+```
+
+Готовый файл можно открыть в браузере. Есть Play/Pause, предыдущий/следующий шаг,
+скорость и ползунок. Карта сверху показывает тело, FOV, видимые сигнатуры, слух и
+контакты; скрытые объекты и их нераскрытые свойства не показываются. Raw outcome и
+appraisal разведены в отдельные панели. Отображаемые `control_mode` и
+`policy_version` взяты из журнала: текущее демо управляется baseline-политикой,
+а не fully-random студентом. Это 2D-проекция 3D-координат с движением по плоскости,
+не визуализация MuJoCo или RGB-камеры.
+
+Replay читает только явно указанную simulation SQLite и не подключает живой
+Dialogue/AutonomyLoop/ToolGateway или их БД. HTML и DB остаются в `data/` вне git.
+
 ## Причинная память и shadow-консолидация
 
 `ExperienceJournal.training_pairs()` соединяет decision, raw outcome и appraisal,

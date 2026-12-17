@@ -188,8 +188,9 @@ roles:
 
   # Только синтетические teacher-задачи, не живая переписка и не её личные данные.
   distill_teacher:
-    primary: llm-qwen4
-    fallbacks: [llm-minimax, llm-vl]
+    # Расширенный bakeoff 17.12: VL 6/6, Qwen4 4/6. Qwen4 — быстрый запас.
+    primary: llm-vl
+    fallbacks: [llm-qwen4, llm-minimax]
     requires: [structured]
     params: { temperature: 0.1, max_output_tokens: 1600 }
     timeout_ms: 120000

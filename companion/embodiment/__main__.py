@@ -13,6 +13,7 @@ from ..db.db import connect, init_db
 from .learning import propose_schemas
 from .live import LiveSimulation
 from .policy import HomeostaticPolicy
+from .presentation import write_replay
 from .runtime import SimulationRuntime
 from .simple_world import SimpleWorld
 from .vault import VaultRenderer
@@ -30,6 +31,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--vault", type=Path, default=Path("data/simulation/vault"))
     parser.add_argument("--consolidate", action="store_true", help="только shadow-схемы")
     parser.add_argument("--rebuild-vault", action="store_true")
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        help="экспортировать текущий episode в автономный HTML",
+    )
     return parser
 
 
@@ -83,6 +89,14 @@ async def main(argv: list[str] | None = None) -> int:
             if report.get("shadow_id"):
                 vault.project_shadow(report)
             print(json.dumps({"shadow": report}, ensure_ascii=False))
+        if args.replay:
+            count = write_replay(conn, args.replay, episode_id=args.episode)
+            print(
+                json.dumps(
+                    {"replay": str(args.replay), "steps": count},
+                    ensure_ascii=False,
+                )
+            )
     finally:
         conn.close()
     return 0

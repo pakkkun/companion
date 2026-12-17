@@ -46,7 +46,7 @@ Base у любого семейства не означает отсутстви
 Это не даёт автоматически веса, hidden states или полный vocab logits; такой
 вариант остаётся отдельным self-hosted экспериментом.
 
-- [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): основной кандидат.
+- [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): запасной кандидат.
   Native vision, 35B total/3B activated, Apache-2.0, гибрид linear+sparse attention,
   нативный 1M у учителя. Его размер и контекст не переносятся в студента.
 - [Nemotron 3.5 Super VL 120B-A12B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16):
@@ -64,13 +64,15 @@ Base у любого семейства не означает отсутстви
 
 ## Выбор для пилота
 
-Основной путь: Qwen4-35B-A3B через NIM → fully-random студент 0.8–1.5B.
-Сначала минимальный pilot 300–500M для проверки программы и стоимости данных.
+После расширенного bakeoff основной путь: Nemotron 3.5 Super VL через NIM →
+fully-random студент 268.4M, созданный для пилота. Qwen4 — запасной teacher.
 Зрение включает небольшой ViT и projector, а не только текстовую часть.
 
-Qwen3-VL-8B/32B — self-hosted запасной путь; Nemotron и MiniMax — hosted
-ablation. Готовые Qwen3-VL-2B/4B полезны как практические baselines, но не как
-«чистый» студент.
+Результат 6 задач: Nemotron 6/6, Qwen4 4/6; среднее число шагов 3.5 и 4.67.
+Это основание для первого pilot, не доказательство универсального превосходства.
+Qwen3-VL-8B/32B — self-hosted запасной путь; MiniMax в smoke дважды получил
+ReadTimeout. Готовые Qwen3-VL-2B/4B полезны как baselines, но не как «чистый»
+студент.
 
 Полное обучение на RTX 4060 не планируется. Даже у 1B веса, градиенты и типичные
 Adam-состояния требуют порядка 16 ГБ до активаций и vision. Нужен арендуемый GPU

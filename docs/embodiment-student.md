@@ -26,7 +26,13 @@
 Проверка `smoke_student` заново загружает safe tensors и выполняет text forward и
 native vision forward. Обе формы logits: `[1, 3, 32768]`. Это доказывает только
 исполняемость, а не качество. Случайная модель ещё не понимает язык и изображения.
-Финальный RU+EN tokenizer/processor будет отдельным артефактом.
+Tokenizer/processor уже создан в `processor/`: собственный RU+EN ByteLevel BPE,
+8000 процедурных строк, teacher_outputs=false, political_examples=0. Reserved ID
+выравнивают vocab с multimodal special tokens модели.
+
+Полная проверка `scripts/check_student_processor.py`: русская инструкция и RGB
+32×32 → 31 token, 4 patch, logits `[1, 31, 32768]`. Это integration smoke, не
+языковое или визуальное качество.
 
 ## Ближайшие гейты
 

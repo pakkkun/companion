@@ -106,6 +106,8 @@ class TeacherResult:
     latency_ms: float
     transitions: list[TeacherTransition] = field(default_factory=list)
     error: str = ""
+    seed: int = 0
+    world_id: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +118,8 @@ class TeacherResult:
             "reason": self.reason,
             "latency_ms": self.latency_ms,
             "error": self.error,
+            "seed": self.seed,
+            "world_id": self.world_id,
             "transitions": [item.to_dict() for item in self.transitions],
         }
 
@@ -236,6 +240,8 @@ async def run_teacher(
                 round((time.perf_counter() - started) * 1000.0, 4),
                 transitions,
                 f"{type(exc).__name__}: {exc}",
+                seed=task.seed,
+                world_id="simple-3d-v1",
             )
         result = task.world.step(action)
         transition = TeacherTransition(frame, action, result)
@@ -267,6 +273,8 @@ async def run_teacher(
                 "verified",
                 round((time.perf_counter() - started) * 1000.0, 4),
                 transitions,
+                seed=task.seed,
+                world_id="simple-3d-v1",
             )
     return TeacherResult(
         teacher.alias,
@@ -276,6 +284,8 @@ async def run_teacher(
         "max_steps_without_verified_goal",
         round((time.perf_counter() - started) * 1000.0, 4),
         transitions,
+        seed=task.seed,
+        world_id="simple-3d-v1",
     )
 
 

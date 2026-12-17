@@ -3187,3 +3187,45 @@ MiniMax: 0/2, два ReadTimeout без команды
 
 5 teacher-тестов, 3 student-теста, расширенный config test; ruff чист. Полный
 pytest обязателен перед коммитом.
+
+## 75. Выбран teacher и собствен processor (17 декабря 2026)
+
+### Teacher
+
+Расширенный bakeoff на 6 задачах: Nemotron VL 6/6, Qwen4 4/6; среднее число шагов
+3.5/4.67. `distill_teacher.primary=llm-vl`, Qwen4 — запасной. Отчёт сохранён в
+data/simulation/teacher-bakeoff-extended.json и docs/embodiment-teacher.md. Это
+pilot-выбор, не универсальный benchmark и не native RGB proof.
+
+### Processor
+
+- `train_processor` строит RU+EN ByteLevel BPE только на процедурном корпусе,
+  teacher_outputs=false, political_examples=0.
+- Reserved tokens выравнивают vocab, image/video/vision IDs совпадают с StudentSpec.
+- ProceduralProcessor создаёт text ids, mm_token_type_ids, RGB normalized patches
+  и image_grid_thw. Ручной resize только до кратного 32 размера.
+- Полный артефакт processor обучен на 8000 строк. Полный smoke: 31 token, 4 patch,
+  logits [1,31,32768]. Добавлены train/check scripts.
+- Документировано: tiny и full forward доказывают только integration, не качество.
+
+3 processor-теста: RU/EN, special IDs, image patches и реальный forward студента.
+Полный pytest обязателен перед коммитом.
+
+## 76. Автономный визуальный replay (17 декабря 2026)
+
+- `presentation.write_replay` собирает полные sensor→decision→raw→appraisal цепочки
+  из явно указанной simulation SQLite и создаёт один HTML без внешних ресурсов.
+- CLI `--replay PATH` экспортирует текущий `--episode`; пустой эпизод отклоняется,
+  а не заменяется выдуманной сценой. Запись HTML атомарна.
+- Карта сверху рисует тело, FOV, видимые сигнатуры, звуковые cue и контакты. Мировые
+  hidden properties не попадают в Observation и потому не подглядываются viewer'ом.
+- Play/Pause, скорость, предыдущий/следующий шаг и slider работают локально. Raw
+  outcome отделён от appraisal; на экране есть control_mode и policy_version.
+- Viewer прямо обозначает 2.5D locomotion и baseline policy: random student ещё не
+  управляет демо. Это не MuJoCo/RGB camera и не доказательство обучения.
+- 4 теста: фильтр episode, standalone/mobile controls, script escaping, отказ на
+  пустой DB и CLI export. Живой Chromium smoke: навигация и Play/Pause, console
+  errors отсутствуют. Демо data/simulation/replay.html создано вне git.
+- TeacherResult получил seed/world_id для будущего независимого replay/data gate.
+
+Полный pytest и ruff обязательны перед коммитом.
