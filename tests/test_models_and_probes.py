@@ -17,6 +17,7 @@ import pytest
 from companion.config import load_config
 from companion.db.db import connect, init_db
 from companion.dialogue import Dialogue
+from companion.llm.client import LLMError
 from companion.llm.router import ProbeResult, Router
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +78,30 @@ def test_roles_do_not_name_dead_models(cfg):
         chain = [spec.get("primary"), *(spec.get("fallbacks") or [])]
         dead = DEAD_ALIASES.intersection(a for a in chain if a)
         assert not dead, f"Роль '{role}' зовёт мёртвые модели: {sorted(dead)}"
+
+
+async def test_complete_uses_the_timeout_of_the_actual_fallback_model(cfg, monkeypatch):
+    """Общий поводок роли не должен обрезать холодный локальный старт."""
+    captured = {}
+
+    class LocalClient:
+        requests = 0
+
+        async def complete(self, messages, params=None):
+            return "готово"
+
+    def factory(spec, key, timeout):
+        if spec.alias != "local-dialog":
+            raise LLMError("внешний ключ отсутствует")
+        captured["alias"] = spec.alias
+        captured["timeout"] = timeout
+        return LocalClient()
+
+    monkeypatch.setattr("companion.llm.router.build_client", factory)
+    result = await Router(cfg).complete("dialog", [{"role": "user", "content": "привет"}])
+    assert result == "готово"
+    assert captured["alias"] == "local-dialog"
+    assert captured["timeout"] == cfg.role_models()["dialog"]["timeouts_ms"]["local-dialog"]
 
 
 def test_the_probe_leash_fits_a_thinking_model(cfg):

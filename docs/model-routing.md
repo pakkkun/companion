@@ -84,7 +84,12 @@ trial-запросов и использует их для улучшения м
 `response_format` только им, внешние free-tier пути не меняются. Сырой JSON без
 guided дал 2/3, с guided — 3/3. Tool-plan дал 3/3, фактические решения автономии
 с исправлением — 3/3, вызов `Router.structured("autonomy")` через fallback тоже
-вернул валидное решение.
+вернул валидное решение. `summary` и `appraisal` тоже проверены через
+local-dialog. Полный `Dialogue.handle` на временной БД записал decision,
+speech_fidelity и понятия.
+
+`complete` теперь, как и `structured`, применяет `timeouts_ms` фактической
+модели: раньше summary обрывался по общим 90 с вместо локальных 240 с.
 
 ---
 
@@ -99,10 +104,10 @@ roles:
 
   appraisal:
     primary: llm-minimax
-    fallbacks: [llm-vl]
+    fallbacks: [llm-vl, local-dialog]
 
   autonomy:  { primary: llm-minimax, fallbacks: [llm-vl, local-dialog] }
-  summary:   { primary: llm-minimax, fallbacks: [llm-vl] }
+  summary:   { primary: llm-minimax, fallbacks: [llm-vl, local-dialog] }
   thinking:  { primary: llm-minimax, fallbacks: [llm-vl, local-thinker] }
 
   vision:

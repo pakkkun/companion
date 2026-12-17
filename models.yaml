@@ -154,7 +154,8 @@ roles:
     # эвристика за полсекунды, чем минута ожидания ради нюанса.
     primary: llm-minimax
     # bolt на шлюзе выключен: запас — VL, она отвечает JSON по схеме.
-    fallbacks: [llm-vl]
+    fallbacks: [llm-vl, local-dialog]
+    timeouts_ms: { local-dialog: 240000 }
     requires: [structured]
     params: { temperature: 0.2 }
     timeout_ms: 12000
@@ -171,7 +172,8 @@ roles:
 
   summary:
     primary: llm-minimax
-    fallbacks: [llm-vl]
+    fallbacks: [llm-vl, local-dialog]
+    timeouts_ms: { local-dialog: 240000 }
     requires: [stream]
     params: { temperature: 0.3, max_output_tokens: 2000 }
     timeout_ms: 90000

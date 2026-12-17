@@ -145,10 +145,7 @@ class SpeechQualityModel:
         return model
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        _atomic_json(path, self.to_dict())
 
     @classmethod
     def load(cls, path: Path) -> SpeechQualityModel:
@@ -158,6 +155,16 @@ class SpeechQualityModel:
             return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             return cls()
+
+
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    """Не оставлять половинчатый обучающий артефакт при остановке процесса."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    temporary.replace(path)
 
 
 def metrics_path(model_path: Path) -> Path:
@@ -233,7 +240,5 @@ def train(
         improved=improved,
         path=out_path,
     )
-    metrics_path(out_path).write_text(
-        json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _atomic_json(metrics_path(out_path), report.to_dict())
     return report

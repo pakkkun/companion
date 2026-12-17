@@ -86,6 +86,8 @@ def test_train_writes_artifact_and_improves(tmp_path: Path):
         assert report.examples == 32
         assert report.improved
         assert out.exists()
+        assert not out.with_suffix(".json.tmp").exists()
+        assert not out.with_suffix(".metrics.json.tmp").exists()
         model = SpeechQualityModel.load(out)
         assert model.ready
     finally:

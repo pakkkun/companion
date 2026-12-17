@@ -53,6 +53,8 @@ def test_inner_speech_has_a_local_fallback_without_an_external_key():
     autonomy = cfg.role_models()["autonomy"]
     assert autonomy["fallbacks"][-1] == "local-dialog"
     assert cfg.model_alias("local-dialog")["caps"]["json_schema"] is True
+    assert cfg.role_models()["summary"]["fallbacks"][-1] == "local-dialog"
+    assert cfg.role_models()["appraisal"]["fallbacks"][-1] == "local-dialog"
 
 
 def test_privacy_switch_allows_recorded_trial_models():
