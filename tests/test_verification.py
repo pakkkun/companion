@@ -76,6 +76,10 @@ def test_dialogue_marks_the_hypothesis_she_actually_asked(db):
     assert len(awaiting) == 1
     assert awaiting[0]["channel"] == "web"
     assert awaiting[0]["chat_id"] == "c1"
+    decision_id = db.execute(
+        "SELECT id FROM machine_observations WHERE kind='decision'"
+    ).fetchone()[0]
+    assert awaiting[0]["asked_decision_id"] == decision_id
     question = dialogue.concepts.questions(limit=10, unanswered_only=False)[0]
     assert question["attempts"] == 1
 

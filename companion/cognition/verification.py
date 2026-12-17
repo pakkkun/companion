@@ -89,6 +89,9 @@ class Hypothesis:
     question: str = ""
     channel: str = ""
     chat_id: str = ""
+    # Внутренний ключ фактически доставленного хода. Старые записи с 0 не
+    # участвуют в связанных метриках, но остаются читаемыми.
+    asked_decision_id: int = 0
     # Отклонённая догадка должна один раз стать материалом переосмысления,
     # а не бесконечно выбираться как самая свежая ошибка.
     reflected_at: float = 0.0
@@ -323,7 +326,12 @@ class VerificationLoop:
         )
 
     def note_reply(
-        self, text: str, *, channel: str = "", chat_id: str = ""
+        self,
+        text: str,
+        *,
+        channel: str = "",
+        chat_id: str = "",
+        decision_id: int = 0,
     ) -> list[dict[str, Any]]:
         """Запомнить, какую гипотезу она действительно спросила вслух.
 
@@ -345,6 +353,7 @@ class VerificationLoop:
             item.question = clean[:500]
             item.channel = channel
             item.chat_id = chat_id
+            item.asked_decision_id = max(0, int(decision_id))
             item.attempts += 1
             asked.append(item.to_dict())
         if asked:

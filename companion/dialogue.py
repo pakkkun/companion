@@ -1789,7 +1789,7 @@ class Dialogue:
         try:
             appraisal = work.appraisal
             state = self.cognition.load(conn)
-            log_decision(
+            decision_id = log_decision(
                 conn,
                 DecisionRecord(
                     channel=work.channel,
@@ -1812,7 +1812,10 @@ class Dialogue:
                 # Не побуждаем её спросить: лишь замечаем, какую из её
                 # собственных догадок она уже вынесла в разговор.
                 asked = VerificationLoop(conn).note_reply(
-                    work.text, channel=work.channel, chat_id=work.chat_id
+                    work.text,
+                    channel=work.channel,
+                    chat_id=work.chat_id,
+                    decision_id=decision_id,
                 )
                 for item in asked:
                     # Гипотеза и открытый вопрос понятия — два вида памяти
@@ -1828,6 +1831,7 @@ class Dialogue:
                     channel=work.channel,
                     chat_id=work.chat_id,
                     actual_reply=work.text if work.delivered else "",
+                    decision_id=decision_id,
                 )
             if work.delivered and work.speech_plan and work.text.strip():
                 log_fidelity(

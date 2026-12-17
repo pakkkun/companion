@@ -581,6 +581,27 @@ def _print_drift_status(conn: Any) -> None:
         )
 
 
+def _print_speech_shadow_status(conn: Any) -> None:
+    from .cognition.speech_generator import shadow_metrics, verified_shadow_metrics
+
+    shadow = shadow_metrics(conn)
+    if shadow["comparisons"]:
+        print(
+            f"Shadow-речь: {shadow['comparisons']} пар, "
+            f"средняя разница fidelity {shadow['mean_delta']:+.3f}; "
+            "только диагностика, не гейт продвижения"
+        )
+    verified = verified_shadow_metrics(conn)
+    if verified["shadow_turns"]:
+        print(
+            "Shadow с человеческим исходом: "
+            f"{verified['verified']}/{verified['exact_delivered']} точно сказанных "
+            f"(подтверждено {verified['confirmed']}, "
+            f"отклонено {verified['rejected']}, исправлено {verified['corrected']}); "
+            "без promotion"
+        )
+
+
 def _cognition_status(args: argparse.Namespace) -> int:
     """Сводка её состояния: понятия, вопросы, решения, схемы, appraisal."""
     from .cognition.concepts import ConceptLearner
@@ -647,15 +668,7 @@ def _cognition_status(args: argparse.Namespace) -> int:
                 f"Соответствие речи состоянию: {sum(scores) / len(scores):.2f} "
                 f"({len(speech)} реплик, предупреждений: {warnings})"
             )
-        from .cognition.speech_generator import shadow_metrics
-
-        shadow = shadow_metrics(conn)
-        if shadow["comparisons"]:
-            print(
-                f"Shadow-речь: {shadow['comparisons']} пар, "
-                f"средняя разница fidelity {shadow['mean_delta']:+.3f}; "
-                "только диагностика, не гейт продвижения"
-            )
+        _print_speech_shadow_status(conn)
         print(
             "Модель последствий: "
             + (

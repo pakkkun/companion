@@ -202,6 +202,120 @@ def shadow_metrics(conn: sqlite3.Connection, *, limit: int = 5000) -> dict[str, 
     }
 
 
+def _same_text(left: str, right: str) -> bool:
+    return " ".join(left.casefold().split()) == " ".join(right.casefold().split())
+
+
+def _outcomes_by_decision(
+    conn: sqlite3.Connection, limit: int
+) -> dict[int, list[dict[str, Any]]]:
+    from .verification import VerificationLoop
+
+    outcomes: dict[int, list[dict[str, Any]]] = {}
+    for item in VerificationLoop(conn).resolved(limit=max(1, int(limit))):
+        decision_id = int(item.get("asked_decision_id") or 0)
+        if decision_id > 0 and item.get("status") in {"confirmed", "rejected"}:
+            outcomes.setdefault(decision_id, []).append(item)
+    return outcomes
+
+
+def _verified_outcome(
+    outcomes: dict[int, list[dict[str, Any]]],
+    decision_id: int,
+    candidate_payload: dict[str, Any],
+    decision: dict[str, Any],
+    candidate_text: str,
+) -> dict[str, Any] | None:
+    matched = outcomes.get(decision_id) or []
+    if len(matched) != 1:
+        return None
+    outcome = matched[0]
+    if not _same_text(candidate_text, str(outcome.get("question") or "")):
+        return None
+    contexts = (candidate_payload, decision, outcome)
+    if any(
+        item.get("channel") != outcome.get("channel")
+        or item.get("chat_id") != outcome.get("chat_id")
+        for item in contexts
+    ):
+        return None
+    return outcome
+
+
+def verified_shadow_metrics(
+    conn: sqlite3.Connection, *, limit: int = 5000
+) -> dict[str, Any]:
+    """Человеческие исходы только для действительно сказанного кандидата.
+
+    Никакой контрфактической метки: кандидат обязан дословно совпасть и с
+    финальным ответом, и с вопросом, на который человек потом ответил.
+    """
+    outcomes = _outcomes_by_decision(conn, limit)
+    rows = conn.execute(
+        "SELECT c.payload, d.payload FROM machine_observations c "
+        "JOIN machine_observations d ON d.id = json_extract(c.payload, '$.decision_id') "
+        "AND d.kind = 'decision' WHERE c.kind = ? ORDER BY c.id DESC LIMIT ?",
+        (CANDIDATE_KIND, max(1, int(limit))),
+    ).fetchall()
+    result: dict[str, Any] = {
+        "shadow_turns": 0,
+        "exact_delivered": 0,
+        "verified": 0,
+        "confirmed": 0,
+        "rejected": 0,
+        "corrected": 0,
+        "coverage": 0.0,
+        "confirmed_fidelity": None,
+        "rejected_fidelity": None,
+        "selection": "exact_delivered_binary_questions",
+        "promotion_allowed": False,
+    }
+    confirmed_scores: list[float] = []
+    rejected_scores: list[float] = []
+    for row in rows:
+        try:
+            candidate_payload = json.loads(row[0])
+            decision = json.loads(row[1])
+            evaluation = candidate_payload["shadow_evaluation"]
+            if evaluation.get("basis") != "same_plan_fidelity":
+                continue
+            candidate = candidate_payload["candidates"][0]
+            candidate_text = str(candidate["text"])
+            decision_id = int(candidate_payload["decision_id"])
+        except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+        result["shadow_turns"] += 1
+        if not _same_text(candidate_text, str(decision.get("reply") or "")):
+            continue
+        result["exact_delivered"] += 1
+        outcome = _verified_outcome(
+            outcomes, decision_id, candidate_payload, decision, candidate_text
+        )
+        if outcome is None:
+            continue
+        result["verified"] += 1
+        fidelity = float(evaluation.get("candidate_fidelity") or 0.0)
+        if outcome.get("status") == "confirmed":
+            result["confirmed"] += 1
+            confirmed_scores.append(fidelity)
+        else:
+            result["rejected"] += 1
+            rejected_scores.append(fidelity)
+        if outcome.get("resolution") == "corrected":
+            result["corrected"] += 1
+    if result["exact_delivered"]:
+        result["coverage"] = round(result["verified"] / result["exact_delivered"], 4)
+    if confirmed_scores:
+        result["confirmed_fidelity"] = round(
+            sum(confirmed_scores) / len(confirmed_scores), 4
+        )
+    if rejected_scores:
+        result["rejected_fidelity"] = round(
+            sum(rejected_scores) / len(rejected_scores), 4
+        )
+    return result
+
+
 def log_generation(
     conn: sqlite3.Connection,
     *,
@@ -210,6 +324,7 @@ def log_generation(
     channel: str = "",
     chat_id: str = "",
     actual_reply: str = "",
+    decision_id: int = 0,
 ) -> None:
     """Сохранить shadow-кандидатов и, если есть, парную диагностику."""
     payload = {
@@ -218,6 +333,7 @@ def log_generation(
         "plan": plan.to_dict(),
         "candidates": [candidate.to_dict() for candidate in candidates],
         "mode": "shadow",
+        "decision_id": max(0, int(decision_id)),
         "ts": time.time(),
     }
     evaluation = evaluate_shadow(plan, candidates, actual_reply)
