@@ -147,6 +147,61 @@ class BasicSpeechGenerator:
         return ordered[: max(1, int(limit))]
 
 
+def evaluate_shadow(
+    plan: SpeechPlan,
+    candidates: list[SpeechCandidate],
+    actual_reply: str,
+) -> dict[str, Any]:
+    """Сравнить первого кандидата и реальный ответ одной диагностикой.
+
+    Это не независимый человеческий исход и не разрешение заменить основной
+    генератор. Ценность записи — в парности: оба текста оценены на одном плане.
+    """
+    if not candidates or not actual_reply.strip():
+        return {}
+    candidate = candidates[0]
+    candidate_report = evaluate(plan, candidate.text)
+    actual_report = evaluate(plan, actual_reply)
+    return {
+        "basis": "same_plan_fidelity",
+        "candidate_source": candidate.source,
+        "candidate_predicted_quality": round(candidate.quality, 3),
+        "candidate_fidelity": candidate_report.score,
+        "actual_fidelity": actual_report.score,
+        "delta": round(candidate_report.score - actual_report.score, 3),
+        "candidate_warnings": list(candidate_report.warnings),
+        "actual_warnings": list(actual_report.warnings),
+        "promotion_allowed": False,
+    }
+
+
+def shadow_metrics(conn: sqlite3.Connection, *, limit: int = 5000) -> dict[str, Any]:
+    """Свести парные наблюдения, не превращая их в доказательство качества."""
+    rows = conn.execute(
+        "SELECT payload FROM machine_observations WHERE kind = ? "
+        "ORDER BY id DESC LIMIT ?",
+        (CANDIDATE_KIND, max(1, int(limit))),
+    ).fetchall()
+    deltas: list[float] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+            evaluation = payload["shadow_evaluation"]
+            if evaluation.get("basis") != "same_plan_fidelity":
+                continue
+            deltas.append(float(evaluation["delta"]))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return {
+        "comparisons": len(deltas),
+        "candidate_wins": sum(delta > 0.0 for delta in deltas),
+        "candidate_losses": sum(delta < 0.0 for delta in deltas),
+        "ties": sum(delta == 0.0 for delta in deltas),
+        "mean_delta": round(sum(deltas) / len(deltas), 4) if deltas else 0.0,
+        "diagnostic_only": True,
+    }
+
+
 def log_generation(
     conn: sqlite3.Connection,
     *,
@@ -154,8 +209,9 @@ def log_generation(
     candidates: list[SpeechCandidate],
     channel: str = "",
     chat_id: str = "",
+    actual_reply: str = "",
 ) -> None:
-    """Сохранить shadow-кандидатов для последующей оценки."""
+    """Сохранить shadow-кандидатов и, если есть, парную диагностику."""
     payload = {
         "channel": channel,
         "chat_id": chat_id,
@@ -164,6 +220,9 @@ def log_generation(
         "mode": "shadow",
         "ts": time.time(),
     }
+    evaluation = evaluate_shadow(plan, candidates, actual_reply)
+    if evaluation:
+        payload["shadow_evaluation"] = evaluation
     conn.execute(
         "INSERT INTO machine_observations(ts, kind, payload) "
         "VALUES (datetime('now'), ?, ?)",

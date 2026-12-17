@@ -1823,6 +1823,7 @@ class Dialogue:
                     ],
                     channel=work.channel,
                     chat_id=work.chat_id,
+                    actual_reply=work.text,
                 )
             if work.speech_plan and work.text.strip():
                 log_fidelity(

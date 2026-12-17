@@ -9,6 +9,7 @@ from companion.cognition.speech import SpeechPlan, evaluate, log_fidelity
 from companion.cognition.speech_generator import (
     BasicSpeechGenerator,
     log_generation,
+    shadow_metrics,
 )
 from companion.db.db import connect, init_db
 
@@ -97,7 +98,8 @@ def test_generation_is_written_as_shadow_candidates(tmp_path: Path):
     try:
         plan = SpeechPlan(intent="answer", focus="обида", uncertainty=0.6)
         candidates = BasicSpeechGenerator(conn).generate(plan)
-        log_generation(conn, plan=plan, candidates=candidates)
+        actual = "Кажется, я понимаю твою обиду и хочу разобраться."
+        log_generation(conn, plan=plan, candidates=candidates, actual_reply=actual)
         payload = json.loads(
             conn.execute(
                 "SELECT payload FROM machine_observations WHERE kind = 'speech_candidate'"
@@ -106,5 +108,14 @@ def test_generation_is_written_as_shadow_candidates(tmp_path: Path):
         assert payload["mode"] == "shadow"
         assert payload["candidates"]
         assert payload["plan"]["focus"] == "обида"
+        evaluation = payload["shadow_evaluation"]
+        assert evaluation["basis"] == "same_plan_fidelity"
+        assert evaluation["actual_fidelity"] > evaluation["candidate_fidelity"]
+        assert evaluation["promotion_allowed"] is False
+        metrics = shadow_metrics(conn)
+        assert metrics["comparisons"] == 1
+        assert metrics["candidate_losses"] == 1
+        assert metrics["mean_delta"] < 0.0
+        assert metrics["diagnostic_only"] is True
     finally:
         conn.close()

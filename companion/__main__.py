@@ -647,6 +647,15 @@ def _cognition_status(args: argparse.Namespace) -> int:
                 f"Соответствие речи состоянию: {sum(scores) / len(scores):.2f} "
                 f"({len(speech)} реплик, предупреждений: {warnings})"
             )
+        from .cognition.speech_generator import shadow_metrics
+
+        shadow = shadow_metrics(conn)
+        if shadow["comparisons"]:
+            print(
+                f"Shadow-речь: {shadow['comparisons']} пар, "
+                f"средняя разница fidelity {shadow['mean_delta']:+.3f}; "
+                "только диагностика, не гейт продвижения"
+            )
         print(
             "Модель последствий: "
             + (
