@@ -1,0 +1,168 @@
+"""Append-only опыт симуляции: сырьё отдельно от его интерпретации."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from ..cognition.outcomes import DecisionRecord, log_decision
+from .contracts import BodyAction, Observation, StepResult
+from .policy import PolicyDecision
+
+SENSOR_KIND = "sim.sensor.raw"
+OUTCOME_KIND = "sim.outcome.raw"
+APPRAISAL_KIND = "sim.outcome.appraisal"
+
+
+@dataclass(frozen=True)
+class Appraisal:
+    raw_outcome_id: int
+    algorithm_version: str
+    homeostatic_score: float
+    significance: float
+    valence: float
+    arousal: float
+    label: str
+    pad_deltas: tuple[float, float, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class ExperienceJournal:
+    """Единственный источник истины; Markdown позже будет лишь проекцией."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def _insert(self, kind: str, payload: dict[str, Any]) -> int:
+        cursor = self.conn.execute(
+            "INSERT INTO machine_observations(ts, kind, payload) "
+            "VALUES (datetime('now'), ?, ?)",
+            (kind, json.dumps(payload, ensure_ascii=False)),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def append_sensor(self, frame: Observation) -> int:
+        return self._insert(SENSOR_KIND, {"frame": frame.to_dict()})
+
+    def append_decision(
+        self,
+        *,
+        sensor_id: int,
+        frame: Observation,
+        decision: PolicyDecision,
+        shadow: dict[str, Any] | None,
+    ) -> int:
+        policy = {
+            "command": decision.command.to_dict(),
+            "baseline_scores": decision.baseline_scores,
+            "policy_version": decision.policy_version,
+            "shadow": shadow or {},
+        }
+        return log_decision(
+            self.conn,
+            DecisionRecord(
+                channel="simulation",
+                chat_id=f"{frame.world_id}:{frame.episode_id}",
+                user_text=f"sensor:{sensor_id}",
+                action=decision.command.verb,
+                reason=";".join(decision.reason_codes),
+                confidence=decision.confidence,
+                energy=frame.energy,
+                curiosity=0.0,
+                ts=frame.sim_time,
+                policy=policy,
+            ),
+        )
+
+    def append_raw(
+        self,
+        *,
+        sensor_id: int,
+        decision_id: int,
+        before: Observation,
+        action: BodyAction,
+        result: StepResult,
+    ) -> int:
+        # Здесь нет score, эмоции и оценки «хорошо/плохо»: только физический исход.
+        payload = {
+            "sensor_id": sensor_id,
+            "decision_id": decision_id,
+            "before": before.to_dict(),
+            "action": action.to_dict(),
+            "after": result.observation.to_dict(),
+            "accepted": result.accepted,
+            "reason": result.reason,
+            "events": [event.to_dict() for event in result.events],
+        }
+        return self._insert(OUTCOME_KIND, payload)
+
+    def append_appraisal(self, appraisal: Appraisal) -> int:
+        return self._insert(APPRAISAL_KIND, appraisal.to_dict())
+
+    def chain(self, raw_outcome_id: int) -> dict[str, Any]:
+        raw = self._payload(OUTCOME_KIND, raw_outcome_id)
+        decision = self._payload("decision", int(raw["decision_id"]))
+        sensor = self._payload(SENSOR_KIND, int(raw["sensor_id"]))
+        row = self.conn.execute(
+            "SELECT id, payload FROM machine_observations WHERE kind = ? "
+            "AND json_extract(payload, '$.raw_outcome_id') = ?",
+            (APPRAISAL_KIND, raw_outcome_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError("для исхода ещё нет интерпретации")
+        return {
+            "raw_outcome_id": raw_outcome_id,
+            "raw": raw,
+            "decision_id": int(raw["decision_id"]),
+            "decision": decision,
+            "sensor_id": int(raw["sensor_id"]),
+            "sensor": sensor,
+            "appraisal_id": int(row["id"]),
+            "appraisal": json.loads(row["payload"]),
+        }
+
+    def _payload(self, kind: str, record_id: int) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT payload FROM machine_observations WHERE id = ? AND kind = ?",
+            (record_id, kind),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"запись {kind}/{record_id} не найдена")
+        return json.loads(row["payload"])
+
+    def recall(self, frame: Observation, *, limit: int = 8) -> list[dict[str, Any]]:
+        """Найти прошлые исходы по видимым сигнатурам, без текстового смысла."""
+        signatures = {item.kind for item in frame.visible}
+        rows = self.conn.execute(
+            "SELECT id, payload FROM machine_observations WHERE kind = ? "
+            "ORDER BY id DESC LIMIT 200",
+            (OUTCOME_KIND,),
+        ).fetchall()
+        found: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+                before = payload["before"]
+                past_signatures = {
+                    str(item["kind"]) for item in before.get("visible") or []
+                }
+            except (KeyError, TypeError, json.JSONDecodeError):
+                continue
+            if signatures & past_signatures:
+                found.append({"raw_outcome_id": int(row["id"]), **payload})
+            if len(found) >= max(1, int(limit)):
+                break
+        return found
+
+
+__all__ = [
+    "APPRAISAL_KIND",
+    "Appraisal",
+    "ExperienceJournal",
+    "OUTCOME_KIND",
+    "SENSOR_KIND",
+]

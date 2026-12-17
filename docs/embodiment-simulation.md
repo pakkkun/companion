@@ -1,0 +1,76 @@
+# Воплощённая симуляция: исследование и границы первого backend
+
+Дата: 17 декабря 2026.
+
+## Выбор
+
+Первый backend — собственный детерминированный мир с 3D-координатами и
+кинематическим движением по плоскости (3D sensing / 2.5D locomotion). Он нужен
+как дешёвый oracle для причинности, replay и тестов памяти, а не как будущий
+собственный physics engine.
+
+Второй backend для инерции, суставов и силовых контактов — MuJoCo. Контракты
+Observation/BodyAction/StepResult не зависят от движка. Reward и оценка исхода
+не входят в физический backend.
+
+Первый runtime будет отдельным процессом с отдельной SQLite и отдельным
+Markdown-vault. Живые Dialogue, AutonomyLoop, ToolGateway и их БД не подключаются.
+
+## Почему не другие движки
+
+- MuJoCo: официально поддерживает Python 3.13; `mujoco-core` headless требует
+  только NumPy и имеет Apache-2.0. Это следующий backend, не обязательная
+  зависимость первого среза.
+- PyBullet: текущий PyPI-релиз не имеет Windows CPython 3.13 wheel.
+- MiniWorld: deprecated с августа 2025; полезен только как архитектурный референс.
+- Habitat: тяжёлые native/assets зависимости и нет целевого Windows wheel.
+- Godot: подходит как optional viewer/editor, но официально не обещает
+  детерминированную физику и не управляет authoritative simulation tick.
+
+Источники:
+
+- https://pypi.org/project/mujoco-core/
+- https://mujoco.readthedocs.io/en/stable/python.html
+- https://mujoco.readthedocs.io/en/stable/computation/index.html#pireproducibility
+- https://github.com/Farama-Foundation/Miniworld#readme
+- https://github.com/facebookresearch/habitat-sim#readme
+- https://docs.godotengine.org/en/stable/tutorials/physics/physics_introduction.html
+- https://gymnasium.farama.org/api/env/
+
+## Гарантии первого среза
+
+- fixed tick и локальный `random.Random(seed)`, никакого wall clock в динамике;
+- тело имеет позицию/одометрию, скорость, heading, energy и health;
+- FOV для зрения, направленный слух, контакты, интероцепция;
+- недоступные smell/taste явно перечислены и не выдумываются;
+- объекты имеют нейтральные сенсорные сигнатуры, скрытые свойства раскрываются
+  через inspect/lift/consume/throw/contact;
+- среда исполняет команду, но не выбирает её за политику;
+- accepted=false не является успешным опытом; физические события не содержат
+  эмоцию или «good/bad» score;
+- reset одним seed воспроизводит мир в поддерживаемой версии Python.
+
+Позиция первого backend — идеальная одометрия от начала эпизода, не утверждение
+о бесплатном GPS у любого будущего тела. Semantic entity IDs — curriculum/
+diagnostic канал; перцептивный transfer на них не доказывается.
+
+## Чего первый мир намеренно не делает
+
+Нет инерции, падения, суставов, contact impulse, настоящего RGB raycast и сложной
+окклюзии. Их нельзя имитировать парой дополнительных if и выдавать за физику.
+MuJoCo подключается для этих возможностей через тот же ActionIntent; между
+backend сравниваются семантические исходы и метрики, не RGB hashes.
+
+## Следующие гейты
+
+1. Append-only sensor→decision→raw outcome→appraisal журнал в отдельной SQLite.
+2. Replay/reset/snapshot equality и длинный soak без NaN/выхода за границы.
+3. Политика без LLM на tick; shadow-совет не влияет на выбранную команду.
+4. Markdown-vault только как перестраиваемая проекция SQLite.
+5. Отложенная проверка world model на новых seeds, не на своём эхе.
+6. Второй backend после стабилизации контрактов; отдельные cross-backend метрики.
+
+Для обучения нельзя использовать counterfactual outcomes невыбранных действий.
+Train/validation/test seeds разделены. Высокий reward при низком verified success
+является tripwire, а не достижением. Дополнительные риски: NOOP из-за одних
+штрафов, INTERACT farming, shortcut на цвет/ID и утечка тестовых сценариев.

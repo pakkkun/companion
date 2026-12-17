@@ -3036,3 +3036,39 @@ Read-only аудит показал: человеческие outcomes отно�
 
 73 связанных теста, ruff чист. Это наблюдение узкого смещённого среза, не обучение
 и не разрешение заменить основной генератор.
+
+## 70. Воплощённый опыт: research и первый runtime (17 декабря 2026)
+
+### Research
+
+Проведены независимые исследования дистилляции, лёгкой 3D-симуляции и точек
+интеграции. Прямые первоисточники сохранены в embodiment-distillation.md и
+embodiment-simulation.md. Основной hosted teacher — Qwen4-35B-A3B (Apache-2.0,
+native vision), альтернативы Nemotron Super VL и MiniMax проходят bakeoff.
+Студент fully random 300–500M pilot, затем 0.8–1.5B после гейтов. Sequence-level
+траектории принимаются только независимым исходом, не вкусом учителя.
+
+Аппаратный бюджет: RTX 4060 8GB/RAM32. Для физики позже MuJoCo core; custom
+reference-мир не превращается в самодельный physics engine. MiniWorld deprecated,
+Habitat избыточен, Godot только viewer.
+
+### Что сделано
+
+- Независимые Vec3/Observation/BodyAction/WorldEvent контракты.
+- SimpleWorld: fixed tick, seed, FOV, слух, контакты, energy/health, скрытые
+  свойства, lift/consume/throw/rest, snapshot/restore и воспроизводимый reset.
+- Отдельные append-only sim.sensor.raw, decision, sim.outcome.raw и
+  sim.outcome.appraisal; сырьё не содержит emotion/score.
+- SimulationRuntime изолирован от живого Dialogue/Autonomy/Router/ToolGateway.
+  Транзакция БД и snapshot мира откатываются вместе при ошибке.
+- HomeostaticPolicy без LLM и fit внутри шага: выбор из состояния тела, аффекта и
+  episodic исходов. Shadow вычисляется после выбора и только журналируется.
+- Appraisal версионируется и отделён от raw; RelationshipState не меняется от
+  неживого объекта. Cognitive state и тело — разные контура.
+- Исследование live-реакций обозначено: быстрый reactive loop отделён от LLM.
+
+### Проверки
+
+20 новых тестов: FOV/слух, свойства через взаимодействие, масса/разрушение/урон,
+энергия, reset/replay/snapshot, полная ID-цепочка, память исхода меняет выбор,
+shadow не влияет, rollback мира+БД. Модели не скачивались, обучение не запускалось.
