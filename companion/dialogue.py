@@ -2133,6 +2133,7 @@ class Dialogue:
                 appraisal=appraisal,
                 cognitive_state=cognitive_state,
                 action=decision.action,
+                activity=self._activity_line(),
             )
             work.speech_plan = plan.to_dict()
             context.speech_plan = plan.render()

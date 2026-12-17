@@ -71,6 +71,35 @@ def test_empty_reply_has_zero_fidelity():
     assert report.score == 0.0
 
 
+def test_unconfirmed_autobiographical_activities_are_flagged():
+    plan = SpeechPlan(intent="answer", focus="приветствие")
+    report = evaluate(
+        plan,
+        "День был занят. Читаю новости, листала видео и рисовала на холсте.",
+    )
+    assert report.unsupported_activity
+    assert any("читаю" in warning for warning in report.warnings)
+    assert any("рисовала" in warning for warning in report.warnings)
+    assert report.score <= 0.5
+
+
+def test_activity_journal_can_confirm_claims():
+    plan = SpeechPlan(
+        intent="answer",
+        focus="новости",
+        activities=("рисовала на холсте; читала новости",),
+    )
+    report = evaluate(plan, "Читала новости и рисовала на холсте.")
+    assert not report.unsupported_activity
+    assert not report.warnings
+
+
+def test_ordinary_feeling_is_not_an_activity_claim():
+    plan = SpeechPlan(intent="answer", focus="приветствие")
+    report = evaluate(plan, "Я рада тебя видеть и хочу побольше узнать о твоём дне.")
+    assert not report.unsupported_activity
+
+
 def test_fidelity_is_logged(tmp_path: Path):
     conn = connect(tmp_path / "speech.db")
     init_db(conn)

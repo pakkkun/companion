@@ -64,6 +64,20 @@ def test_retrieve_returns_nothing_for_unrelated_topic(tmp_path: Path):
         conn.close()
 
 
+def test_invented_biography_never_becomes_a_good_speech_example(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        log_fidelity(
+            conn,
+            plan=SpeechPlan(intent="answer", focus="рисование"),
+            reply="Я рисовала весь день и закончила картину.",
+        )
+        assert collect_examples(conn) == []
+    finally:
+        conn.close()
+
+
 def test_empty_history_is_quiet(tmp_path: Path):
     conn = connect(tmp_path / "speech_memory.db")
     init_db(conn)

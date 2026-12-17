@@ -47,6 +47,55 @@ _GENERIC = (
     "ок",
 )
 _WORD = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
+_ACTIVITY_WORDS = (
+    "читаю",
+    "читала",
+    "смотрю",
+    "смотрела",
+    "листаю",
+    "листала",
+    "рисую",
+    "рисовала",
+    "играю",
+    "играла",
+    "пишу",
+    "писала",
+    "работаю",
+    "работала",
+    "слушаю",
+    "слушала",
+    "изучаю",
+    "изучала",
+    "гуляю",
+    "гуляла",
+    "нашла",
+    "сделала",
+    "закончила",
+)
+_ACTIVITY_RE = re.compile(r"\b(" + "|".join(_ACTIVITY_WORDS) + r")\b", re.IGNORECASE)
+
+
+_ACTIVITY_ROOTS = (
+    (("чит",), ("чит", "чтен")),
+    (("смотр", "лист"), ("смотр", "лист", "видео")),
+    (("рис",), ("рис",)),
+    (("игр",), ("игр",)),
+    (("пис",), ("пис", "запис")),
+    (("работ",), ("работ", "проект")),
+    (("слуш",), ("слуш", "музык")),
+    (("изуч",), ("изуч", "разбор", "чтен")),
+    (("гул",), ("гул", "прогул")),
+    (("наш",), ("наш", "поиск")),
+)
+
+
+def _activity_roots(verb: str) -> tuple[str, ...]:
+    """Какие следы в журнале подтверждают конкретное занятие."""
+    word = verb.casefold()
+    return next(
+        (roots for prefixes, roots in _ACTIVITY_ROOTS if word.startswith(prefixes)),
+        ("сдел", "законч", "заверш"),
+    )
 
 
 @dataclass(frozen=True)
@@ -59,6 +108,8 @@ class SpeechPlan:
     uncertainty: float = 0.0
     tone: str = "спокойно"
     questions: tuple[str, ...] = field(default_factory=tuple)
+    # Фактические занятия из журнала, а не предположения модели.
+    activities: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -72,6 +123,7 @@ class SpeechPlan:
             uncertainty=float(raw.get("uncertainty") or 0.0),
             tone=str(raw.get("tone") or "спокойно"),
             questions=tuple(str(item) for item in raw.get("questions") or ()),
+            activities=tuple(str(item) for item in raw.get("activities") or ()),
         )
 
     def render(self) -> str:
@@ -108,6 +160,7 @@ class FidelityReport:
     compression: bool = False
     empty: bool = False
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    unsupported_activity: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -119,6 +172,7 @@ def build_plan(
     appraisal: Any,
     cognitive_state: Any,
     action: str,
+    activity: str = "",
 ) -> SpeechPlan:
     """Собрать план из её состояния, не порождая новых фактов."""
     focus = str(getattr(appraisal, "reason", "") or getattr(appraisal, "label", ""))
@@ -145,6 +199,7 @@ def build_plan(
         uncertainty=max(0.0, min(1.0, uncertainty)),
         tone=tone,
         questions=questions,
+        activities=(activity[:240],) if activity.strip() else (),
     )
 
 
@@ -181,17 +236,30 @@ def evaluate(plan: SpeechPlan, reply: str) -> FidelityReport:
     )
     if compression:
         warnings.append("сложный вход сжат до общего шаблона")
+    activity_evidence = " ".join(plan.activities).casefold()
+    unsupported = sorted(
+        {
+            match.group(1).casefold()
+            for match in _ACTIVITY_RE.finditer(text)
+            if not any(root in activity_evidence for root in _activity_roots(match.group(1)))
+        }
+    )
+    if unsupported:
+        warnings.append("неподтверждённые занятия: " + ", ".join(unsupported))
     score = max(0.0, min(1.0, overlap))
     if hedge_missing:
         score *= 0.75
     if compression:
         score *= 0.7
+    if unsupported:
+        score *= 0.5
     return FidelityReport(
         score=round(score, 3),
         topic_overlap=round(overlap, 3),
         hedge_missing=hedge_missing,
         compression=compression,
         warnings=tuple(warnings),
+        unsupported_activity=bool(unsupported),
     )
 
 
