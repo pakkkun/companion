@@ -203,6 +203,20 @@ def build_plan(
     )
 
 
+def unsupported_activities(plan: SpeechPlan, text: str) -> tuple[str, ...]:
+    """Явные занятия в реплике, которых нет в фактическом журнале плана."""
+    evidence = " ".join(plan.activities).casefold()
+    return tuple(
+        sorted(
+            {
+                match.group(1).casefold()
+                for match in _ACTIVITY_RE.finditer(text)
+                if not any(root in evidence for root in _activity_roots(match.group(1)))
+            }
+        )
+    )
+
+
 def evaluate(plan: SpeechPlan, reply: str) -> FidelityReport:
     """Оценить, не превратилась ли содержательная мысль в пустой шаблон."""
     text = " ".join(str(reply or "").split()).strip()
@@ -236,14 +250,7 @@ def evaluate(plan: SpeechPlan, reply: str) -> FidelityReport:
     )
     if compression:
         warnings.append("сложный вход сжат до общего шаблона")
-    activity_evidence = " ".join(plan.activities).casefold()
-    unsupported = sorted(
-        {
-            match.group(1).casefold()
-            for match in _ACTIVITY_RE.finditer(text)
-            if not any(root in activity_evidence for root in _activity_roots(match.group(1)))
-        }
-    )
+    unsupported = unsupported_activities(plan, text)
     if unsupported:
         warnings.append("неподтверждённые занятия: " + ", ".join(unsupported))
     score = max(0.0, min(1.0, overlap))

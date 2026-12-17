@@ -60,6 +60,36 @@ def test_vectorize_has_stable_shape():
     assert first[0] == 1.0
 
 
+def test_vectorize_marks_activity_unsupported_in_the_current_plan():
+    text = "Я рисовала на холсте."
+    without_evidence = vectorize(SpeechPlan(intent="answer", focus="рисование"), text)
+    with_evidence = vectorize(
+        SpeechPlan(
+            intent="answer",
+            focus="рисование",
+            activities=("рисовала на холсте",),
+        ),
+        text,
+    )
+    changed = [
+        index
+        for index, (left, right) in enumerate(
+            zip(without_evidence, with_evidence, strict=True)
+        )
+        if left != right
+    ]
+    assert len(changed) == 1
+    assert without_evidence[changed[0]] == 1.0
+    assert with_evidence[changed[0]] == 0.0
+
+
+def test_old_artifact_with_another_feature_layout_is_not_ready():
+    model = SpeechQualityModel.from_dict(
+        {"version": 1, "weights": [0.0] * (vectorize(SpeechPlan("", ""), "").size - 1)}
+    )
+    assert not model.ready
+
+
 def test_model_learns_good_reply_from_bad(tmp_path: Path):
     model = SpeechQualityModel()
     plan = SpeechPlan(intent="answer", focus="обида", tone="тепло", uncertainty=0.5)

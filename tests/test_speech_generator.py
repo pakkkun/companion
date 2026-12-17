@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from companion.cognition.speech import SpeechPlan, log_fidelity
+from companion.cognition.speech import SpeechPlan, evaluate, log_fidelity
 from companion.cognition.speech_generator import (
     BasicSpeechGenerator,
     log_generation,
@@ -69,6 +69,24 @@ def test_generator_does_not_speak_for_silent_action(tmp_path: Path):
     init_db(conn)
     try:
         assert BasicSpeechGenerator(conn).generate(SpeechPlan(intent="silent", focus="")) == []
+    finally:
+        conn.close()
+
+
+def test_learned_score_cannot_override_unsupported_activity_guard(tmp_path: Path):
+    conn = connect(tmp_path / "generator.db")
+    init_db(conn)
+    try:
+        class OverconfidentModel:
+            def predict(self, plan, text):
+                return 1.0, 0.0
+
+        generator = BasicSpeechGenerator(conn)
+        generator._quality = OverconfidentModel()
+        generator._quality_loaded = True
+        plan = SpeechPlan(intent="answer", focus="рисование")
+        reply = "Я рисовала весь день."
+        assert generator._score(plan, reply) <= evaluate(plan, reply).score
     finally:
         conn.close()
 

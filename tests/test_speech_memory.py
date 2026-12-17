@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from companion.cognition.speech import SpeechPlan, log_fidelity
@@ -74,6 +75,47 @@ def test_invented_biography_never_becomes_a_good_speech_example(tmp_path: Path):
             reply="Я рисовала весь день и закончила картину.",
         )
         assert collect_examples(conn) == []
+    finally:
+        conn.close()
+
+
+def test_old_successful_record_is_rechecked_with_current_detector(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        payload = {
+            "plan": SpeechPlan(intent="answer", focus="рисование").to_dict(),
+            "reply": "Я рисовала весь день.",
+            "report": {"score": 1.0, "warnings": []},
+            "ts": 1.0,
+        }
+        conn.execute(
+            "INSERT INTO machine_observations(ts, kind, payload) "
+            "VALUES (datetime('now'), 'speech_fidelity', ?)",
+            (json.dumps(payload, ensure_ascii=False),),
+        )
+        assert collect_examples(conn) == []
+    finally:
+        conn.close()
+
+
+def test_past_activity_is_not_transferred_to_a_new_context(tmp_path: Path):
+    conn = connect(tmp_path / "speech_memory.db")
+    init_db(conn)
+    try:
+        past = SpeechPlan(
+            intent="answer",
+            focus="рисование",
+            activities=("рисовала на холсте",),
+        )
+        log_fidelity(
+            conn,
+            plan=past,
+            reply="Я рисовала на холсте; рисование меня успокоило.",
+        )
+        assert retrieve_examples(conn, past)
+        present = SpeechPlan(intent="answer", focus="рисование")
+        assert retrieve_examples(conn, present) == []
     finally:
         conn.close()
 

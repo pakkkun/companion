@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .concepts import _tokens
-from .speech import SpeechPlan, recent_reports
+from .speech import SpeechPlan, recent_reports, unsupported_activities
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,10 @@ def collect_examples(
         if not reply or float(report.get("score") or 0.0) < min_score:
             continue
         if report.get("warnings"):
+            continue
+        # Старые записи появились до этого предупреждения. Перепроверяем их
+        # исходным планом, а не наследуем прежний «успех» навсегда.
+        if unsupported_activities(SpeechPlan.from_dict(plan), reply):
             continue
         examples.append(
             SpeechExample(
@@ -99,6 +103,10 @@ def retrieve_examples(
     """
     candidates: list[tuple[float, SpeechExample]] = []
     for example in collect_examples(conn):
+        # Прошлое занятие было фактом в старом контексте, но не становится
+        # фактом нового разговора только потому, что формулировка похожа.
+        if unsupported_activities(plan, example.reply):
+            continue
         similarity = _similarity(plan, example)
         if similarity >= min_similarity:
             candidates.append((similarity, example))

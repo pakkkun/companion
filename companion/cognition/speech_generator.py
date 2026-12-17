@@ -98,7 +98,12 @@ class BasicSpeechGenerator:
     def _score(self, plan: SpeechPlan, text: str) -> float:
         model = self._load_quality()
         if model is not None:
-            return model.predict(plan, text)[0]
+            prediction = model.predict(plan, text)[0]
+            diagnostics = evaluate(plan, text)
+            # Обученная оценка не отменяет проверяемый фактический запрет.
+            if diagnostics.unsupported_activity:
+                return min(prediction, diagnostics.score)
+            return prediction
         return evaluate(plan, text).score
 
     def generate(self, plan: SpeechPlan, *, limit: int = 3) -> list[SpeechCandidate]:
