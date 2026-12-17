@@ -3072,3 +3072,31 @@ Habitat избыточен, Godot только viewer.
 20 новых тестов: FOV/слух, свойства через взаимодействие, масса/разрушение/урон,
 энергия, reset/replay/snapshot, полная ID-цепочка, память исхода меняет выбор,
 shadow не влияет, rollback мира+БД. Модели не скачивались, обучение не запускалось.
+
+## 71. Live-реакции и переносимый runtime (17 декабря 2026)
+
+### Оценка архитектуры
+
+Синхронный step доказывал причинность, но не быструю реакцию. Нельзя ставить LLM,
+recall или shadow на пути срочного действия. Также runtime был типизирован конкретным
+SimpleWorld, что мешало переносу reactive-контура на другой backend.
+
+### Что сделано
+
+- `ReactiveSupervisor`: critical energy, integrity_changed/drop и контакты создают
+  reactive interrupt; отступ использует сенсорный относительный вектор.
+- `LiveSimulation`: периодический deliberative, дешёвые reactive такты, bounded
+  async run с hz/stop. Reactive не вызывает recall и shadow.
+- Runtime принимает EmbodiedWorld и optional selected PolicyDecision; snapshot/
+  restore входят в общий контракт. Решения хранят control_mode и policy_version.
+- LiveStep содержит interrupted и latency_ms; metrics считает mean/p95/max.
+- `python -m companion.embodiment` запускает только отдельную simulation DB.
+- NIM research обновлён: основной hosted teacher Qwen4-35B-A3B; лицензии API и
+  weights не смешиваются.
+
+### Проверки
+
+26 новых тестов направления: реальный урон→reactive retreat, shadow не вызывается,
+медленная политика только по расписанию, async bound, CLI создаёт именно явную БД.
+Ручной live запуск на 5 тиков: mean latency около 0.9 мс на текущем ПК. Это не
+benchmark будущего vision/MuJoCo. Полный pytest обязателен перед коммитом.

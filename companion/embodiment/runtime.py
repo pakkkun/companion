@@ -10,10 +10,9 @@ from typing import Any
 from ..cognition.core import CognitiveCore
 from ..db.db import transaction
 from .appraisal import appraise
-from .contracts import Observation, StepResult
+from .contracts import EmbodiedWorld, Observation, StepResult
 from .journal import Appraisal, ExperienceJournal
 from .policy import InternalPolicy, PolicyDecision
-from .simple_world import SimpleWorld
 
 ShadowAdvisor = Callable[[Observation, PolicyDecision], dict[str, Any]]
 
@@ -35,7 +34,7 @@ class SimulationRuntime:
     def __init__(
         self,
         conn: sqlite3.Connection,
-        world: SimpleWorld,
+        world: EmbodiedWorld,
         policy: InternalPolicy,
         cognition: CognitiveCore,
         *,
@@ -49,15 +48,18 @@ class SimulationRuntime:
         self.journal = journal or ExperienceJournal(conn)
         self.shadow_advisor = shadow_advisor
 
-    def step(self) -> RuntimeStep:
+    def step(self, selected: PolicyDecision | None = None) -> RuntimeStep:
         before = self.world.observe()
         snapshot = self.world.snapshot()
         cognitive = self.cognition.load(self.conn)
-        recalled = self.journal.recall(before)
-        decision = self.policy.decide(before, cognitive, recalled)
+        if selected is None:
+            recalled = self.journal.recall(before)
+            decision = self.policy.decide(before, cognitive, recalled)
+        else:
+            decision = selected
         shadow = (
             self.shadow_advisor(before, decision)
-            if self.shadow_advisor is not None
+            if self.shadow_advisor is not None and decision.control_mode == "deliberative"
             else None
         )
         try:

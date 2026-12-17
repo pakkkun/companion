@@ -61,6 +61,27 @@ diagnostic канал; перцептивный transfer на них не док
 MuJoCo подключается для этих возможностей через тот же ActionIntent; между
 backend сравниваются семантические исходы и метрики, не RGB hashes.
 
+## Live-контур
+
+`LiveSimulation` разделяет reactive и deliberative решения. ReactiveSupervisor
+использует только физические события, контакты и energy; критическая энергия или
+integrity_changed прерывает обычную политику. Shadow и episodic recall не вызываются
+на reactive-переходе. Каждое решение хранит control_mode и policy_version.
+
+Runtime зависит от EmbodiedWorld (reset/observe/step/snapshot/restore), а не от
+SimpleWorld. Для переноса новый backend обязан нормализовать события и направления;
+старая физика и низкоуровневые motor commands не переносятся автоматически.
+
+Запуск только с отдельной БД:
+
+```powershell
+python -m companion.embodiment --steps 20 --seed 7 --hz 20 --db data/simulation/experience.db
+```
+
+LiveStep хранит latency_ms и interrupted. `metrics()` возвращает steps, interrupts,
+mean/p95/max latency. Это метрики планировщика, а не обещание задержки будущего
+vision или MuJoCo backend.
+
 ## Следующие гейты
 
 1. Append-only sensor→decision→raw outcome→appraisal журнал в отдельной SQLite.

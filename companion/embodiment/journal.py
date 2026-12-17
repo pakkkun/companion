@@ -60,6 +60,7 @@ class ExperienceJournal:
             "command": decision.command.to_dict(),
             "baseline_scores": decision.baseline_scores,
             "policy_version": decision.policy_version,
+            "control_mode": decision.control_mode,
             "shadow": shadow or {},
         }
         return log_decision(

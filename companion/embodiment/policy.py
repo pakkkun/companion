@@ -24,6 +24,7 @@ class PolicyDecision:
     reason_codes: tuple[str, ...]
     confidence: float
     policy_version: str = "homeostatic-v1"
+    control_mode: str = "deliberative"
 
 
 class InternalPolicy(Protocol):
