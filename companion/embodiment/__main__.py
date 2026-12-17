@@ -16,6 +16,7 @@ from .policy import HomeostaticPolicy
 from .runtime import SimulationRuntime
 from .simple_world import SimpleWorld
 from .vault import VaultRenderer
+from .world_model import SchemaWorldModel, prediction_metrics
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -43,11 +44,13 @@ async def main(argv: list[str] | None = None) -> int:
         world = SimpleWorld()
         world.reset(seed=args.seed, episode_id=args.episode)
         vault = VaultRenderer(args.vault)
+        world_model = SchemaWorldModel(conn)
         runtime = SimulationRuntime(
             conn,
             world,
             HomeostaticPolicy(),
             CognitiveCore(load_config().cognition),
+            shadow_advisor=world_model.advise,
             vault=vault,
         )
         live = LiveSimulation(runtime, deliberative_every=args.deliberative_every)
@@ -69,6 +72,9 @@ async def main(argv: list[str] | None = None) -> int:
                 )
             )
         print(json.dumps({"metrics": live.metrics()}, ensure_ascii=False))
+        predictions = prediction_metrics(conn)
+        if predictions["examples"]:
+            print(json.dumps({"predictions": predictions}, ensure_ascii=False))
         if args.rebuild_vault:
             rebuilt = vault.rebuild(runtime.journal)
             print(json.dumps({"rebuilt": rebuilt}, ensure_ascii=False))

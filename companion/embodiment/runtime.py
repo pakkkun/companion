@@ -29,6 +29,7 @@ class RuntimeStep:
     decision: PolicyDecision
     result: StepResult
     appraisal: Appraisal
+    prediction_id: int = 0
 
 
 class SimulationRuntime:
@@ -86,6 +87,11 @@ class SimulationRuntime:
                 )
                 interpretation = appraise(raw_id, before, result)
                 appraisal_id = self.journal.append_appraisal(interpretation)
+                prediction_id = self.journal.append_prediction(
+                    raw_outcome_id=raw_id,
+                    shadow=shadow,
+                    actual=interpretation.homeostatic_score,
+                )
                 self.cognition.apply_event(
                     self.conn,
                     label=interpretation.label,
@@ -110,6 +116,7 @@ class SimulationRuntime:
             decision=decision,
             result=result,
             appraisal=interpretation,
+            prediction_id=prediction_id,
         )
 
 

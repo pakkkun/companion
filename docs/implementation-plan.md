@@ -3128,3 +3128,28 @@ Episodic recall уже менял выбор, но обобщения нельз
 31 тест направления. Проверены IDs/версии, disjoint episodes, отказ гейта на одном
 episode, отсутствие активной схемы, ссылки доказательств, восстановление vault и
 его сбой без потери опыта. Полный pytest обязателен перед коммитом.
+
+## 73. Post-live проверка shadow world model (17 декабря 2026)
+
+### Оценка архитектуры
+
+Accepted schema доказывает закономерность только на отложенной части прошлого.
+Нужен отдельный след новых эпизодов, где прогноз записан до исхода и не влияет на
+команду. Иначе модель могла бы красиво запомнить прошлое без переноса.
+
+### Что сделано
+
+- `SchemaWorldModel` читает последний shadow artifact на каждый вызов и делает
+  прогноз только по точному action+signature+energy ключу. Unknown → abstention.
+- Runtime записывает прогноз в decision, но не передаёт его политике.
+- `sim.learning.prediction` содержит raw_outcome_id, shadow_id, expected/actual,
+  signed/absolute error, uncertainty и promotion_allowed=false.
+- `prediction_metrics` считает examples, MAE, naive baseline MAE и mean error;
+  improved — только диагностика, не разрешение применения.
+- CLI использует модель только как shadow_advisor и выводит post-live метрики.
+
+### Проверки
+
+34 теста направления: точный контекст, uncertainty, abstention, фактическая ошибка
+неуспешного consume, raw/shadow IDs, отсутствие влияния на команду и after_raw_id.
+Полный pytest обязателен перед коммитом.

@@ -113,6 +113,33 @@ class ExperienceJournal:
     def append_appraisal(self, appraisal: Appraisal) -> int:
         return self._insert(APPRAISAL_KIND, appraisal.to_dict())
 
+    def append_prediction(
+        self,
+        *,
+        raw_outcome_id: int,
+        shadow: dict[str, Any] | None,
+        actual: float,
+    ) -> int:
+        prediction = (shadow or {}).get("prediction") or {}
+        if not prediction:
+            return 0
+        expected = float(prediction["expected"])
+        return self._insert(
+            "sim.learning.prediction",
+            {
+                "raw_outcome_id": raw_outcome_id,
+                "shadow_id": int(prediction["shadow_id"]),
+                "key": str(prediction["key"]),
+                "expected": expected,
+                "actual": float(actual),
+                "error": round(expected - actual, 6),
+                "absolute_error": round(abs(expected - actual), 6),
+                "uncertainty": float(prediction["uncertainty"]),
+                "post_live": True,
+                "promotion_allowed": False,
+            },
+        )
+
     def chain(self, raw_outcome_id: int) -> dict[str, Any]:
         raw = self._payload(OUTCOME_KIND, raw_outcome_id)
         decision = self._payload("decision", int(raw["decision_id"]))

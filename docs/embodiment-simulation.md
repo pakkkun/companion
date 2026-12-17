@@ -106,6 +106,20 @@ python -m companion.embodiment --steps 0 --consolidate
 python -m companion.embodiment --steps 0 --rebuild-vault
 ```
 
+## Post-live world model
+
+`SchemaWorldModel` читает последнюю shadow-схему и предсказывает homeostatic_score
+только при точном совпадении action, сенсорной сигнатуры и energy bucket. При
+неизвестном контексте прогноз отсутствует. Runtime не передаёт прогноз политике.
+
+После шага sim.learning.prediction сохраняет raw_outcome_id, shadow_id, expected,
+actual, signed/absolute error и uncertainty. `prediction_metrics` сравнивает MAE с
+naive baseline по тем же новым исходам; promotion_allowed остаётся false. Это
+оценка версионируемой интерпретации физического исхода, а не человеческая награда.
+
+CLI автоматически использует model только как shadow_advisor и печатает post-live
+метрики при их наличии.
+
 ## Следующие гейты
 
 1. Append-only sensor→decision→raw outcome→appraisal журнал в отдельной SQLite.
