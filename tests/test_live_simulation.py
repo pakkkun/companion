@@ -126,7 +126,18 @@ async def test_module_cli_runs_only_the_explicit_simulation_db(tmp_path: Path, c
 
     path = tmp_path / "manual.db"
     result = await main(
-        ["--steps", "3", "--hz", "1000", "--db", str(path), "--episode", "cli-test"]
+        [
+            "--steps",
+            "3",
+            "--hz",
+            "1000",
+            "--db",
+            str(path),
+            "--vault",
+            str(tmp_path / "vault"),
+            "--episode",
+            "cli-test",
+        ]
     )
     assert result == 0
     lines = capsys.readouterr().out.strip().splitlines()

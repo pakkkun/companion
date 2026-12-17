@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from .appraisal import appraise
 from .contracts import EmbodiedWorld, Observation, StepResult
 from .journal import Appraisal, ExperienceJournal
 from .policy import InternalPolicy, PolicyDecision
+
+log = logging.getLogger(__name__)
 
 ShadowAdvisor = Callable[[Observation, PolicyDecision], dict[str, Any]]
 
@@ -40,6 +43,7 @@ class SimulationRuntime:
         *,
         journal: ExperienceJournal | None = None,
         shadow_advisor: ShadowAdvisor | None = None,
+        vault: Any = None,
     ) -> None:
         self.conn = conn
         self.world = world
@@ -47,6 +51,7 @@ class SimulationRuntime:
         self.cognition = cognition
         self.journal = journal or ExperienceJournal(conn)
         self.shadow_advisor = shadow_advisor
+        self.vault = vault
 
     def step(self, selected: PolicyDecision | None = None) -> RuntimeStep:
         before = self.world.observe()
@@ -92,6 +97,11 @@ class SimulationRuntime:
         except Exception:
             self.world.restore(snapshot)
             raise
+        if self.vault is not None:
+            try:
+                self.vault.project_episode(self.journal.chain(raw_id))
+            except Exception as exc:  # noqa: BLE001 - проекция не является источником истины
+                log.warning("simulation: не удалось обновить vault: %s", exc)
         return RuntimeStep(
             sensor_id=sensor_id,
             decision_id=decision_id,

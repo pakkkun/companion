@@ -82,6 +82,30 @@ LiveStep хранит latency_ms и interrupted. `metrics()` возвращае�
 mean/p95/max latency. Это метрики планировщика, а не обещание задержки будущего
 vision или MuJoCo backend.
 
+## Причинная память и shadow-консолидация
+
+`ExperienceJournal.training_pairs()` соединяет decision, raw outcome и appraisal,
+сохраняя raw_outcome_id, appraisal_id и algorithm_version. Невыполненные действия
+не получают контрфактических исходов. Decision.label — наблюдаемая сигнатура,
+а не заранее данный смысл объекта.
+
+`propose_schemas()` использует группировку action+signature+energy bucket и
+разделяет train/validation строго по episode ID. Принятые схемы сохраняются только
+как sim.learning.shadow с promotion_allowed=false; активная HomeostaticPolicy их
+не загружает. Одного episode недостаточно для независимой проверки.
+
+`VaultRenderer` создаёт Markdown заметки episodes/sensors/decisions/raw/appraisals/
+schemas со stable IDs и wiki-ссылками. Ошибка vault не влияет на runtime. Метод
+rebuild полностью восстанавливает проекцию из SQLite; ручная правка Markdown не
+является новым фактом.
+
+Явные команды:
+
+```powershell
+python -m companion.embodiment --steps 0 --consolidate
+python -m companion.embodiment --steps 0 --rebuild-vault
+```
+
 ## Следующие гейты
 
 1. Append-only sensor→decision→raw outcome→appraisal журнал в отдельной SQLite.

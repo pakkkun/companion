@@ -63,6 +63,14 @@ class ExperienceJournal:
             "control_mode": decision.control_mode,
             "shadow": shadow or {},
         }
+        signature = next(
+            (
+                item.kind
+                for item in frame.visible
+                if item.entity_id == decision.command.entity_id
+            ),
+            "",
+        )
         return log_decision(
             self.conn,
             DecisionRecord(
@@ -72,6 +80,7 @@ class ExperienceJournal:
                 action=decision.command.verb,
                 reason=";".join(decision.reason_codes),
                 confidence=decision.confidence,
+                label=signature,
                 energy=frame.energy,
                 curiosity=0.0,
                 ts=frame.sim_time,
@@ -134,6 +143,44 @@ class ExperienceJournal:
         if row is None:
             raise KeyError(f"запись {kind}/{record_id} не найдена")
         return json.loads(row["payload"])
+
+    def training_pairs(
+        self, *, limit: int = 5000, after_raw_id: int = 0
+    ) -> list[dict[str, Any]]:
+        """Фактические исходы с версией интерпретации, без контрфактик."""
+        rows = self.conn.execute(
+            "SELECT r.id, r.payload, p.id, p.payload, d.id, d.payload "
+            "FROM machine_observations r "
+            "JOIN machine_observations p ON json_extract(p.payload, '$.raw_outcome_id') = r.id "
+            "AND p.kind = ? "
+            "JOIN machine_observations d ON d.id = json_extract(r.payload, '$.decision_id') "
+            "AND d.kind = 'decision' WHERE r.kind = ? AND r.id > ? "
+            "ORDER BY r.id DESC LIMIT ?",
+            (APPRAISAL_KIND, OUTCOME_KIND, max(0, int(after_raw_id)), max(1, int(limit))),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                raw = json.loads(row[1])
+                interpretation = json.loads(row[3])
+                decision = json.loads(row[5])
+                decision["id"] = int(row[4])
+                items.append(
+                    {
+                        "decision": decision,
+                        "outcome": {
+                            "score": float(interpretation["homeostatic_score"]),
+                            "accepted": bool(raw["accepted"]),
+                        },
+                        "raw_outcome_id": int(row[0]),
+                        "appraisal_id": int(row[2]),
+                        "algorithm_version": str(interpretation["algorithm_version"]),
+                    }
+                )
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+        items.sort(key=lambda item: item["raw_outcome_id"])
+        return items
 
     def recall(self, frame: Observation, *, limit: int = 8) -> list[dict[str, Any]]:
         """Найти прошлые исходы по видимым сигнатурам, без текстового смысла."""

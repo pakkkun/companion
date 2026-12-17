@@ -10,10 +10,12 @@ from pathlib import Path
 from ..cognition.core import CognitiveCore
 from ..config import load_config
 from ..db.db import connect, init_db
+from .learning import propose_schemas
 from .live import LiveSimulation
 from .policy import HomeostaticPolicy
 from .runtime import SimulationRuntime
 from .simple_world import SimpleWorld
+from .vault import VaultRenderer
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -24,6 +26,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--deliberative-every", type=int, default=10)
     parser.add_argument("--episode", default="manual-0")
     parser.add_argument("--db", type=Path, default=Path("data/simulation/experience.db"))
+    parser.add_argument("--vault", type=Path, default=Path("data/simulation/vault"))
+    parser.add_argument("--consolidate", action="store_true", help="только shadow-схемы")
+    parser.add_argument("--rebuild-vault", action="store_true")
     return parser
 
 
@@ -37,8 +42,13 @@ async def main(argv: list[str] | None = None) -> int:
     try:
         world = SimpleWorld()
         world.reset(seed=args.seed, episode_id=args.episode)
+        vault = VaultRenderer(args.vault)
         runtime = SimulationRuntime(
-            conn, world, HomeostaticPolicy(), CognitiveCore(load_config().cognition)
+            conn,
+            world,
+            HomeostaticPolicy(),
+            CognitiveCore(load_config().cognition),
+            vault=vault,
         )
         live = LiveSimulation(runtime, deliberative_every=args.deliberative_every)
         async for item in live.run(steps=args.steps, hz=args.hz):
@@ -59,6 +69,14 @@ async def main(argv: list[str] | None = None) -> int:
                 )
             )
         print(json.dumps({"metrics": live.metrics()}, ensure_ascii=False))
+        if args.rebuild_vault:
+            rebuilt = vault.rebuild(runtime.journal)
+            print(json.dumps({"rebuilt": rebuilt}, ensure_ascii=False))
+        if args.consolidate:
+            report = propose_schemas(conn)
+            if report.get("shadow_id"):
+                vault.project_shadow(report)
+            print(json.dumps({"shadow": report}, ensure_ascii=False))
     finally:
         conn.close()
     return 0

@@ -3100,3 +3100,31 @@ SimpleWorld, что мешало переносу reactive-контура на �
 медленная политика только по расписанию, async bound, CLI создаёт именно явную БД.
 Ручной live запуск на 5 тиков: mean latency около 0.9 мс на текущем ПК. Это не
 benchmark будущего vision/MuJoCo. Полный pytest обязателен перед коммитом.
+
+## 72. Причинная память и shadow-консолидация (17 декабря 2026)
+
+### Оценка архитектуры
+
+Episodic recall уже менял выбор, но обобщения нельзя принимать по одному эпизоду
+или смешивать train/validation. Obsidian-память должна быть читаемой, но не вторым
+источником истины и не причиной отката физического опыта при ошибке диска.
+
+### Что сделано
+
+- Decision.label сохраняет наблюдаемую сигнатуру цели.
+- `training_pairs` соединяет decision/raw/appraisal, включает ID и algorithm_version,
+  accepted и homeostatic_score; after_raw_id отсекает старые доказательства.
+- `propose_schemas` использует mine/validate только на фактических действиях.
+  Split идёт по episode ID, исключая утечку эпизода между train и validation.
+- Результат только sim.learning.shadow, promotion_allowed=false; активная политика
+  схемы не загружает и cognition.schemas не меняется.
+- VaultRenderer проецирует sensor→decision→raw→appraisal и shadow evidence в
+  Markdown со stable IDs, atomic files и wiki-ссылками. rebuild восстанавливает всё.
+- Ошибка vault журналируется, но не откатывает committed опыт. CLI получил
+  --consolidate и --rebuild-vault.
+
+### Проверки
+
+31 тест направления. Проверены IDs/версии, disjoint episodes, отказ гейта на одном
+episode, отсутствие активной схемы, ссылки доказательств, восстановление vault и
+его сбой без потери опыта. Полный pytest обязателен перед коммитом.
