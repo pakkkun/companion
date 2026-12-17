@@ -57,6 +57,15 @@ def test_inner_speech_has_a_local_fallback_without_an_external_key():
     assert cfg.role_models()["appraisal"]["fallbacks"][-1] == "local-dialog"
 
 
+def test_distillation_teacher_is_separate_from_dialogue():
+    cfg = load_config(REPO_ROOT)
+    teacher = cfg.role_models()["distill_teacher"]
+    assert teacher["primary"] == "llm-qwen4"
+    assert teacher["fallbacks"] == ["llm-minimax", "llm-vl"]
+    assert cfg.model_alias("llm-qwen4")["caps"]["vision"] is True
+    assert "llm-qwen4" not in cfg.role_models()["dialog"]["fallbacks"]
+
+
 def test_privacy_switch_allows_recorded_trial_models():
     """Личные каналы пускают free_tier осознанно.
 

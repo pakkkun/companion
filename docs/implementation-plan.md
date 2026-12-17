@@ -3153,3 +3153,37 @@ Accepted schema доказывает закономерность только �
 34 теста направления: точный контекст, uncertainty, abstention, фактическая ошибка
 неуспешного consume, raw/shadow IDs, отсутствие влияния на команду и after_raw_id.
 Полный pytest обязателен перед коммитом.
+
+## 74. Teacher harness и fully-random студент (17 декабря 2026)
+
+### Teacher bakeoff
+
+`embodiment.teacher` запускает модель по одной JSON-команде на шаг. Она видит
+только сенсоры, а не hidden properties. Unobserved target отклоняется до tick.
+Физический evaluator принимает energy_transfer/inspect/lift/energy_gain; ожидание
+не засчитывается. Отчёт содержит все попытки, но обучение допускается только для
+success=true после data gate. Модели измеряются раздельно, без fallback внутри
+метрики. Добавлены scripts/teacher_bakeoff.py и отдельная роль distill_teacher.
+
+Первый smoke на двух задачах:
+
+```text
+Qwen4: 1/2; одна траектория потеряла цель из FOV и выбрала stale target
+Nemotron VL: 2/2
+MiniMax: 0/2, два ReadTimeout без команды
+```
+
+Это не статистический выбор. Запущен расширенный bakeoff на 6 задачах Qwen4/VL.
+
+### Пустой студент
+
+- StudentSpec и create_empty_student создают Qwen3VL config и random weights без
+  teacher tensors/outputs. Tiny-тесты доказывают hash reproducibility и смену seed.
+- Реальный артефакт data/students/empty-qwen3vl-pilot: 268403712 параметров,
+  vocab32768, context8192, native text+vision smoke успешен.
+- Manifest хранит provenance, zero examples и SHA256. Артефакт вне git и
+  воспроизводится scripts/create_empty_student.py.
+- Tokenizer/processor и обучение ещё впереди; случайная модель не заявлена умной.
+
+5 teacher-тестов, 3 student-теста, расширенный config test; ruff чист. Полный
+pytest обязателен перед коммитом.
