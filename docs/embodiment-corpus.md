@@ -66,7 +66,21 @@ verified energy/inspect. Итог после replay: **22 trajectories, 52 accep
 `ca725e7e437535065aa999d8b41fd6ba80d544233d1d857128c8e585a503aa63`.
 Это доказывает лучший throughput curriculum, но не достаточный размер corpus.
 
-Все текущие examples текстовые: native_vision_evaluated=false. Для RGB добавлены
+### Расширенная V3-серия и retry
+
+Дополнительно запущены 96 train-, 16 validation- и 16 test-эпизодов, затем один
+retry для failed. Итог после физического replay: **150 verified trajectories,
+377 examples** (train 103/260, validation 23/57, test 24/60), 15 skipped_unverified,
+duplicates 0. RU 189 / EN 188; objectives: energy_transfer 37, inspect 32, lift 36,
+drop 32, throw 28. Retry добавил 8 train и 1 validation success, не перезаписав
+исходные ошибки. Dataset SHA256
+`97d1dafb462fdd3c26be5691d92f2fcaca4bc9edf0c4f1c9fb441598f2f4f5f1`.
+
+`data_gate_passed=true`, но `training_start_allowed=false`: до минимального
+train-gate (1000 эпизодов) ещё далеко, нужны стратифицированный аудит и
+optimizer-inclusive probe на representative context.
+
+Все examples этого corpus текстовые: native_vision_evaluated=false. Для RGB добавлены
 отдельные renderer и benchmark (ниже), но image memory probe на реальном кадре и
 обучение зрения ещё не запускались.
 

@@ -3413,3 +3413,16 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   collator отдаёт pixel_values и AdamW probe восстанавливает веса; это проверка
   механизма, не измерение памяти основного студента. Перед vision pilot нужны новые
   сцены/ракурсы, достаточный corpus и отдельный GPU image probe.
+
+## 86. Расширенная V3-серия (18 декабря 2026)
+
+- После 24 pilot-эпизодов и retry запущены 96 train / 16 validation / 16 test.
+  Итог: 150 verified trajectories, 377 examples (103/23/24 траектории,
+  260/57/60 примеров), skipped_unverified 15, duplicates 0, RU/EN 189/188.
+- Dataset SHA256 `97d1dafb462fdd3c26be5691d92f2fcaca4bc9edf0c4f1c9fb441598f2f4f5f1`;
+  data_gate_passed=true, training_start_allowed=false (train 103 < 1000).
+- В vision benchmark видимый цвет объекта рандомизируется по seed независимо от
+  signature; промпт описывает фактический цвет и форму, поэтому цвет нельзя выучить
+  как ID сущности. Полный pytest: 1878 passed, 2 skipped; ruff чистый.
+- Студент не обучался; следующий gate — достать train corpus до 1000, провести
+  стратифицированный аудит и representative GPU probe, затем vision pilot.
