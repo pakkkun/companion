@@ -109,6 +109,13 @@ RUN_PILOT = True
 и фактический размер проверяются до запуска. Автоматического фонового выполнения
 после закрытия бесплатного Colab нет.
 
+## Troubleshooting
+
+`ModuleNotFoundError: No module named 'companion'` в subprocess означает, что script
+получил `/content/companion/scripts` вместо корня репозитория. В актуальном notebook
+`run_command` передаёт `PYTHONPATH=REPO_DIR`. В старой уже загруженной версии можно
+один раз выполнить `os.environ['PYTHONPATH'] = str(REPO_DIR)`, не пересоздавая веса.
+
 ## Проверка результата
 
 `validation_loss` — диагностика, не признак полезного поведения. После checkpoint:

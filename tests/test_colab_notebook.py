@@ -29,5 +29,7 @@ def test_notebook_is_valid_and_all_training_actions_default_to_false():
     assert "RUN_EVALUATION = False" in joined
     assert "LLMFLARE_API_KEY" not in joined
     assert "transformers==5.22.1" in joined
+    assert "env['PYTHONPATH'] = str(REPO_DIR)" in joined
+    assert "cwd=REPO_DIR, env=env" in joined
     assert "'--probe'" in joined
     assert "'--resume'" in joined

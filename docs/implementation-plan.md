@@ -3323,3 +3323,13 @@ step и создал checkpoint-1 с quality_claimed=false. Основной 268
   мобильный порядок и честно отличает memory probe/tiny step от реального обучения.
 
 Полный pytest и ruff обязательны перед коммитом.
+
+## 81. Colab subprocess PYTHONPATH fix (18 декабря 2026)
+
+Первый реальный phone run дошёл до dry-run, но script завершился
+ModuleNotFoundError: companion. Причина: kernel получил sys.path, а subprocess при
+запуске scripts/train_student.py видел только scripts/, не корень репозитория.
+`run_command` теперь наследует env и явно добавляет REPO_DIR в PYTHONPATH. Пользователю
+для текущей сессии дан двухстрочный workaround без повторного создания weights.
+Notebook test фиксирует передачу env; docs содержит troubleshooting. Полный pytest
+обязателен перед коммитом.
