@@ -53,7 +53,14 @@ bundle_manifest.json
 
 ## Только телефон: без ПК и Drive
 
-Если bundle остался на домашнем ПК, для проверки концепта он не нужен. В notebook
+Для запуска без редактирования флагов используйте
+`notebooks/companion_phone_smoke.ipynb`: «Выполнить все» автоматически создаёт
+артефакты, делает main memory probe и один tiny step. В нём нет Drive, bundle,
+RUN_PILOT или evaluation. Итоговая ячейка печатает memory_probe_ok,
+main_weights_changed, tiny_checkpoint и quality_claimed=false.
+
+Основной notebook `companion_colab.ipynb` остаётся вариантом с ручными флагами и
+будущим Drive resume. Если bundle остался на домашнем ПК, для проверки концепта он не нужен. В notebook
 по умолчанию `USE_GOOGLE_DRIVE=False`. Colab сам создаст random student по seed,
 processor и шесть direct-label действий через `create_smoke_dataset`. Этот corpus
 проходит физический replay, но имеет `smoke_only=true` и не является hosted teacher

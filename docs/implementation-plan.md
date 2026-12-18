@@ -3333,3 +3333,14 @@ ModuleNotFoundError: companion. Причина: kernel получил sys.path, 
 для текущей сессии дан двухстрочный workaround без повторного создания weights.
 Notebook test фиксирует передачу env; docs содержит troubleshooting. Полный pytest
 обязателен перед коммитом.
+
+## 82. Однокнопочный phone smoke notebook (18 декабря 2026)
+
+По запросу пользователя добавлен notebooks/companion_phone_smoke.ipynb, чтобы не
+редактировать флаги после ошибки subprocess. Он содержит исправленный PYTHONPATH,
+не использует Drive/bundle/API keys и при Run all последовательно выполняет setup,
+создание random student/processor/smoke data, main memory probe и один tiny step.
+RUN_PILOT отсутствует. Итоговая ячейка печатает probe ok, weights_changed, peak GiB,
+tiny checkpoint, pilot_started=false и quality_claimed=false. Основной notebook с
+ручными gates сохранён отдельно. Notebook AST/default-action tests обновлены; полный
+pytest обязателен перед коммитом.

@@ -33,3 +33,27 @@ def test_notebook_is_valid_and_all_training_actions_default_to_false():
     assert "cwd=REPO_DIR, env=env" in joined
     assert "'--probe'" in joined
     assert "'--resume'" in joined
+
+
+def test_phone_smoke_notebook_runs_without_manual_flags_or_drive():
+    root = Path(__file__).resolve().parent.parent
+    notebook = json.loads(
+        (root / "notebooks" / "companion_phone_smoke.ipynb").read_text(encoding="utf-8")
+    )
+    code = []
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            source = "".join(cell["source"])
+            ast.parse(source)
+            code.append(source)
+            assert cell["outputs"] == []
+    joined = "\n".join(code)
+    assert "env['PYTHONPATH'] = str(REPO_DIR)" in joined
+    assert "'--probe'" in joined
+    assert "'--smoke-test', '--execute'" in joined
+    assert "RUN_PILOT" not in joined
+    assert "drive.mount" not in joined
+    assert "BUNDLE" not in joined
+    assert "LLMFLARE_API_KEY" not in joined
+    assert "'pilot_started': False" in joined
+    assert "'quality_claimed': False" in joined
