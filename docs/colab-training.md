@@ -39,8 +39,10 @@ CLI выбирает самый длинный доступный example, по�
 - `data_audit.py` + `scripts/audit_corpus.py` / `approve_corpus.py`: проверка
   целостности и стратифицированный sample для ручного аудита; одобрение только явным
   `--confirm` и только при совпадении SHA. Одобрение открывает лишь data gate.
-- `notebooks/companion_colab.ipynb`: dry-run по умолчанию, отдельные флаги probe,
-  tiny smoke, pilot и evaluation. Нет скрытого auto-run.
+- `notebooks/companion_colab.ipynb`: отдельные флаги probe, tiny smoke, pilot и
+  evaluation. Команды печатают stdout сразу, `MIN_FREE_DISK_GIB` применяется к
+  фактическому `paths['config']`, а повторный pilot при наличии checkpoint требует
+  явный resume или новый `RUN_DIR`.
 
 ## Почему resume переносим
 
@@ -86,11 +88,13 @@ main_weights_changed, optimizer_step, weights_restored, tiny_checkpoint и
 quality_claimed=false.
 
 Основной notebook `companion_colab.ipynb` остаётся вариантом с ручными флагами и
-будущим Drive resume. Если bundle остался на домашнем ПК, для проверки концепта он
-не нужен. В notebook по умолчанию `USE_GOOGLE_DRIVE=False`. Colab сам создаст random student по seed,
-processor и шесть direct-label действий через `create_smoke_dataset`. Этот corpus
-проходит физический replay, но имеет `smoke_only=true` и не является hosted teacher
-разметкой. Он пригоден только для memory probe и одного tiny optimizer step.
+Drive resume; по умолчанию в нём `USE_GOOGLE_DRIVE=False`. Если bundle остался на
+домашнем ПК, для проверки концепта используйте отдельный phone smoke notebook.
+При `USE_GOOGLE_DRIVE=False` основной notebook по-прежнему умеет создать random
+student по seed, processor и шесть direct-label действий через
+`create_smoke_dataset`. Этот corpus проходит физический replay, но имеет
+`smoke_only=true` и не является hosted teacher разметкой. Он пригоден только для
+memory probe и одного tiny optimizer step.
 
 Порядок с телефона:
 
@@ -113,13 +117,18 @@ processor и шесть direct-label действий через `create_smoke_d
    длительность. torch не переустанавливается notebook, чтобы не сломать CUDA.
 3. В Google Drive создать `MyDrive/companion-distillation/` и загрузить туда
    `training-bundle.zip` под именем `training-bundle.zip`.
-4. Выполнить setup, интерактивно разрешить Drive и проверить bundle/dry-run.
-5. Установить `RUN_MEMORY_PROBE=True` и выполнить probe. OOM означает изменение
+4. Проверить `MIN_FREE_DISK_GIB`: `None` сохраняет порог bundle, число явно меняет
+   `paths['config']`. После изменения settings probe пересоздаётся, а не подменяется.
+5. Выполнить setup, интерактивно разрешить Drive и проверить bundle/dry-run.
+6. Явно установить `RUN_MEMORY_PROBE=True` и выполнить probe. OOM означает изменение
    resource plan (меньше context/batch или другой GPU), а не обход gate.
-6. По желанию выполнить одношаговый `RUN_TINY_SMOKE=True`. Он проверяет только
+7. По желанию выполнить одношаговый `RUN_TINY_SMOKE=True`. Он проверяет только
    исполняемость и не делает основной студент обученным.
-7. Полный `RUN_PILOT=True` имеет смысл только после достаточного corpus, аудита и
-   `training_start_allowed=true`. Сейчас gate остановит запуск даже при этом флаге.
+8. Полный `RUN_PILOT=True` имеет смысл только после достаточного corpus, аудита,
+   `training_start_allowed=true` и успешного probe. При существующем
+   `last_checkpoint.json` notebook потребует `RESUME_CHECKPOINT` или новый `RUN_DIR`.
+9. Для оценки завершённого run установить `RUN_PILOT=False`, `RUN_EVALUATION=True`
+   и выполнить только evaluation-ячейку; она читает `last_checkpoint.json`.
 
 ## После отключения
 
@@ -148,6 +157,11 @@ RUN_PILOT = True
 получил `/content/companion/scripts` вместо корня репозитория. В актуальном notebook
 `run_command` передаёт `PYTHONPATH=REPO_DIR`. В старой уже загруженной версии можно
 один раз выполнить `os.environ['PYTHONPATH'] = str(REPO_DIR)`, не пересоздавая веса.
+
+Если probe показывает один `min_free_disk_gib`, а gate другой, в старом notebook
+изменён не тот YAML. В актуальном notebook override применяется к `paths['config']`;
+этот путь печатается перед dry-run. Не редактируйте сохранённый probe вручную:
+после смены settings нужен новый optimizer probe.
 
 ## Проверка результата
 

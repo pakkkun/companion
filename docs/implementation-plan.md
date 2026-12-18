@@ -3532,3 +3532,15 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   `843af6c8b47306f26745e8f528bf0aa06aa4dccaed6632da3c2bacc92cc35232`.
 - `training_start_allowed=false` до ручного просмотра sample и явного
   `approve_persona_corpus.py --confirm`.
+
+## 93. Исправление Colab runbook (18 декабря 2026)
+
+- `companion_colab.ipynb` переписан как последовательный runbook: setup, Drive,
+  bundle/config, dry-run, optimizer probe, pilot, evaluation и artifact summary.
+- `run_command` использует unbuffered streaming stdout/stderr вместо ожидания
+  завершения длинного процесса без промежуточного вывода.
+- `MIN_FREE_DISK_GIB` применяется к фактическому `paths['config']`; после смены
+  settings требуется новый optimizer probe, сохранённый probe не редактируется.
+- Повторный pilot при существующем `last_checkpoint.json` останавливается и требует
+  явный `RESUME_CHECKPOINT` или новый `RUN_DIR`. Evaluation запускается отдельно
+  по сохранённому checkpoint и не запускает pilot/probe повторно.
