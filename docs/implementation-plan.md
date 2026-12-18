@@ -3384,3 +3384,31 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   21 RU + 21 EN, SHA256 dfb5fa9f4d10bfcee732e34838e664ac16724c88c432cf9e263c753ab2c4b1ea.
 - Energy только 2/6: v2 не масштабируется. Следующий v3 с visible-resource FOV будет
   новой recipe, без изменения v2 replay. Полный pytest обязателен перед коммитом.
+
+## 85. RGB vision gate и авторский характер (18 декабря 2026)
+
+### Авторский характер
+
+- Пользователь заменил `prompts/characters/main.md` и `prompts/examples.jsonl` на
+  нового авторского character (Лея, тело-аватар в 3D-симуляции). Файлы пользователя не
+  переписывались и остаются вне agent-коммитов до отдельного решения.
+- Устаревшие проверки «тела нет» заменены на проверки авторского текста: тело есть
+  в симуляции, близость разрешена, ощущения синтетические, он снаружи/она внутри.
+  `persona.name` приведён к имени из характера, scene больше не отрицает тело.
+- Это переход к пользовательскому характеру; persona-corpus и диалоговое обучение
+  ещё не начинались.
+
+### RGB camera и benchmark
+
+- `render_rgb(snapshot)` рисует egocentric кадр SimpleWorld: перспектива с FOV 110°,
+  near-plane clipping, painter's occlusion, bbox по маске видимых пикселей. Скрытые
+  свойства (edible/fragile/hazard/mass/audible) не влияют на пиксели.
+- `vision_benchmark.py` и `scripts/build_vision_benchmark.py` собирают pointing/bbox
+  примеры с непересекающимися seed 3M/4M/5M, RU/EN промптами без entity_id и скрытых
+  свойств, PNG-кадрами 96×72 и JSON ground truth для evaluator. Есть parse bbox, IoU,
+  accuracy/parse_failures.
+- Статус: native_vision_evaluated=false, студент всё ещё случаен, GPU image memory
+  probe не запускался. Tiny CPU test на реальном отрендеренном кадре подтверждает, что
+  collator отдаёт pixel_values и AdamW probe восстанавливает веса; это проверка
+  механизма, не измерение памяти основного студента. Перед vision pilot нужны новые
+  сцены/рандомизация внешнего вида, достаточный corpus и отдельный GPU image probe.

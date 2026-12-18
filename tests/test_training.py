@@ -136,6 +136,47 @@ def test_native_vision_receives_training_gradient(tmp_path: Path):
     assert torch.count_nonzero(gradient) > 0
 
 
+def test_image_optimizer_probe_on_rendered_frame_restores_weights(tmp_path: Path):
+    student, data, _ = _artifact(tmp_path)
+    from companion.embodiment.contracts import Vec3
+    from companion.embodiment.simple_world import ObjectSpec, SimpleWorld
+    from companion.embodiment.vision import render_rgb
+
+    world = SimpleWorld((ObjectSpec("entity-a", "cyan_prism", Vec3(2.0, 0.0)),))
+    world.reset(seed=0)
+    frame = render_rgb(world.snapshot())
+    frame.image.save(data / "image.png")
+    example = dict(_example(0))
+    example["image_path"] = "image.png"
+    example["messages"] = [
+        {"role": "system", "content": "Ответь только JSON."},
+        {"role": "user", "content": "Найди на кадре бирюзовую призму и верни bbox."},
+    ]
+    payload = json.dumps(example, ensure_ascii=False) + "\n"
+    (data / "trajectories.jsonl").write_bytes(payload.encode("utf-8"))
+    manifest = json.loads((data / "manifest.json").read_text())
+    manifest["dataset_sha256"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    (data / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    dataset = TrajectoryDataset(data, "train")
+    processor = ProceduralProcessor(student / "processor")
+    collator = SequenceCollator(processor, dataset, max_length=128)
+    batch = collator([dataset[0]])
+    assert "pixel_values" in batch
+    model = Qwen3VLForConditionalGeneration.from_pretrained(student)
+    result = memory_probe(
+        model=model,
+        batch=batch,
+        gradient_checkpointing=True,
+        mixed_precision=False,
+        include_optimizer=True,
+    )
+    assert result["ok"], result
+    assert result["optimizer_step"] is True
+    assert result["weights_restored"] is True
+    assert result["weights_changed"] is False
+
+
 def test_memory_probe_does_not_update_weights(tmp_path: Path):
     student, data, _ = _artifact(tmp_path)
     dataset = TrajectoryDataset(data, "train")
