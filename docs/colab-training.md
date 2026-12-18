@@ -58,10 +58,9 @@ Checkpoint можно делать только на границе gradient acc
 Результат вне git: `data/distillation/training-bundle.zip`. Текущий bundle собран
 с `data/distillation/bundle-data-v3` (копия `real-pilot-v3`: 1085 verified
 trajectories, 2733 examples):
-1 092 322 963 bytes, SHA256
-`a8403a9aec0fca23f8d79c88dcebfb5a236937c12cf21ae1b162b6bfded2f404`.
-`training_start_allowed=false` до ручного одобрения; после `approve_corpus.py`
-bundle нужно пересобрать, чтобы внутрь попал одобренный manifest.
+1 092 323 216 bytes, SHA256
+`975a6d8a70fa2bf444b1a35fed571d8f8950e30c4771baa52a67c22dc9e14ffa`.
+Корпус одобрен вручную (`training_start_allowed=true`, reviewer `owner`).
 Внутри:
 
 ```text
@@ -73,8 +72,9 @@ bundle_manifest.json
 ```
 
 В bundle нет teacher weights, NVIDIA/Google keys, живой SQLite или личной переписки.
-Текущий corpus имеет `training_start_allowed=false`; это намеренная блокировка, а
-не ошибка notebook.
+До ручного одобрения corpus имел `training_start_allowed=false`; сейчас одобрение
+внутри bundle, но `resource_gate` и `pilot_gate` ещё требуют optimizer-inclusive
+probe на GPU.
 
 ## Только телефон: без ПК и Drive
 

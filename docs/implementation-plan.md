@@ -3504,3 +3504,31 @@ pilot требуются optimizer-inclusive memory measurement и достат�
 - Следующие шаги вне агента: ручной просмотр 30-страничного sample в
   `data/distillation/real-pilot-v3/audit-report.json`, `approve_corpus.py --confirm`,
   загрузка bundle в Colab Drive и optimizer-inclusive probe на новом dataset.
+
+## 91. Ручное одобрение V3-корпуса и финальный bundle (18 декабря 2026)
+
+- Пользователь одобрил корпус: `approve_corpus.py --dataset real-pilot-v3
+  --audit audit-report.json --reviewer owner --confirm` →
+  `training_start_allowed=true`, `remaining_gates=["resource_gate","pilot_gate"]`;
+  dataset SHA256 `27d0d9030c0aaadedb6194d5780ae81262c6714349778093901093f019cd59f8`.
+- `training-bundle.zip` пересобран с одобренным manifest: 1 092 323 216 bytes,
+  SHA256 `975a6d8a70fa2bf444b1a35fed571d8f8950e30c4771baa52a67c22dc9e14ffa`,
+  10 файлов, `training_start_allowed=true`.
+- Следующий gate — optimizer-inclusive probe на GPU с этим dataset SHA; после него
+  можно запускать pilot. Persona-корпус по характеру остаётся отдельным этапом:
+  инфраструктура есть, наполнение не запускалось.
+
+## 92. Расширение persona-корпуса веб-генерацией (18 декабря 2026)
+
+- Ответы получены через веб-модель по готовым request-файлам; содержимое реплик
+  не оценивалось агентом, проверены только JSON, task ID, дубли, лимиты и
+  соответствие сценариям.
+- В `prompts/persona_corpus/scenarios.json` добавлены 40 новых сценариев;
+  request-пакет расширен до 380 train, metadata обновлены по SHA каталога.
+- Импортировано 440 примеров: train 380, validation 30, test 30. Build прошёл:
+  `data_gate_passed=true`, `size_gate_passed=true`, duplicates 0, rejected 0.
+- Dataset SHA256 `74d1796a85d28efc2f165bd97a9edfb6424af3354cbf960b7edfa5adfb9e126f`;
+  audit `ok=true`, 110 страт / 110 sample, audit-report SHA256
+  `843af6c8b47306f26745e8f528bf0aa06aa4dccaed6632da3c2bacc92cc35232`.
+- `training_start_allowed=false` до ручного просмотра sample и явного
+  `approve_persona_corpus.py --confirm`.
