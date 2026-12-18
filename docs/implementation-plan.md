@@ -3491,3 +3491,16 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   Train достиг порога 1000 эпизодов; `training_start_allowed=false` остаётся до
   ручного просмотра sample и явного `--confirm`, затем нужны resource/optimizer
   probe и pilot gate.
+
+## 90. Bundle под полный V3-корпус (18 декабря 2026)
+
+- `data/distillation/training-bundle.zip` пересобран с данными `real-pilot-v3`
+  (1085 trajectories, 2733 examples): 1 092 322 963 bytes, SHA256
+  `a8403a9aec0fca23f8d79c88dcebfb5a236937c12cf21ae1b162b6bfded2f404`,
+  10 файлов, `training_start_allowed=false`.
+- Для чистоты bundle использован `data/distillation/bundle-data-v3` (только
+  `trajectories.jsonl` и `manifest.json`, без audit-report). После ручного
+  одобрения корпуса bundle нужно пересобрать с обновлённым manifest.
+- Следующие шаги вне агента: ручной просмотр 30-страничного sample в
+  `data/distillation/real-pilot-v3/audit-report.json`, `approve_corpus.py --confirm`,
+  загрузка bundle в Colab Drive и optimizer-inclusive probe на новом dataset.

@@ -55,9 +55,13 @@ Checkpoint можно делать только на границе gradient acc
 .venv\Scripts\python.exe scripts\package_training_bundle.py
 ```
 
-Результат вне git: `data/distillation/training-bundle.zip`. Текущий bundle:
-1 079 798 672 bytes, SHA256
-`72bac675715cb6bba46d28fe8d7cf08c1ce4f26840a8e76ef5407ca2a75b4bae`.
+Результат вне git: `data/distillation/training-bundle.zip`. Текущий bundle собран
+с `data/distillation/bundle-data-v3` (копия `real-pilot-v3`: 1085 verified
+trajectories, 2733 examples):
+1 092 322 963 bytes, SHA256
+`a8403a9aec0fca23f8d79c88dcebfb5a236937c12cf21ae1b162b6bfded2f404`.
+`training_start_allowed=false` до ручного одобрения; после `approve_corpus.py`
+bundle нужно пересобрать, чтобы внутрь попал одобренный manifest.
 Внутри:
 
 ```text
