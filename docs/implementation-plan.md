@@ -3265,3 +3265,42 @@ model/data cards и SASH docs. Вердикт: веса 9B, runtime и 41TB data
 контекстом. Условный будущий эксперимент: paired 24 episodes, +4 verified successes
 минимум в двух классах и стоимость не хуже 20%, иначе отбраковка. Источники и
 критерии сохранены в docs/research-lumine2.md; архитектура по посту не менялась.
+
+## 79. Возобновляемый training pipeline и Colab (18 декабря 2026)
+
+### Target-only data path
+
+- TrajectoryDataset проверяет SHA256 и episode split; image_path ограничен dataset root.
+- SequenceCollator создаёт собственный plain chat format, labels только на target+EOS,
+  padding=-100, truncation сохраняет BOS/image/latest context. Native pixel patches и
+  mm_token_type_ids собираются в общий batch.
+- Tiny integration: градиент доходит до visual patch_embed, не только до text layers.
+
+### Trainer и gates
+
+- AdamW, CUDA FP16 autocast, gradient checkpointing/accumulation, deterministic loader,
+  validation loss, atomic model/optimizer/scheduler/scaler/RNG checkpoints.
+- Resume сохраняет global micro-batch. Tiny CPU resumed weights побитово совпали с
+  uninterrupted weights после двух steps; dataset/settings mismatch запрещены.
+- Memory probe измеряет реальный forward+backward без optimizer step. Полный запуск
+  требует совпадающий successful probe, CUDA/VRAM/disk, approved data и episode counts.
+- CLI dry-run по умолчанию. --smoke-test автоматически ограничен одним tiny step;
+  полноценный bypass отсутствует. Текущие 14 examples остаются training_start_allowed=false.
+
+### Bundle, notebook, physical evaluation
+
+- training_bundle хранит per-file hashes и safe extraction. Собран реальный bundle
+  data/distillation/training-bundle.zip, размер 1079798672 bytes,
+  SHA256 72bac675715cb6bba46d28fe8d7cf08c1ce4f26840a8e76ef5407ca2a75b4bae.
+- notebooks/companion_colab.ipynb безопасен при Run all: probe/tiny/pilot/evaluation
+  false. Drive checkpoints и resume документированы, torch не переустанавливается.
+- StudentActionGenerator + evaluate_generated_episodes запускают held-out episodes без
+  teacher history. Метрики physical success/invalid action/mean steps, не только loss.
+- docs/colab-training.md содержит ручной Drive flow, ограничения бесплатного тарифа,
+  отсутствие передачи Google secrets и запрет живого deployment до shadow/canary.
+
+20 направленных training/evaluation тестов плюс notebook validation. Реальный bundle
+распакован с совпадением 10 file hashes. Полный dry-run заблокировал pilot по всем
+текущим причинам. Отдельный tiny CLI (683072 parameters) выполнил один optimizer
+step и создал checkpoint-1 с quality_claimed=false. Основной 268.4M student не
+обучался. Полный pytest и ruff обязательны перед коммитом.

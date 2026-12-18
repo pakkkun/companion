@@ -1,0 +1,183 @@
+"""Held-out evaluation: студент генерирует действия, мир проверяет физическую цель."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from typing import Any, Protocol
+
+from .simple_world import SimpleWorld
+from .teacher import (
+    TeacherTransition,
+    goal_succeeded,
+    history_messages,
+    parse_action,
+    teacher_messages,
+)
+from .training_data import TrajectoryDataset, format_prompt
+
+
+class ActionGenerator(Protocol):
+    def generate(self, messages: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+
+class StudentActionGenerator:
+    def __init__(
+        self,
+        *,
+        model: Any,
+        processor: Any,
+        max_length: int,
+        max_new_tokens: int,
+    ) -> None:
+        import torch
+
+        self.model = model
+        self.processor = processor
+        self.max_length = max_length
+        self.max_new_tokens = max_new_tokens
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.model.to(self.device)
+        self.model.eval()
+        self.model.config.use_cache = True
+        self.model.generation_config.use_cache = True
+
+    def _inputs(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        prepared = self.processor.prepare(format_prompt(messages))
+        ids = prepared["input_ids"][:-1]
+        types = prepared["mm_token_type_ids"][:-1]
+        budget = self.max_length - self.max_new_tokens
+        if budget < 2:
+            raise ValueError("max_new_tokens не оставляет места prompt")
+        ids = [ids[0], *ids[1:][-(budget - 1) :]] if len(ids) > budget else ids
+        types = (
+            [types[0], *types[1:][-(budget - 1) :]] if len(types) > budget else types
+        )
+        return {
+            "input_ids": torch.tensor([ids], dtype=torch.long, device=self.device),
+            "mm_token_type_ids": torch.tensor(
+                [types], dtype=torch.long, device=self.device
+            ),
+            "attention_mask": torch.ones((1, len(ids)), dtype=torch.long, device=self.device),
+        }
+
+    @staticmethod
+    def _json_object(text: str) -> dict[str, Any]:
+        start = text.find("{")
+        if start < 0:
+            raise ValueError("generated_text_without_json")
+        value, end = json.JSONDecoder().raw_decode(text[start:])
+        if not isinstance(value, dict) or text[start + end :].strip():
+            raise ValueError("generated_action_is_not_single_json_object")
+        return value
+
+    def generate(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        inputs = self._inputs(messages)
+        prompt_length = inputs["input_ids"].shape[1]
+        with torch.no_grad():
+            output = self.model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                pad_token_id=int(self.processor.config["pad_token_id"]),
+                eos_token_id=int(self.processor.config["eos_token_id"]),
+            )
+        text = self.processor.decode(output[0][prompt_length:].tolist()).strip()
+        return self._json_object(text)
+
+
+def _episodes(dataset: TrajectoryDataset) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for example in dataset.examples:
+        grouped[str(example["episode_id"])].append(example)
+    episodes: list[dict[str, Any]] = []
+    for episode_id, examples in sorted(grouped.items()):
+        examples.sort(key=lambda item: int(item["step"]))
+        first = examples[0]
+        episodes.append(
+            {
+                "episode_id": episode_id,
+                "objective": str(first["objective"]),
+                "seed": int(first["seed"]),
+                "world_id": str(first["world_id"]),
+            }
+        )
+    return episodes
+
+
+def evaluate_generated_episodes(
+    generator: ActionGenerator,
+    dataset: TrajectoryDataset,
+    *,
+    max_steps: int,
+    max_episodes: int = 0,
+) -> dict[str, Any]:
+    """Каждый episode начинается с reset; teacher history не подсовывается."""
+    episodes = _episodes(dataset)
+    if max_episodes > 0:
+        episodes = episodes[:max_episodes]
+    results: list[dict[str, Any]] = []
+    for task in episodes:
+        if task["world_id"] != "simple-3d-v1":
+            raise ValueError("evaluation поддерживает только simple-3d-v1")
+        world = SimpleWorld()
+        frame = world.reset(seed=task["seed"], episode_id=task["episode_id"])
+        initial = frame
+        history: list[dict[str, Any]] = []
+        transitions: list[TeacherTransition] = []
+        trace: list[dict[str, Any]] = []
+        error = ""
+        for _ in range(max_steps):
+            try:
+                raw = generator.generate(teacher_messages(task["objective"], frame, history))
+                action = parse_action(raw, frame)
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                error = f"invalid_action: {exc}"
+                break
+            result = world.step(action)
+            transitions.append(TeacherTransition(frame, action, result))
+            trace.append(
+                {
+                    "action": action.to_dict(),
+                    "accepted": result.accepted,
+                    "reason": result.reason,
+                    "events": [event.to_dict() for event in result.events],
+                }
+            )
+            history.extend(history_messages(action, result))
+            frame = result.observation
+            if goal_succeeded(task["objective"], initial, transitions):
+                break
+        success = goal_succeeded(task["objective"], initial, transitions)
+        results.append(
+            {
+                **task,
+                "success": success,
+                "steps": len(transitions),
+                "error": error,
+                "trace": trace,
+            }
+        )
+    successes = sum(item["success"] for item in results)
+    return {
+        "episodes": len(results),
+        "successes": successes,
+        "success_rate": round(successes / len(results), 6) if results else 0.0,
+        "invalid_action_episodes": sum(bool(item["error"]) for item in results),
+        "mean_steps": round(sum(item["steps"] for item in results) / len(results), 6)
+        if results
+        else 0.0,
+        "teacher_history_supplied": False,
+        "physical_goal_required": True,
+        "results": results,
+    }
+
+
+__all__ = [
+    "StudentActionGenerator",
+    "evaluate_generated_episodes",
+]

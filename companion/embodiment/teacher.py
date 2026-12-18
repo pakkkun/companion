@@ -146,7 +146,7 @@ def extended_tasks() -> tuple[TeacherTask, ...]:
     )
 
 
-def _parse_action(raw: dict[str, Any], frame: Observation) -> BodyAction:
+def parse_action(raw: dict[str, Any], frame: Observation) -> BodyAction:
     if set(raw) != {"verb", "direction", "entity_id", "amount"}:
         raise ValueError("invalid_action_fields")
     verb = str(raw["verb"])
@@ -255,7 +255,7 @@ async def run_teacher(
         messages = teacher_messages(task.objective, frame, history)
         try:
             raw = await teacher.act(messages)
-            action = _parse_action(raw, frame)
+            action = parse_action(raw, frame)
         except Exception as exc:  # noqa: BLE001 - ошибка модели становится результатом bakeoff
             return TeacherResult(
                 teacher.alias,
@@ -356,6 +356,7 @@ __all__ = [
     "extended_tasks",
     "goal_succeeded",
     "history_messages",
+    "parse_action",
     "run_teacher",
     "teacher_messages",
     "write_report",

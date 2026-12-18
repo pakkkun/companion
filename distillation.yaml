@@ -1,0 +1,36 @@
+version: 1
+
+# Пилотные значения, не обещание качества или гарантированной памяти Colab.
+training:
+  seed: 1701
+  max_length: 2048
+  batch_size: 1
+  gradient_accumulation: 8
+  max_steps: 100
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  warmup_steps: 10
+  max_grad_norm: 1.0
+  save_every_steps: 10
+  eval_every_steps: 10
+  eval_batches: 8
+  gradient_checkpointing: true
+  mixed_precision: true
+
+evaluation:
+  max_new_tokens: 96
+  max_steps_per_episode: 6
+  # 0 — все episodes split; маленькое число только для smoke.
+  max_episodes: 0
+
+resource:
+  # Бесплатный Colab может выдать другой GPU или не выдать его вовсе.
+  min_gpu_memory_gib: 12.0
+  min_free_disk_gib: 20.0
+  smoke_max_parameters: 2000000
+
+data:
+  # Это минимальные episode-disjoint gate для pilot, не норма полезного corpus.
+  min_train_episodes: 1000
+  min_validation_episodes: 20
+  min_test_episodes: 20

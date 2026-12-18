@@ -1,0 +1,105 @@
+# Дистилляция в бесплатном Google Colab
+
+Дата: 18 декабря 2026. Pipeline подготовлен, но полноценный pilot ещё не разрешён
+и не запускался.
+
+## Что реализовано
+
+- `training_data.py`: проверка SHA256 JSONL, episode split, RU+EN chat formatting,
+  target-only labels, padding/truncation, native image patches и mm_token_type_ids.
+- `training.py`: AdamW, FP16 autocast на CUDA, gradient checkpointing/accumulation,
+  validation loss, deterministic DataLoader, atomic checkpoints и resume.
+- Checkpoint содержит model safetensors, optimizer, scheduler, GradScaler, Python/
+  NumPy/Torch/CUDA RNG, global micro-batch, settings и dataset hash.
+- `resource_probe.json`: реальный forward+backward одного batch без optimizer step,
+  peak CUDA allocated/reserved и контроль неизменности весов. Полный запуск требует
+  probe с совпадающими settings/dataset/initial weights.
+- `training_bundle.py`: перенос exact random weights, processor, dataset и config с
+  per-file hashes и защитой от path traversal. Модель не скачивается из интернета.
+- `evaluation.py`: checkpoint сам генерирует команды на held-out episodes. Teacher
+  history не передаётся; SimpleWorld проверяет физическую цель и JSON/action validity.
+- `notebooks/companion_colab.ipynb`: dry-run по умолчанию, отдельные флаги probe,
+  tiny smoke, pilot и evaluation. Нет скрытого auto-run.
+
+## Почему resume переносим
+
+Состояние micro-batch позволяет повторить тот же порядок examples после разрыва.
+Checkpoint можно делать только на границе gradient accumulation. При resume
+сверяются settings и dataset hash. Tiny CPU integration доказывает, что resumed
+веса побитово совпадают с непрерывным двухшаговым запуском.
+
+## Локальная подготовка bundle
+
+```powershell
+.venv\Scripts\python.exe scripts\package_training_bundle.py
+```
+
+Результат вне git: `data/distillation/training-bundle.zip`. Текущий bundle:
+1 079 798 672 bytes, SHA256
+`72bac675715cb6bba46d28fe8d7cf08c1ce4f26840a8e76ef5407ca2a75b4bae`.
+Внутри:
+
+```text
+student/              random safetensors + config + student_manifest
+student/processor/  RU+EN tokenizer и processor manifests
+data/                trajectories.jsonl + manifest (+ images, если появятся)
+distillation.yaml
+bundle_manifest.json
+```
+
+В bundle нет teacher weights, NVIDIA/Google keys, живой SQLite или личной переписки.
+Текущий corpus имеет `training_start_allowed=false`; это намеренная блокировка, а
+не ошибка notebook.
+
+## Запуск в Colab
+
+1. Открыть `notebooks/companion_colab.ipynb` в Google Colab через собственный
+   браузер и аккаунт. Пароль, 2FA и cookies в чат или код не передаются.
+2. Выбрать GPU runtime. Бесплатный тариф не гарантирует тип GPU, доступность или
+   длительность. torch не переустанавливается notebook, чтобы не сломать CUDA.
+3. В Google Drive создать `MyDrive/companion-distillation/` и загрузить туда
+   `training-bundle.zip` под именем `training-bundle.zip`.
+4. Выполнить setup, интерактивно разрешить Drive и проверить bundle/dry-run.
+5. Установить `RUN_MEMORY_PROBE=True` и выполнить probe. OOM означает изменение
+   resource plan (меньше context/batch или другой GPU), а не обход gate.
+6. По желанию выполнить одношаговый `RUN_TINY_SMOKE=True`. Он проверяет только
+   исполняемость и не делает основной студент обученным.
+7. Полный `RUN_PILOT=True` имеет смысл только после достаточного corpus, аудита и
+   `training_start_allowed=true`. Сейчас gate остановит запуск даже при этом флаге.
+
+## После отключения
+
+Colab может разорвать сессию и удалить `/content`; Drive остаётся источником
+возобновления. Поэтому checkpoints пишутся в:
+
+```text
+MyDrive/companion-distillation/runs/pilot-01/checkpoint-N/
+```
+
+После reconnect повторить setup/extract, прочитать `last_checkpoint.json` и задать:
+
+```python
+RESUME_CHECKPOINT = RUN_DIR / "checkpoint-N"
+RUN_PILOT = True
+```
+
+Нельзя менять dataset или training settings при resume. Незавершённый `.tmp` не
+считается checkpoint. Несколько полных checkpoints требуют десятки ГБ; лимит Drive
+и фактический размер проверяются до запуска. Автоматического фонового выполнения
+после закрытия бесплатного Colab нет.
+
+## Проверка результата
+
+`validation_loss` — диагностика, не признак полезного поведения. После checkpoint:
+
+```powershell
+python scripts/evaluate_student.py --student CHECKPOINT `
+  --processor data/students/empty-qwen3vl-pilot/processor `
+  --data data/distillation/pilot-smoke --output data/distillation/test-report.json
+```
+
+Evaluator начинает каждый held-out episode с reset, использует только сгенерированную
+студентом историю и засчитывает только физическую цель. Для настоящего pilot нужны
+новые seeds/templates, достаточный test split и отдельный native RGB benchmark.
+Переход в живой Dialogue запрещён: сначала offline evaluation, shadow/canary и
+rollback. Случайная или прошедшая один smoke-step модель не считается компаньоном.

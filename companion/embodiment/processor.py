@@ -153,6 +153,9 @@ class ProceduralProcessor:
             int(self.config["eos_token_id"]),
         ]
 
+    def decode(self, token_ids: list[int]) -> str:
+        return self.tokenizer.decode(token_ids, skip_special_tokens=True)
+
     def prepare(self, text: str, image: Any = None) -> dict[str, Any]:
         text_ids = self.encode(text)
         result: dict[str, Any] = {
