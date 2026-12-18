@@ -17,18 +17,53 @@ from pathlib import Path
 from typing import Any
 
 from .corpus import curriculum_world_v3
-from .vision import DEFAULT_FOV_DEGREES, DEFAULT_HEIGHT, DEFAULT_WIDTH, render_observation
+from .vision import (
+    DEFAULT_FOV_DEGREES,
+    DEFAULT_HEIGHT,
+    DEFAULT_WIDTH,
+    Appearance,
+    appearance_for,
+    render_observation,
+)
 
 VISION_BENCHMARK_SCHEMA = "embodiment-vision-benchmark-v1"
 _VISION_SPLIT_SEEDS = {"train": 3_000_000, "validation": 4_000_000, "test": 5_000_000}
-_VISIBLE_NAMES: dict[str, dict[str, str]] = {
-    "cyan_prism": {"ru": "бирюзовая призма", "en": "cyan prism"},
-    "gray_prism": {"ru": "серая призма", "en": "gray prism"},
-    "violet_prism": {"ru": "фиолетовая призма", "en": "violet prism"},
-    "amber_plane": {"ru": "янтарная плита", "en": "amber slab"},
-    "glass_prism": {"ru": "стеклянная призма", "en": "glass prism"},
-    "pulse_signature": {"ru": "жёлтый маяк", "en": "yellow beacon"},
+_COLOR_PALETTE: tuple[dict[str, Any], ...] = (
+    {"key": "cyan", "ru_f": "бирюзовая", "ru_m": "бирюзовый", "en": "cyan", "rgb": (70, 200, 210)},
+    {"key": "gray", "ru_f": "серая", "ru_m": "серый", "en": "gray", "rgb": (150, 155, 160)},
+    {
+        "key": "violet",
+        "ru_f": "фиолетовая",
+        "ru_m": "фиолетовый",
+        "en": "violet",
+        "rgb": (130, 90, 190),
+    },
+    {
+        "key": "amber",
+        "ru_f": "янтарная",
+        "ru_m": "янтарный",
+        "en": "amber",
+        "rgb": (220, 160, 50),
+    },
+    {"key": "blue", "ru_f": "синяя", "ru_m": "синий", "en": "blue", "rgb": (70, 120, 220)},
+    {"key": "green", "ru_f": "зелёная", "ru_m": "зелёный", "en": "green", "rgb": (80, 180, 90)},
+    {"key": "red", "ru_f": "красная", "ru_m": "красный", "en": "red", "rgb": (210, 80, 70)},
+    {"key": "white", "ru_f": "белая", "ru_m": "белый", "en": "white", "rgb": (230, 230, 225)},
+    {"key": "pink", "ru_f": "розовая", "ru_m": "розовый", "en": "pink", "rgb": (220, 130, 170)},
+)
+_SHAPE_WORDS: dict[str, dict[str, str]] = {
+    "prism": {"ru": "призма", "en": "prism"},
+    "slab": {"ru": "плита", "en": "slab"},
+    "beacon": {"ru": "маяк", "en": "beacon"},
 }
+
+
+def _visible_shape(signature: str) -> str:
+    if signature == "amber_plane":
+        return "slab"
+    if signature == "pulse_signature":
+        return "beacon"
+    return "prism"
 _SYSTEM_PROMPT = {
     "ru": "Ты видишь кадр из симуляции. Ответь только JSON без пояснений.",
     "en": "You see a frame from a simulation. Reply with JSON only, no explanations.",
@@ -67,11 +102,14 @@ class VisionBenchmarkExample:
         }
 
 
-def _visible_name(signature: str, language: str) -> str:
-    names = _VISIBLE_NAMES.get(signature)
-    if names is None:
-        raise ValueError(f"нет видимого имени для signature: {signature}")
-    return names[language]
+def _visible_name(shape: str, color: dict[str, Any], language: str) -> str:
+    shape_word = _SHAPE_WORDS.get(shape)
+    if shape_word is None:
+        raise ValueError(f"нет видимого названия формы: {shape}")
+    if language == "ru":
+        adjective = color["ru_m"] if shape == "beacon" else color["ru_f"]
+        return f"{adjective} {shape_word['ru']}"
+    return f"{color['en']} {shape_word['en']}"
 
 
 def _messages(description: str, language: str) -> tuple[dict[str, str], ...]:
@@ -103,17 +141,39 @@ def build_vision_example(
 ) -> VisionBenchmarkExample:
     world = curriculum_world_v3(seed)
     world.reset(seed=seed, episode_id=f"vision-{split}-{index:06d}")
-    frame = render_observation(world, width=width, height=height)
+    snapshot = world.snapshot()
+    rng = random.Random(seed + 77)
+    colors = list(_COLOR_PALETTE)
+    rng.shuffle(colors)
+    appearances: dict[str, Appearance] = {}
+    entity_colors: dict[str, dict[str, Any]] = {}
+    entity_signatures: dict[str, str] = {}
+    for offset, item in enumerate(
+        sorted(snapshot["objects"], key=lambda entry: str(entry["entity_id"]))
+    ):
+        if not item.get("active", True):
+            continue
+        entity_id = str(item["entity_id"])
+        signature = str(item["signature"])
+        base = appearance_for(signature)
+        color = colors[offset % len(colors)]
+        appearances[entity_id] = Appearance(
+            width=base.width,
+            depth=base.depth,
+            height=base.height,
+            color=tuple(color["rgb"]),
+            shape=base.shape,
+        )
+        entity_colors[entity_id] = color
+        entity_signatures[entity_id] = signature
+    frame = render_observation(world, width=width, height=height, appearances=appearances)
     if not frame.targets:
         raise ValueError(f"в кадре seed={seed} нет видимых объектов")
-    rng = random.Random(seed + 77)
     target = rng.choice(frame.targets)
-    signature = next(
-        str(item["signature"])
-        for item in world.snapshot()["objects"]
-        if item["entity_id"] == target.entity_id
+    signature = entity_signatures[target.entity_id]
+    description = _visible_name(
+        _visible_shape(signature), entity_colors[target.entity_id], language
     )
-    description = _visible_name(signature, language)
     example_id = f"vision-{split}-{index:06d}"
     relative = Path("images") / f"{example_id}.png"
     image_dir.mkdir(parents=True, exist_ok=True)

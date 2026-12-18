@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from companion.embodiment.contracts import Vec3
 from companion.embodiment.simple_world import ObjectSpec, SimpleWorld
-from companion.embodiment.vision import render_observation, render_rgb
+from companion.embodiment.vision import appearance_for, render_observation, render_rgb
 
 
 def _world(*objects: ObjectSpec) -> SimpleWorld:
@@ -103,3 +105,16 @@ def test_rendering_accepts_custom_resolution_and_fov():
     frame = render_rgb(world.snapshot(), width=64, height=48, fov_degrees=90.0)
     assert frame.image.size == (64, 48)
     assert frame.targets and frame.targets[0].entity_id == "entity-a"
+
+
+def test_appearance_override_changes_pixels_but_not_geometry():
+    world = _world(ObjectSpec("entity-a", "cyan_prism", Vec3(2.0, 0.0)))
+    default = render_observation(world)
+    recolored = render_observation(
+        world,
+        appearances={
+            "entity-a": replace(appearance_for("cyan_prism"), color=(210, 80, 70)),
+        },
+    )
+    assert recolored.targets == default.targets
+    assert recolored.image_sha256() != default.image_sha256()

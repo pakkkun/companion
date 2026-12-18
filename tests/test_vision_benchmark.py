@@ -73,6 +73,27 @@ def test_prompts_do_not_leak_entity_ids_or_hidden_properties(tmp_path: Path):
         assert example["ground_truth"]["visible_pixels"] > 0
 
 
+def test_benchmark_randomizes_visible_appearance_between_scenes(tmp_path: Path):
+    out = tmp_path / "varied"
+    build_vision_benchmark(
+        out,
+        counts={"train": 8, "validation": 1, "test": 1},
+        width=64,
+        height=48,
+    )
+    examples = load_vision_examples(out / "examples.jsonl")
+    prompts = {
+        example["messages"][1]["content"] for example in examples if example["split"] == "train"
+    }
+    image_hashes = {
+        (out / example["image_path"]).read_bytes()
+        for example in examples
+        if example["split"] == "train"
+    }
+    assert len(prompts) >= 2
+    assert len(image_hashes) >= 2
+
+
 def test_parse_bbox_and_iou():
     assert parse_bbox_response('{"bbox":[1,2,10,20]}') == (1, 2, 10, 20)
     assert parse_bbox_response('вот: {"bbox": [1.4, 2.6, 9.2, 19.5]}') == (1, 3, 9, 20)

@@ -3405,10 +3405,11 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   свойства (edible/fragile/hazard/mass/audible) не влияют на пиксели.
 - `vision_benchmark.py` и `scripts/build_vision_benchmark.py` собирают pointing/bbox
   примеры с непересекающимися seed 3M/4M/5M, RU/EN промптами без entity_id и скрытых
-  свойств, PNG-кадрами 96×72 и JSON ground truth для evaluator. Есть parse bbox, IoU,
+  свойств, PNG-кадрами 96×72 и JSON ground truth для evaluator. Видимый цвет
+  рандомизируется по seed независимо от signature. Есть parse bbox, IoU,
   accuracy/parse_failures.
 - Статус: native_vision_evaluated=false, студент всё ещё случаен, GPU image memory
   probe не запускался. Tiny CPU test на реальном отрендеренном кадре подтверждает, что
   collator отдаёт pixel_values и AdamW probe восстанавливает веса; это проверка
   механизма, не измерение памяти основного студента. Перед vision pilot нужны новые
-  сцены/рандомизация внешнего вида, достаточный corpus и отдельный GPU image probe.
+  сцены/ракурсы, достаточный corpus и отдельный GPU image probe.

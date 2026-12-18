@@ -49,6 +49,11 @@ _APPEARANCES: dict[str, Appearance] = {
 _FALLBACK_APPEARANCE = Appearance(0.5, 0.5, 0.8, (170, 170, 170))
 
 
+def appearance_for(signature: str) -> Appearance:
+    """Базовый внешний вид signature; benchmark может переопределить цвет."""
+    return _APPEARANCES.get(signature, _FALLBACK_APPEARANCE)
+
+
 @dataclass(frozen=True)
 class VisionTarget:
     """Ground truth для evaluator: где на кадре виден объект."""
@@ -236,6 +241,7 @@ def render_rgb(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     fov_degrees: float = DEFAULT_FOV_DEGREES,
+    appearances: dict[str, Appearance] | None = None,
 ) -> RenderedFrame:
     """Отрисовать кадр из глаз тела по snapshot() мира."""
     if width < 16 or height < 16:
@@ -250,7 +256,9 @@ def render_rgb(
     for item in snapshot["objects"]:
         if not item.get("active", True) or item.get("entity_id") == held_id:
             continue
-        appearance = _APPEARANCES.get(str(item.get("signature")), _FALLBACK_APPEARANCE)
+        entity_id = str(item["entity_id"])
+        override = (appearances or {}).get(entity_id)
+        appearance = override or appearance_for(str(item.get("signature")))
         object_position = Vec3(**item["position"])
         distance = object_position.distance(position)
         objects.append(
@@ -318,6 +326,7 @@ def render_observation(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     fov_degrees: float = DEFAULT_FOV_DEGREES,
+    appearances: dict[str, Appearance] | None = None,
 ) -> RenderedFrame:
     """Удобная обёртка для SimpleWorld и любого мира с snapshot()."""
     return render_rgb(
@@ -325,6 +334,7 @@ def render_observation(
         width=width,
         height=height,
         fov_degrees=fov_degrees,
+        appearances=appearances,
     )
 
 
@@ -335,6 +345,7 @@ __all__ = [
     "Appearance",
     "RenderedFrame",
     "VisionTarget",
+    "appearance_for",
     "render_observation",
     "render_rgb",
 ]
