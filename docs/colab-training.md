@@ -3,6 +3,17 @@
 Дата: 18 декабря 2026. Pipeline подготовлен, но полноценный pilot ещё не разрешён
 и не запускался.
 
+## Подтверждённый phone smoke
+
+Пользователь выполнил `companion_phone_smoke.ipynb` в своём Colab через GitHub.
+Финальный результат: `memory_probe_ok=true`, `main_weights_changed=false`,
+`peak_allocated_gib=1.9764`, `tiny_checkpoint=checkpoint-1`, `pilot_started=false`,
+`quality_claimed=false`. Это первый подтверждённый внешний GPU run pipeline.
+
+Полученные 1.9764 GiB относятся к одному короткому forward+backward batch без
+optimizer states и не гарантируют память полного AdamW step или длинного контекста.
+Перед pilot нужен отдельный optimizer-inclusive/representative-context probe.
+
 ## Что реализовано
 
 - `training_data.py`: проверка SHA256 JSONL, episode split, RU+EN chat formatting,

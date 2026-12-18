@@ -3344,3 +3344,13 @@ RUN_PILOT отсутствует. Итоговая ячейка печатает
 tiny checkpoint, pilot_started=false и quality_claimed=false. Основной notebook с
 ручными gates сохранён отдельно. Notebook AST/default-action tests обновлены; полный
 pytest обязателен перед коммитом.
+
+## 83. Подтверждённый внешний Colab smoke (18 декабря 2026)
+
+Пользователь с телефона успешно выполнил однокнопочный notebook после исправления
+private repo access и subprocess PYTHONPATH. Реальный итог: memory_probe_ok=true,
+main_weights_changed=false, peak_allocated_gib=1.9764, tiny checkpoint-1,
+pilot_started=false, quality_claimed=false. Основной student выполнил backward без
+изменения весов; tiny optimizer path создал checkpoint. Это не реальное обучение
+компаньона. Probe не включал optimizer states и длинный контекст, поэтому перед
+pilot требуются optimizer-inclusive memory measurement и достаточный approved corpus.
