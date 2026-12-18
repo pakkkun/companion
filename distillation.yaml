@@ -28,6 +28,7 @@ resource:
   min_gpu_memory_gib: 12.0
   min_free_disk_gib: 20.0
   smoke_max_parameters: 2000000
+  min_probe_tokens: 1024
 
 data:
   # Это минимальные episode-disjoint gate для pilot, не норма полезного corpus.

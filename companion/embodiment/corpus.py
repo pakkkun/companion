@@ -8,20 +8,21 @@ import math
 import random
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .contracts import Vec3
 from .simple_world import ObjectSpec, SimpleWorld
 from .teacher import Teacher, TeacherResult, TeacherTask, run_teacher
 
 CURRICULUM_VERSION = "simple-3d-curriculum-v2"
+CURRICULUM_V3 = "simple-3d-curriculum-v3-visible-resource"
 _OBJECTIVES = ("energy_transfer", "inspect", "lift", "drop", "throw")
 _SPLIT_SEEDS = {"train": 100000, "validation": 500000, "test": 600000}
 
 
-def _position(radius: float, angle: float) -> Any:
-    from .contracts import Vec3
-
+def _position(radius: float, angle: float) -> Vec3:
     return Vec3(radius * math.cos(angle), radius * math.sin(angle))
 
 
@@ -55,25 +56,47 @@ def curriculum_world(seed: int) -> SimpleWorld:
     return SimpleWorld(tuple(objects))
 
 
-def curriculum_tasks(split: str, *, offset: int, count: int) -> tuple[TeacherTask, ...]:
+def curriculum_world_v3(seed: int) -> SimpleWorld:
+    """Ресурс виден в начальном FOV, но edible по-прежнему скрыт от наблюдения."""
+    world = curriculum_world(seed)
+    snapshot = world.snapshot()
+    rng = random.Random(seed + 1)
+    position = _position(2.0 + rng.uniform(-0.15, 0.15), rng.uniform(-0.35, 0.35))
+    specs = []
+    for item in snapshot["objects"]:
+        if item["entity_id"] == "entity-a":
+            item["position"] = position
+        else:
+            item["position"] = Vec3(**item["position"])
+        specs.append(ObjectSpec(**item))
+    return SimpleWorld(tuple(specs))
+
+
+def curriculum_tasks(
+    split: str, *, offset: int, count: int, recipe: str = CURRICULUM_VERSION
+) -> tuple[TeacherTask, ...]:
     if split not in _SPLIT_SEEDS:
         raise ValueError("split должен быть train/validation/test")
     if offset < 0 or count < 1:
         raise ValueError("offset/count некорректны")
+    if recipe not in {CURRICULUM_VERSION, CURRICULUM_V3}:
+        raise ValueError("неизвестный curriculum recipe")
     tasks = []
     for index in range(offset, offset + count):
         seed = _SPLIT_SEEDS[split] + index
         objective = _OBJECTIVES[index % len(_OBJECTIVES)]
         language = "ru" if index % 2 == 0 else "en"
+        world = curriculum_world(seed) if recipe == CURRICULUM_VERSION else curriculum_world_v3(seed)
+        prefix = "" if recipe == CURRICULUM_VERSION else "v3-"
         tasks.append(
             TeacherTask(
-                task_id=f"{split}-{index:06d}-{objective}-{language}",
+                task_id=f"{split}-{prefix}{index:06d}-{objective}-{language}",
                 objective=objective,
-                world=curriculum_world(seed),
+                world=world,
                 seed=seed,
                 max_steps=8,
                 language=language,
-                world_recipe=CURRICULUM_VERSION,
+                world_recipe=recipe,
             )
         )
     return tuple(tasks)
@@ -91,6 +114,12 @@ class ResultStore:
 
     def has(self, task: TeacherTask, alias: str) -> bool:
         return self._path(task, alias).is_file()
+
+    def get(self, task: TeacherTask, alias: str) -> dict[str, Any] | None:
+        path = self._path(task, alias)
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def save(self, result: TeacherResult, task: TeacherTask) -> None:
         path = self._path(task, result.alias)
@@ -113,17 +142,26 @@ async def generate_results(
     tasks: tuple[TeacherTask, ...],
     store: ResultStore,
     concurrency: int,
+    retry_failed: bool = False,
 ) -> dict[str, Any]:
     if concurrency < 1:
         raise ValueError("concurrency должен быть положительным")
     semaphore = asyncio.Semaphore(concurrency)
     started = time.perf_counter()
 
-    async def worker(task: TeacherTask) -> dict[str, Any] | None:
-        if store.has(task, teacher.alias):
+    async def worker(task: TeacherTask) -> tuple[dict[str, Any], bool] | None:
+        existing = store.get(task, teacher.alias)
+        retry = bool(existing and not existing.get("success") and retry_failed)
+        if existing and not retry:
             return None
+        if retry:
+            task = replace(task, task_id=f"{task.task_id}-retry1")
+            if store.has(task, teacher.alias):
+                return None
         async with semaphore:
-            result = await run_teacher(teacher, task)
+            result = await run_teacher(
+                teacher, task, episode_suffix="-retry1" if retry else ""
+            )
             store.save(result, task)
             print(
                 json.dumps(
@@ -138,13 +176,14 @@ async def generate_results(
                 ),
                 flush=True,
             )
-            return result.to_dict()
+            return result.to_dict(), retry
 
     completed = await asyncio.gather(*(worker(task) for task in tasks))
-    attempted = [item for item in completed if item is not None]
+    attempted = [item[0] for item in completed if item is not None]
     all_results = store.results()
     return {
         "new_attempts": len(attempted),
+        "new_retries": sum(item[1] for item in completed if item is not None),
         "new_successes": sum(item["success"] for item in attempted),
         "skipped_existing": len(tasks) - len(attempted),
         "stored_results": len(all_results),
@@ -164,10 +203,12 @@ def successful_episode_ids(rows: list[dict[str, Any]]) -> set[str]:
 
 
 __all__ = [
+    "CURRICULUM_V3",
     "CURRICULUM_VERSION",
     "ResultStore",
     "curriculum_tasks",
     "curriculum_world",
+    "curriculum_world_v3",
     "generate_results",
     "successful_episode_ids",
 ]

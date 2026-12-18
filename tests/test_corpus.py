@@ -7,10 +7,12 @@ from pathlib import Path
 
 from companion.embodiment import SimpleWorld
 from companion.embodiment.corpus import (
+    CURRICULUM_V3,
     CURRICULUM_VERSION,
     ResultStore,
     curriculum_tasks,
     curriculum_world,
+    curriculum_world_v3,
     generate_results,
 )
 from companion.embodiment.distillation import replay_teacher_result
@@ -147,3 +149,58 @@ async def test_curriculum_recipe_replays_with_and_without_legacy_field():
     del raw["world_recipe"]
     legacy = replay_teacher_result(raw)
     assert legacy["world_recipe"] == CURRICULUM_VERSION
+
+
+def test_v3_resource_is_visible_without_revealing_edibility():
+    for seed in (100000, 100005, 500000, 600005):
+        observation = curriculum_world_v3(seed).reset(seed=seed)
+        resource = next(item for item in observation.visible if item.entity_id == "entity-a")
+        raw_resource = next(
+            item for item in observation.to_dict()["visible"] if item["entity_id"] == "entity-a"
+        )
+        assert "edible" not in raw_resource
+        assert resource.kind == "cyan_prism"
+    tasks = curriculum_tasks("train", offset=0, count=2, recipe=CURRICULUM_V3)
+    assert all(task.world_recipe == CURRICULUM_V3 for task in tasks)
+    assert all("-v3-" in task.task_id for task in tasks)
+
+
+async def test_v3_recipe_is_replayable():
+    seed = 100001
+    result = await run_teacher(
+        AdaptiveTeacher(),
+        TeacherTask(
+            "v3-inspect",
+            "inspect",
+            curriculum_world_v3(seed),
+            seed=seed,
+            max_steps=8,
+            language="en",
+            world_recipe=CURRICULUM_V3,
+        ),
+    )
+    assert result.success
+    assert replay_teacher_result(result.to_dict())["world_recipe"] == CURRICULUM_V3
+
+
+async def test_failed_episode_retry_preserves_original_failure(tmp_path: Path):
+    task = TeacherTask("retry", "inspect", SimpleWorld(), seed=0, max_steps=2)
+    teacher = QueueTeacher([{}, _raw("move"), _raw("inspect", "entity-a")])
+    store = ResultStore(tmp_path)
+    first = await generate_results(
+        teacher=teacher, tasks=(task,), store=store, concurrency=1
+    )
+    assert first["new_successes"] == 0
+    second = await generate_results(
+        teacher=teacher, tasks=(task,), store=store, concurrency=1, retry_failed=True
+    )
+    assert second["new_retries"] == 1
+    assert second["new_successes"] == 1
+    assert second["stored_results"] == 2
+    rows = store.results()
+    assert sum(row["success"] for row in rows) == 1
+    assert any(row["task_id"].endswith("-retry1") for row in rows)
+    third = await generate_results(
+        teacher=teacher, tasks=(task,), store=store, concurrency=1, retry_failed=True
+    )
+    assert third["new_attempts"] == 0

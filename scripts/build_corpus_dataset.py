@@ -8,7 +8,6 @@ from collections import Counter
 from pathlib import Path
 
 from companion.embodiment.corpus import (
-    CURRICULUM_VERSION,
     ResultStore,
     successful_episode_ids,
 )
@@ -33,6 +32,8 @@ def main() -> int:
     validation = successful_episode_ids(rows["validation"])
     test = successful_episode_ids(rows["test"])
     all_rows = [item for items in rows.values() for item in items]
+    recipes = sorted({str(item.get("world_recipe", "legacy")) for item in all_rows})
+    curriculum_version = recipes[0] if len(recipes) == 1 else "mixed"
     report = {
         "verified_only": True,
         "results": all_rows,
@@ -41,7 +42,8 @@ def main() -> int:
             "personal_data": False,
             "native_vision_evaluated": False,
             "acceptance": "physical_goal_only",
-            "curriculum_version": CURRICULUM_VERSION,
+            "curriculum_version": curriculum_version,
+            "world_recipes": recipes,
         },
     }
     write_report(report, args.report)
@@ -51,7 +53,7 @@ def main() -> int:
     dataset["manifest"].update(
         {
             "training_start_allowed": False,
-            "curriculum_version": CURRICULUM_VERSION,
+            "curriculum_version": curriculum_version,
             "attempts": {split: len(items) for split, items in rows.items()},
             "verified": {
                 split: sum(item["success"] for item in items)

@@ -148,10 +148,17 @@ def _result_provenance(raw: dict[str, Any]) -> tuple[int, str, str]:
 def reset_world_recipe(recipe: str, seed: int, episode_id: str) -> tuple[Any, Observation]:
     if recipe == DEFAULT_WORLD_RECIPE:
         world = SimpleWorld()
-    elif recipe == "simple-3d-curriculum-v2":
-        from .corpus import curriculum_world
+    elif recipe in {
+        "simple-3d-curriculum-v2",
+        "simple-3d-curriculum-v3-visible-resource",
+    }:
+        from .corpus import curriculum_world, curriculum_world_v3
 
-        world = curriculum_world(seed)
+        world = (
+            curriculum_world(seed)
+            if recipe == "simple-3d-curriculum-v2"
+            else curriculum_world_v3(seed)
+        )
     else:
         raise DataGateError("неподдерживаемый world_recipe")
     return world, world.reset(seed=seed, episode_id=episode_id)

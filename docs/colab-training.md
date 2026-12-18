@@ -12,7 +12,13 @@
 
 Полученные 1.9764 GiB относятся к одному короткому forward+backward batch без
 optimizer states и не гарантируют память полного AdamW step или длинного контекста.
-Перед pilot нужен отдельный optimizer-inclusive/representative-context probe.
+
+Следующий запуск optimizer-inclusive probe также успешен: `optimizer_step=true`,
+`weights_restored=true`, `main_weights_changed=false`, `peak_allocated_gib=4.3319`.
+AdamW действительно изменил веса, после чего CPU backup полностью восстановил их.
+Это снимает ресурсный риск для короткого pilot batch. Для длинных trajectories gate
+дополнительно требует `input_tokens >= distillation.yaml:min_probe_tokens` (1024);
+CLI выбирает самый длинный доступный example, поэтому короткого probe недостаточно.
 
 ## Что реализовано
 

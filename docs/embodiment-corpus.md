@@ -52,6 +52,39 @@ Energy 2/6 показывает перекос curriculum, поэтому дли
 Следующий v3 сделает ресурс видимым в начальном FOV, не раскрывая edibility. V2 и его
 replay останутся неизменными.
 
+## Curriculum v3 и retry
+
+V3 — новая recipe `simple-3d-curriculum-v3-visible-resource`, не версия студента и не
+начало обучения. entity-a виден после reset, но Observation не содержит edible.
+Первая серия дала 20/24 success за 43.43 s mean (V2: 16/24, 77.25 s). Lift/drop/
+throw — 100%; energy 3/6, оставшиеся failures были malformed JSON. RU и EN по 10/12.
+
+Добавлен однократный `--retry-failed`: исходная ошибка не перезаписывается, retry
+получает новый task/episode ID и повторяется не более одного раза. Retry добавил два
+verified energy/inspect. Итог после replay: **22 trajectories, 52 accepted targets**,
+7 train/7 validation/8 test trajectories, RU/EN баланс сохранён. Dataset SHA256
+`ca725e7e437535065aa999d8b41fd6ba80d544233d1d857128c8e585a503aa63`.
+Это доказывает лучший throughput curriculum, но не достаточный размер corpus.
+
+Все текущие examples текстовые: native_vision_evaluated=false. Для RGB добавлены
+отдельные renderer и benchmark (ниже), но image memory probe на реальном кадре и
+обучение зрения ещё не запускались.
+
+## RGB vision gate
+
+`companion/embodiment/vision.py`: детерминированная egocentric RGB-камера для
+SimpleWorld (перспектива, отсечение near plane, painter's occlusion). В кадр попадают
+только пиксели: без entity_id, подписей signature и hidden properties. Ground-truth
+bbox считается по маске видимых пикселей после occlusion и остаётся evaluator-only.
+
+`companion/embodiment/vision_benchmark.py`: pointing/bbox бенчмарк на новых seed
+(3M/4M/5M, вне teacher ranges) с RU/EN промптами вида «найди бирюзовую призму». В
+промпте нет entity_id и скрытых свойств; ответ — JSON `{"bbox":[x0,y0,x1,y1]}`.
+Есть разбор ответа, IoU и агрегация accuracy/parse_failures. Это ещё сырой gate:
+сцены используют ту же v3-раскладку и уникальные цвета signature, поэтому перед
+обучением нужны новые сцены и рандомизация внешнего вида. Benchmark не является
+обучением и не меняет `native_vision_evaluated=false` до реального прогона.
+
 ## Сборка и data gate
 
 ```powershell

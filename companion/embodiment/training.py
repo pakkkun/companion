@@ -37,6 +37,7 @@ class TrainSettings:
     min_validation_episodes: int = 20
     min_test_episodes: int = 20
     smoke_max_parameters: int = 2_000_000
+    min_probe_tokens: int = 1024
 
 
 def load_settings(path: Path) -> TrainSettings:
@@ -138,6 +139,7 @@ def resource_report(
                 and probe.get("optimizer_step") is True
                 and probe.get("weights_restored") is True
                 and not probe.get("weights_changed")
+                and int(probe.get("input_tokens", 0)) >= settings.min_probe_tokens
             ),
             probe or "отсутствует resource_probe.json",
         )
@@ -230,6 +232,8 @@ def memory_probe(
         "ok": finite and (not optimizer_step or (changed_during_probe and restored)),
         "loss": float(loss.detach().cpu()),
         "device": str(device),
+        "input_tokens": int(batch["input_ids"].shape[1]),
+        "batch_size": int(batch["input_ids"].shape[0]),
         "weights_changed": changed,
         "weights_restored": restored,
         "optimizer_step_changed_weights": changed_during_probe,
