@@ -23,7 +23,7 @@ from .contracts import Vec3
 DEFAULT_WIDTH = 96
 DEFAULT_HEIGHT = 72
 DEFAULT_FOV_DEGREES = 110.0
-_EYE_HEIGHT = 0.9
+DEFAULT_EYE_HEIGHT = 0.9
 _NEAR_PLANE = 0.05
 
 
@@ -62,13 +62,17 @@ class VisionTarget:
     bbox: tuple[int, int, int, int]
     visible_pixels: int
     distance: float
+    dimensions: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def to_dict(self) -> dict[str, Any]:
+        width, depth, height = self.dimensions
         return {
             "entity_id": self.entity_id,
             "bbox": list(self.bbox),
             "visible_pixels": self.visible_pixels,
             "distance": round(self.distance, 6),
+            "dimensions_m": [round(width, 6), round(depth, 6), round(height, 6)],
+            "volume_m3": round(width * depth * height, 6),
         }
 
 
@@ -158,7 +162,7 @@ class _Camera:
         self.heading = heading
         self.width = width
         self.height = height
-        self.eye = (position.x, position.y, position.z + _EYE_HEIGHT)
+        self.eye = (position.x, position.y, position.z + DEFAULT_EYE_HEIGHT)
         self.forward = (math.cos(heading), math.sin(heading), 0.0)
         self.right = (math.sin(heading), -math.cos(heading), 0.0)
         self.up = (0.0, 0.0, 1.0)
@@ -308,12 +312,16 @@ def render_rgb(
         ys, xs = np.nonzero(mask == index)
         if xs.size == 0:
             continue
+        appearance = entry["appearance"]
+        if not isinstance(appearance, Appearance):
+            raise ValueError("внутренняя ошибка рендерера: appearance")
         targets.append(
             VisionTarget(
                 entity_id=entry["entity_id"],
                 bbox=(int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
                 visible_pixels=int(xs.size),
                 distance=entry["distance"],
+                dimensions=(appearance.width, appearance.depth, appearance.height),
             )
         )
     targets.sort(key=lambda target: target.entity_id)
@@ -339,6 +347,7 @@ def render_observation(
 
 
 __all__ = [
+    "DEFAULT_EYE_HEIGHT",
     "DEFAULT_FOV_DEGREES",
     "DEFAULT_HEIGHT",
     "DEFAULT_WIDTH",

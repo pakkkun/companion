@@ -3405,14 +3405,14 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   свойства (edible/fragile/hazard/mass/audible) не влияют на пиксели.
 - `vision_benchmark.py` и `scripts/build_vision_benchmark.py` собирают pointing/bbox
   примеры с непересекающимися seed 3M/4M/5M, RU/EN промптами без entity_id и скрытых
-  свойств, PNG-кадрами 96×72 и JSON ground truth для evaluator. Видимый цвет
-  рандомизируется по seed независимо от signature. Есть parse bbox, IoU,
-  accuracy/parse_failures.
+  свойств, PNG-кадрами 96×72 и JSON ground truth для evaluator.
+  `randomized-egocentric-v2` заново генерирует ракурс тела, позиции, размеры, формы и
+  цвета 4–6 объектов вне v3-раскладки. Есть parse bbox, IoU, accuracy/parse_failures.
 - Статус: native_vision_evaluated=false, студент всё ещё случаен, GPU image memory
   probe не запускался. Tiny CPU test на реальном отрендеренном кадре подтверждает, что
   collator отдаёт pixel_values и AdamW probe восстанавливает веса; это проверка
-  механизма, не измерение памяти основного студента. Перед vision pilot нужны новые
-  сцены/ракурсы, достаточный corpus и отдельный GPU image probe.
+  механизма, не измерение памяти основного студента. Перед vision pilot нужны
+  достаточный corpus и отдельный GPU image probe.
 
 ## 86. Расширенная V3-серия (18 декабря 2026)
 
@@ -3426,3 +3426,25 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   как ID сущности. Полный pytest: 1878 passed, 2 skipped; ruff чистый.
 - Студент не обучался; следующий gate — достать train corpus до 1000, провести
   стратифицированный аудит и representative GPU probe, затем vision pilot.
+
+## 87. Аудит/одобрение и randomized vision scenes (18 декабря 2026)
+
+- `companion/embodiment/data_audit.py`, `scripts/audit_corpus.py`,
+  `scripts/approve_corpus.py`: fail-closed проверка SHA256/provenance/row integrity,
+  скрытые свойства допустимы только в `inspected/properties_observed`; детерминированный
+  sample по split × language × objective; approval требует `--confirm`, совпадения
+  dataset/audit SHA и sample. Одобрение открывает только data gate, не resource/pilot.
+- Текущий V3 audit: ok=true, 377 examples / 150 episodes, 30 страт / 30 sample, SHA
+  `d5bbdbfa0121249bce52a0a3c980f633d4e081cae6d7030136e0a845127b5104`;
+  ручное одобрение ещё не выполнялось, `training_start_allowed=false`.
+- Vision benchmark переведён на `randomized-egocentric-v2`: случайный ракурс/позиция
+  тела, 4–6 объектов, случайные размеры/формы/цвета и раскладка вне v3. Benchmark не
+  обучение: `native_vision_evaluated=false`, студент случаен.
+- Добавлен spatial gate (`--task spatial`, `randomized-egocentric-spatial-v1`):
+  объекты на полу в диапазонах front/middle/back, новая раскладка и seed 10M/11M/12M,
+  ответ — упорядоченный от ближнего к дальнему список bbox+layer. Evaluator считает
+  detection_recall, layer_accuracy, pairwise_depth_accuracy и scene_accuracy;
+  промпт не содержит entity_id, скрытых свойств и расстояний. Renderer отдаёт
+  evaluator-only dimensions_m/volume_m3.
+- `training_start_allowed` остаётся false; фоновая V3 train-порция (300 эпизодов)
+  продолжается отдельно.

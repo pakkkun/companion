@@ -36,6 +36,9 @@ CLI выбирает самый длинный доступный example, по�
   per-file hashes и защитой от path traversal. Модель не скачивается из интернета.
 - `evaluation.py`: checkpoint сам генерирует команды на held-out episodes. Teacher
   history не передаётся; SimpleWorld проверяет физическую цель и JSON/action validity.
+- `data_audit.py` + `scripts/audit_corpus.py` / `approve_corpus.py`: проверка
+  целостности и стратифицированный sample для ручного аудита; одобрение только явным
+  `--confirm` и только при совпадении SHA. Одобрение открывает лишь data gate.
 - `notebooks/companion_colab.ipynb`: dry-run по умолчанию, отдельные флаги probe,
   tiny smoke, pilot и evaluation. Нет скрытого auto-run.
 

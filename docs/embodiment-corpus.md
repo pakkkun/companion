@@ -91,14 +91,61 @@ SimpleWorld (перспектива, отсечение near plane, painter's oc
 только пиксели: без entity_id, подписей signature и hidden properties. Ground-truth
 bbox считается по маске видимых пикселей после occlusion и остаётся evaluator-only.
 
-`companion/embodiment/vision_benchmark.py`: pointing/bbox бенчмарк на новых seed
-(3M/4M/5M, вне teacher ranges) с RU/EN промптами вида «найди бирюзовую призму». В
-промпте нет entity_id и скрытых свойств; ответ — JSON `{"bbox":[x0,y0,x1,y1]}`.
-Есть разбор ответа, IoU и агрегация accuracy/parse_failures. Видимый цвет каждого
-объекта рандомизируется по seed независимо от signature, поэтому цвет нельзя
-выучить как ID сущности. Это ещё сырой gate: раскладка сцен пока та же v3,
-поэтому перед обучением нужны новые сцены и ракурсы. Benchmark не является
-обучением и не меняет `native_vision_evaluated=false` до реального прогона.
+`companion/embodiment/vision_benchmark.py`: два независимых RGB-gate.
+
+**Pointing** (`--task pointing`): найти объект по цвету/форме и вернуть 2D bbox.
+Новые seed (3M/4M/5M, вне teacher ranges), RU/EN промпты вида «найди бирюзовую
+призму», JSON `{"bbox":[x0,y0,x1,y1]}`. Есть разбор ответа, IoU и агрегация
+accuracy/parse_failures. Видимый цвет и внешний вид не связаны с signature.
+
+**Spatial** (`--task spatial`): прочитать 3D-раскладку сцены — различить передний,
+средний и задний план, сопоставить объекты относительно друг друга и упорядочить от
+ближнего к дальнему. Генератор `randomized-egocentric-spatial-v1` ставит 3–5 объектов
+на пол в три диапазона расстояний (`front` 1.5–2.2 м, `middle` 2.6–3.3 м, `back`
+3.8–4.6 м; случайные ракурс, позиции, формы, размеры и цвета), гарантирует видимость
+всех трёх планов и даёт новые seed 10M/11M/12M. Ответ-цель:
+`{"objects":[{"bbox":[x0,y0,x1,y1],"layer":"front|middle|back"}]}` от ближнего к
+дальнему. Ground truth (bbox, layer, distance_m, dimensions_m) — только evaluator.
+Evaluator считает detection_recall, layer_accuracy, pairwise_depth_accuracy по парам с
+разницей глубины ≥0.3 м и scene_accuracy. В промпте нет entity_id, скрытых свойств и
+расстояний.
+
+```powershell
+python scripts/build_vision_benchmark.py --task spatial --train 8 --validation 4 `
+  --test 4 --out data/vision/spatial
+```
+
+Renderer также отдаёт evaluator-only `dimensions_m` и `volume_m3` в метаданных цели
+(геометрия для spatial-проверок и будущих volumetric-задач, не часть промпта). Оба
+бенчмарка не являются обучением и не меняют `native_vision_evaluated=false` до
+реального прогона.
+
+## Стратифицированный аудит и одобрение
+
+`scripts/audit_corpus.py` проверяет SHA256 JSONL/manifest, provenance-флаги, отсутствие
+rejected, целостность каждой строки, скрытые свойства (они допустимы только в
+`inspected/properties_observed` event), изоляцию эпизодов, holdout-списки, языки и
+recipes. Затем детерминированно (seed 20261218) выбирает sample по стратам
+split × language × objective.
+
+```powershell
+python scripts/audit_corpus.py --dataset data/distillation/real-pilot-v3 `
+  --sample-per-stratum 1 --out data/distillation/real-pilot-v3/audit-report.json
+```
+
+Текущий V3: `ok=true`, 377 examples / 150 episodes, 30 страт, 30 примеров в sample;
+SHA256 отчёта `d5bbdbfa0121249bce52a0a3c980f633d4e081cae6d7030136e0a845127b5104`.
+Аудит сам ничего не разрешает. После ручного просмотра sample:
+
+```powershell
+python scripts/approve_corpus.py --dataset data/distillation/real-pilot-v3 `
+  --audit data/distillation/real-pilot-v3/audit-report.json `
+  --reviewer "owner" --confirm
+```
+
+Без `--confirm`, при изменении manifest/JSONL или несовпадении sample approval
+отклоняется. Одобрение выставляет `training_start_allowed=true` только для data gate;
+resource/pilot gates и минимальные размеры split по-прежнему проверяются отдельно.
 
 ## Сборка и data gate
 

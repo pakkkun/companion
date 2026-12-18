@@ -64,6 +64,8 @@ def test_hidden_properties_do_not_change_the_image():
         "bbox",
         "visible_pixels",
         "distance",
+        "dimensions_m",
+        "volume_m3",
     }
 
 

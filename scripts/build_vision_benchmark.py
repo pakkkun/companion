@@ -1,4 +1,4 @@
-"""Собрать детерминированный RGB-бенчмарк pointing/bbox для SimpleWorld."""
+"""Собрать детерминированный RGB-бенчмарк для SimpleWorld."""
 
 from __future__ import annotations
 
@@ -7,11 +7,20 @@ import json
 from pathlib import Path
 
 from companion.embodiment.vision import DEFAULT_HEIGHT, DEFAULT_WIDTH
-from companion.embodiment.vision_benchmark import build_vision_benchmark
+from companion.embodiment.vision_benchmark import (
+    build_spatial_benchmark,
+    build_vision_benchmark,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Build RGB vision benchmark")
+    parser.add_argument(
+        "--task",
+        choices=("pointing", "spatial"),
+        default="pointing",
+        help="pointing: bbox по цвету/форме; spatial: планы и порядок по глубине",
+    )
     parser.add_argument("--train", type=int, default=8)
     parser.add_argument("--validation", type=int, default=4)
     parser.add_argument("--test", type=int, default=4)
@@ -23,13 +32,17 @@ def _parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = _parser().parse_args()
-    manifest = build_vision_benchmark(
+    counts = {
+        "train": args.train,
+        "validation": args.validation,
+        "test": args.test,
+    }
+    builder = (
+        build_spatial_benchmark if args.task == "spatial" else build_vision_benchmark
+    )
+    manifest = builder(
         args.out,
-        counts={
-            "train": args.train,
-            "validation": args.validation,
-            "test": args.test,
-        },
+        counts=counts,
         width=args.width,
         height=args.height,
     )
