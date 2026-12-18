@@ -48,7 +48,7 @@ class QueueTeacher:
 async def _report():
     tasks = (
         TeacherTask("energy", "energy_transfer", SimpleWorld(), seed=7),
-        TeacherTask("inspect", "inspect", SimpleWorld(), seed=11),
+        TeacherTask("inspect", "inspect", SimpleWorld(), seed=11, language="en"),
         TeacherTask("lift", "lift", SimpleWorld(), seed=13),
     )
     report = await bakeoff([QueueTeacher()], tasks)
@@ -84,6 +84,9 @@ async def test_replay_exports_accepted_targets_with_episode_disjoint_splits():
         "validation": 2,
         "test": 2,
     }
+    assert dataset["manifest"]["languages"] == {"ru": 4, "en": 2}
+    english = next(item for item in examples if item["language"] == "en")
+    assert english["messages"][0]["content"].startswith("Choose one embodied action")
     episode_splits = {}
     for example in examples:
         episode = example["episode_id"]

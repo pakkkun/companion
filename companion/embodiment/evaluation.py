@@ -6,7 +6,7 @@ import json
 from collections import defaultdict
 from typing import Any, Protocol
 
-from .simple_world import SimpleWorld
+from .distillation import reset_world_recipe
 from .teacher import (
     TeacherTransition,
     goal_succeeded,
@@ -104,6 +104,8 @@ def _episodes(dataset: TrajectoryDataset) -> list[dict[str, Any]]:
                 "objective": str(first["objective"]),
                 "seed": int(first["seed"]),
                 "world_id": str(first["world_id"]),
+                "language": str(first.get("language", "ru")),
+                "world_recipe": str(first.get("world_recipe", "simple-3d-default-v1")),
             }
         )
     return episodes
@@ -124,8 +126,9 @@ def evaluate_generated_episodes(
     for task in episodes:
         if task["world_id"] != "simple-3d-v1":
             raise ValueError("evaluation поддерживает только simple-3d-v1")
-        world = SimpleWorld()
-        frame = world.reset(seed=task["seed"], episode_id=task["episode_id"])
+        world, frame = reset_world_recipe(
+            task["world_recipe"], task["seed"], task["episode_id"]
+        )
         initial = frame
         history: list[dict[str, Any]] = []
         transitions: list[TeacherTransition] = []
@@ -133,7 +136,9 @@ def evaluate_generated_episodes(
         error = ""
         for _ in range(max_steps):
             try:
-                raw = generator.generate(teacher_messages(task["objective"], frame, history))
+                raw = generator.generate(
+                    teacher_messages(task["objective"], frame, history, task["language"])
+                )
                 action = parse_action(raw, frame)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
                 error = f"invalid_action: {exc}"

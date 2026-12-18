@@ -153,6 +153,30 @@ def test_memory_probe_does_not_update_weights(tmp_path: Path):
     assert result["optimizer_step"] is False
 
 
+def test_optimizer_probe_allocates_adam_and_restores_every_tensor(tmp_path: Path):
+    student, data, _ = _artifact(tmp_path)
+    dataset = TrajectoryDataset(data, "train")
+    processor = ProceduralProcessor(student / "processor")
+    collator = SequenceCollator(processor, dataset, max_length=128)
+    model = Qwen3VLForConditionalGeneration.from_pretrained(student)
+    before = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    result = memory_probe(
+        model=model,
+        batch=collator([dataset[0]]),
+        gradient_checkpointing=True,
+        mixed_precision=False,
+        include_optimizer=True,
+    )
+    assert result["ok"], result
+    assert result["optimizer_step"] is True
+    assert result["optimizer_step_changed_weights"] is True
+    assert result["weights_restored"] is True
+    assert result["weights_changed"] is False
+    assert all(
+        torch.equal(value, model.state_dict()[name]) for name, value in before.items()
+    )
+
+
 def test_full_gate_fails_closed_but_tiny_cpu_smoke_is_allowed(tmp_path: Path):
     student, data, student_manifest = _artifact(tmp_path)
     settings = _settings()
@@ -163,9 +187,11 @@ def test_full_gate_fails_closed_but_tiny_cpu_smoke_is_allowed(tmp_path: Path):
         dataset_manifest=manifest,
         output_dir=tmp_path / "full",
         smoke=False,
+        probe={"ok": True, "optimizer_step": False, "weights_changed": False},
     )
     assert not full["allowed"]
     assert not next(item for item in full["checks"] if item["name"] == "pilot_approved")["ok"]
+    assert not next(item for item in full["checks"] if item["name"] == "memory_probe")["ok"]
     smoke = resource_report(
         settings,
         parameter_count=student_manifest["parameters"],

@@ -29,6 +29,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--probe", action="store_true", help="forward+backward без optimizer step")
+    parser.add_argument(
+        "--optimizer-probe",
+        action="store_true",
+        help="AdamW step на CPU backup с полным восстановлением весов",
+    )
     parser.add_argument("--execute", action="store_true")
     return parser
 
@@ -93,9 +98,9 @@ def main() -> int:
         probe=probe,
     )
     print(json.dumps({"gate": report}, ensure_ascii=False, indent=2))
-    if args.probe:
+    if args.probe or args.optimizer_probe:
         if args.execute:
-            raise ValueError("--probe и --execute выбираются отдельно")
+            raise ValueError("probe и --execute выбираются отдельно")
         import torch
         from transformers import Qwen3VLForConditionalGeneration
 
@@ -112,6 +117,10 @@ def main() -> int:
                 batch=collator([train_data[0]]),
                 gradient_checkpointing=settings.gradient_checkpointing,
                 mixed_precision=settings.mixed_precision,
+                include_optimizer=args.optimizer_probe,
+                learning_rate=settings.learning_rate,
+                weight_decay=settings.weight_decay,
+                max_grad_norm=settings.max_grad_norm,
             )
         except torch.cuda.OutOfMemoryError:
             measured = {"ok": False, "error": "cuda_out_of_memory", "weights_changed": False}

@@ -31,7 +31,7 @@ def test_notebook_is_valid_and_all_training_actions_default_to_false():
     assert "transformers==5.22.1" in joined
     assert "env['PYTHONPATH'] = str(REPO_DIR)" in joined
     assert "cwd=REPO_DIR, env=env" in joined
-    assert "'--probe'" in joined
+    assert "'--optimizer-probe'" in joined
     assert "'--resume'" in joined
 
 
@@ -49,7 +49,8 @@ def test_phone_smoke_notebook_runs_without_manual_flags_or_drive():
             assert cell["outputs"] == []
     joined = "\n".join(code)
     assert "env['PYTHONPATH'] = str(REPO_DIR)" in joined
-    assert "'--probe'" in joined
+    assert "'--optimizer-probe'" in joined
+    assert "'weights_restored'" in joined
     assert "'--smoke-test', '--execute'" in joined
     assert "RUN_PILOT" not in joined
     assert "drive.mount" not in joined

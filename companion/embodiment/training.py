@@ -132,7 +132,13 @@ def resource_report(
         _check(
             checks,
             "memory_probe",
-            bool(probe and probe.get("ok") and not probe.get("weights_changed")),
+            bool(
+                probe
+                and probe.get("ok")
+                and probe.get("optimizer_step") is True
+                and probe.get("weights_restored") is True
+                and not probe.get("weights_changed")
+            ),
             probe or "отсутствует resource_probe.json",
         )
     return {
@@ -143,16 +149,38 @@ def resource_report(
     }
 
 
+def _cpu_state(model: Any) -> dict[str, Any]:
+    return {
+        name: value.detach().cpu().clone()
+        for name, value in model.state_dict().items()
+    }
+
+
+def _state_matches(model: Any, expected: dict[str, Any]) -> bool:
+    import torch
+
+    current = model.state_dict()
+    return all(
+        torch.equal(current[name].detach().cpu(), value)
+        for name, value in expected.items()
+    )
+
+
 def memory_probe(
     *,
     model: Any,
     batch: dict[str, Any],
     gradient_checkpointing: bool,
     mixed_precision: bool,
+    include_optimizer: bool = False,
+    learning_rate: float = 0.0001,
+    weight_decay: float = 0.01,
+    max_grad_norm: float = 1.0,
 ) -> dict[str, Any]:
-    """Один forward/backward без optimizer step; peak memory измеряется фактически."""
+    """Измерить backward или AdamW step; optimizer-версия восстанавливает все веса."""
     import torch
 
+    backup = _cpu_state(model) if include_optimizer else None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.config.use_cache = False
@@ -161,29 +189,57 @@ def memory_probe(
         model.gradient_checkpointing_enable()
         model.enable_input_require_grads()
     model.train()
+    optimizer = (
+        torch.optim.AdamW(
+            model.parameters(), lr=learning_rate, weight_decay=weight_decay
+        )
+        if include_optimizer
+        else None
+    )
     model.zero_grad(set_to_none=True)
-    first = next(model.parameters()).reshape(-1)[0].detach().clone()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     inputs = {key: value.to(device) for key, value in batch.items()}
     enabled = device.type == "cuda" and mixed_precision
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=enabled):
         loss = model(**inputs).loss
-    loss.backward()
-    changed = not torch.equal(first, next(model.parameters()).reshape(-1)[0])
+    scaler = torch.amp.GradScaler(device.type, enabled=enabled)
+    if optimizer is None:
+        loss.backward()
+        changed_during_probe = False
+    else:
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        scaler.step(optimizer)
+        scaler.update()
+        changed_during_probe = backup is not None and not _state_matches(model, backup)
+    restored = False
+    if backup is not None:
+        model.load_state_dict(backup)
+        restored = _state_matches(model, backup)
+    changed = not _state_matches(model, backup) if backup is not None else False
+    optimizer_step = optimizer is not None
+    if optimizer is not None:
+        optimizer.zero_grad(set_to_none=True)
     model.zero_grad(set_to_none=True)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    finite = bool(torch.isfinite(loss.detach()).cpu())
     return {
-        "ok": bool(torch.isfinite(loss.detach()).cpu()),
+        "ok": finite and (not optimizer_step or (changed_during_probe and restored)),
         "loss": float(loss.detach().cpu()),
         "device": str(device),
-        "weights_changed": bool(changed),
+        "weights_changed": changed,
+        "weights_restored": restored,
+        "optimizer_step_changed_weights": changed_during_probe,
         "peak_allocated_gib": round(torch.cuda.max_memory_allocated() / 1024**3, 4)
         if device.type == "cuda"
         else 0.0,
         "peak_reserved_gib": round(torch.cuda.max_memory_reserved() / 1024**3, 4)
         if device.type == "cuda"
         else 0.0,
-        "optimizer_step": False,
+        "optimizer_step": optimizer_step,
     }
 
 

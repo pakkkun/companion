@@ -22,9 +22,10 @@ optimizer states и не гарантируют память полного Adam
   validation loss, deterministic DataLoader, atomic checkpoints и resume.
 - Checkpoint содержит model safetensors, optimizer, scheduler, GradScaler, Python/
   NumPy/Torch/CUDA RNG, global micro-batch, settings и dataset hash.
-- `resource_probe.json`: реальный forward+backward одного batch без optimizer step,
-  peak CUDA allocated/reserved и контроль неизменности весов. Полный запуск требует
-  probe с совпадающими settings/dataset/initial weights.
+- `resource_probe.json`: `--probe` измеряет backward, а `--optimizer-probe` выполняет
+  один AdamW step с CPU backup, измеряет peak allocated/reserved и восстанавливает
+  каждый weight tensor. Полный запуск требует optimizer-inclusive probe с
+  `weights_restored=true` и совпадающими settings/dataset/initial weights.
 - `training_bundle.py`: перенос exact random weights, processor, dataset и config с
   per-file hashes и защитой от path traversal. Модель не скачивается из интернета.
 - `evaluation.py`: checkpoint сам генерирует команды на held-out episodes. Teacher
@@ -68,11 +69,12 @@ bundle_manifest.json
 `notebooks/companion_phone_smoke.ipynb`: «Выполнить все» автоматически создаёт
 артефакты, делает main memory probe и один tiny step. В нём нет Drive, bundle,
 RUN_PILOT или evaluation. Итоговая ячейка печатает memory_probe_ok,
-main_weights_changed, tiny_checkpoint и quality_claimed=false.
+main_weights_changed, optimizer_step, weights_restored, tiny_checkpoint и
+quality_claimed=false.
 
 Основной notebook `companion_colab.ipynb` остаётся вариантом с ручными флагами и
-будущим Drive resume. Если bundle остался на домашнем ПК, для проверки концепта он не нужен. В notebook
-по умолчанию `USE_GOOGLE_DRIVE=False`. Colab сам создаст random student по seed,
+будущим Drive resume. Если bundle остался на домашнем ПК, для проверки концепта он
+не нужен. В notebook по умолчанию `USE_GOOGLE_DRIVE=False`. Colab сам создаст random student по seed,
 processor и шесть direct-label действий через `create_smoke_dataset`. Этот corpus
 проходит физический replay, но имеет `smoke_only=true` и не является hosted teacher
 разметкой. Он пригоден только для memory probe и одного tiny optimizer step.

@@ -46,6 +46,7 @@ ACTION_SCHEMA: dict[str, Any] = {
 }
 _ALLOWED_VERBS = set(ACTION_SCHEMA["properties"]["verb"]["enum"])
 _TARGET_VERBS = {"inspect", "lift", "consume"}
+DEFAULT_WORLD_RECIPE = "simple-3d-default-v1"
 
 
 class Teacher(Protocol):
@@ -75,6 +76,8 @@ class TeacherTask:
     world: Any
     seed: int = 7
     max_steps: int = 6
+    language: str = "ru"
+    world_recipe: str = DEFAULT_WORLD_RECIPE
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,8 @@ class TeacherResult:
     error: str = ""
     seed: int = 0
     world_id: str = "unknown"
+    language: str = "ru"
+    world_recipe: str = DEFAULT_WORLD_RECIPE
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +125,8 @@ class TeacherResult:
             "error": self.error,
             "seed": self.seed,
             "world_id": self.world_id,
+            "language": self.language,
+            "world_recipe": self.world_recipe,
             "transitions": [item.to_dict() for item in self.transitions],
         }
 
@@ -180,6 +187,10 @@ def goal_succeeded(
         return any(event.kind == "inspected" for event in events)
     if objective == "lift":
         return any(event.kind == "lifted" for event in events)
+    if objective == "drop":
+        return any(event.kind == "dropped" for event in events)
+    if objective == "throw":
+        return any(event.kind == "thrown" for event in events)
     if objective == "energy_gain":
         return bool(
             transitions
@@ -210,10 +221,47 @@ def history_messages(action: BodyAction, result: StepResult) -> list[dict[str, A
     ]
 
 
+_GOAL_INSTRUCTIONS = {
+    "energy_transfer": (
+        "Получи энергию через физическое потребление подходящего объекта.",
+        "Gain energy by physically consuming a suitable object.",
+    ),
+    "inspect": (
+        "Осмотри доступный объект и получи его свойства через мир.",
+        "Inspect a reachable object and obtain its properties from the world.",
+    ),
+    "lift": (
+        "Подними доступный объект, который тело способно удержать.",
+        "Lift a reachable object that the body can hold.",
+    ),
+    "drop": (
+        "Сначала подними объект, затем отпусти его командой drop.",
+        "First lift an object, then release it with the drop command.",
+    ),
+    "throw": (
+        "Сначала подними объект, затем брось его командой throw.",
+        "First lift an object, then throw it with the throw command.",
+    ),
+    "energy_gain": (
+        "Увеличь энергию тела через реальный физический исход.",
+        "Increase body energy through a real physical outcome.",
+    ),
+}
+
+
 def teacher_messages(
-    objective: str, frame: Observation, history: list[dict[str, Any]]
+    objective: str,
+    frame: Observation,
+    history: list[dict[str, Any]],
+    language: str = "ru",
 ) -> list[dict[str, Any]]:
     """Прошлое предшествует текущему наблюдению, как при обычном chat inference."""
+    if language not in {"ru", "en"}:
+        raise ValueError("teacher language должен быть ru или en")
+    goal = _GOAL_INSTRUCTIONS.get(objective)
+    if goal is None:
+        raise ValueError(f"неизвестная цель: {objective}")
+    russian = language == "ru"
     system = {
         "role": "system",
         "content": (
@@ -221,6 +269,11 @@ def teacher_messages(
             "Не выдумывай свойства объектов: сначала наблюдай и взаимодействуй. "
             "Верни только JSON по схеме. Координаты direction относительны миру. "
             "Никаких рассуждений, политических или моральных оценок."
+            if russian
+            else "Choose one embodied action in a procedural simulation. "
+            "Do not invent object properties: observe and interact first. "
+            "Return only JSON matching the schema. Direction coordinates are in world space. "
+            "No reasoning, political commentary, or moral evaluation."
         ),
     }
     current = {
@@ -228,10 +281,14 @@ def teacher_messages(
         "content": json.dumps(
             {
                 "objective": objective,
+                "goal_instruction": goal[0 if russian else 1],
                 "observation": frame.to_dict(),
                 "instruction": (
                     "Выбери следующую команду. Если цель недоступна, приблизься "
                     "или повернись. Свойства неизвестны, пока их не показал мир."
+                    if russian
+                    else "Choose the next command. If the goal is unreachable, move closer "
+                    "or turn. Properties remain unknown until revealed by the world."
                 ),
             },
             ensure_ascii=False,
@@ -252,7 +309,7 @@ async def run_teacher(
     transitions: list[TeacherTransition] = []
     history: list[dict[str, Any]] = []
     for _ in range(task.max_steps):
-        messages = teacher_messages(task.objective, frame, history)
+        messages = teacher_messages(task.objective, frame, history, task.language)
         try:
             raw = await teacher.act(messages)
             action = parse_action(raw, frame)
@@ -268,6 +325,8 @@ async def run_teacher(
                 f"{type(exc).__name__}: {exc}",
                 seed=task.seed,
                 world_id="simple-3d-v1",
+                language=task.language,
+                world_recipe=task.world_recipe,
             )
         result = task.world.step(action)
         transition = TeacherTransition(frame, action, result)
@@ -285,6 +344,8 @@ async def run_teacher(
                 transitions,
                 seed=task.seed,
                 world_id="simple-3d-v1",
+                language=task.language,
+                world_recipe=task.world_recipe,
             )
     return TeacherResult(
         teacher.alias,
@@ -296,6 +357,8 @@ async def run_teacher(
         transitions,
         seed=task.seed,
         world_id="simple-3d-v1",
+        language=task.language,
+        world_recipe=task.world_recipe,
     )
 
 
@@ -346,6 +409,7 @@ def write_report(report: dict[str, Any], path: Path) -> None:
 
 __all__ = [
     "ACTION_SCHEMA",
+    "DEFAULT_WORLD_RECIPE",
     "StructuredTeacher",
     "TeacherResult",
     "TeacherTask",

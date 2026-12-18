@@ -19,6 +19,7 @@ from .contracts import (
 )
 from .simple_world import SimpleWorld
 from .teacher import (
+    DEFAULT_WORLD_RECIPE,
     TeacherTransition,
     goal_succeeded,
     history_messages,
@@ -129,7 +130,7 @@ def _same(left: Any, right: Any) -> bool:
     return _canonical(left) == _canonical(right)
 
 
-def _result_provenance(raw: dict[str, Any]) -> tuple[int, str]:
+def _result_provenance(raw: dict[str, Any]) -> tuple[int, str, str]:
     if raw.get("success") is not True or raw.get("reason") != "verified":
         raise DataGateError("траектория не подтверждена целью")
     seed = raw.get("seed")
@@ -138,13 +139,28 @@ def _result_provenance(raw: dict[str, Any]) -> tuple[int, str]:
     world_id = str(raw["world_id"])
     if world_id != "simple-3d-v1":
         raise DataGateError("неподдерживаемый world_id")
-    return seed, world_id
+    language = str(raw.get("language", "ru"))
+    if language not in {"ru", "en"}:
+        raise DataGateError("language должен быть ru или en")
+    return seed, world_id, language
+
+
+def reset_world_recipe(recipe: str, seed: int, episode_id: str) -> tuple[Any, Observation]:
+    if recipe == DEFAULT_WORLD_RECIPE:
+        world = SimpleWorld()
+    elif recipe == "simple-3d-curriculum-v2":
+        from .corpus import curriculum_world
+
+        world = curriculum_world(seed)
+    else:
+        raise DataGateError("неподдерживаемый world_recipe")
+    return world, world.reset(seed=seed, episode_id=episode_id)
 
 
 def replay_teacher_result(raw: dict[str, Any]) -> dict[str, Any]:
     """Повторить каждый action в новом мире и сверить весь физический результат."""
     try:
-        seed, world_id = _result_provenance(raw)
+        seed, world_id, language = _result_provenance(raw)
         rows = raw["transitions"]
         if not isinstance(rows, list) or not rows:
             raise DataGateError("пустая успешная траектория")
@@ -152,9 +168,22 @@ def replay_teacher_result(raw: dict[str, Any]) -> dict[str, Any]:
         episode_id = transitions[0].before.episode_id
         if not episode_id:
             raise DataGateError("отсутствует episode_id")
-        world = SimpleWorld()
-        initial = world.reset(seed=seed, episode_id=episode_id)
-        if not _same(initial.to_dict(), transitions[0].before.to_dict()):
+        requested_recipe = str(raw.get("world_recipe", ""))
+        recipes = [requested_recipe] if requested_recipe else [
+            DEFAULT_WORLD_RECIPE,
+            "simple-3d-curriculum-v2",
+        ]
+        world = None
+        initial = None
+        actual_recipe = ""
+        for recipe in recipes:
+            candidate_world, candidate_initial = reset_world_recipe(recipe, seed, episode_id)
+            if _same(candidate_initial.to_dict(), transitions[0].before.to_dict()):
+                world = candidate_world
+                initial = candidate_initial
+                actual_recipe = recipe
+                break
+        if world is None or initial is None:
             raise DataGateError("initial_observation_mismatch")
         for index, transition in enumerate(transitions):
             if transition.before.episode_id != episode_id:
@@ -180,6 +209,8 @@ def replay_teacher_result(raw: dict[str, Any]) -> dict[str, Any]:
             "objective": str(raw["objective"]),
             "seed": seed,
             "world_id": world_id,
+            "language": language,
+            "world_recipe": actual_recipe,
             "episode_id": episode_id,
             "transitions": transitions,
         }
@@ -248,7 +279,9 @@ def _sequence_examples(item: dict[str, Any], split: str) -> list[dict[str, Any]]
     history: list[dict[str, Any]] = []
     for step, transition in enumerate(item["transitions"]):
         if transition.result.accepted:
-            messages = teacher_messages(item["objective"], transition.before, history)
+            messages = teacher_messages(
+                item["objective"], transition.before, history, item["language"]
+            )
             target = _canonical(transition.action.to_dict())
             example_id = hashlib.sha256(
                 _canonical(
@@ -270,6 +303,8 @@ def _sequence_examples(item: dict[str, Any], split: str) -> list[dict[str, Any]]
                     "objective": item["objective"],
                     "seed": item["seed"],
                     "world_id": item["world_id"],
+                    "language": item["language"],
+                    "world_recipe": item["world_recipe"],
                     "episode_id": item["episode_id"],
                     "step": step,
                     "messages": messages,
@@ -339,6 +374,8 @@ def build_dataset(
         "rejected": collected["rejected"],
         "split_examples": dict(split_examples),
         "split_episodes": split_episodes,
+        "languages": dict(Counter(item["language"] for item in examples)),
+        "world_recipes": dict(Counter(item["world_recipe"] for item in examples)),
         "validation_episodes": sorted(validation_episodes),
         "test_episodes": sorted(test_episodes),
         "native_vision_evaluated": False,
@@ -382,5 +419,6 @@ __all__ = [
     "DataGateError",
     "build_dataset",
     "replay_teacher_result",
+    "reset_world_recipe",
     "write_dataset",
 ]

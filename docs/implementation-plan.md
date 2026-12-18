@@ -3354,3 +3354,33 @@ pilot_started=false, quality_claimed=false. Основной student выпол�
 изменения весов; tiny optimizer path создал checkpoint. Это не реальное обучение
 компаньона. Probe не включал optimizer states и длинный контекст, поэтому перед
 pilot требуются optimizer-inclusive memory measurement и достаточный approved corpus.
+
+## 84. Optimizer-inclusive gate и возобновляемый corpus (18 декабря 2026)
+
+### Resource gate
+
+- memory_probe(include_optimizer=true) делает CPU backup всех tensors, выполняет
+  AdamW step, измеряет peak и восстанавливает state_dict. Отдельно проверяются
+  optimizer_step_changed_weights, weights_restored и финальное weights_changed=false.
+- Полный resource gate больше не принимает backward-only probe. CLI получил
+  --optimizer-probe; оба notebook используют его для следующего запуска.
+- Tiny CPU test подтверждает реальное изменение при step и побитовое восстановление
+  всех tensors. Это resource measurement, не pilot-обучение основного студента.
+
+### Curriculum и resume
+
+- curriculum-v2: energy/inspect/lift/drop/throw, RU/EN, повёрнутые объекты и разные
+  seed ranges для train/validation/test. Drop/throw принимаются только по events.
+- Teacher messages и exported examples сохраняют language; physical evaluator тоже
+  использует язык эпизода. Свободный reasoning не сохраняется.
+- ResultStore атомарно пишет отдельный JSON на task; повтор offset пропускает уже
+  завершённые задачи. generate_results ограничивает concurrency и сохраняет failures.
+- build_corpus_dataset объединяет stores и применяет прежний физический replay gate.
+  training_start_allowed остаётся false до размера, аудита и resource gate.
+- 24 направленных теста до live batch; запущено 24 эпизода (8/8/8), concurrency4.
+- Фактически 16/24 success, 77.25s mean. World recipe provenance добавлена после
+  initial_observation_mismatch; legacy принимается только по exact regenerated initial.
+  Replay 16 trajectories/42 targets без rejects: 16/15/11 examples, 6/6/4 episodes,
+  21 RU + 21 EN, SHA256 dfb5fa9f4d10bfcee732e34838e664ac16724c88c432cf9e263c753ab2c4b1ea.
+- Energy только 2/6: v2 не масштабируется. Следующий v3 с visible-resource FOV будет
+  новой recipe, без изменения v2 replay. Полный pytest обязателен перед коммитом.
