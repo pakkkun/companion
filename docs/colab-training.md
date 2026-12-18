@@ -51,7 +51,28 @@ bundle_manifest.json
 Текущий corpus имеет `training_start_allowed=false`; это намеренная блокировка, а
 не ошибка notebook.
 
-## Запуск в Colab
+## Только телефон: без ПК и Drive
+
+Если bundle остался на домашнем ПК, для проверки концепта он не нужен. В notebook
+по умолчанию `USE_GOOGLE_DRIVE=False`. Colab сам создаст random student по seed,
+processor и шесть direct-label действий через `create_smoke_dataset`. Этот corpus
+проходит физический replay, но имеет `smoke_only=true` и не является hosted teacher
+разметкой. Он пригоден только для memory probe и одного tiny optimizer step.
+
+Порядок с телефона:
+
+1. Заново открыть notebook из GitHub после обновления, выбрать GPU runtime.
+2. Выполнить setup, ячейку optional Drive (она ничего не запросит) и создание
+   артефактов. Создание 268.4M random weights займёт место во временном `/content`.
+3. Выполнить dry-run, затем при желании `RUN_MEMORY_PROBE=True` или
+   `RUN_TINY_SMOKE=True` в соответствующей ячейке.
+4. Не включать `RUN_PILOT`: generated smoke corpus имеет
+   `training_start_allowed=false`, а локальный `/content` исчезнет после отключения.
+
+Это проверка инфраструктуры, а не обученный компаньон. Для реального pilot всё ещё
+нужны полный approved corpus и постоянные checkpoints в Drive.
+
+## Запуск в Colab с bundle
 
 1. Открыть `notebooks/companion_colab.ipynb` в Google Colab через собственный
    браузер и аккаунт. Пароль, 2FA и cookies в чат или код не передаются.

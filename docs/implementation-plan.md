@@ -3304,3 +3304,22 @@ model/data cards и SASH docs. Вердикт: веса 9B, runtime и 41TB data
 текущим причинам. Отдельный tiny CLI (683072 parameters) выполнил один optimizer
 step и создал checkpoint-1 с quality_claimed=false. Основной 268.4M student не
 обучался. Полный pytest и ruff обязательны перед коммитом.
+
+## 80. Phone-only Colab smoke (18 декабря 2026)
+
+Пользователь работает с телефона и уже открыл Colab через GitHub, поэтому bundle на
+домашнем ПК нельзя требовать для первой проверки. Добавлены:
+
+- `create_smoke_dataset`: три физически исполненные direct-label траектории
+  energy/inspect/lift, episode-disjoint splits и обычный replay data gate.
+- Corpus явно имеет smoke_only=true, procedural_direct_labels_not_hosted_teacher и
+  training_start_allowed=false. Он не выдаётся за реальную дистилляцию или corpus
+  Nemotron.
+- Notebook по умолчанию USE_GOOGLE_DRIVE=false. Он сам создаёт 268.4M random student,
+  processor и smoke data во временном /content без загрузки файла с домашнего ПК.
+- Drive+bundle остаются отдельным путём для будущего approved pilot и постоянных
+  checkpoints. Phone Run all по-прежнему не запускает обучение без явных флагов.
+- Добавлен phone smoke test и notebook assertions; docs/colab-training.md содержит
+  мобильный порядок и честно отличает memory probe/tiny step от реального обучения.
+
+Полный pytest и ruff обязательны перед коммитом.

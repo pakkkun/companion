@@ -21,6 +21,8 @@ def test_notebook_is_valid_and_all_training_actions_default_to_false():
             code.append(source)
             assert cell["outputs"] == []
     joined = "\n".join(code)
+    assert "USE_GOOGLE_DRIVE = False" in joined
+    assert "create_smoke_dataset" in joined
     assert "RUN_MEMORY_PROBE = False" in joined
     assert "RUN_TINY_SMOKE = False" in joined
     assert "RUN_PILOT = False" in joined
