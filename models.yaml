@@ -197,6 +197,14 @@ roles:
     retries: 0
     retries: 1
 
+  # Отдельный текстовый учитель для persona-корпуса: не смешивается с
+  # action-дистилляцией и не участвует в живом диалоге.
+  persona_teacher:
+    primary: llm-vl
+    fallbacks: [llm-qwen4, llm-minimax]
+    params: { temperature: 0.8, max_output_tokens: 800 }
+    timeout_ms: 120000
+
   vision:
     # Короткий вопрос про экран: «посмотри, что на экране» и слежение.
     # Minimax отвечает на нём за 13–21 с. Длинные описания живут в отдельной

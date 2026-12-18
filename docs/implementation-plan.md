@@ -3448,3 +3448,21 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   evaluator-only dimensions_m/volume_m3.
 - `training_start_allowed` остаётся false; фоновая V3 train-порция (300 эпизодов)
   продолжается отдельно.
+
+## 88. Инфраструктура persona-корпуса (18 декабря 2026)
+
+- Добавлен отдельный контур `companion/persona/` (`corpus.py`, `audit.py`) и
+  `persona_corpus.yaml` с ролью `persona_teacher` в `models.yaml`. Он не смешан с
+  embodiment-задачами: у него свои нейтральные сценарии RU/EN, свой стор,
+  отдельный системный промпт из живого `build_system_prompt` и своя проверка.
+- `generate_persona_corpus.py` поддерживает deterministic tasks, resume,
+  `--retry-failed` с `-retry1`, фиксирует `persona_sha256`/`scenarios_sha256` и
+  отклоняет store от другого характера. `build_persona_dataset.py` собирает
+  target-only диалоги и всегда оставляет `training_start_allowed=false`.
+- `audit_persona_corpus.py` проверяет manifest/JSONL SHA256, уникальность задач,
+  изоляцию split, счётчики, минимальные размеры и строит стратифицированный
+  sample; `approve_persona_corpus.py` открывает только persona-audit и только с
+  явным `--confirm`. Добавлены тесты `test_persona_corpus.py`,
+  `test_persona_audit.py` и описание `docs/persona-corpus.md`.
+- Наполнение корпуса не запускалось; фоновая V3-партия и решение по характеру
+  остаются у пользователя.

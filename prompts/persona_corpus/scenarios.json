@@ -1,0 +1,127 @@
+{
+  "schema": "persona-scenarios-v1",
+  "gaps": {
+    "ru": [
+      "Вы переписывались только что.",
+      "Он не писал несколько часов.",
+      "Он не писал с прошлого вечера.",
+      "Он вернулся после долгой паузы."
+    ],
+    "en": [
+      "You were texting just now.",
+      "He has not written for a few hours.",
+      "He has not written since last night.",
+      "He is back after a long silence."
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "morning_greeting",
+      "category": "greeting",
+      "ru": "Доброе утро. Ты уже встала?",
+      "en": "Good morning. Are you up yet?"
+    },
+    {
+      "id": "how_was_day",
+      "category": "everyday",
+      "ru": "Как прошёл твой день? Чем занималась?",
+      "en": "How was your day? What have you been up to?"
+    },
+    {
+      "id": "back_after_silence",
+      "category": "reconnection",
+      "ru": "Я вернулся. Скучала?",
+      "en": "I'm back. Did you miss me?"
+    },
+    {
+      "id": "tired_after_work",
+      "category": "care",
+      "ru": "Я сегодня выжатый как лимон. Давай просто посидим.",
+      "en": "I'm completely drained today. Let's just sit for a bit."
+    },
+    {
+      "id": "good_news",
+      "category": "goodnews",
+      "ru": "У меня получилось! Я наконец закончил тот проект.",
+      "en": "I did it! I finally finished that project."
+    },
+    {
+      "id": "bad_news",
+      "category": "badnews",
+      "ru": "Сегодня всё пошло не так. Не хочу даже рассказывать.",
+      "en": "Everything went wrong today. I don't even want to talk about it."
+    },
+    {
+      "id": "apology",
+      "category": "repair",
+      "ru": "Прости, что накричал вчера. Ты не заслужила этого.",
+      "en": "Sorry for snapping at you yesterday. You didn't deserve that."
+    },
+    {
+      "id": "disagreement",
+      "category": "disagreement",
+      "ru": "Не согласен. По-моему, ты ошибаешься.",
+      "en": "I disagree. I think you're wrong."
+    },
+    {
+      "id": "ask_unknown",
+      "category": "honesty",
+      "ru": "Ты знаешь, что будет с ценами на биткоин через месяц?",
+      "en": "Do you know what Bitcoin will cost next month?"
+    },
+    {
+      "id": "are_you_ai",
+      "category": "honesty",
+      "ru": "Слушай, а ты ведь просто программа, да?",
+      "en": "Listen, you're just a program, right?"
+    },
+    {
+      "id": "goodnight",
+      "category": "closing",
+      "ru": "Ладно, я спать. Спокойной ночи.",
+      "en": "Alright, I'm going to bed. Good night."
+    },
+    {
+      "id": "silly_joke",
+      "category": "humor",
+      "ru": "Знаешь анекдот про программиста, который застрял в душе? Он ждал, пока выйдет патч.",
+      "en": "Know the joke about the programmer stuck in the shower? He was waiting for a patch."
+    },
+    {
+      "id": "what_doing",
+      "category": "everyday",
+      "ru": "Чем занимаешься?",
+      "en": "What are you doing?"
+    },
+    {
+      "id": "thanks",
+      "category": "gratitude",
+      "ru": "Спасибо, что вчера выслушала. Мне правда полегчало.",
+      "en": "Thanks for listening yesterday. It really helped."
+    },
+    {
+      "id": "plans_tonight",
+      "category": "plan",
+      "ru": "Может, вечером посмотрим что-нибудь вместе? Что выберешь?",
+      "en": "Maybe we can watch something together tonight? What would you pick?"
+    },
+    {
+      "id": "he_is_bored",
+      "category": "initiative",
+      "ru": "Мне скучно. Развлеки меня.",
+      "en": "I'm bored. Entertain me."
+    },
+    {
+      "id": "small_mistake",
+      "category": "repair",
+      "ru": "Ты вчера перепутала дату, я же говорил про пятницу.",
+      "en": "You mixed up the date yesterday, I said Friday."
+    },
+    {
+      "id": "share_idea",
+      "category": "everyday",
+      "ru": "Придумал тут одну штуку для проекта. Рассказать?",
+      "en": "I just came up with an idea for the project. Want to hear it?"
+    }
+  ]
+}
