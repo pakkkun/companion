@@ -3466,3 +3466,28 @@ pilot требуются optimizer-inclusive memory measurement и достат�
   `test_persona_audit.py` и описание `docs/persona-corpus.md`.
 - Наполнение корпуса не запускалось; фоновая V3-партия и решение по характеру
   остаются у пользователя.
+
+## 89. Завершение V3 train-партии и пропускная способность генерации (18 декабря 2026)
+
+- Фоновая партия `offset 404, count 640` завершена. В `scripts/generate_teacher_corpus.py`
+  добавлен флаг `--llm-concurrency`: офлайн-генерация может переопределить общий
+  `llm.max_concurrency` (и снять резерв слотов под живой диалог), не меняя
+  `config.yaml`; штатный сервис по-прежнему использует `max_concurrency: 3`.
+- Замеры на партии: при `concurrency 30` — ~31 эпизод/мин (~96 запросов/мин,
+  ~7.4/мин на аккаунт), средняя задержка эпизода ~58 с; при `concurrency 60` —
+  ~46–47 эпизодов/мин (~150 запросов/мин, ~11.5/мин на аккаунт), задержка выросла
+  до ~79 с, 429 и таймаутов нет. Узкое место — TPS апстрима и рост задержки, а не
+  лимит 40 запросов/мин на аккаунт (13 аккаунтов дают до 520 запросов/мин).
+  На будущее для офлайн-партий допустимо пробовать 60–100+.
+- `--retry-failed` по train сделал 46 повторов, 43 успешны (stored_results 1116,
+  successes 1038); validation добирать не пришлось (23 успешных из 27 файлов),
+  test — 24/24.
+- Пересобран `data/distillation/real-pilot-v3`: 1085 verified trajectories,
+  2733 examples (train 1038 эпизодов / 2616 примеров, validation 23/57,
+  test 24/60), skipped_unverified 82, duplicates 0. Dataset SHA256
+  `27d0d9030c0aaadedb6194d5780ae81262c6714349778093901093f019cd59f8`.
+- Аудит: `ok=true`, 30 страт / 30 sample, audit-report SHA256
+  `e03e15dfcce852219f98bc71116171d362a6cc618a9a41e2b22d17316e6a7a80`.
+  Train достиг порога 1000 эпизодов; `training_start_allowed=false` остаётся до
+  ручного просмотра sample и явного `--confirm`, затем нужны resource/optimizer
+  probe и pilot gate.

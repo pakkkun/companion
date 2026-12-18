@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from companion.config import load_config, load_env
@@ -25,6 +26,12 @@ async def main() -> int:
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--count", type=int, default=12)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument(
+        "--llm-concurrency",
+        type=int,
+        default=0,
+        help="переопределить общий лимит одновременных запросов к моделям",
+    )
     parser.add_argument("--model", default="llm-vl")
     parser.add_argument(
         "--recipe",
@@ -36,7 +43,19 @@ async def main() -> int:
     parser.add_argument("--retry-failed", action="store_true")
     args = parser.parse_args()
     load_env()
-    teacher = build_teacher(Router(load_config()), args.model, timeout_ms=args.timeout_ms)
+    config = load_config()
+    if args.llm_concurrency:
+        # Офлайн-партия не конкурирует с живым диалогом: можно открыть больше
+        # мест, чем безопасно для сервиса, и снять резерв под человека.
+        config = replace(
+            config,
+            llm=replace(
+                config.llm,
+                max_concurrency=args.llm_concurrency,
+                priority_reserved_slots=0,
+            ),
+        )
+    teacher = build_teacher(Router(config), args.model, timeout_ms=args.timeout_ms)
     tasks = curriculum_tasks(
         args.split, offset=args.offset, count=args.count, recipe=args.recipe
     )
