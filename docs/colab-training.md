@@ -165,6 +165,18 @@ RUN_PILOT = True
   держать `RUN_DIR` в `/content/...` (110 ГБ, локальный диск) и копировать на Drive
   только финальный checkpoint и небольшие JSON-отчёты. Помните, что `/content`
   исчезает при отключении runtime, поэтому копировать надо до отключения.
+- Публикация проверенного checkpoint из локального run в Drive:
+
+  ```bash
+  python scripts/publish_checkpoint.py \
+    --source /content/companion-runs/pilot-03/checkpoint-1500 \
+    --destination /content/drive/MyDrive/companion-distillation/runs/pilot-03 \
+    --keep 1
+  ```
+
+  Скрипт сверяет размер каждого скопированного файла, обновляет
+  `last_checkpoint.json` и только после этого удаляет старые `checkpoint-*` в
+  назначении. При ошибке копирования старые точки остаются на месте.
 
 ## Troubleshooting
 
