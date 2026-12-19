@@ -12,6 +12,9 @@ training:
   warmup_steps: 10
   max_grad_norm: 1.0
   save_every_steps: 10
+  # Сколько последних checkpoint-* оставлять: старые удаляются сразу после
+  # успешной записи нового. 1 — для Google Drive на 15 ГБ, 0 — хранить все.
+  keep_last_checkpoints: 2
   eval_every_steps: 10
   eval_batches: 8
   gradient_checkpointing: true

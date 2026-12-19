@@ -27,6 +27,9 @@ class TrainSettings:
     warmup_steps: int = 10
     max_grad_norm: float = 1.0
     save_every_steps: int = 10
+    # Google Drive на 15 ГБ вмещает один-два checkpoint'а, поэтому лишние
+    # удаляются сразу после успешной записи нового. 0 — хранить все.
+    keep_last_checkpoints: int = 2
     eval_every_steps: int = 20
     eval_batches: int = 8
     gradient_checkpointing: bool = True
@@ -61,7 +64,34 @@ def load_settings(path: Path) -> TrainSettings:
         or settings.max_length < 16
     ):
         raise ValueError("некорректные основные training settings")
+    if settings.keep_last_checkpoints < 0:
+        raise ValueError("keep_last_checkpoints не может быть отрицательным")
     return settings
+
+
+def prune_checkpoints(output_dir: Path, keep: int, *, protected: Path | None = None) -> list[Path]:
+    """Удаляет старые checkpoint-* каталоги, оставляя keep самых новых.
+
+    Защищённый каталог (только что записанный checkpoint) не удаляется никогда,
+    иначе прерывание посреди сохранения оставило бы run без рабочей точки.
+    """
+    if keep <= 0:
+        return []
+    found: list[tuple[int, Path]] = []
+    for path in output_dir.iterdir():
+        if not path.is_dir() or not path.name.startswith("checkpoint-"):
+            continue
+        suffix = path.name.removeprefix("checkpoint-")
+        if suffix.isdigit():
+            found.append((int(suffix), path))
+    found.sort()
+    removed: list[Path] = []
+    for _, path in found[: max(0, len(found) - keep)]:
+        if protected is not None and path == protected:
+            continue
+        shutil.rmtree(path)
+        removed.append(path)
+    return removed
 
 
 def _check(checks: list[dict[str, Any]], name: str, ok: bool, detail: Any) -> None:
@@ -431,6 +461,13 @@ class StudentTrainer:
         _write_json(
             self.output_dir / "last_checkpoint.json", {"path": final.name, "step": self.state.step}
         )
+        # Чистим только после фиксации last_checkpoint.json, чтобы обрыв
+        # посреди удаления не оставил run без ссылки на живую точку.
+        prune_checkpoints(
+            self.output_dir,
+            self.settings.keep_last_checkpoints,
+            protected=final,
+        )
         return final
 
     def load_checkpoint(self, checkpoint: Path) -> None:
@@ -508,5 +545,6 @@ __all__ = [
     "TrainerState",
     "load_settings",
     "memory_probe",
+    "prune_checkpoints",
     "resource_report",
 ]

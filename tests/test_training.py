@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 import torch
 from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration
@@ -16,7 +18,9 @@ from companion.embodiment.student import StudentSpec, create_empty_student
 from companion.embodiment.training import (
     StudentTrainer,
     TrainSettings,
+    load_settings,
     memory_probe,
+    prune_checkpoints,
     resource_report,
 )
 from companion.embodiment.training_data import SequenceCollator, TrajectoryDataset
@@ -241,3 +245,46 @@ def test_full_gate_fails_closed_but_tiny_cpu_smoke_is_allowed(tmp_path: Path):
         smoke=True,
     )
     assert smoke["allowed"]
+
+
+def test_prune_checkpoints_keeps_newest_and_never_touches_protected(tmp_path: Path):
+    for step in (10, 20, 30):
+        (tmp_path / f"checkpoint-{step}").mkdir()
+        (tmp_path / f"checkpoint-{step}" / "model.safetensors").write_text("x")
+    (tmp_path / "checkpoint-40.tmp").mkdir()
+    (tmp_path / "notes").mkdir()
+    removed = prune_checkpoints(tmp_path, 1, protected=tmp_path / "checkpoint-30")
+    assert [item.name for item in removed] == ["checkpoint-10", "checkpoint-20"]
+    assert (tmp_path / "checkpoint-30").is_dir()
+    assert (tmp_path / "checkpoint-40.tmp").is_dir()
+    assert (tmp_path / "notes").is_dir()
+    assert (tmp_path / "checkpoint-30" / "model.safetensors").is_file()
+
+
+def test_prune_checkpoints_disabled_keeps_everything(tmp_path: Path):
+    for step in (1, 2, 3):
+        (tmp_path / f"checkpoint-{step}").mkdir()
+    assert prune_checkpoints(tmp_path, 0) == []
+    assert sorted(item.name for item in tmp_path.iterdir()) == [
+        "checkpoint-1",
+        "checkpoint-2",
+        "checkpoint-3",
+    ]
+
+
+def test_training_prunes_old_checkpoints_when_limit_is_set(tmp_path: Path):
+    student, data, _ = _artifact(tmp_path)
+    settings = replace(_settings(), keep_last_checkpoints=1)
+    output = tmp_path / "pruned"
+    trainer = _trainer(student, data, output, settings)
+    trainer.train()
+    assert sorted(p.name for p in output.glob("checkpoint-*")) == ["checkpoint-2"]
+    last = json.loads((output / "last_checkpoint.json").read_text(encoding="utf-8"))
+    assert last == {"path": "checkpoint-2", "step": 2}
+
+
+def test_load_settings_rejects_negative_keep_last_checkpoints(tmp_path: Path):
+    config = tmp_path / "distillation.yaml"
+    config.write_text("training:\n  keep_last_checkpoints: -1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="keep_last_checkpoints"):
+        load_settings(config)
