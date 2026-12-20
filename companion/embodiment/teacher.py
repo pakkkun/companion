@@ -153,6 +153,27 @@ def extended_tasks() -> tuple[TeacherTask, ...]:
     )
 
 
+# Точность векторов и amount в действиях. Общие данные для teacher-генерации,
+# ре-симуляции корпуса и evaluation: округление должно быть одинаковым везде.
+ACTION_DECIMALS = 2
+
+
+def quantize_vector(vector: Vec3) -> Vec3:
+    """Округляет компоненты вектора и нормализует -0.0 в 0.0.
+
+    LLM-учитель копирует из наблюдений float'ы полной точности и не может
+    их воспроизвести при генерации; студент учится этому же мусору.
+    Два знака на масштабе мира (~2 единицы) — это ~1 см, физике достаточно.
+    """
+    return Vec3(
+        *(round(value, ACTION_DECIMALS) + 0.0 for value in (vector.x, vector.y, vector.z))
+    )
+
+
+def quantize_amount(amount: float) -> float:
+    return round(amount, ACTION_DECIMALS) + 0.0
+
+
 def parse_action(raw: dict[str, Any], frame: Observation) -> BodyAction:
     if set(raw) != {"verb", "direction", "entity_id", "amount"}:
         raise ValueError("invalid_action_fields")
@@ -162,10 +183,12 @@ def parse_action(raw: dict[str, Any], frame: Observation) -> BodyAction:
     direction = raw["direction"]
     if not isinstance(direction, dict):
         raise ValueError("invalid_direction")
-    vector = Vec3(
-        float(direction["x"]), float(direction["y"]), float(direction["z"])
+    # Квантуем на входе: все действия, попадающие в мир и в датасет,
+    # должны быть воспроизводимы без 16-значных дробей.
+    vector = quantize_vector(
+        Vec3(float(direction["x"]), float(direction["y"]), float(direction["z"]))
     )
-    amount = float(raw["amount"])
+    amount = quantize_amount(float(raw["amount"]))
     if not all(math.isfinite(value) for value in (*asdict(vector).values(), amount)):
         raise ValueError("non_finite_action")
     entity_id = str(raw["entity_id"])
@@ -408,6 +431,7 @@ def write_report(report: dict[str, Any], path: Path) -> None:
 
 
 __all__ = [
+    "ACTION_DECIMALS",
     "ACTION_SCHEMA",
     "DEFAULT_WORLD_RECIPE",
     "StructuredTeacher",
@@ -421,6 +445,8 @@ __all__ = [
     "goal_succeeded",
     "history_messages",
     "parse_action",
+    "quantize_amount",
+    "quantize_vector",
     "run_teacher",
     "teacher_messages",
     "write_report",

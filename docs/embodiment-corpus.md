@@ -163,3 +163,35 @@ example, canonical action targets, masked context, SHA256 и episode-disjoint sp
 Manifest включает attempts/verified, objectives, languages и rejects. Даже после
 физического data gate `training_start_allowed=false`: нужны достаточные split sizes,
 стратифицированный аудит и optimizer-inclusive memory probe.
+
+## Квантование действий (corpus-v3-quantized)
+
+Evaluation pilot-03 показала, что главная форматная проблема — float'ы полной
+точности: LLM-учитель копирует из наблюдений 16-значные дроби, студент учится
+воспроизводить этот мусор (`0.0.0`, пропущенные ключи, double decimal points).
+Решение: `ACTION_DECIMALS = 2` в `teacher.py` — `parse_action` квантует direction
+и amount на входе, поэтому вся новая LLM-генерация сразу пишет чистые действия
+(два знака на масштабе мира ~2 единицы ≈ 1 см, физике достаточно).
+
+Существующий корпус ре-симулируется без LLM-запросов:
+`scripts/resimulate_teacher_corpus.py` сохраняет решения teacher'а (глагол,
+сущность, направление) и пересчитывает физику с квантованными действиями —
+отчёт остаётся честным: каждый transition это ровно то, что мир произвёл из
+записанных действий, а не округлённая копия чужого результата.
+
+```powershell
+python scripts/resimulate_teacher_corpus.py --src data/distillation/corpus-v3 `
+  --dst data/distillation/corpus-v3-quantized
+python scripts/build_corpus_dataset.py `
+  --train data/distillation/corpus-v3-quantized/train `
+  --validation data/distillation/corpus-v3-quantized/validation `
+  --test data/distillation/corpus-v3-quantized/test `
+  --report data/distillation/corpus-v3-quantized-report.json `
+  --out data/distillation/dataset-v3-quantized
+```
+
+Итог ре-симуляции: 1085/1085 успешных эпизодов перезапускены, цель потеряна у
+0, ошибок 0. Dataset `dataset-v3-quantized`: 2733 examples / 1085 episodes
+(train 1038, validation 23, test 24), SHA256
+`1b43cc6916d9c0348fd29c334c898ad8f95e3b1bf22f286b2f85ce888a943c70`.
+Аудит `ok=true` (18 структурных проверок), одобрен с `reviewer=owner`.

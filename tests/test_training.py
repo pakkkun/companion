@@ -217,9 +217,10 @@ def test_optimizer_probe_allocates_adam_and_restores_every_tensor(tmp_path: Path
     assert result["optimizer_step_changed_weights"] is True
     assert result["weights_restored"] is True
     assert result["weights_changed"] is False
-    assert all(
-        torch.equal(value, model.state_dict()[name]) for name, value in before.items()
-    )
+    # Пробник переносит модель на доступное устройство (cuda при наличии GPU),
+    # поэтому сверяем веса на общем для обоих снимков cpu.
+    after = {name: value.detach().cpu() for name, value in model.state_dict().items()}
+    assert all(torch.equal(value, after[name]) for name, value in before.items())
 
 
 def test_full_gate_fails_closed_but_tiny_cpu_smoke_is_allowed(tmp_path: Path):

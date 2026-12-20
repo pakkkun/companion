@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 from companion.embodiment import SimpleWorld
@@ -11,6 +12,7 @@ from companion.embodiment.teacher import (
     bakeoff,
     default_tasks,
     extended_tasks,
+    parse_action,
     run_teacher,
     write_report,
 )
@@ -103,3 +105,24 @@ def test_default_tasks_cover_both_resource_and_observation():
     assert len(extended) == 6
     assert {task.objective for task in extended} == {"energy_transfer", "inspect", "lift"}
     assert len({task.seed for task in extended}) == len(extended)
+
+
+def test_parse_action_quantizes_vectors_and_amount():
+    world = SimpleWorld()
+    frame = world.reset(seed=7, episode_id="quantize-check")
+    raw = {
+        "verb": "move",
+        "direction": {
+            "x": 1.9880053962313662,
+            "y": -0.0000000001,
+            "z": 0.2881986014456976,
+        },
+        "entity_id": "",
+        "amount": 0.9999999999,
+    }
+    action = parse_action(raw, frame)
+    assert action.direction.x == 1.99
+    assert action.direction.y == 0.0
+    assert math.copysign(1.0, action.direction.y) == 1.0
+    assert action.direction.z == 0.29
+    assert action.amount == 1.0
