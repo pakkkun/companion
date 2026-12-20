@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from companion.embodiment.distillation import DATASET_SCHEMA
-from companion.embodiment.evaluation import evaluate_generated_episodes
+from companion.embodiment.evaluation import GeneratedTextError, evaluate_generated_episodes
 from companion.embodiment.training_data import TrajectoryDataset
 
 
@@ -70,3 +70,23 @@ def test_invalid_generated_action_is_not_counted_as_success(tmp_path: Path):
     assert report["invalid_action_episodes"] == 1
     assert "invalid_action_fields" in report["results"][0]["error"]
     assert report["results"][0]["steps"] == 0
+
+
+class BrokenTextGenerator:
+    """Генератор, который «печатает» не JSON — как настоящий студент на инвалидном действии."""
+
+    def __init__(self, raw_text: str):
+        self.raw_text = raw_text
+
+    def generate(self, messages):
+        raise GeneratedTextError("generated_text_without_json", self.raw_text)
+
+
+def test_invalid_generation_records_raw_output_and_reasons(tmp_path: Path):
+    generator = BrokenTextGenerator("Подхожу к блоку и нажимаю кнопку.")
+    report = evaluate_generated_episodes(generator, _dataset(tmp_path), max_steps=2)
+    result = report["results"][0]
+    assert result["raw_output"] == "Подхожу к блоку и нажимаю кнопку."
+    assert report["invalid_action_reasons"] == {
+        "invalid_action: generated_text_without_json": 1
+    }

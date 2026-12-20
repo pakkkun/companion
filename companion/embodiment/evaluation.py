@@ -21,6 +21,14 @@ class ActionGenerator(Protocol):
     def generate(self, messages: list[dict[str, Any]]) -> dict[str, Any]: ...
 
 
+class GeneratedTextError(ValueError):
+    """Разбор ответа студента не удался; сырой текст нужен для диагностики формата."""
+
+    def __init__(self, message: str, raw_text: str) -> None:
+        super().__init__(message)
+        self.raw_text = raw_text
+
+
 class StudentActionGenerator:
     def __init__(
         self,
@@ -87,7 +95,11 @@ class StudentActionGenerator:
                 eos_token_id=int(self.processor.config["eos_token_id"]),
             )
         text = self.processor.decode(output[0][prompt_length:].tolist()).strip()
-        return self._json_object(text)
+        try:
+            return self._json_object(text)
+        except ValueError as exc:
+            # Сырой текст сохраняем: без него нельзя понять, где ломается формат.
+            raise GeneratedTextError(str(exc), text) from exc
 
 
 def _episodes(dataset: TrajectoryDataset) -> list[dict[str, Any]]:
@@ -134,6 +146,7 @@ def evaluate_generated_episodes(
         transitions: list[TeacherTransition] = []
         trace: list[dict[str, Any]] = []
         error = ""
+        raw_output = ""
         for _ in range(max_steps):
             try:
                 raw = generator.generate(
@@ -142,6 +155,8 @@ def evaluate_generated_episodes(
                 action = parse_action(raw, frame)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
                 error = f"invalid_action: {exc}"
+                if isinstance(exc, GeneratedTextError):
+                    raw_output = exc.raw_text
                 break
             result = world.step(action)
             transitions.append(TeacherTransition(frame, action, result))
@@ -158,21 +173,27 @@ def evaluate_generated_episodes(
             if goal_succeeded(task["objective"], initial, transitions):
                 break
         success = goal_succeeded(task["objective"], initial, transitions)
-        results.append(
-            {
-                **task,
-                "success": success,
-                "steps": len(transitions),
-                "error": error,
-                "trace": trace,
-            }
-        )
+        record: dict[str, Any] = {
+            **task,
+            "success": success,
+            "steps": len(transitions),
+            "error": error,
+            "trace": trace,
+        }
+        if raw_output:
+            record["raw_output"] = raw_output
+        results.append(record)
     successes = sum(item["success"] for item in results)
+    reasons: dict[str, int] = defaultdict(int)
+    for item in results:
+        if item["error"]:
+            reasons[item["error"]] += 1
     return {
         "episodes": len(results),
         "successes": successes,
         "success_rate": round(successes / len(results), 6) if results else 0.0,
         "invalid_action_episodes": sum(bool(item["error"]) for item in results),
+        "invalid_action_reasons": dict(sorted(reasons.items())),
         "mean_steps": round(sum(item["steps"] for item in results) / len(results), 6)
         if results
         else 0.0,
@@ -183,6 +204,7 @@ def evaluate_generated_episodes(
 
 
 __all__ = [
+    "GeneratedTextError",
     "StudentActionGenerator",
     "evaluate_generated_episodes",
 ]
