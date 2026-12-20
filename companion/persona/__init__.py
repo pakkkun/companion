@@ -1,4 +1,4 @@
-"""Отдельный persona-корпус: сценарии, генерация учителем, аудит и одобрение."""
+"""Отдельный persona-корпус: сценарии, генерация учителем, аудит, одобрение и QLoRA-обучение."""
 
 from .audit import (
     APPROVAL_SCHEMA,
@@ -35,6 +35,20 @@ from .corpus import (
     validate_persona_reply,
     write_persona_dataset,
 )
+from .training import (
+    LORA_TARGET_PATTERN,
+    PersonaTrainer,
+    PersonaTrainingGateError,
+    PersonaTrainSettings,
+    enable_efficient_gqa_fallback,
+    free_vision_tower,
+    load_persona_examples,
+    load_persona_settings,
+    persona_base_sha256,
+    persona_memory_probe,
+    persona_prep_stats,
+    prepare_persona_batch,
+)
 
 __all__ = [
     "APPROVAL_SCHEMA",
@@ -60,12 +74,24 @@ __all__ = [
     "build_persona_dataset",
     "generate_persona_results",
     "load_persona_corpus_settings",
+    "load_persona_examples",
+    "load_persona_settings",
     "load_scenarios",
+    "persona_base_sha256",
+    "persona_memory_probe",
     "persona_messages",
+    "persona_prep_stats",
     "persona_sha256",
     "persona_tasks",
+    "prepare_persona_batch",
     "run_persona_teacher",
     "validate_persona_reply",
     "write_persona_audit_report",
     "write_persona_dataset",
+    LORA_TARGET_PATTERN,
+    PersonaTrainSettings,
+    PersonaTrainingGateError,
+    PersonaTrainer,
+    enable_efficient_gqa_fallback,
+    free_vision_tower,
 ]
