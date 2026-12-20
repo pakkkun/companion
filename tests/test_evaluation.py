@@ -139,6 +139,44 @@ def test_invalid_generation_records_raw_output_and_reasons(tmp_path: Path):
     }
 
 
+class TextActionGenerator:
+    """Отдаёт действия, записывая «сырой текст» как настоящий студент."""
+
+    def __init__(self, pairs):
+        self.pairs = list(pairs)
+        self.last_raw_text = ""
+
+    def generate(self, messages):
+        text, action = self.pairs.pop(0)
+        self.last_raw_text = text
+        return action
+
+
+def test_parse_rejection_keeps_raw_text_for_diagnosis(tmp_path: Path):
+    generator = TextActionGenerator([("throw entity=entity-a", _action("throw"))])
+    report = evaluate_generated_episodes(generator, _dataset(tmp_path), max_steps=2)
+    result = report["results"][0]
+    assert "nothing_held" in result["error"]
+    assert result["raw_outputs"] == ["throw entity=entity-a"]
+    assert "raw_output" not in result
+
+
+def test_successful_episode_records_per_step_raw_outputs(tmp_path: Path):
+    generator = TextActionGenerator(
+        [
+            ("move dir=2,0,0 entity=entity-a amount=1", _action("move")),
+            ("consume entity=entity-a amount=1", _action("consume", "entity-a")),
+        ]
+    )
+    report = evaluate_generated_episodes(generator, _dataset(tmp_path), max_steps=2)
+    result = report["results"][0]
+    assert result["success"] is True
+    assert result["raw_outputs"] == [
+        "move dir=2,0,0 entity=entity-a amount=1",
+        "consume entity=entity-a amount=1",
+    ]
+
+
 def test_repair_action_text_handles_common_breakages():
     assert repair_action_text('```json\n{"verb": "move"}\n```') == {"verb": "move"}
     assert repair_action_text('Ответ: {"verb": "move"} Двигаюсь.') == {"verb": "move"}
