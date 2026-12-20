@@ -6,6 +6,8 @@ import json
 from collections import defaultdict
 from typing import Any, Protocol
 
+from .action_format import parse_action_text
+from .action_format import repair_action_text as repair_compact_action_text
 from .action_repair import repair_action_text
 from .distillation import reset_world_recipe
 from .teacher import (
@@ -38,13 +40,17 @@ class StudentActionGenerator:
         processor: Any,
         max_length: int,
         max_new_tokens: int,
+        action_format: str = "json",
     ) -> None:
         import torch
 
+        if action_format not in {"json", "compact"}:
+            raise ValueError("action_format должен быть json или compact")
         self.model = model
         self.processor = processor
         self.max_length = max_length
         self.max_new_tokens = max_new_tokens
+        self.action_format = action_format
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model.to(self.device)
         self.model.eval()
@@ -97,6 +103,8 @@ class StudentActionGenerator:
             )
         text = self.processor.decode(output[0][prompt_length:].tolist()).strip()
         try:
+            if self.action_format == "compact":
+                return parse_action_text(text)
             return self._json_object(text)
         except ValueError as exc:
             # Сырой текст сохраняем: без него нельзя понять, где ломается формат.
@@ -124,6 +132,14 @@ def _episodes(dataset: TrajectoryDataset) -> list[dict[str, Any]]:
     return episodes
 
 
+def _repair_for_format(action_format: str) -> Any:
+    if action_format == "compact":
+        return repair_compact_action_text
+    if action_format == "json":
+        return repair_action_text
+    raise ValueError("action_format в манифесте датасета неизвестен")
+
+
 def evaluate_generated_episodes(
     generator: ActionGenerator,
     dataset: TrajectoryDataset,
@@ -137,6 +153,8 @@ def evaluate_generated_episodes(
     `successes_repaired` — с мягким разбором формата (action_repair).
     """
     episodes = _episodes(dataset)
+    action_format = str(dataset.manifest.get("action_format", "json"))
+    repair = _repair_for_format(action_format)
     if max_episodes > 0:
         episodes = episodes[:max_episodes]
     results: list[dict[str, Any]] = []
@@ -157,13 +175,19 @@ def evaluate_generated_episodes(
             step_repaired = False
             try:
                 raw = generator.generate(
-                    teacher_messages(task["objective"], frame, history, task["language"])
+                    teacher_messages(
+                        task["objective"],
+                        frame,
+                        history,
+                        task["language"],
+                        action_format=action_format,
+                    )
                 )
             except GeneratedTextError as exc:
                 # Строгий разбор не прошёл: пробуем мягкий, но помечаем шаг как repaired.
                 raw_output = exc.raw_text
                 try:
-                    raw = repair_action_text(exc.raw_text)
+                    raw = repair(exc.raw_text)
                 except ValueError as repair_exc:
                     error = f"invalid_action: {repair_exc}"
                     break
@@ -188,7 +212,7 @@ def evaluate_generated_episodes(
                     "events": [event.to_dict() for event in result.events],
                 }
             )
-            history.extend(history_messages(action, result))
+            history.extend(history_messages(action, result, action_format))
             frame = result.observation
             if goal_succeeded(task["objective"], initial, transitions):
                 break

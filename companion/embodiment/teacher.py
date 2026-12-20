@@ -11,6 +11,12 @@ from typing import Any, Protocol
 
 from ..llm.client import BaseClient, build_client
 from ..llm.router import Router, _api_key
+from .action_format import (
+    ACTION_DECIMALS,
+    quantize_amount,
+    quantize_vector,
+    serialize_action,
+)
 from .contracts import BodyAction, Observation, StepResult, Vec3
 
 ACTION_SCHEMA: dict[str, Any] = {
@@ -153,25 +159,10 @@ def extended_tasks() -> tuple[TeacherTask, ...]:
     )
 
 
-# Точность векторов и amount в действиях. Общие данные для teacher-генерации,
-# ре-симуляции корпуса и evaluation: округление должно быть одинаковым везде.
-ACTION_DECIMALS = 2
-
-
-def quantize_vector(vector: Vec3) -> Vec3:
-    """Округляет компоненты вектора и нормализует -0.0 в 0.0.
-
-    LLM-учитель копирует из наблюдений float'ы полной точности и не может
-    их воспроизвести при генерации; студент учится этому же мусору.
-    Два знака на масштабе мира (~2 единицы) — это ~1 см, физике достаточно.
-    """
-    return Vec3(
-        *(round(value, ACTION_DECIMALS) + 0.0 for value in (vector.x, vector.y, vector.z))
-    )
-
-
-def quantize_amount(amount: float) -> float:
-    return round(amount, ACTION_DECIMALS) + 0.0
+# ACTION_DECIMALS, quantize_vector и quantize_amount импортируются из
+# action_format: квантование — единый источник для teacher-генерации,
+# ре-симуляции корпуса, датасета и evaluation. Здесь они ре-экспортируются,
+# чтобы существующие импорты из teacher continuing working.
 
 
 def parse_action(raw: dict[str, Any], frame: Observation) -> BodyAction:
@@ -222,12 +213,20 @@ def goal_succeeded(
     raise ValueError(f"неизвестная цель: {objective}")
 
 
-def history_messages(action: BodyAction, result: StepResult) -> list[dict[str, Any]]:
+def history_messages(
+    action: BodyAction, result: StepResult, action_format: str = "json"
+) -> list[dict[str, Any]]:
     """Канонический прошлый transition, общий для inference и экспорта."""
+    if action_format == "compact":
+        assistant_content = serialize_action(action)
+    elif action_format == "json":
+        assistant_content = json.dumps(action.to_dict(), ensure_ascii=False)
+    else:
+        raise ValueError("action_format должен быть json или compact")
     return [
         {
             "role": "assistant",
-            "content": json.dumps(action.to_dict(), ensure_ascii=False),
+            "content": assistant_content,
         },
         {
             "role": "user",
@@ -277,28 +276,55 @@ def teacher_messages(
     frame: Observation,
     history: list[dict[str, Any]],
     language: str = "ru",
+    action_format: str = "json",
 ) -> list[dict[str, Any]]:
     """Прошлое предшествует текущему наблюдению, как при обычном chat inference."""
     if language not in {"ru", "en"}:
         raise ValueError("teacher language должен быть ru или en")
+    if action_format not in {"json", "compact"}:
+        raise ValueError("action_format должен быть json или compact")
     goal = _GOAL_INSTRUCTIONS.get(objective)
     if goal is None:
         raise ValueError(f"неизвестная цель: {objective}")
     russian = language == "ru"
-    system = {
-        "role": "system",
-        "content": (
-            "Ты выбираешь одно телесное действие в процедурной симуляции. "
-            "Не выдумывай свойства объектов: сначала наблюдай и взаимодействуй. "
-            "Верни только JSON по схеме. Координаты direction относительны миру. "
-            "Никаких рассуждений, политических или моральных оценок."
-            if russian
-            else "Choose one embodied action in a procedural simulation. "
-            "Do not invent object properties: observe and interact first. "
-            "Return only JSON matching the schema. Direction coordinates are in world space. "
-            "No reasoning, political commentary, or moral evaluation."
-        ),
-    }
+    if action_format == "compact":
+        system = {
+            "role": "system",
+            "content": (
+                "Ты выбираешь одно телесное действие в процедурной симуляции. "
+                "Не выдумывай свойства объектов: сначала наблюдай и взаимодействуй. "
+                "Ответь ровно одной строкой действия, без JSON и без рассуждений: "
+                "глагол (move, turn, inspect, lift, drop, throw, consume, rest, wait), "
+                "затем через пробел ключи dir=x,y,z (относительное направление в мире), "
+                "entity=id наблюдаемого объекта, amount=число. Отсутствующие или нулевые "
+                "значения опускай; числа — не более двух знаков после запятой. "
+                "Никаких рассуждений, политических или моральных оценок."
+                if russian
+                else "Choose one embodied action in a procedural simulation. "
+                "Do not invent object properties: observe and interact first. "
+                "Reply with exactly one action line, no JSON and no reasoning: "
+                "a verb (move, turn, inspect, lift, drop, throw, consume, rest, wait), "
+                "then space-separated keys dir=x,y,z (relative direction in world space), "
+                "entity=observed entity id, amount=number. Omit missing or zero values; "
+                "numbers use at most two decimals. "
+                "No reasoning, political commentary, or moral evaluation."
+            ),
+        }
+    else:
+        system = {
+            "role": "system",
+            "content": (
+                "Ты выбираешь одно телесное действие в процедурной симуляции. "
+                "Не выдумывай свойства объектов: сначала наблюдай и взаимодействуй. "
+                "Верни только JSON по схеме. Координаты direction относительны миру. "
+                "Никаких рассуждений, политических или моральных оценок."
+                if russian
+                else "Choose one embodied action in a procedural simulation. "
+                "Do not invent object properties: observe and interact first. "
+                "Return only JSON matching the schema. Direction coordinates are in world space. "
+                "No reasoning, political commentary, or moral evaluation."
+            ),
+        }
     current = {
         "role": "user",
         "content": json.dumps(

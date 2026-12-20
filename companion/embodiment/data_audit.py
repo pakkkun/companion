@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .action_format import ALLOWED_VERBS, parse_action_text
 from .distillation import DATASET_SCHEMA
 
 AUDIT_SCHEMA = "embodiment-corpus-audit-v1"
@@ -119,7 +120,29 @@ def _validate_messages(example_id: str, messages: Any) -> list[str]:
     return problems
 
 
-def _validate_example(example: Any) -> tuple[dict[str, Any] | None, list[str]]:
+def _target_problems(example_id: str, target_raw: Any, action_format: str) -> list[str]:
+    if not isinstance(target_raw, str):
+        return [f"{example_id}: target должен быть строкой действия"]
+    if action_format == "compact":
+        try:
+            parsed = parse_action_text(target_raw)
+        except ValueError as exc:
+            return [f"{example_id}: target не разбирается как compact: {exc}"]
+        if parsed["verb"] not in ALLOWED_VERBS:
+            return [f"{example_id}: неизвестный глагол в target"]
+        return []
+    try:
+        target = json.loads(target_raw)
+    except json.JSONDecodeError:
+        return [f"{example_id}: target не разбирается как JSON"]
+    if not isinstance(target, dict) or not isinstance(target.get("verb"), str):
+        return [f"{example_id}: target не является action-объектом"]
+    return []
+
+
+def _validate_example(
+    example: Any, action_format: str = "json"
+) -> tuple[dict[str, Any] | None, list[str]]:
     if not isinstance(example, dict):
         return None, ["строка датасета не является объектом"]
     example_id = str(example.get("example_id") or "<без id>")
@@ -140,17 +163,9 @@ def _validate_example(example: Any) -> tuple[dict[str, Any] | None, list[str]]:
         problems.append(f"{example_id}: не все verification-флаги подтверждены")
     if not example.get("episode_id") or not example.get("task_id"):
         problems.append(f"{example_id}: отсутствует episode_id/task_id")
-    target_raw = example.get("target")
-    if not isinstance(target_raw, str):
-        problems.append(f"{example_id}: target должен быть JSON-строкой")
-    else:
-        try:
-            target = json.loads(target_raw)
-        except json.JSONDecodeError:
-            problems.append(f"{example_id}: target не разбирается как JSON")
-            target = None
-        if not isinstance(target, dict) or not isinstance(target.get("verb"), str):
-            problems.append(f"{example_id}: target не является action-объектом")
+    problems.extend(
+        _target_problems(example_id, example.get("target"), action_format)
+    )
     problems.extend(_validate_messages(example_id, example.get("messages")))
     return example, problems
 
@@ -185,6 +200,12 @@ def _manifest_checks(
     _check(checks, "no_rejected_rows", manifest.get("rejected") == [], manifest.get("rejected"))
     _check(
         checks,
+        "action_format",
+        manifest.get("action_format", "json") in {"json", "compact"},
+        manifest.get("action_format", "json"),
+    )
+    _check(
+        checks,
         "examples_count",
         manifest.get("examples") == len(examples),
         {"declared": manifest.get("examples"), "actual": len(examples)},
@@ -198,8 +219,9 @@ def _row_checks(
     checks: list[dict[str, Any]] = []
     problems: list[str] = []
     validated: list[dict[str, Any]] = []
+    action_format = str(manifest.get("action_format", "json"))
     for raw in examples:
-        example, row_problems = _validate_example(raw)
+        example, row_problems = _validate_example(raw, action_format)
         problems.extend(row_problems)
         if example is not None:
             validated.append(example)

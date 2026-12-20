@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .action_format import serialize_action
 from .contracts import (
     AuditoryCue,
     BodyAction,
@@ -281,15 +282,25 @@ def _collect_verified(rows: list[Any]) -> dict[str, Any]:
     }
 
 
-def _sequence_examples(item: dict[str, Any], split: str) -> list[dict[str, Any]]:
+def _sequence_examples(
+    item: dict[str, Any], split: str, action_format: str = "json"
+) -> list[dict[str, Any]]:
     examples: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     for step, transition in enumerate(item["transitions"]):
         if transition.result.accepted:
             messages = teacher_messages(
-                item["objective"], transition.before, history, item["language"]
+                item["objective"],
+                transition.before,
+                history,
+                item["language"],
+                action_format=action_format,
             )
-            target = _canonical(transition.action.to_dict())
+            target = (
+                serialize_action(transition.action)
+                if action_format == "compact"
+                else _canonical(transition.action.to_dict())
+            )
             example_id = hashlib.sha256(
                 _canonical(
                     {
@@ -325,7 +336,9 @@ def _sequence_examples(item: dict[str, Any], split: str) -> list[dict[str, Any]]
                     },
                 }
             )
-        history.extend(history_messages(transition.action, transition.result))
+        history.extend(
+            history_messages(transition.action, transition.result, action_format)
+        )
     return examples
 
 
@@ -334,8 +347,11 @@ def build_dataset(
     *,
     validation_episodes: set[str],
     test_episodes: set[str],
+    action_format: str = "json",
 ) -> dict[str, Any]:
     """Экспортировать accepted targets; split назначается только целым эпизодам."""
+    if action_format not in {"json", "compact"}:
+        raise DataGateError("action_format должен быть json или compact")
     _validate_report(report)
     if not validation_episodes or not test_episodes:
         raise DataGateError("нужны непустые validation и test episode IDs")
@@ -358,7 +374,7 @@ def build_dataset(
             split = "validation"
         elif item["episode_id"] in test_episodes:
             split = "test"
-        examples.extend(_sequence_examples(item, split))
+        examples.extend(_sequence_examples(item, split, action_format))
 
     if not examples:
         raise DataGateError("после replay не осталось accepted targets")
@@ -371,6 +387,7 @@ def build_dataset(
         raise DataGateError("один из split не содержит accepted targets")
     manifest = {
         "schema": DATASET_SCHEMA,
+        "action_format": action_format,
         "data_gate_passed": True,
         "training_start_allowed": False,
         "remaining_gates": ["resource_gate", "pilot_gate"],

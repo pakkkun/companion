@@ -45,7 +45,7 @@ class QueueTeacher:
         return self.actions.pop(0)
 
 
-async def _dataset_out(tmp_path: Path) -> Path:
+async def _dataset_out(tmp_path: Path, action_format: str = "json") -> Path:
     tasks = (
         TeacherTask("energy", "energy_transfer", SimpleWorld(), seed=7),
         TeacherTask("inspect", "inspect", SimpleWorld(), seed=11, language="en"),
@@ -62,6 +62,7 @@ async def _dataset_out(tmp_path: Path) -> Path:
         report,
         validation_episodes={"teacher-inspect-good"},
         test_episodes={"teacher-lift-good"},
+        action_format=action_format,
     )
     out = tmp_path / "dataset"
     source = tmp_path / "report.json"
@@ -92,6 +93,17 @@ async def test_audit_selects_stratified_sample_and_keeps_training_closed(tmp_pat
     assert saved["audit_report_sha256"] == hashlib.sha256(
         (tmp_path / "audit.json").read_bytes()
     ).hexdigest()
+
+
+async def test_audit_accepts_compact_action_format(tmp_path: Path):
+    out = await _dataset_out(tmp_path, action_format="compact")
+    report = audit_dataset(out, sample_per_stratum=1)
+    assert report["ok"] is True, report.get("failed_checks")
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["action_format"] == "compact"
+    rows = (out / "trajectories.jsonl").read_text(encoding="utf-8").splitlines()
+    first = json.loads(rows[0])
+    assert not first["target"].startswith("{")
 
 
 async def test_approval_requires_confirm_and_matching_audit(tmp_path: Path):

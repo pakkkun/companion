@@ -22,6 +22,12 @@ def main() -> int:
     parser.add_argument("--test", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--action-format",
+        choices=["json", "compact"],
+        default="json",
+        help="формат target'ов: JSON-объект или компактная строка действия",
+    )
     args = parser.parse_args()
     stores = {
         "train": ResultStore(args.train),
@@ -48,7 +54,10 @@ def main() -> int:
     }
     write_report(report, args.report)
     dataset = build_dataset(
-        report, validation_episodes=validation, test_episodes=test
+        report,
+        validation_episodes=validation,
+        test_episodes=test,
+        action_format=args.action_format,
     )
     dataset["manifest"].update(
         {

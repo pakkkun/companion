@@ -33,15 +33,17 @@ def main() -> int:
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         args.student, local_files_only=True
     )
+    dataset = TrajectoryDataset(args.data, args.split)
     generator = StudentActionGenerator(
         model=model,
         processor=ProceduralProcessor(args.processor),
         max_length=settings.max_length,
         max_new_tokens=int(evaluation["max_new_tokens"]),
+        action_format=str(dataset.manifest.get("action_format", "json")),
     )
     report = evaluate_generated_episodes(
         generator,
-        TrajectoryDataset(args.data, args.split),
+        dataset,
         max_steps=int(evaluation["max_steps_per_episode"]),
         max_episodes=int(evaluation["max_episodes"]),
     )

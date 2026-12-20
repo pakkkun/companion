@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from companion.embodiment import SimpleWorld
+from companion.embodiment.action_format import parse_action_text
 from companion.embodiment.distillation import (
     DataGateError,
     build_dataset,
@@ -103,6 +104,27 @@ async def test_replay_exports_accepted_targets_with_episode_disjoint_splits():
     ]
     current = json.loads(second["messages"][-1]["content"])
     assert current["observation"]["tick"] == 1
+
+
+async def test_build_dataset_compact_format_targets():
+    dataset = build_dataset(await _report(), **_holdouts(), action_format="compact")
+    assert dataset["manifest"]["action_format"] == "compact"
+    examples = dataset["examples"]
+    assert examples
+    for example in examples:
+        parsed = parse_action_text(example["target"])
+        assert parsed["verb"] in {"consume", "inspect", "lift", "move"}
+        assert not example["target"].startswith("{")
+    second = next(item for item in examples if item["step"] == 1)
+    assistant = second["messages"][1]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"].split()[0] in {"consume", "inspect", "lift", "move"}
+    assert not assistant["content"].startswith("{")
+
+
+async def test_build_dataset_rejects_unknown_action_format():
+    with pytest.raises(DataGateError, match="action_format"):
+        build_dataset(await _report(), **_holdouts(), action_format="xml")
 
 
 async def test_duplicate_report_rows_are_deduplicated(tmp_path: Path):

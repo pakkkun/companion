@@ -195,3 +195,22 @@ python scripts/build_corpus_dataset.py `
 (train 1038, validation 23, test 24), SHA256
 `1b43cc6916d9c0348fd29c334c898ad8f95e3b1bf22f286b2f85ce888a943c70`.
 Аудит `ok=true` (18 структурных проверок), одобрен с `reviewer=owner`.
+
+## Компактный формат действий (action_format=compact)
+
+JSON-обёртка (`{"amount":...,"direction":{...}}`, ~40 токенов) — оставшаяся
+синтаксическая нагрузка для маленькой студент-модели. Компактный формат
+представляет то же действие одной строкой: `move dir=1.99,-0.29,0`,
+`lift entity=entity-a`. Нулевые значения опускаются, точность та же —
+`ACTION_DECIMALS=2`.
+
+Формат выбирается при сборке датасета:
+`build_corpus_dataset.py --action-format compact`. Выбранный формат пишется в
+манифест датасета (`action_format`), а evaluation и аудит читают его оттуда —
+flags в рантайме не нужны. Корпус (эпизоды) формат-агностичен: действия хранятся
+структурными объектами, компактный формат меняет только рендер target'ов,
+assistant-истории в промптах и разбор ответа модели.
+
+Модуль `action_format.py`: serialize_action / parse_action_text /
+repair_action_text и единый источник квантования (teacher.py ре-экспортирует
+quantize_vector / quantize_amount / ACTION_DECIMALS).

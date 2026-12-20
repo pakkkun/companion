@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from companion.embodiment.action_repair import repair_action_text
 from companion.embodiment.distillation import DATASET_SCHEMA
 from companion.embodiment.evaluation import (
@@ -15,7 +17,7 @@ from companion.embodiment.evaluation import (
 from companion.embodiment.training_data import TrajectoryDataset
 
 
-def _dataset(tmp_path: Path):
+def _dataset(tmp_path: Path, action_format: str | None = None):
     example = {
         "schema": DATASET_SCHEMA,
         "example_id": "test-0",
@@ -30,10 +32,10 @@ def _dataset(tmp_path: Path):
     }
     payload = json.dumps(example) + "\n"
     (tmp_path / "trajectories.jsonl").write_bytes(payload.encode())
-    (tmp_path / "manifest.json").write_text(
-        json.dumps({"dataset_sha256": hashlib.sha256(payload.encode()).hexdigest()}),
-        encoding="utf-8",
-    )
+    manifest = {"dataset_sha256": hashlib.sha256(payload.encode()).hexdigest()}
+    if action_format is not None:
+        manifest["action_format"] = action_format
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return TrajectoryDataset(tmp_path, "test")
 
 
@@ -84,6 +86,47 @@ class BrokenTextGenerator:
 
     def generate(self, messages):
         raise GeneratedTextError("generated_text_without_json", self.raw_text)
+
+
+def test_compact_format_uses_compact_prompt_and_history(tmp_path: Path):
+    generator = QueueGenerator([_action("move"), _action("consume", "entity-a")])
+    report = evaluate_generated_episodes(
+        generator, _dataset(tmp_path, "compact"), max_steps=2
+    )
+    assert report["successes"] == 1
+    first = generator.messages[0]
+    assert "одной строкой действия" in first[0]["content"]
+    second = generator.messages[1]
+    assistant = [item for item in second if item["role"] == "assistant"]
+    assert assistant[0]["content"].startswith("move")
+    assert not assistant[0]["content"].startswith("{")
+
+
+def test_compact_repair_metric_counts_soft_success(tmp_path: Path):
+    class ProseGenerator:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                raise GeneratedTextError(
+                    "generated_text_without_action", "Sure!\nmove dir=1,0,0\nDone!"
+                )
+            return _action("consume", "entity-a")
+
+    report = evaluate_generated_episodes(
+        ProseGenerator(), _dataset(tmp_path, "compact"), max_steps=2
+    )
+    assert report["successes"] == 0
+    assert report["successes_repaired"] == 1
+    assert report["repaired_episodes"] == 1
+
+
+def test_unknown_action_format_in_manifest_fails(tmp_path: Path):
+    generator = QueueGenerator([_action("move")])
+    with pytest.raises(ValueError, match="action_format"):
+        evaluate_generated_episodes(generator, _dataset(tmp_path, "xml"), max_steps=1)
 
 
 def test_invalid_generation_records_raw_output_and_reasons(tmp_path: Path):
