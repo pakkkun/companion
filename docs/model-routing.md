@@ -117,12 +117,18 @@ mistral-large, nemotron-70b и десяток других — они либо 4
 | Модель | Принимает |
 |---|---|
 | `qwen/qwen4-35b-a3b` | `none`, `off`, `low`, `high`, `ultra`, `xhigh` |
+| `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `nvidia/nemotron-3-ultra-550b-a55b` | `none`, `minimal`, `low`, `medium`, `high`, `max` |
 
 Непринятое значение отдаёт `400 Invalid request` — именно так выглядела
-ошибка в OpenCode, когда для Qwen4 выбирался вариант `medium`. В
-`~/.config/opencode/opencode.json` у таких моделей прописаны свои варианты
-(`capabilities.reasoning`), чтобы OpenCode отправлял заведомо правильные значения.
+ошибка в OpenCode, когда для Qwen4 выбирался вариант `medium`. Полный набор
+для `super-vl` снят той же ошибкой `400`: в теле ответа апстрим перечисляет
+все допустимые варианты, поэтому enum снимается дёшево и без успешного запроса.
+
+В OpenCode **1.19.4** прописать свои наборы через `capabilities.reasoning` в
+`~/.config/opencode/opencode.json` нельзя: это поля схемы V2, версия их не
+читает (проверено — в резолвнутом конфиге `opencode debug config` их нет).
+Подробно про грабли конфига — §3.6.
 
 ### 3.2 Inferway как внешний источник
 
@@ -134,6 +140,61 @@ mistral-large, nemotron-70b и десяток других — они либо 4
 | `qwen/qwen4-35b-a3b` | **HTTP 402** `insufficient_quota` — на балансе не хватает кредитов |
 
 То есть uncensored-вариант проходит, а стоковый требует пополнения кошелька.
+
+### 3.5 Режим «мышление выключено» (nothink): замеры 20.12.2026
+
+Проверяли напрямую в шлюз (`POST /v1/chat/completions`, короткая проба
+«Reply with exactly one word: ok»): без `reasoning_effort`, затем с `none` и `off`:
+
+| Модель | Без варианта | `none` | `off` |
+|---|---|---|---|
+| `qwen/qwen4-35b-a3b` | 200, reasoning 41 знак | **200, reasoning нет** (0.6 с) | **200, reasoning нет** |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` | 200, reasoning 133 знака | **200, reasoning нет** | 400 `unknown variant off` |
+| `nvidia/nemotron-3-ultra-550b-a55b` | 400 `DEGRADED function cannot be invoked` | не проверялось (модель не жива) | — |
+| `minimax-m3.1-flash`, `step-5-preview`, `glm-5.3-flash`, `kimi-k3.1-pro` | таймаут/503 | не проверялось (не живы) | — |
+
+То есть `none` принимают обе живые reasoning-модели, а `off` — только Qwen4.
+
+**Нюанс, который важнее таблицы.** У Qwen4 `none` выключает reasoning-канал,
+но не мышление как таковое. Замер через OpenCode (`opencode run --format json`,
+вопрос «What is 17*23?»):
+
+| Режим | `output` токенов | `reasoning` токенов | Что в ответе |
+|---|---|---|---|
+| без варианта | 5 | 28 | `391` |
+| `reasoning_effort: none` | **231** | **0** | простыня рассуждений («The user wants to know… Wait, but… Actually, let me re-read…») и только потом `391` |
+
+Вывод: nothink не даёт коротких ответов — мысли просто переезжают в контент,
+и ответ становится длиннее и грязнее. Для `super-vl` то же самое не
+проверялось.
+
+**Итог:** в `opencode.json` и в код шлюза ничего не вносилось, задача закрыта
+без изменений (решение владельца, 20.12.2026). Если режим снова понадобится —
+делать его на стороне шлюза (`/root/LLMflare/src/providers.ts`), а не вариантами
+OpenCode: см. §3.6 про то, чем варианты там ломаются.
+
+### 3.6 Грабли конфига OpenCode (версия 1.19.4)
+
+Проверено на собственной ошибке: правка `~/.config/opencode/opencode.json`
+уронила весь провайдер `llmflare` из списка моделей.
+
+1. **`capabilities.*` у модели — поля V2, в 1.19.4 не читаются.** В резолвнутом
+   конфиге их нет, то есть поле можно писать сколько угодно, эффекта ноль.
+2. **`variants` обязан быть объектом** `{"имя": {...}}`. Массив
+   `[{id, settings, body}]` (формат V2) не проходит валидацию — и OpenCode
+   выбрасывает **весь блок `provider.<id>`**, а не одну модель. JSON при этом
+   синтаксически валидный, поэтому глазами дефект не виден: пропали все модели
+   провайдера сразу.
+3. **Правило:** после любой правки `opencode.json` сразу
+   `opencode debug config`. Она падает с точным путём до ошибки
+   (`provider.llmflare.models.<id>.variants: Expected object | undefined,
+   got [...]`) — это секунда работы вместо диагностики по симптомам.
+4. **Вариант выбирается флагом `--variant <имя>`**, а не `#имя` в идентификаторе:
+   `--model llmflare/<id>#none` даёт `ProviderModelNotFoundError: Model not found`.
+5. **Свой вариант вытесняет штатные.** Как только в `variants` прописан хотя бы
+   один, в списке у модели остаётся только он, а `low`/`medium`/`high` пропадают.
+6. Формат полей сверять с установленной версией, а не с онлайн-докой
+   `opencode.ai/config.json` — там сейчас схема V2, и она расходится с 1.19.4.
 
 ---
 
