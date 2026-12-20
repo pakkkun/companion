@@ -289,3 +289,19 @@ def test_load_settings_rejects_negative_keep_last_checkpoints(tmp_path: Path):
     config.write_text("training:\n  keep_last_checkpoints: -1\n", encoding="utf-8")
     with pytest.raises(ValueError, match="keep_last_checkpoints"):
         load_settings(config)
+
+
+def test_load_settings_gpu_memory_fraction_bounds(tmp_path: Path):
+    config = tmp_path / "distillation.yaml"
+    for bad in (0, 1.5, -0.2):
+        config.write_text(f"resource:\n  gpu_memory_fraction: {bad}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="gpu_memory_fraction"):
+            load_settings(config)
+
+
+def test_load_settings_gpu_memory_fraction_default_and_valid(tmp_path: Path):
+    config = tmp_path / "distillation.yaml"
+    config.write_text("training:\n  max_steps: 1\n", encoding="utf-8")
+    assert load_settings(config).gpu_memory_fraction == 1.0
+    config.write_text("resource:\n  gpu_memory_fraction: 0.85\n", encoding="utf-8")
+    assert load_settings(config).gpu_memory_fraction == 0.85

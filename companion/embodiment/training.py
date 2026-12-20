@@ -34,6 +34,9 @@ class TrainSettings:
     eval_batches: int = 8
     gradient_checkpointing: bool = True
     mixed_precision: bool = True
+    # Жёсткий лимит доли VRAM, доступной процессу обучения (1.0 — без лимита).
+    # Позволяет оставить запас памяти на карте под другие приложения.
+    gpu_memory_fraction: float = 1.0
     min_gpu_memory_gib: float = 12.0
     min_free_disk_gib: float = 20.0
     min_train_episodes: int = 1000
@@ -66,6 +69,8 @@ def load_settings(path: Path) -> TrainSettings:
         raise ValueError("некорректные основные training settings")
     if settings.keep_last_checkpoints < 0:
         raise ValueError("keep_last_checkpoints не может быть отрицательным")
+    if not 0.0 < settings.gpu_memory_fraction <= 1.0:
+        raise ValueError("gpu_memory_fraction должен быть в диапазоне (0, 1]")
     return settings
 
 
@@ -314,6 +319,10 @@ class StudentTrainer:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cuda" and settings.gpu_memory_fraction < 1.0:
+            # Лимит задаётся до переноса модели: процесс обучения никогда не
+            # займёт всю карту, запас остаётся другим приложениям.
+            torch.cuda.set_per_process_memory_fraction(settings.gpu_memory_fraction)
         self.model.to(self.device)
         self.model.config.use_cache = False
         self.model.generation_config.use_cache = False
