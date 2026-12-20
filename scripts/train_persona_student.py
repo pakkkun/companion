@@ -38,6 +38,7 @@ from companion.persona.training import (
     persona_memory_probe,
     persona_prep_stats,
     prepare_persona_batch,
+    resolve_compute_dtype,
 )
 
 
@@ -92,21 +93,21 @@ def _build_model(
     base: Path, settings: PersonaTrainSettings, resume: Path | None
 ) -> tuple[Any, Any]:
     """Загружает 4-bit базу и навешивает (или восстанавливает) LoRA-адаптер."""
-    import torch
     from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoTokenizer, BitsAndBytesConfig, Qwen3_5ForConditionalGeneration
 
     tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=True)
+    compute_dtype = resolve_compute_dtype(settings.compute_dtype)
     quantization = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=compute_dtype,
     )
     base_model = Qwen3_5ForConditionalGeneration.from_pretrained(
         base,
         quantization_config=quantization,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
         device_map="auto",
         local_files_only=True,
     )

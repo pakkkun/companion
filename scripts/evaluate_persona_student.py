@@ -29,6 +29,7 @@ from companion.persona.training import (
     free_vision_tower,
     load_persona_examples,
     persona_base_sha256,
+    resolve_compute_dtype,
 )
 
 
@@ -49,6 +50,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.0, help="0 — greedy")
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--seed", type=int, default=1702)
+    parser.add_argument(
+        "--dtype",
+        default="bfloat16",
+        choices=["bfloat16", "float16"],
+        help="precision весов/4-bit compute; float16 для Colab T4 (Turing без bf16)",
+    )
     return parser
 
 
@@ -66,8 +73,7 @@ def _resolve_adapter(adapter: Path) -> Path:
     raise FileNotFoundError(f"не найден adapter_config.json в {adapter}")
 
 
-def _load_model(base: Path, adapter_dir: Path) -> tuple[Any, Any]:
-    import torch
+def _load_model(base: Path, adapter_dir: Path, compute_dtype: Any) -> tuple[Any, Any]:
     from peft import PeftModel
     from transformers import AutoTokenizer, BitsAndBytesConfig, Qwen3_5ForConditionalGeneration
 
@@ -76,12 +82,12 @@ def _load_model(base: Path, adapter_dir: Path) -> tuple[Any, Any]:
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=compute_dtype,
     )
     base_model = Qwen3_5ForConditionalGeneration.from_pretrained(
         base,
         quantization_config=quantization,
-        dtype=torch.bfloat16,
+        dtype=compute_dtype,
         device_map="auto",
         local_files_only=True,
     )
@@ -152,7 +158,8 @@ def main() -> int:
     adapter_dir = _resolve_adapter(args.adapter)
     base_sha256 = persona_base_sha256(args.base)
 
-    model, tokenizer = _load_model(args.base, adapter_dir)
+    compute_dtype = resolve_compute_dtype(args.dtype)
+    model, tokenizer = _load_model(args.base, adapter_dir, compute_dtype)
     # Text-only генерация: зрение не используется, а стоит VRAM.
     free_vision_tower(model)
     results: list[dict[str, Any]] = []

@@ -36,6 +36,7 @@ from .corpus import (
     write_persona_dataset,
 )
 from .training import (
+    COMPUTE_DTYPES,
     LORA_TARGET_PATTERN,
     PersonaTrainer,
     PersonaTrainingGateError,
@@ -48,6 +49,7 @@ from .training import (
     persona_memory_probe,
     persona_prep_stats,
     prepare_persona_batch,
+    resolve_compute_dtype,
 )
 
 __all__ = [
@@ -88,10 +90,12 @@ __all__ = [
     "validate_persona_reply",
     "write_persona_audit_report",
     "write_persona_dataset",
-    LORA_TARGET_PATTERN,
-    PersonaTrainSettings,
-    PersonaTrainingGateError,
-    PersonaTrainer,
-    enable_efficient_gqa_fallback,
-    free_vision_tower,
+    "COMPUTE_DTYPES",
+    "LORA_TARGET_PATTERN",
+    "PersonaTrainSettings",
+    "PersonaTrainingGateError",
+    "PersonaTrainer",
+    "enable_efficient_gqa_fallback",
+    "free_vision_tower",
+    "resolve_compute_dtype",
 ]

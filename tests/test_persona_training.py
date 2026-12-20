@@ -19,6 +19,7 @@ from companion.persona.training import (
     persona_prep_stats,
     prepare_persona_batch,
     prune_checkpoints,
+    resolve_compute_dtype,
     validate_persona_example,
 )
 
@@ -147,6 +148,31 @@ def test_load_persona_settings_rejects_dropout(tmp_path: Path) -> None:
     path = _write_config(tmp_path, {"lora": {"dropout": 0.9}})
     with pytest.raises(ValueError, match="lora_dropout"):
         load_persona_settings(path)
+
+
+def test_load_persona_settings_compute_dtype_default(tmp_path: Path) -> None:
+    settings = load_persona_settings(_write_config(tmp_path, {"training": {}}))
+    assert settings.compute_dtype == "bfloat16"
+
+
+def test_load_persona_settings_compute_dtype_float16(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, {"training": {"compute_dtype": "float16"}})
+    assert load_persona_settings(path).compute_dtype == "float16"
+
+
+def test_load_persona_settings_rejects_bad_compute_dtype(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, {"training": {"compute_dtype": "fp8"}})
+    with pytest.raises(ValueError, match="compute_dtype"):
+        load_persona_settings(path)
+
+
+def test_resolve_compute_dtype() -> None:
+    import torch
+
+    assert resolve_compute_dtype("bfloat16") is torch.bfloat16
+    assert resolve_compute_dtype("float16") is torch.float16
+    with pytest.raises(ValueError, match="compute_dtype"):
+        resolve_compute_dtype("fp8")
 
 
 # --- валидация примера -------------------------------------------------------

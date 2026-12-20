@@ -36,6 +36,27 @@ LORA_TARGET_PATTERN = (
     r".*language_model\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)"
 )
 
+# Допустимые dtype для 4-bit compute и весов модели. bfloat16 — локальные карты
+# Ampere+ (RTX 4060); float16 — Colab T4 (Turing не поддерживает bf16).
+COMPUTE_DTYPES = ("bfloat16", "float16")
+
+
+def resolve_compute_dtype(name: str) -> Any:
+    """Строка из конфига → torch.dtype для bnb 4-bit compute и весов модели.
+
+    QLoRA-NF4 численно устойчива и в fp16, но узкое место — моменты AdamW и
+    градиенты в fp16 могут уходить в underflow. Поэтому в цикле обучения и в
+    probe стоит проверка конечности loss (см. PersonaTrainer.train): при fp16
+    модель падает громко, а не тихо пишет мусор.
+    """
+    import torch
+
+    if name not in COMPUTE_DTYPES:
+        raise ValueError(
+            f"compute_dtype должен быть одним из {COMPUTE_DTYPES}, получен {name!r}"
+        )
+    return torch.bfloat16 if name == "bfloat16" else torch.float16
+
 
 def enable_efficient_gqa_fallback() -> None:
     """Обходит баг сборки torch на Windows: GQA@head_dim=256 не поддерживает ни один backend.
@@ -121,6 +142,9 @@ class PersonaTrainSettings:
     lora_dropout: float = 0.05
     min_free_vram_gib: float = 5.0
     min_free_disk_gib: float = 5.0
+    # Precision 4-bit compute и весов модели: bfloat16 (локальная RTX, Ampere+)
+    # или float16 (Colab T4 — Turing не поддерживает bf16).
+    compute_dtype: str = "bfloat16"
 
 
 def load_persona_settings(path: Path) -> PersonaTrainSettings:
@@ -157,6 +181,11 @@ def load_persona_settings(path: Path) -> PersonaTrainSettings:
         raise ValueError("lora_r и lora_alpha должны быть положительными")
     if not 0.0 <= settings.lora_dropout < 0.5:
         raise ValueError("lora_dropout должен быть в диапазоне [0, 0.5)")
+    if settings.compute_dtype not in COMPUTE_DTYPES:
+        raise ValueError(
+            f"compute_dtype должен быть одним из {COMPUTE_DTYPES}: "
+            f"{settings.compute_dtype!r}"
+        )
     return settings
 
 
@@ -617,6 +646,14 @@ class PersonaTrainer:
             for prepared in itertools.islice(self._loader(epoch), skip, None):
                 skip = 0
                 loss = self._loss(prepared) / self.settings.gradient_accumulation
+                # Safety-net для fp16 (Colab T4): при underflow/overflow loss
+                # становится NaN/Inf — падаем громко, а не сохраняем мусор.
+                if not torch.isfinite(loss).item():
+                    raise FloatingPointError(
+                        f"loss не конечен на шаге {self.state.step} "
+                        f"(compute_dtype={self.settings.compute_dtype}): "
+                        "возможен fp16 underflow/overflow"
+                    )
                 loss.backward()
                 self.state.micro_global += 1
                 if self.state.micro_global % self.settings.gradient_accumulation:
@@ -666,10 +703,12 @@ def persona_memory_probe(
     model.train()
     outputs = model(**tensors)
     loss = outputs.loss
+    loss_finite = bool(torch.isfinite(loss))
     loss.backward()
     result: dict[str, Any] = {
-        "ok": True,
+        "ok": loss_finite,
         "loss": float(loss.detach().cpu()),
+        "loss_finite": loss_finite,
         "device": str(tensors["input_ids"].device),
         "peak_allocated_gib": None,
         "peak_reserved_gib": None,
@@ -705,7 +744,7 @@ def persona_memory_probe(
         )
         result["weights_changed"] = changed
         result["weights_restored"] = restored
-        result["ok"] = changed and restored
+        result["ok"] = loss_finite and changed and restored
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         result["peak_allocated_gib"] = round(
