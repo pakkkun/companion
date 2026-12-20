@@ -36,6 +36,10 @@ CLI выбирает самый длинный доступный example, по�
   per-file hashes и защитой от path traversal. Модель не скачивается из интернета.
 - `evaluation.py`: checkpoint сам генерирует команды на held-out episodes. Teacher
   history не передаётся; SimpleWorld проверяет физическую цель и JSON/action validity.
+  Отчёт содержит две честные метрики: `successes` — только строгий вывод модели без
+  починки формата, `successes_repaired` — с мягким разбором (`action_repair.py`, чинит
+  обвязку текстом, fences, python-константы и обрыв на полуслове, но не выдумывает
+  смысл). Сырой вывод невалидных действий сохраняется в `raw_output` для диагностики.
 - `data_audit.py` + `scripts/audit_corpus.py` / `approve_corpus.py`: проверка
   целостности и стратифицированный sample для ручного аудита; одобрение только явным
   `--confirm` и только при совпадении SHA. Одобрение открывает лишь data gate.

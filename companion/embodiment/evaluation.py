@@ -6,6 +6,7 @@ import json
 from collections import defaultdict
 from typing import Any, Protocol
 
+from .action_repair import repair_action_text
 from .distillation import reset_world_recipe
 from .teacher import (
     TeacherTransition,
@@ -130,7 +131,11 @@ def evaluate_generated_episodes(
     max_steps: int,
     max_episodes: int = 0,
 ) -> dict[str, Any]:
-    """Каждый episode начинается с reset; teacher history не подсовывается."""
+    """Каждый episode начинается с reset; teacher history не подсовывается.
+
+    Две метрики честности: `successes` — только строгий вывод модели без починки;
+    `successes_repaired` — с мягким разбором формата (action_repair).
+    """
     episodes = _episodes(dataset)
     if max_episodes > 0:
         episodes = episodes[:max_episodes]
@@ -147,16 +152,30 @@ def evaluate_generated_episodes(
         trace: list[dict[str, Any]] = []
         error = ""
         raw_output = ""
+        repaired_steps = 0
         for _ in range(max_steps):
+            step_repaired = False
             try:
                 raw = generator.generate(
                     teacher_messages(task["objective"], frame, history, task["language"])
                 )
+            except GeneratedTextError as exc:
+                # Строгий разбор не прошёл: пробуем мягкий, но помечаем шаг как repaired.
+                raw_output = exc.raw_text
+                try:
+                    raw = repair_action_text(exc.raw_text)
+                except ValueError as repair_exc:
+                    error = f"invalid_action: {repair_exc}"
+                    break
+                repaired_steps += 1
+                step_repaired = True
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                error = f"invalid_action: {exc}"
+                break
+            try:
                 action = parse_action(raw, frame)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
                 error = f"invalid_action: {exc}"
-                if isinstance(exc, GeneratedTextError):
-                    raw_output = exc.raw_text
                 break
             result = world.step(action)
             transitions.append(TeacherTransition(frame, action, result))
@@ -165,6 +184,7 @@ def evaluate_generated_episodes(
                     "action": action.to_dict(),
                     "accepted": result.accepted,
                     "reason": result.reason,
+                    "repaired": step_repaired,
                     "events": [event.to_dict() for event in result.events],
                 }
             )
@@ -176,6 +196,8 @@ def evaluate_generated_episodes(
         record: dict[str, Any] = {
             **task,
             "success": success,
+            "success_strict": success and repaired_steps == 0,
+            "repaired_steps": repaired_steps,
             "steps": len(transitions),
             "error": error,
             "trace": trace,
@@ -183,6 +205,7 @@ def evaluate_generated_episodes(
         if raw_output:
             record["raw_output"] = raw_output
         results.append(record)
+    strict_successes = sum(item["success_strict"] for item in results)
     successes = sum(item["success"] for item in results)
     reasons: dict[str, int] = defaultdict(int)
     for item in results:
@@ -190,8 +213,11 @@ def evaluate_generated_episodes(
             reasons[item["error"]] += 1
     return {
         "episodes": len(results),
-        "successes": successes,
-        "success_rate": round(successes / len(results), 6) if results else 0.0,
+        "successes": strict_successes,
+        "success_rate": round(strict_successes / len(results), 6) if results else 0.0,
+        "successes_repaired": successes,
+        "success_rate_repaired": round(successes / len(results), 6) if results else 0.0,
+        "repaired_episodes": sum(item["repaired_steps"] > 0 for item in results),
         "invalid_action_episodes": sum(bool(item["error"]) for item in results),
         "invalid_action_reasons": dict(sorted(reasons.items())),
         "mean_steps": round(sum(item["steps"] for item in results) / len(results), 6)

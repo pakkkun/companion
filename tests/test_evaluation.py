@@ -6,8 +6,12 @@ import hashlib
 import json
 from pathlib import Path
 
+from companion.embodiment.action_repair import repair_action_text
 from companion.embodiment.distillation import DATASET_SCHEMA
-from companion.embodiment.evaluation import GeneratedTextError, evaluate_generated_episodes
+from companion.embodiment.evaluation import (
+    GeneratedTextError,
+    evaluate_generated_episodes,
+)
 from companion.embodiment.training_data import TrajectoryDataset
 
 
@@ -90,3 +94,63 @@ def test_invalid_generation_records_raw_output_and_reasons(tmp_path: Path):
     assert report["invalid_action_reasons"] == {
         "invalid_action: generated_text_without_json": 1
     }
+
+
+def test_repair_action_text_handles_common_breakages():
+    assert repair_action_text('```json\n{"verb": "move"}\n```') == {"verb": "move"}
+    assert repair_action_text('Ответ: {"verb": "move"} Двигаюсь.') == {"verb": "move"}
+    assert repair_action_text('{"verb": "move",}') == {"verb": "move"}
+    assert repair_action_text('{"verb": "move", "amount": None}') == {
+        "verb": "move",
+        "amount": None,
+    }
+    # обрыв на полуслове: скобки закрываются, хвост отбрасывается
+    repaired = repair_action_text(
+        '{"verb": "move", "direction": {"x": 1, "y": 0, "z": 0}, "entity_id": "", "amount"'
+    )
+    assert repaired["verb"] == "move"
+    assert repaired["direction"] == {"x": 1, "y": 0, "z": 0}
+
+
+def test_repair_action_text_refuses_to_invent_meaning():
+    import pytest
+
+    with pytest.raises(ValueError, match="generated_text_without_json"):
+        repair_action_text("просто текст без скобок")
+    with pytest.raises(ValueError, match="unrepairable_generated_json"):
+        repair_action_text('{"verb": "mo')
+
+
+class ProseThenValidGenerator:
+    """Сначала печатает текст с обвязкой, потом валидные действия."""
+
+    def __init__(self, bad_texts, actions):
+        self.bad_texts = list(bad_texts)
+        self.actions = list(actions)
+
+    def generate(self, messages):
+        if self.bad_texts:
+            raise GeneratedTextError(
+                "generated_action_is_not_single_json_object", self.bad_texts.pop(0)
+            )
+        return self.actions.pop(0)
+
+
+def test_repaired_action_keeps_episode_alive_and_reported(tmp_path: Path):
+    action_json = json.dumps(_action("move"), ensure_ascii=False)
+    generator = ProseThenValidGenerator(
+        [f"{action_json} Двигаюсь к блоку."],
+        [_action("consume", "entity-a")],
+    )
+    report = evaluate_generated_episodes(generator, _dataset(tmp_path), max_steps=2)
+    result = report["results"][0]
+    assert result["repaired_steps"] == 1
+    assert result["success"] is True
+    assert result["success_strict"] is False
+    assert result["trace"][0]["repaired"] is True
+    assert result["trace"][1]["repaired"] is False
+    assert report["successes"] == 0
+    assert report["successes_repaired"] == 1
+    assert report["repaired_episodes"] == 1
+    assert report["invalid_action_episodes"] == 0
+    assert result["raw_output"].endswith("Двигаюсь к блоку.")
