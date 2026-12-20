@@ -5,8 +5,9 @@
 квантуются до world.step (ACTION_DECIMALS), поэтому каждая траектория
 воспроизводится physical replay'ем — гейтом build_dataset/data_audit.
 
-Назначение: усилить слабые цели (drop/inspect), которые студент pilot-03
-проваливал, не трогая GPU и квоту шлюза.
+Назначение: усилить цели, на которых студент проваливается, не трогая GPU
+и квоту шлюза. Поддерживаемые цели: drop, inspect (pilot-03), energy_transfer
+и lift (pilot-05: зацикливание на inspect вместо consume, фиксация не на entity-a).
 """
 
 from __future__ import annotations
@@ -54,6 +55,29 @@ def _move_toward(perform: Any, transitions: list[TeacherTransition], relative: V
     return False
 
 
+def _act_in_range(
+    objective: str,
+    perform: Any,
+    transitions: list[TeacherTransition],
+    initial: Any,
+    target: Any,
+) -> bool:
+    """Действие в зоне досягаемости; True — цель достигнута, эпизод завершён."""
+    if objective == "inspect":
+        perform(
+            BodyAction("inspect", quantize_vector(target.relative), _TARGET_ID, 0.0)
+        )
+    elif objective == "energy_transfer":
+        perform(
+            BodyAction("consume", quantize_vector(target.relative), _TARGET_ID, 0.0)
+        )
+    else:
+        perform(
+            BodyAction("lift", quantize_vector(target.relative), _TARGET_ID, 1.0)
+        )
+    return goal_succeeded(objective, initial, transitions)
+
+
 def generate_episode(
     objective: str, seed: int, episode_id: str
 ) -> tuple[list[TeacherTransition], str]:
@@ -89,17 +113,10 @@ def generate_episode(
             if not _move_toward(perform, transitions, target.relative):
                 return transitions, "blocked"
             continue
-        if objective == "inspect":
-            perform(
-                BodyAction("inspect", quantize_vector(target.relative), _TARGET_ID, 0.0)
-            )
-            if goal_succeeded(objective, initial, transitions):
-                return transitions, "goal"
-            continue
-        if not holding:
-            perform(BodyAction("lift", quantize_vector(target.relative), _TARGET_ID, 1.0))
-            continue
-        break
+        if _act_in_range(objective, perform, transitions, initial, target):
+            return transitions, "goal"
+        # drop: lift уже выполнен, на следующей итерации сработает ветка drop;
+        # неудавшееся действие просто повторяется на следующем шаге.
     return transitions, "steps_exhausted"
 
 
@@ -117,6 +134,12 @@ def main() -> int:
     parser.add_argument("--per-objective", type=int, default=120)
     parser.add_argument("--objectives", default="drop,inspect")
     parser.add_argument("--seed-base", type=int, default=700000)
+    parser.add_argument(
+        "--index-offset",
+        type=int,
+        default=0,
+        help="смещение счётчика task_id/seed: добавление эпизодов к уже созданному корпусу",
+    )
     parser.add_argument("--alias", default=_ALIAS)
     args = parser.parse_args()
     objectives = [item.strip() for item in args.objectives.split(",") if item.strip()]
@@ -141,9 +164,10 @@ def main() -> int:
     for objective in objectives:
         per_objective = 0
         for index in range(args.per_objective):
-            seed = args.seed_base + counter
+            number = args.index_offset + counter
+            seed = args.seed_base + number
             language = "ru" if index % 2 == 0 else "en"
-            task_id = f"train-v4x-{counter:06d}-{objective}-{language}"
+            task_id = f"train-v4x-{number:06d}-{objective}-{language}"
             episode_id = f"teacher-{task_id}-{args.alias}"
             transitions, outcome = generate_episode(objective, seed, episode_id)
             counter += 1
