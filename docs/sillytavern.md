@@ -50,6 +50,7 @@ Copy-Item data\sillytavern\default\config.yaml data\sillytavern\config.yaml
 | `Локальная - Gemma 4 E4B Unslop` | `http://127.0.0.1:8080/v1` | `gemma4-e4b-unslop` |
 | `Локальная - Tenet Qwen3 8B Unslop` | `http://127.0.0.1:8080/v1` | `tenet-qwen3-8b-unc-unslop` |
 | `Локальная - Qwen3.5 4B Antislop` | `http://127.0.0.1:8080/v1` | `qwen35-4b-antislop` |
+| `Локальная - Qwen3.5 4B Persona 01 (Лея)` | `http://127.0.0.1:8080/v1` | `qwen35-4b-persona-01` |
 
 Ключ LLMflare лежит в секретах SillyTavern (`api_key_custom`, id
 `llmflare-gateway`) — в `data/default-user/secrets.json`, не в репозитории.
@@ -101,6 +102,36 @@ Omega, 16384 у Prism и Gemma 3 4B, 32768 у Qwen 9B и Qwen 4B.
 `openai_max_context` (32k): тогда ST отрезает самые ранние сообщения, а
 памятка, стоящая в начале промпта, остаётся. Поэтому её объём и качество
 важнее, чем длина истории.
+
+## Персонаж Лея (persona-01)
+
+Карточка: `data/sillytavern/data/default-user/characters/Лейя.png`, формат
+chara_card_v3 (спека `ccv3` в tEXt-чанке PNG). Поле `description` — полный
+персона-промпт из `prompts/characters/main.md` (12 220 знаков): ST подставляет
+его в промпт на позиции персонажа, поэтому отдельный системный промпт в
+пресете не нужен. Аватар — временная заглушка (градиент + силуэт + «Л»),
+настоящий арт можно заменить через «Изменить аватар» в UI.
+
+Пресет и connection-профиль создаются штатно:
+
+```powershell
+python scripts\sillytavern\make_preset.py --model qwen35-4b-persona-01 `
+    --name "Локальная - Qwen3.5 4B Persona 01 (Лея)" --ctx 32768 --profile
+```
+
+**Две грабли при ручной сборке PNG-карточки** (проверено на своей шкуре):
+
+1. ST читает только **tEXt**-чанки, iTXt игнорирует. PIL пишет iTXt, если в
+   данных есть не-ASCII, поэтому JSON кодировать в чанк нужно ASCII-безопасно
+   либо писать чанк руками.
+2. Содержимое tEXt-чанка `ccv3`/`chara` ST декодирует как **base64**
+   (`Buffer.from(..., 'base64')`). Сырой JSON в чанке превращается в мусор,
+   `JSON.parse` падает, и карточка отображается пустой (`name: null`) без
+   ошибки в UI. Проверка: `POST /api/characters/get` с `avatar_url` — в ответе
+   должно быть ненулевое `name` и `data.description`.
+
+Скрипт сборки: `Temp/opencode/make_leya_card.py` (вне репозитория; при
+необходимости перенести в `scripts/sillytavern/`).
 
 ## Как добавить пресет новой модели
 

@@ -665,6 +665,31 @@ python scripts\local-llm\serve_local.py --model qwen35-9b-unc --ngl 99 --ctx 163
 Список моделей в `opencode.json` читается при старте OpenCode — после правки
 нужно перезапустить клиент.
 
+## Персона-модель Лея (persona-01)
+
+Локальная модель под персонажа компаньона: база `qwen35-4b-antislop` +
+persona LoRA checkpoint-48, merge r=32, квант Q4_K_M (`qwen35-4b-persona-01.gguf`,
+2.69 GiB). Зрение не своё: LoRA проектор не трогала, поэтому vision берётся из
+общего `qwen35-4b-antislop-mmproj.gguf` (сервер поднимать с `--mmproj`, проектор
+держать в RAM). Контекст 16384, сервисный 32768.
+
+Персона-промпт — `prompts/characters/main.md` (12 220 знаков, ~11.8k токенов):
+он же лежит в карточке SillyTavern в поле `description`.
+
+Замеры и проверка (21.12.2026):
+
+| Проверка | Результат |
+|---|---|
+| прямой запрос в standalone-сервер (`-m ...persona-01.gguf`, порт 8080) | 200 за 0.6 с, реплика в голосе Леи |
+| сквозной запрос SillyTavern → роутер (`st_check.py qwen35-4b-persona-01`) | 1.4 с, 54 tok/s, `model` в ответе корректный |
+| карточка в ST (`POST /api/characters/all`) | видна, `description` 12220 знаков |
+
+**Важно про порт.** Модель может обслуживать либо standalone-`llama-server`
+(alias `qwen35-4b-persona-01`), либо роутер (`llmctl start --router`), который
+грузит её по записи в `scripts/local-llm/models.json`. Одновременно оба не
+встанут: один и тот же порт 8080 и одна VRAM. Перед запуском роутера standalone-
+сервер нужно остановить (`llmctl stop` снимает и осиротевшие процессы).
+
 ## Рекомендация
 
 **Основная локальная модель — Qwen3.5 9B Uncensored (HauhauCS, Q4_K_M,
