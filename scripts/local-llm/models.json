@@ -140,10 +140,12 @@
   {
     "label": "qwen35-4b-persona-01",
     "file": "qwen35-4b-persona-01.gguf",
+    "mmproj": "qwen35-4b-antislop-mmproj",
+    "mmproj_size": 672423040,
     "ngl": 99,
     "ctx": 16384,
     "service_ctx": 32768,
     "size": 2815884192,
-    "note": "Qwen3.5 4B antislop-es + persona LoRA checkpoint-48 (merge r=32), Q4_K_M; text-only — LoRA не трогала зрение, mmproj не включали; голос выжил после квантования (server-ab-01: 7/10 в стиле персоны); персона-промпт ~11.8k токенов"
+    "note": "Qwen3.5 4B antislop-es + persona LoRA checkpoint-48 (merge r=32), Q4_K_M; LoRA не трогала зрение, поэтому vision берётся из общего mmproj базы (сервер поднимать с --mmproj, проектор держать в RAM); голос выжил после квантования (server-ab-01: 7/10 в стиле персоны); персона-промпт ~11.8k токенов"
   }
 ]
