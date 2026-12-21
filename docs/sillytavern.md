@@ -119,7 +119,7 @@ python scripts\sillytavern\make_preset.py --model qwen35-4b-persona-01 `
     --name "Локальная - Qwen3.5 4B Persona 01 (Лея)" --ctx 32768 --profile
 ```
 
-**Две грабли при ручной сборке PNG-карточки** (проверено на своей шкуре):
+**Три грабли при ручной сборке PNG-карточки** (проверено на своей шкуре):
 
 1. ST читает только **tEXt**-чанки, iTXt игнорирует. PIL пишет iTXt, если в
    данных есть не-ASCII, поэтому JSON кодировать в чанк нужно ASCII-безопасно
@@ -129,6 +129,18 @@ python scripts\sillytavern\make_preset.py --model qwen35-4b-persona-01 `
    `JSON.parse` падает, и карточка отображается пустой (`name: null`) без
    ошибки в UI. Проверка: `POST /api/characters/get` с `avatar_url` — в ответе
    должно быть ненулевое `name` и `data.description`.
+3. **`mes_example` ломает Chat Completion API.** Коннектор OpenAI
+   (`public/scripts/openai.js`, `populateDialogueExamples`) вставляет примеры
+   диалога как сообщения `role: "system"` **с именем** (`{{user}}`/`{{char}}`),
+   а squash системных сообщений (`squashSystemMessages`) не сливает сообщения
+   с именем. Шаблоны Qwen3 строгие: любой `system` не на первой позиции —
+   `raise_exception('System message must be at the beginning.')`, и генерация
+   падает с этой ошибкой в UI. Карточки с примерами диалога для Chat Completion
+   держать без `mes_example` (или отключать промпт `Dialogue Examples` в
+   порядке промптов пресета). Примеры работают только в Text Completion.
+   После правки карточки на сервере вкладка браузера должна быть перезагружена
+   (F5): клиент держит данные персонажа в памяти до перезагрузки чата, и без
+   этого продолжит слать старый вариант промпта с теми же примерами.
 
 Скрипт сборки: `Temp/opencode/make_leya_card.py` (вне репозитория; при
 необходимости перенести в `scripts/sillytavern/`).
