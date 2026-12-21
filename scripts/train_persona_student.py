@@ -23,6 +23,8 @@ from typing import Any
 # Fragmentation-killer для Windows: без него аллокатор рвёт крупные блоки
 # линейного внимания и OOM приходит раньше, чем заканчивается память
 # (то же требование, что у embodiment-трека на RTX 4060).
+# garbage_collection_threshold пробовали (0.8 и 0.5): stale-блоки под
+# expandable_segments не освобождаются (770 -> 797 МиБ), эффекта нет — убрали.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from companion.persona.int8_embeddings import apply_int8_embeddings
@@ -185,6 +187,7 @@ def _run_probe(
         learning_rate=settings.learning_rate,
         max_grad_norm=settings.max_grad_norm,
         amp=settings.amp,
+        optimizer_8bit=settings.optimizer_8bit,
     )
     measured.update(
         {

@@ -159,6 +159,13 @@ class PersonaTrainSettings:
     # bfloat16 (fp16-автоказ без GradScaler — риск underflow). Локальная RTX
     # 4060: true; Colab T4 (16 ГиБ) не нужно.
     amp: bool = False
+    # 8-bit AdamW (bitsandbytes PagedAdamW8bit): состояния AdamW 340 -> ~85 МиБ,
+    # а при OOM страницы состояний уходят в системную RAM вместо падения
+    # процесса. На 8 ГиБ это единственный рычаг, переживающий фрагментацию
+    # аллокатора (stale-блоки не освобождаются ни garbage_collection_threshold,
+    # ни empty_cache). Нумерика: int8-моменты — стандарт QLoRA-экосистемы.
+    # Локальная RTX 4060: true; Colab T4 (16 ГиБ): false (обычный AdamW).
+    optimizer_8bit: bool = False
 
 
 def load_persona_settings(path: Path) -> PersonaTrainSettings:
@@ -206,6 +213,31 @@ def load_persona_settings(path: Path) -> PersonaTrainSettings:
             "рискует underflow градиентов"
         )
     return settings
+
+
+def _build_optimizer(
+    parameters: Any,
+    lr: float,
+    weight_decay: float,
+    optimizer_8bit: bool,
+) -> Any:
+    """AdamW или PagedAdamW8bit по флагу optimizer_8bit.
+
+    PagedAdamW8bit (bitsandbytes) держит состояния в int8 (~85 МиБ на 42.5M
+    параметров против ~340 МиБ у fp32 AdamW) и при OOM страницует их в системную
+    RAM вместо падения обучения. На 8 ГиБ это переживает фрагментацию аллокатора:
+    stale-блоки не освобождаются ни garbage_collection_threshold, ни empty_cache,
+    и paged-оптимизатор не требует от аллокатора непрерывных блоков.
+    """
+    import torch
+
+    if not optimizer_8bit:
+        return torch.optim.AdamW(
+            parameters, lr=lr, weight_decay=weight_decay
+        )
+    from bitsandbytes.optim import PagedAdamW8bit
+
+    return PagedAdamW8bit(parameters, lr=lr, weight_decay=weight_decay)
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -470,7 +502,7 @@ class PersonaTrainer:
             )
             self.model.enable_input_require_grads()
         self.model.config.use_cache = False
-        self.optimizer = torch.optim.AdamW(
+        self.optimizer = _build_optimizer(
             (
                 parameter
                 for parameter in self.model.parameters()
@@ -478,6 +510,7 @@ class PersonaTrainer:
             ),
             lr=settings.learning_rate,
             weight_decay=settings.weight_decay,
+            optimizer_8bit=settings.optimizer_8bit,
         )
         self.scheduler = get_cosine_schedule_with_warmup(
             self.optimizer, settings.warmup_steps, settings.max_steps
@@ -637,6 +670,19 @@ class PersonaTrainer:
             raise ValueError("checkpoint находится в середине gradient accumulation")
 
     def _record_step(self, loss_value: float) -> None:
+        # Прогресс в stdout по шагам: execute длится часы, лог должен быть
+        # мониторим (flush — буферизация при перенаправлении в файл).
+        print(
+            json.dumps(
+                {
+                    "step": self.state.step,
+                    "loss": round(loss_value, 4),
+                    "micro_global": self.state.micro_global,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
         self.state.history.append(
             {
                 "kind": "train",
@@ -719,6 +765,7 @@ def persona_memory_probe(
     learning_rate: float = 0.0001,
     max_grad_norm: float = 1.0,
     amp: bool = False,
+    optimizer_8bit: bool = False,
 ) -> dict[str, Any]:
     """forward+backward с замером пика памяти; с include_optimizer — шаг AdamW.
 
@@ -755,6 +802,7 @@ def persona_memory_probe(
         "loss_finite": loss_finite,
         "device": str(tensors["input_ids"].device),
         "amp": use_amp,
+        "optimizer_8bit": optimizer_8bit,
         "peak_allocated_gib": None,
         "peak_reserved_gib": None,
         "weights_changed": False,
@@ -771,8 +819,32 @@ def persona_memory_probe(
             if tensor.requires_grad
         }
         torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
-        optimizer = torch.optim.AdamW(trainable, lr=learning_rate)
+        optimizer = _build_optimizer(
+            trainable,
+            lr=learning_rate,
+            weight_decay=0.0,
+            optimizer_8bit=optimizer_8bit,
+        )
         optimizer.step()
+        # Устойчивое состояние: все микрошаги обучения после первого живут с
+        # уже выделенными состояниями оптимизатора (AdamW fp32 ~340 МиБ или
+        # PagedAdamW8bit ~85 МиБ на 42.5M параметров). Одноцикловый probe в
+        # чистом процессе этот пик недосчитывает — execute 21.12.2026 упал при
+        # reserved 6.69/6.80 + запрос 208 МиБ, хотя probe показал 6.06. Второй
+        # forward+backward с живыми состояниями измеряет настоящий пик training.
+        optimizer.zero_grad(set_to_none=True)
+        if use_amp:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                outputs_steady = model(**tensors)
+                loss_steady = outputs_steady.loss
+        else:
+            outputs_steady = model(**tensors)
+            loss_steady = outputs_steady.loss
+        loss_steady_finite = bool(torch.isfinite(loss_steady))
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        loss_steady.backward()
+        optimizer.zero_grad(set_to_none=True)
         named = dict(model.named_parameters())
         changed = any(
             not torch.equal(named[name].detach().cpu(), saved)
@@ -789,7 +861,11 @@ def persona_memory_probe(
         )
         result["weights_changed"] = changed
         result["weights_restored"] = restored
-        result["ok"] = loss_finite and changed and restored
+        result["steady_state_loss"] = float(loss_steady.detach().cpu())
+        result["steady_state_loss_finite"] = loss_steady_finite
+        result["ok"] = (
+            loss_finite and loss_steady_finite and changed and restored
+        )
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         result["peak_allocated_gib"] = round(

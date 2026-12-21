@@ -184,6 +184,16 @@ def test_load_persona_settings_rejects_amp_float16(tmp_path: Path) -> None:
         load_persona_settings(path)
 
 
+def test_load_persona_settings_optimizer_8bit_default(tmp_path: Path) -> None:
+    settings = load_persona_settings(_write_config(tmp_path, {"training": {}}))
+    assert settings.optimizer_8bit is False
+
+
+def test_load_persona_settings_optimizer_8bit_true(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, {"training": {"optimizer_8bit": True}})
+    assert load_persona_settings(path).optimizer_8bit is True
+
+
 def test_resolve_compute_dtype() -> None:
     import torch
 
