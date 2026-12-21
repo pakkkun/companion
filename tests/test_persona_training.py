@@ -166,6 +166,24 @@ def test_load_persona_settings_rejects_bad_compute_dtype(tmp_path: Path) -> None
         load_persona_settings(path)
 
 
+def test_load_persona_settings_amp_default(tmp_path: Path) -> None:
+    settings = load_persona_settings(_write_config(tmp_path, {"training": {}}))
+    assert settings.amp is False
+
+
+def test_load_persona_settings_amp_true(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, {"training": {"amp": True}})
+    assert load_persona_settings(path).amp is True
+
+
+def test_load_persona_settings_rejects_amp_float16(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path, {"training": {"amp": True, "compute_dtype": "float16"}}
+    )
+    with pytest.raises(ValueError, match="bfloat16"):
+        load_persona_settings(path)
+
+
 def test_resolve_compute_dtype() -> None:
     import torch
 

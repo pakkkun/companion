@@ -62,6 +62,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="int8-квантование эмбеддингов (обязательно, если обучение шло с int8_embeddings: true)",
     )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="autocast bf16 при генерации (обязательно, если обучение шло с amp: true — нумерика должна совпадать)",
+    )
     return parser
 
 
@@ -130,7 +135,10 @@ def _generate(
     max_new_tokens: int,
     temperature: float,
     top_p: float,
+    amp: bool = False,
 ) -> str:
+    import contextlib
+
     import torch
 
     inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt").to(model.device)
@@ -144,7 +152,14 @@ def _generate(
         )
     else:
         generate_kwargs["do_sample"] = False
-    with torch.inference_mode():
+    # AMP при генерации — только если обучение шло с autocast: нумерика eval
+    # должна совпадать с training (те же bf16-ядра для дельты LoRA).
+    autocast_context = (
+        torch.autocast("cuda", dtype=torch.bfloat16)
+        if amp and torch.cuda.is_available()
+        else contextlib.nullcontext()
+    )
+    with torch.inference_mode(), autocast_context:
         generated = model.generate(**inputs, **generate_kwargs)
     new_tokens = generated[0, inputs["input_ids"].shape[1] :]
     return tokenizer.decode(new_tokens, skip_special_tokens=True)
@@ -187,6 +202,7 @@ def main() -> int:
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
             top_p=args.top_p,
+            amp=args.amp,
         )
         results.append(
             {
@@ -220,6 +236,7 @@ def main() -> int:
         "dataset_sha256": manifest["dataset_sha256"],
         "split": args.split,
         "int8_embeddings": args.int8_embeddings,
+        "amp": args.amp,
         "sampling": {
             "temperature": args.temperature,
             "top_p": args.top_p,

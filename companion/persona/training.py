@@ -150,6 +150,15 @@ class PersonaTrainSettings:
     # Пер-рядочный int8 экономит ~0.59 ГиБ; эмбеддинги заморожены — ошибка ниже
     # шума 4-bit NF4. Локальная RTX 4060 (8 ГиБ): true; Colab T4 (16 ГиБ) не нужно.
     int8_embeddings: bool = False
+    # AMP (torch.autocast bf16) на forward/backward. peft держит LoRA-адаптеры
+    # в fp32 и кастует входы matmul'ов в fp32 (_cast_input_dtype): при backward
+    # (пересчёт слоёв с checkpointing) live-сет вырастает на ~3 ГиБ сверх модели
+    # и не влезает в 8 ГиБ. autocast переводит вычисления дельты LoRA в bf16-
+    # ядра; fp32 master-веса и состояния AdamW сохраняются, а дельта всё равно
+    # округляется до bf16 при сложении с выходом базы. Требует compute_dtype
+    # bfloat16 (fp16-автоказ без GradScaler — риск underflow). Локальная RTX
+    # 4060: true; Colab T4 (16 ГиБ) не нужно.
+    amp: bool = False
 
 
 def load_persona_settings(path: Path) -> PersonaTrainSettings:
@@ -190,6 +199,11 @@ def load_persona_settings(path: Path) -> PersonaTrainSettings:
         raise ValueError(
             f"compute_dtype должен быть одним из {COMPUTE_DTYPES}: "
             f"{settings.compute_dtype!r}"
+        )
+    if settings.amp and settings.compute_dtype != "bfloat16":
+        raise ValueError(
+            "amp требует compute_dtype: bfloat16 — fp16-автоказ без GradScaler "
+            "рискует underflow градиентов"
         )
     return settings
 
@@ -484,11 +498,17 @@ class PersonaTrainer:
         return {"input_ids": input_ids, "labels": labels}
 
     def _loss(self, prepared: dict[str, Any]) -> Any:
+        import torch
+
         tensors = self._batch_tensors(prepared)
         # logits_to_keep: lm_head считается только для последних N позиций
         # (иначе 12k × 248k словаря = ~6 ГБ на forward); labels уже срезаны
         # под N в prepare_persona_batch.
         tensors["logits_to_keep"] = prepared["logits_to_keep"]
+        if self.settings.amp and self.device.type == "cuda":
+            # AMP: bf16-ядра для вычислений дельты LoRA (см. PersonaTrainSettings.amp).
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return self.model(**tensors).loss
         return self.model(**tensors).loss
 
     def _loader(self, epoch: int) -> Iterator[dict[str, Any]]:
@@ -659,6 +679,11 @@ class PersonaTrainer:
                         f"(compute_dtype={self.settings.compute_dtype}): "
                         "возможен fp16 underflow/overflow"
                     )
+                # Страховка от фрагментации — см. persona_memory_probe: без
+                # empty_cache пиковый запрос backward не находит непрерывный
+                # блок внутри фрагментированных cached-сегментов.
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 loss.backward()
                 self.state.micro_global += 1
                 if self.state.micro_global % self.settings.gradient_accumulation:
@@ -693,12 +718,14 @@ def persona_memory_probe(
     include_optimizer: bool = False,
     learning_rate: float = 0.0001,
     max_grad_norm: float = 1.0,
+    amp: bool = False,
 ) -> dict[str, Any]:
     """forward+backward с замером пика памяти; с include_optimizer — шаг AdamW.
 
     Шаг проверяется по изменению весов адаптеров и полностью откатывается по
     CPU-бэкапу: probe не должен оставлять модель в изменённом состоянии
-    (принцип embodiment-трека).
+    (принцип embodiment-трека). amp повторяет режим обучения (autocast bf16),
+    чтобы пик памяти соответствовал training, а не fp32-пути peft.
     """
     import torch
 
@@ -706,15 +733,28 @@ def persona_memory_probe(
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
     model.train()
-    outputs = model(**tensors)
-    loss = outputs.loss
+    use_amp = amp and torch.cuda.is_available()
+    if use_amp:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            outputs = model(**tensors)
+            loss = outputs.loss
+    else:
+        outputs = model(**tensors)
+        loss = outputs.loss
     loss_finite = bool(torch.isfinite(loss))
+    # Страховка от фрагментации: forward оставляет сотни МиБ неиспользованных
+    # cached-блоков; пиковый запрос backward (~414 МиБ fp32-активаций) может не
+    # найти непрерывный блок внутри фрагментированного reserved. empty_cache
+    # освобождает их — на нумерику обучения не влияет.
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     loss.backward()
     result: dict[str, Any] = {
         "ok": loss_finite,
         "loss": float(loss.detach().cpu()),
         "loss_finite": loss_finite,
         "device": str(tensors["input_ids"].device),
+        "amp": use_amp,
         "peak_allocated_gib": None,
         "peak_reserved_gib": None,
         "weights_changed": False,

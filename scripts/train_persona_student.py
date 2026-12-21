@@ -184,6 +184,7 @@ def _run_probe(
         include_optimizer=args.optimizer_probe,
         learning_rate=settings.learning_rate,
         max_grad_norm=settings.max_grad_norm,
+        amp=settings.amp,
     )
     measured.update(
         {
