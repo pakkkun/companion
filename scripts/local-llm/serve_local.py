@@ -67,6 +67,12 @@ def main() -> None:
         "cache and roughly doubles the context that fits in VRAM",
     )
     parser.add_argument(
+        "--chat-template-kwargs",
+        default="",
+        help='JSON with default chat template params for every request, e.g. '
+        '\'{"enable_thinking": false}\'; a request may still override them',
+    )
+    parser.add_argument(
         "--router",
         action="store_true",
         help="run in router mode: serve every model from --models-dir and load the "
@@ -163,6 +169,8 @@ def main() -> None:
         command += ["--sleep-idle-seconds", str(args.sleep_idle)]
     if args.kv_type:
         command += ["-ctk", args.kv_type, "-ctv", args.kv_type]
+    if args.chat_template_kwargs:
+        command += ["--chat-template-kwargs", args.chat_template_kwargs]
 
     return run(command, args.host, args.port)
 
