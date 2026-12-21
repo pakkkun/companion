@@ -145,6 +145,11 @@ class PersonaTrainSettings:
     # Precision 4-bit compute и весов модели: bfloat16 (локальная RTX, Ampere+)
     # или float16 (Colab T4 — Turing не поддерживает bf16).
     compute_dtype: str = "bfloat16"
+    # int8-квантование эмбеддингов (companion/persona/int8_embeddings.py): tied
+    # nn.Embedding не покрывается bnb 4-bit и живёт в bf16 (~1.18 ГиБ для Qwen3.5).
+    # Пер-рядочный int8 экономит ~0.59 ГиБ; эмбеддинги заморожены — ошибка ниже
+    # шума 4-bit NF4. Локальная RTX 4060 (8 ГиБ): true; Colab T4 (16 ГиБ) не нужно.
+    int8_embeddings: bool = False
 
 
 def load_persona_settings(path: Path) -> PersonaTrainSettings:

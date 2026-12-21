@@ -25,6 +25,7 @@ from typing import Any
 # (то же требование, что у embodiment-трека на RTX 4060).
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+from companion.persona.int8_embeddings import apply_int8_embeddings
 from companion.persona.training import (
     LORA_TARGET_PATTERN,
     PersonaTrainer,
@@ -111,6 +112,14 @@ def _build_model(
         device_map="auto",
         local_files_only=True,
     )
+    if settings.int8_embeddings:
+        # int8-эмбеддинги: последний крупный bf16-блок VRAM (tied nn.Embedding
+        # не покрыт bnb 4-bit). Замена tied-пары — см. companion/persona/int8_embeddings.py.
+        print(
+            json.dumps(
+                {"int8_embeddings": apply_int8_embeddings(base_model)}, ensure_ascii=False
+            )
+        )
     if resume is not None:
         # Checkpoint хранит только адаптер; база перечитывается заново.
         model = PeftModel.from_pretrained(base_model, resume)

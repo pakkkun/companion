@@ -24,6 +24,7 @@ from typing import Any
 # внимание Qwen3.5 на Windows рвёт блоки без expandable_segments.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+from companion.persona.int8_embeddings import apply_int8_embeddings
 from companion.persona.training import (
     enable_efficient_gqa_fallback,
     free_vision_tower,
@@ -56,6 +57,11 @@ def _parser() -> argparse.ArgumentParser:
         choices=["bfloat16", "float16"],
         help="precision весов/4-bit compute; float16 для Colab T4 (Turing без bf16)",
     )
+    parser.add_argument(
+        "--int8-embeddings",
+        action="store_true",
+        help="int8-квантование эмбеддингов (обязательно, если обучение шло с int8_embeddings: true)",
+    )
     return parser
 
 
@@ -73,7 +79,9 @@ def _resolve_adapter(adapter: Path) -> Path:
     raise FileNotFoundError(f"не найден adapter_config.json в {adapter}")
 
 
-def _load_model(base: Path, adapter_dir: Path, compute_dtype: Any) -> tuple[Any, Any]:
+def _load_model(
+    base: Path, adapter_dir: Path, compute_dtype: Any, *, int8_embeddings: bool = False
+) -> tuple[Any, Any]:
     from peft import PeftModel
     from transformers import AutoTokenizer, BitsAndBytesConfig, Qwen3_5ForConditionalGeneration
 
@@ -91,6 +99,10 @@ def _load_model(base: Path, adapter_dir: Path, compute_dtype: Any) -> tuple[Any,
         device_map="auto",
         local_files_only=True,
     )
+    if int8_embeddings:
+        # Нумерика evaluation должна совпадать с обучением: адаптер обучался
+        # поверх int8-эмбеддингов — и оцениваем поверх тех же.
+        apply_int8_embeddings(base_model)
     model = PeftModel.from_pretrained(base_model, adapter_dir)
     model.eval()
     return model, tokenizer
@@ -159,7 +171,9 @@ def main() -> int:
     base_sha256 = persona_base_sha256(args.base)
 
     compute_dtype = resolve_compute_dtype(args.dtype)
-    model, tokenizer = _load_model(args.base, adapter_dir, compute_dtype)
+    model, tokenizer = _load_model(
+        args.base, adapter_dir, compute_dtype, int8_embeddings=args.int8_embeddings
+    )
     # Text-only генерация: зрение не используется, а стоит VRAM.
     free_vision_tower(model)
     results: list[dict[str, Any]] = []
@@ -205,6 +219,7 @@ def main() -> int:
         "adapter": str(adapter_dir),
         "dataset_sha256": manifest["dataset_sha256"],
         "split": args.split,
+        "int8_embeddings": args.int8_embeddings,
         "sampling": {
             "temperature": args.temperature,
             "top_p": args.top_p,
