@@ -1,0 +1,17 @@
+# Конфигурация lea-app. Пути абсолютные (машина одна, роуминга нет).
+
+port = 8080
+profile = "long"          # fast (24K ctx) | long (32K ctx)
+startup_timeout_secs = 240
+temperature = 0.7
+max_tokens = 2048
+max_tool_rounds = 6
+
+bat_fast = "C:\\Users\\zer0puck\\models\\qwen4-35b-abliterated-gsq-rco\\start-fast.bat"
+bat_long = "C:\\Users\\zer0puck\\models\\qwen4-35b-abliterated-gsq-rco\\start-long.bat"
+persona_path = "C:\\Users\\zer0puck\\.config\\opencode\\agents\\lea.md"
+
+# Песочница файловых инструментов: вне этих корней read_file/list_dir запрещены.
+allowed_roots = [
+  "C:\\Users\\zer0puck\\Documents\\companion",
+]
