@@ -44,6 +44,10 @@ chats_dir = "chats"
 memory_dir = "memory"
 memory_inject_limit = 4
 
+# Резервные копии чатов и памяти при запуске приложения.
+backups_dir = "backups"
+backups_keep = 10
+
 # Контекст: большой вывод инструментов сохраняется в logs/lea-app/tool-results/
 # и в контекст уходит только начало+конец; резерв под ответ при автосжатии.
 tool_output_max_chars = 3000

@@ -622,8 +622,78 @@ impl LeaApp {
             });
     }
 
-    /// Модальные окна: переименование чата и подтверждение удаления.
+    /// Модальные окна: переименование чата, подтверждение удаления и опасных действий.
     pub fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        // Окно подтверждения опасного инструмента от агента.
+        if self.pending_confirm.is_none() {
+            if let Some(req) = self.confirm_bridge.pop() {
+                self.pending_confirm = Some(req);
+            }
+        }
+        if let Some(req) = self.pending_confirm.as_ref() {
+            let desc = req.description.clone();
+            let mut answer: Option<bool> = None;
+            let mut stop = false;
+            egui::Window::new("Подтвердить действие?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(500.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(desc).monospace().size(12.5).color(TEXT))
+                            .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Разрешить")
+                                        .strong()
+                                        .color(Color32::from_rgb(0x1a, 0x10, 0x18)),
+                                )
+                                .fill(ACCENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            answer = Some(true);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Отклонить").strong().color(RED))
+                                    .fill(RED_SOFT)
+                                    .stroke(Stroke::new(1.0, RED))
+                                    .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            answer = Some(false);
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("Стоп").color(DIM)).frame(false))
+                            .on_hover_text("Остановить генерацию и отклонить действие")
+                            .clicked()
+                        {
+                            stop = true;
+                            answer = Some(false);
+                        }
+                    });
+                });
+            if stop {
+                self.stop_generation();
+            }
+            if let Some(a) = answer {
+                if let Some(req) = self.pending_confirm.take() {
+                    if let Some(tx) = req.reply {
+                        let _ = tx.send(a);
+                    }
+                }
+            }
+        }
+
         if let Some((_, title)) = &mut self.renaming_chat {
             let mut save = false;
             let mut cancel = false;
@@ -855,24 +925,37 @@ impl LeaApp {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if !self.busy
-                            && self
-                                .chat
-                                .iter()
-                                .any(|c| matches!(c, ChatItem::User(_)))
-                            && ui
+                        let has_user = self
+                            .chat
+                            .iter()
+                            .any(|c| matches!(c, ChatItem::User(_)));
+                        if !self.busy && has_user {
+                            if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("↻ Перегенерировать")
-                                            .size(11.0)
-                                            .color(DIM),
+                                        RichText::new("↻ Перегенерировать").size(11.0).color(DIM),
                                     )
                                     .frame(false),
                                 )
                                 .on_hover_text("Убрать последний ответ и ответить заново")
                                 .clicked()
-                        {
-                            self.regenerate_last();
+                            {
+                                self.regenerate_last();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("✎ Изменить").size(11.0).color(DIM),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(
+                                    "Вернуть последнее сообщение в поле ввода для правки",
+                                )
+                                .clicked()
+                            {
+                                self.edit_last_message();
+                            }
                         }
                         ui.label(
                             RichText::new("Enter — отправить · Shift+Enter — новая строка")

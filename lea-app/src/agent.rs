@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
+use crate::confirm::ConfirmBridge;
 use crate::emotion::{EmotionState, EmotionStore};
 use crate::provider::{self, ChatMessage, ChatParams, Delta, Usage};
-use crate::tools::ToolRegistry;
+use crate::tools::{ToolOutput, ToolRegistry};
 
 /// События агента для UI.
 #[derive(Debug, Clone)]
@@ -39,6 +40,8 @@ pub enum AgentEvent {
     Compacted { before_messages: usize, after_messages: usize, summary: String },
     /// Эмоциональное состояние обновлено отдельным LLM-раундом оценки.
     Emotion(EmotionState),
+    /// Модель предложила короткий заголовок чата.
+    Title { chat_id: String, title: String },
     /// Пояснение для пользователя (не ошибка).
     Note(String),
     /// Финальная история (включая tool-сообщения этого хода) — GUI заменяет ею свою.
@@ -62,6 +65,8 @@ pub struct Agent {
     /// Эмоциональное состояние (read-only для основной модели).
     emotion: Arc<std::sync::Mutex<EmotionState>>,
     emotion_store: EmotionStore,
+    /// Мост подтверждений опасных инструментов.
+    confirm: ConfirmBridge,
 }
 
 impl Agent {
@@ -82,7 +87,13 @@ impl Agent {
             last_prompt_tokens: Arc::new(AtomicU32::new(0)),
             emotion: Arc::new(std::sync::Mutex::new(emotion)),
             emotion_store,
+            confirm: ConfirmBridge::new(),
         }
+    }
+
+    /// Мост подтверждений для UI (в GUI включается, в headless отклоняет всё).
+    pub fn confirm_bridge(&self) -> ConfirmBridge {
+        self.confirm.clone()
     }
 
     /// Текущее эмоциональное состояние (для UI и промпта).
@@ -297,6 +308,220 @@ impl Agent {
             *guard = next.clone();
         }
         let _ = events.send(AgentEvent::Emotion(next));
+    }
+
+    /// Короткий фоновый запрос: придумать заголовок чата по первой реплике.
+    pub async fn suggest_title(
+        &self,
+        history: Vec<ChatMessage>,
+        chat_id: String,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let Some(first_user) = history
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.text().to_string())
+        else {
+            return;
+        };
+        let snippet: String = first_user.chars().take(600).collect();
+        let messages = vec![
+            ChatMessage::system(
+                "Придумай короткий заголовок для чата (2–4 слова, по-русски, без кавычек, точки и markdown). Отрази суть первой реплики. Верни только заголовок, ничего больше.",
+            ),
+            ChatMessage::user(format!("Первая реплика пользователя: {}", snippet)),
+        ];
+        let params = ChatParams {
+            temperature: 0.3,
+            max_tokens: 32,
+            top_p: self.cfg.top_p,
+            top_k: self.cfg.top_k,
+            min_p: self.cfg.min_p,
+            repeat_penalty: 1.0,
+        };
+        let Ok(out) = provider::chat_stream(
+            &self.client,
+            &self.cfg,
+            &messages,
+            None,
+            params,
+            None,
+            |_| {},
+        )
+        .await
+        else {
+            return;
+        };
+        let Some(raw) = out.message.content else { return };
+        let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let title: String = line
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == '«' || c == '»' || c.is_whitespace())
+            .trim_end_matches('.')
+            .chars()
+            .take(40)
+            .collect();
+        if !title.is_empty() {
+            let _ = events.send(AgentEvent::Title { chat_id, title });
+        }
+    }
+
+    /// Описание опасного действия для окна подтверждения.
+    fn describe_dangerous(&self, name: &str, args: &serde_json::Value) -> String {
+        match name {
+            "run_command" => format!(
+                "Выполнить команду в PowerShell:\n\n{}\n\nРабочая папка: {}",
+                args["command"].as_str().unwrap_or(""),
+                self.tools.base_dir().display()
+            ),
+            "delete_path" => format!(
+                "Переместить в корзину приложения (logs/lea-app/trash):\n\n{}",
+                args["path"].as_str().unwrap_or("")
+            ),
+            "move_path" => format!(
+                "Переместить / переименовать:\n\n{}  →  {}",
+                args["from"].as_str().unwrap_or(""),
+                args["to"].as_str().unwrap_or("")
+            ),
+            _ => format!("Выполнить действие «{}»?", name),
+        }
+    }
+
+    /// Выполнение опасных инструментов после подтверждения пользователя.
+    async fn execute_dangerous(&self, name: &str, args: &serde_json::Value) -> ToolOutput {
+        fn err(msg: impl Into<String>) -> ToolOutput {
+            ToolOutput { text: msg.into(), is_error: true, exit_code: None }
+        }
+        match name {
+            "run_command" => {
+                let Some(command) = args["command"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    return err("аргумент 'command' обязателен");
+                };
+                let timeout = args["timeout_secs"]
+                    .as_u64()
+                    .unwrap_or(60)
+                    .clamp(1, 300);
+                let mut cmd = tokio::process::Command::new("powershell");
+                cmd.args(["-NoProfile", "-Command", command])
+                    .current_dir(self.tools.base_dir())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(windows)]
+                {
+                    cmd.creation_flags(0x08000000);
+                }
+                let child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => return err(format!("не удалось запустить PowerShell: {}", e)),
+                };
+                match tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await {
+                    Ok(Ok(output)) => {
+                        let code = output.status.code().unwrap_or(-1);
+                        let mut text = String::new();
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        if !stdout.trim().is_empty() {
+                            text.push_str(stdout.trim_end());
+                        }
+                        if !stderr.trim().is_empty() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str("[stderr]\n");
+                            text.push_str(stderr.trim_end());
+                        }
+                        let mut text: String = text.chars().take(100_000).collect();
+                        if text.is_empty() {
+                            text.push_str("(команда выполнена без вывода)");
+                        }
+                        ToolOutput {
+                            text: format!("код выхода {}\n{}", code, text),
+                            is_error: code != 0,
+                            exit_code: Some(code),
+                        }
+                    }
+                    Ok(Err(e)) => err(format!("ошибка выполнения команды: {}", e)),
+                    Err(_) => err(format!("команда не завершилась за {} с", timeout)),
+                }
+            }
+            "delete_path" => {
+                let Some(path) = args["path"].as_str() else {
+                    return err("аргумент 'path' обязателен");
+                };
+                let resolved = match self.tools.resolve_existing_arg(path) {
+                    Ok(p) => p,
+                    Err(e) => return err(e),
+                };
+                let base = self
+                    .tools
+                    .base_dir()
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.tools.base_dir().to_path_buf());
+                if resolved == base {
+                    return err("нельзя удалить корень проекта");
+                }
+                let trash = self.cfg.log_dir.join("trash");
+                if let Err(e) = std::fs::create_dir_all(&trash) {
+                    return err(format!("не удалось создать корзину: {}", e));
+                }
+                let name = resolved
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "item".into());
+                let millis = crate::emotion::now_millis();
+                let dest = trash.join(format!("{}_{}", millis, name));
+                match std::fs::rename(&resolved, &dest) {
+                    Ok(()) => ToolOutput {
+                        text: format!(
+                            "перемещено в корзину приложения: {} → {}",
+                            self.tools.display_path_for(&resolved),
+                            dest.display()
+                        ),
+                        is_error: false,
+                        exit_code: None,
+                    },
+                    Err(e) => err(format!("не удалось убрать {}: {}", resolved.display(), e)),
+                }
+            }
+            "move_path" => {
+                let (Some(from), Some(to)) = (args["from"].as_str(), args["to"].as_str()) else {
+                    return err("нужны аргументы 'from' и 'to'");
+                };
+                let from_path = match self.tools.resolve_existing_arg(from) {
+                    Ok(p) => p,
+                    Err(e) => return err(e),
+                };
+                let to_path = match self.tools.resolve_new_arg(to) {
+                    Ok(p) => p,
+                    Err(e) => return err(e),
+                };
+                if from_path == to_path {
+                    return err("источник и цель совпадают");
+                }
+                if to_path.exists() {
+                    return err(format!("цель уже существует: {}", to_path.display()));
+                }
+                match std::fs::rename(&from_path, &to_path) {
+                    Ok(()) => ToolOutput {
+                        text: format!(
+                            "перемещено: {} → {}",
+                            self.tools.display_path_for(&from_path),
+                            self.tools.display_path_for(&to_path)
+                        ),
+                        is_error: false,
+                        exit_code: None,
+                    },
+                    Err(e) => err(format!(
+                        "не удалось переместить {} → {}: {}",
+                        from_path.display(),
+                        to_path.display(),
+                        e
+                    )),
+                }
+            }
+            _ => err(format!("опасный инструмент '{}' не реализован", name)),
+        }
     }
 
     /// Полный ход агента: стримит ответ, исполняет вызовы инструментов,
@@ -592,7 +817,20 @@ impl Agent {
                 } else {
                     let args: serde_json::Value =
                         serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
-                    self.tools.execute(&name, &args)
+                    if crate::tools::needs_confirmation(&name) {
+                        let desc = self.describe_dangerous(&name, &args);
+                        if self.confirm.ask(desc).await {
+                            self.execute_dangerous(&name, &args).await
+                        } else {
+                            crate::tools::ToolOutput {
+                                text: "действие отклонено пользователем".into(),
+                                is_error: true,
+                                exit_code: None,
+                            }
+                        }
+                    } else {
+                        self.tools.execute(&name, &args)
+                    }
                 };
                 // Большой вывод сохраняем в файл, а в контекст отдаём голову+хвост.
                 let out_text = self.compress_tool_output(&name, out.text);

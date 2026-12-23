@@ -96,6 +96,12 @@ pub struct AppConfig {
     /// Сколько записей долговременной памяти автоматически подмешивать в контекст.
     #[serde(default = "default_memory_inject_limit")]
     pub memory_inject_limit: usize,
+    /// Каталог резервных копий чатов и памяти (относительно корня репозитория).
+    #[serde(default = "default_backups_dir")]
+    pub backups_dir: PathBuf,
+    /// Сколько последних резервных копий хранить.
+    #[serde(default = "default_backups_keep")]
+    pub backups_keep: usize,
 }
 
 fn default_startup_timeout() -> u64 {
@@ -158,6 +164,12 @@ fn default_context_reserve_tokens() -> u32 {
 fn default_memory_inject_limit() -> usize {
     4
 }
+fn default_backups_dir() -> PathBuf {
+    PathBuf::from("backups")
+}
+fn default_backups_keep() -> usize {
+    10
+}
 
 impl AppConfig {
     /// Загружает config.toml: сначала рядом с исполняемым файлом,
@@ -186,6 +198,9 @@ impl AppConfig {
                 }
                 if cfg.memory_dir.is_relative() {
                     cfg.memory_dir = repo_root().join(&cfg.memory_dir);
+                }
+                if cfg.backups_dir.is_relative() {
+                    cfg.backups_dir = repo_root().join(&cfg.backups_dir);
                 }
                 return Ok(cfg);
             }

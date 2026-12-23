@@ -51,10 +51,22 @@ const EAGER_TOOLS: &[&str] = &[
 
 /// Инструменты, которые подгружаются через load_tool: меняют файлы/план
 /// и используются реже; их гайд не тратит контекст, пока не понадобился.
-const DYNAMIC_TOOLS: &[&str] = &["write_file", "edit_file", "update_plan"];
+const DYNAMIC_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "update_plan",
+    "run_command",
+    "delete_path",
+    "move_path",
+];
 
 pub fn is_eager_tool(name: &str) -> bool {
     EAGER_TOOLS.contains(&name)
+}
+
+/// Опасные инструменты: выполняются только после подтверждения в UI.
+pub fn needs_confirmation(name: &str) -> bool {
+    matches!(name, "run_command" | "delete_path" | "move_path")
 }
 
 /// Краткие пояснения к инструментам для панели «Сервер» в приложении.
@@ -103,6 +115,18 @@ pub fn catalog() -> Vec<(&'static str, &'static str)> {
         (
             "update_plan",
             "Обновить план текущей задачи (шаги и статусы). План хранится отдельно от истории, показывается тебе в каждом запросе и не теряется при сжатии контекста.",
+        ),
+        (
+            "run_command",
+            "Выполнить команду в PowerShell в папке проекта. Всегда требует подтверждения пользователя в окне приложения.",
+        ),
+        (
+            "delete_path",
+            "Убрать файл или папку в корзину приложения (logs/lea-app/trash, можно вернуть). Требует подтверждения пользователя.",
+        ),
+        (
+            "move_path",
+            "Переместить или переименовать файл/папку внутри разрешённой папки. Требует подтверждения пользователя.",
         ),
     ]
 }
@@ -394,6 +418,50 @@ impl ToolRegistry {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "description": "Выполнить команду PowerShell в папке проекта на компьютере пользователя. Всегда требует подтверждения пользователя: покажи, что собираешься сделать, и вызови инструмент — приложение покажет команду и спросит разрешения.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string", "description": "Команда PowerShell" },
+                            "timeout_secs": { "type": "integer", "description": "Таймаут в секундах (по умолчанию 60, максимум 300)" }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "delete_path",
+                    "description": "Убрать файл или папку в корзину приложения (logs/lea-app/trash) — это обратимо, но всё равно требует подтверждения пользователя.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Путь к файлу или папке внутри песочницы" }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "move_path",
+                    "description": "Переместить или переименовать файл/папку внутри разрешённой папки. Требует подтверждения пользователя; цель не должна существовать.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "from": { "type": "string", "description": "Откуда переместить" },
+                            "to": { "type": "string", "description": "Куда переместить / новое имя" }
+                        },
+                        "required": ["from", "to"]
+                    }
+                }
+            }),
         ]
     }
 
@@ -481,8 +549,31 @@ impl ToolRegistry {
             "memory_save" => self.memory_save(args),
             "memory_search" => self.memory_search_tool(args),
             "update_plan" => self.update_plan(args),
+            other if needs_confirmation(other) => {
+                err("этот инструмент выполняется агентом только после подтверждения пользователя")
+            }
             other => err(format!("инструмент '{}' не найден", other)),
         }
+    }
+
+    /// Корень, от которого считаются относительные пути.
+    pub fn base_dir(&self) -> &Path {
+        &self.base
+    }
+
+    /// Разрешить существующий путь внутри песочницы (для опасных инструментов).
+    pub fn resolve_existing_arg(&self, path: &str) -> Result<PathBuf, String> {
+        self.resolve(Path::new(path))
+    }
+
+    /// Разрешить путь для нового файла/папки внутри песочницы.
+    pub fn resolve_new_arg(&self, path: &str) -> Result<PathBuf, String> {
+        self.resolve_new(Path::new(path))
+    }
+
+    /// Путь для показа пользователю (относительно корня проекта, если можно).
+    pub fn display_path_for(&self, p: &Path) -> String {
+        self.display_path(p)
     }
 
     fn chat_search(&self, args: &Value) -> ToolOutput {
@@ -1205,6 +1296,14 @@ mod tests {
             .unwrap();
         let out = reg.execute("chat_search", &json!({"query": "get_time"}));
         assert!(out.text.contains("Про время") && out.text.contains("get_time"), "{}", out.text);
+        // Опасные инструменты помечены как требующие подтверждения и имеют компактный гайд.
+        assert!(needs_confirmation("run_command"));
+        assert!(needs_confirmation("delete_path"));
+        assert!(needs_confirmation("move_path"));
+        assert!(!needs_confirmation("read_file"));
+        let g = reg.guide("run_command").unwrap().1;
+        assert!(g.len() < 500, "гайд слишком длинный: {}", g.len());
+        assert!(g.contains("command"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,9 +11,11 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const MENU_SHOW: &str = "lea.show";
+const MENU_NEW_CHAT: &str = "lea.new_chat";
 const MENU_QUIT: &str = "lea.quit";
 
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+static NEW_CHAT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
 
@@ -33,6 +35,11 @@ pub fn take_show_request() -> bool {
     SHOW_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
+/// Было ли запрошено начать новый чат из трея (флаг сбрасывается).
+pub fn take_new_chat_request() -> bool {
+    NEW_CHAT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
 /// Было ли запрошено полностью закрыть приложение (флаг сбрасывается).
 pub fn take_quit_request() -> bool {
     QUIT_REQUESTED.swap(false, Ordering::SeqCst)
@@ -45,12 +52,17 @@ pub fn build_tray() -> anyhow::Result<TrayIcon> {
         .map_err(|e| anyhow::anyhow!("иконка трея: {:?}", e))?;
 
     let show = MenuItem::with_id(MenuId::new(MENU_SHOW), "Открыть Лею", true, None::<tray_icon::menu::accelerator::Accelerator>);
+    let new_chat = MenuItem::with_id(MenuId::new(MENU_NEW_CHAT), "Новый чат", true, None::<tray_icon::menu::accelerator::Accelerator>);
     let quit = MenuItem::with_id(MenuId::new(MENU_QUIT), "Закрыть полностью", true, None::<tray_icon::menu::accelerator::Accelerator>);
-    let menu = Menu::with_items(&[&show, &quit])?;
+    let menu = Menu::with_items(&[&show, &new_chat, &quit])?;
 
     MenuEvent::set_event_handler(Some(Arc::new(|event: MenuEvent| match event.id().0.as_str() {
         MENU_SHOW => {
             SHOW_REQUESTED.store(true, Ordering::SeqCst);
+            nudge_ui();
+        }
+        MENU_NEW_CHAT => {
+            NEW_CHAT_REQUESTED.store(true, Ordering::SeqCst);
             nudge_ui();
         }
         MENU_QUIT => {

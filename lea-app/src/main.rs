@@ -8,8 +8,10 @@
 // GUI не блокируется: агентские события идут через канал и опрашиваются в update().
 
 mod agent;
+mod backup;
 mod chats;
 mod config;
+mod confirm;
 mod emotion;
 mod memory;
 mod persona;
@@ -30,6 +32,7 @@ use tokio::sync::{mpsc, Mutex};
 use agent::{Agent, AgentEvent};
 use chats::{ChatMeta, ChatStore, StoredChat};
 use config::{AppConfig, ServerProfile};
+use confirm::{ConfirmBridge, ConfirmRequest};
 use emotion::EmotionState;
 use memory::MemoryEntry;
 use provider::ChatMessage;
@@ -149,6 +152,10 @@ pub struct LeaApp {
     pub current_chat_id: String,
     chat_title: String,
     chat_created_at: i64,
+    /// Заголовок уже финальный (загружен/переименован/сгенерирован моделью).
+    title_generated: bool,
+    /// Запрос на автозаголовок уже отправлен, чтобы не плодить вызовы.
+    title_requested: bool,
     /// Поиск по списку чатов в сайдбаре.
     pub chat_query: String,
     /// Открытый диалог переименования: (id чата, новый заголовок).
@@ -178,6 +185,9 @@ pub struct LeaApp {
     pub logs: LogView,
     /// Эмоциональное состояние для отображения в шапке (read-only).
     pub emotion: EmotionState,
+    /// Подтверждения опасных инструментов (run_command, delete_path, move_path).
+    pub confirm_bridge: ConfirmBridge,
+    pub pending_confirm: Option<ConfirmRequest>,
 
     /// Иконка трея (живёт всё время жизни окна).
     _tray: Option<tray_icon::TrayIcon>,
@@ -341,6 +351,9 @@ fn headless_turn(question: &str) -> i32 {
                 AgentEvent::Emotion(e) => {
                     eprintln!("[emotion] {} — {}", e.label, e.reason);
                 }
+                AgentEvent::Title { title, .. } => {
+                    eprintln!("[title] {}", title);
+                }
                 AgentEvent::Note(n) => {
                     eprintln!("[note] {}", n);
                 }
@@ -369,6 +382,13 @@ fn headless_turn(question: &str) -> i32 {
 
 impl LeaApp {
     fn new(cfg: AppConfig, persona_text: String, tray: Option<tray_icon::TrayIcon>) -> Self {
+        // Резервная копия чатов и памяти перед запуском (последние N копий).
+        backup::run_backups(
+            &cfg.chats_dir,
+            &cfg.memory_dir,
+            &cfg.backups_dir,
+            cfg.backups_keep,
+        );
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
         let (server_tx, server_rx) = mpsc::unbounded_channel();
 
@@ -387,6 +407,9 @@ impl LeaApp {
             &cfg.chats_dir.join("plans"),
         ));
         let agent = Agent::new(cfg.clone(), persona_text, tools.clone());
+        // В GUI подтверждения опасных инструментов показываются модальным окном.
+        agent.confirm_bridge().enable();
+        let confirm_bridge = agent.confirm_bridge();
         let server = Arc::new(Mutex::new(ServerManager::new(cfg.clone(), cfg.profile)));
         let initial_profile = cfg.profile;
         let store = ChatStore::new(&cfg.chats_dir);
@@ -410,6 +433,8 @@ impl LeaApp {
             current_chat_id: String::new(),
             chat_title: "Новый чат".into(),
             chat_created_at: ChatStore::now_millis(),
+            title_generated: false,
+            title_requested: false,
             chat_query: String::new(),
             renaming_chat: None,
             confirm_delete_chat: None,
@@ -429,6 +454,8 @@ impl LeaApp {
             last_metrics_poll: None,
             logs: LogView::default(),
             emotion: EmotionState::default(),
+            confirm_bridge,
+            pending_confirm: None,
             _tray: tray,
             allow_close: false,
         };
@@ -459,6 +486,8 @@ impl LeaApp {
         self.current_chat_id = ChatStore::new_id();
         self.chat_title = "Новый чат".into();
         self.chat_created_at = ChatStore::now_millis();
+        self.title_generated = false;
+        self.title_requested = false;
     }
 
     /// Кнопка «Новый чат»: сохраняет текущий и открывает пустой.
@@ -517,6 +546,8 @@ impl LeaApp {
         self.current_chat_id = stored.id;
         self.chat_title = stored.title;
         self.chat_created_at = stored.created_at;
+        self.title_generated = true;
+        self.title_requested = true;
     }
 
     /// Сохраняет текущий чат в chats/ (пустой чат без сообщений не пишем).
@@ -771,9 +802,43 @@ impl LeaApp {
 
     /// Кнопка «Стоп»: просит агента прервать текущую генерацию.
     pub fn stop_generation(&mut self) {
+        if let Some(req) = self.pending_confirm.take() {
+            if let Some(tx) = req.reply {
+                let _ = tx.send(false);
+            }
+        }
         if self.busy {
             self.cancel_flag.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Подставить последнее сообщение пользователя в поле ввода для правки:
+    /// последний ход (сообщение + ответ) убирается и будет перегенерирован после
+    /// отправки исправленного текста.
+    pub fn edit_last_message(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(idx) = self
+            .chat
+            .iter()
+            .rposition(|c| matches!(c, ChatItem::User(_)))
+        else {
+            return;
+        };
+        let text = match &self.chat[idx] {
+            ChatItem::User(t) => t.clone(),
+            _ => return,
+        };
+        self.chat.truncate(idx);
+        if let Some(hi) = self.history.iter().rposition(|m| m.role == "user") {
+            self.history.truncate(hi);
+        } else {
+            self.history.clear();
+        }
+        self.queue.clear();
+        self.current_turn = None;
+        self.input = text;
     }
 
     /// Перегенерировать последний ход: убирает последний ответ и заново
@@ -869,6 +934,8 @@ impl LeaApp {
         }
         if id == self.current_chat_id {
             self.chat_title = title.to_string();
+            self.title_generated = true;
+            self.title_requested = true;
             self.save_current_chat();
             return;
         }
@@ -1135,11 +1202,37 @@ impl LeaApp {
                     AgentEvent::History(h) => {
                         self.history = h;
                     }
+                    AgentEvent::Title { chat_id, title } => {
+                        if chat_id == self.current_chat_id && !self.title_generated {
+                            self.chat_title = title;
+                            self.title_generated = true;
+                            self.save_current_chat();
+                            ctx.request_repaint();
+                        }
+                    }
                     AgentEvent::TurnFinished => {
                         self.busy = false;
                         self.current_turn = None;
                         self.save_current_chat();
                         self.pump_queue();
+                        // Автозаголовок моделью после первого ответа в чате.
+                        if !self.busy
+                            && !self.title_generated
+                            && !self.title_requested
+                            && self
+                                .chat
+                                .iter()
+                                .any(|c| matches!(c, ChatItem::Assistant(_)))
+                        {
+                            self.title_requested = true;
+                            let history = self.history.clone();
+                            let chat_id = self.current_chat_id.clone();
+                            let agent = self.agent.clone();
+                            let tx = self.agent_tx.clone();
+                            self.runtime.clone().spawn(async move {
+                                agent.suggest_title(history, chat_id, tx).await;
+                            });
+                        }
                         ctx.request_repaint();
                     }
                     AgentEvent::Error(e) => {
@@ -1218,9 +1311,24 @@ impl eframe::App for LeaApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        if tray::take_new_chat_request() {
+            if !self.busy {
+                self.new_chat();
+                self.tab = Tab::Chat;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         if tray::take_quit_request() {
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.pending_confirm.is_none() {
+            if let Some(req) = self.confirm_bridge.pop() {
+                self.pending_confirm = Some(req);
+                ctx.request_repaint();
+            }
         }
 
         self.poll_log_file();

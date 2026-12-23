@@ -68,6 +68,14 @@ impl MemoryStore {
         if let Some(existing) = entries.iter().find(|e| e.text.trim().to_lowercase() == low) {
             return Ok(existing.clone());
         }
+        // Почти-дубли (например, «любимый цвет — синий» и «любимый цвет синий») не плодим.
+        let new_tokens = tokenize(text);
+        if let Some(existing) = entries
+            .iter()
+            .find(|e| jaccard(&new_tokens, &tokenize(&e.text)) >= 0.8)
+        {
+            return Ok(existing.clone());
+        }
         let now = now_millis();
         let entry = MemoryEntry {
             id: format!("mem-{}", now),
@@ -169,6 +177,15 @@ fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+fn jaccard(a: &[String], b: &[String]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.iter().filter(|t| b.contains(t)).count();
+    let union = a.len() + b.len() - inter;
+    inter as f32 / union.max(1) as f32
+}
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -191,8 +208,9 @@ mod tests {
         assert!(hits[0].text.contains("Тест"));
         let hits = store.search("Пушок", 3);
         assert_eq!(hits.len(), 1);
-        // Дубль не создаётся.
+        // Дубль и почти-дубль не создаются.
         store.add("Любимый кот — Пушок", vec![]).unwrap();
+        store.add("Любимый кот Пушок", vec![]).unwrap();
         assert_eq!(store.search("", 10).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
