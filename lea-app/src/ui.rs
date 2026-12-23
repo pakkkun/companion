@@ -1,6 +1,9 @@
 // Тёмная тема и вся отрисовка: вкладки «Чат» (лента + таймлайн действий),
 // «Сервер» (карточки состояния, модели, VRAM) и «Логи» (хвост лога llama-server).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use chrono::TimeZone;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
@@ -11,6 +14,26 @@ use crate::chats::ChatMeta;
 use crate::config::ServerProfile;
 use crate::server::ServerState;
 use crate::{Block, ChatItem, LeaApp, Tab, ThoughtBlock, ToolBlock};
+
+/// Доступен ли жирный шрифт (загружен из Windows при старте).
+static BOLD_FONT_READY: AtomicBool = AtomicBool::new(false);
+
+/// Регистрирует жирное начертание Segoe UI, чтобы markdown **жирный** выглядел жирным.
+fn setup_fonts(ctx: &egui::Context) {
+    let path = r"C:\Windows\Fonts\segoeuib.ttf";
+    if let Ok(bytes) = std::fs::read(path) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("lea_bold".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.insert(
+            FontFamily::Name("lea_bold".into()),
+            vec!["lea_bold".to_owned()],
+        );
+        ctx.set_fonts(fonts);
+        BOLD_FONT_READY.store(true, Ordering::Relaxed);
+    }
+}
 
 // Палитра в духе OpenCode Desktop: почти чёрный фон, тонкие рамки, розовый акцент Леи.
 const BG: Color32 = Color32::from_rgb(0x0f, 0x0f, 0x13);
@@ -38,6 +61,7 @@ const INPUT_BG: Color32 = Color32::from_rgb(0x17, 0x17, 0x1f);
 /// Тёмная тема и типографика egui.
 pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
+    setup_fonts(ctx);
     let mut v = egui::Visuals::dark();
     v.dark_mode = true;
     v.panel_fill = BG;
@@ -159,7 +183,7 @@ impl LeaApp {
                     ServerState::Failed(_) => (RED, "ошибка сервера"),
                     ServerState::Unknown => (FAINT, "статус неизвестен"),
                 };
-                pill(ui, color, label);
+                let _ = pill(ui, color, label);
                 ui.add_space(6.0);
                 for (p, label) in [(ServerProfile::Long, "long 32K"), (ServerProfile::Fast, "fast 24K")] {
                     let selected = self.profile == p;
@@ -179,6 +203,23 @@ impl LeaApp {
                         self.set_profile(p);
                     }
                 }
+                ui.add_space(6.0);
+                let em = self.emotion.clone();
+                let mood_color = if em.irritation > 0.5 || em.valence < -0.35 {
+                    RED
+                } else if em.valence > 0.35 && em.irritation < 0.3 {
+                    GREEN
+                } else if em.irritation > 0.25 {
+                    AMBER
+                } else {
+                    ACCENT
+                };
+                let mood_text = format!("настроение: {}", em.label);
+                let mood_resp = pill(ui, mood_color, &mood_text);
+                mood_resp.on_hover_text(format!(
+                    "{}\nПричина: {}\nвалентность {:+.2} · возбуждение {:.2} · раздражение {:.2} · теплота {:.2} · внимание {:.2} · энергия {:.2}",
+                    em.label, em.reason, em.valence, em.arousal, em.irritation, em.closeness, em.attention, em.energy
+                ));
             });
         });
     }
@@ -1503,7 +1544,7 @@ fn b_row(ui: &mut egui::Ui, color: Color32, label: &str, mib: i64) {
     ui.end_row();
 }
 
-fn pill(ui: &mut egui::Ui, color: Color32, text: &str) {
+fn pill(ui: &mut egui::Ui, color: Color32, text: &str) -> egui::Response {
     egui::Frame::new()
         .fill(Color32::from_rgb(0x1b, 0x1b, 0x24))
         .stroke(Stroke::new(1.0, BORDER))
@@ -1516,7 +1557,8 @@ fn pill(ui: &mut egui::Ui, color: Color32, text: &str) {
                 ui.painter().circle_filled(rect.center(), 3.5, color);
                 ui.label(RichText::new(text).size(12.0).color(TEXT));
             });
-        });
+        })
+        .response
 }
 
 fn badge(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
@@ -1594,10 +1636,7 @@ fn draw_chat_item(ui: &mut egui::Ui, item: &mut ChatItem) {
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
-                        ui.add(
-                            egui::Label::new(RichText::new(text.as_str()).color(TEXT).size(14.5))
-                                .wrap(),
-                        );
+                        draw_markdown(ui, text, TEXT, 14.5);
                     });
             });
             ui.add_space(6.0);
@@ -1679,12 +1718,306 @@ fn draw_chat_item(ui: &mut egui::Ui, item: &mut ChatItem) {
 fn draw_block(ui: &mut egui::Ui, block: &mut Block) {
     match block {
         Block::Text(text) => {
-            ui.add(
-                egui::Label::new(RichText::new(text.as_str()).color(TEXT).size(14.5)).wrap(),
-            );
+            draw_markdown(ui, text, TEXT, 14.5);
         }
         Block::Thought(t) => draw_thought(ui, t),
         Block::Tool(t) => draw_tool(ui, t),
+    }
+}
+
+// --------------------------------------------------------- Markdown
+
+#[derive(Clone, Copy, Default)]
+struct MdStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    code: bool,
+}
+
+fn md_font(size: f32, style: MdStyle) -> FontId {
+    if style.code {
+        FontId::monospace((size - 0.5).max(8.0))
+    } else if style.bold && BOLD_FONT_READY.load(Ordering::Relaxed) {
+        FontId::new(size, FontFamily::Name("lea_bold".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+/// Разбирает инлайн-markdown (*курсив*, **жирный**, `код`, __подчёркивание__,
+/// ~~зачёркивание~~) в список фрагментов со стилями. Незакрытые маркеры
+/// остаются как обычный текст — поэтому текст можно рендерить прямо во время печати.
+fn parse_inline_into(s: &str, style: MdStyle, out: &mut Vec<(String, MdStyle)>) {
+    const MARKERS: [(&str, u8); 7] = [
+        ("***", 0),
+        ("**", 1),
+        ("__", 2),
+        ("~~", 3),
+        ("*", 4),
+        ("_", 5),
+        ("`", 6),
+    ];
+    let mut pos = 0usize;
+    let mut buf = String::new();
+    while pos < s.len() {
+        let rest = &s[pos..];
+        if let Some(after) = rest.strip_prefix('\\') {
+            if let Some(ch) = after.chars().next() {
+                buf.push(ch);
+                pos += 1 + ch.len_utf8();
+                continue;
+            }
+        }
+        let mut matched = None;
+        for (m, kind) in MARKERS {
+            if rest.starts_with(m) {
+                let after = &rest[m.len()..];
+                if let Some(end_rel) = after.find(m) {
+                    matched = Some((kind, &after[..end_rel], m.len() + end_rel + m.len()));
+                    break;
+                }
+            }
+        }
+        if let Some((kind, inner, total)) = matched {
+            if !buf.is_empty() {
+                out.push((std::mem::take(&mut buf), style));
+            }
+            let mut inner_style = style;
+            match kind {
+                0 => {
+                    inner_style.bold = true;
+                    inner_style.italic = true;
+                }
+                1 => inner_style.bold = true,
+                2 => inner_style.underline = true,
+                3 => inner_style.strike = true,
+                4 | 5 => inner_style.italic = true,
+                6 => inner_style.code = true,
+                _ => {}
+            }
+            if kind == 6 {
+                out.push((inner.to_string(), inner_style));
+            } else {
+                parse_inline_into(inner, inner_style, out);
+            }
+            pos += total;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        buf.push(ch);
+        pos += ch.len_utf8();
+    }
+    if !buf.is_empty() {
+        out.push((buf, style));
+    }
+}
+
+fn markdown_job(
+    text: &str,
+    base_color: Color32,
+    size: f32,
+    base_style: MdStyle,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.max(60.0);
+    let mut spans = Vec::new();
+    parse_inline_into(text, base_style, &mut spans);
+    for (txt, st) in spans {
+        let color = if st.code {
+            Color32::from_rgb(0xf2, 0xc4, 0x8a)
+        } else if st.bold {
+            Color32::WHITE
+        } else {
+            base_color
+        };
+        let mut fmt = egui::TextFormat {
+            font_id: md_font(size, st),
+            color,
+            italics: st.italic,
+            ..Default::default()
+        };
+        if st.code {
+            fmt.background = CODE_BG;
+        }
+        if st.underline {
+            fmt.underline = Stroke::new(1.0, color);
+        }
+        if st.strike {
+            fmt.strikethrough = Stroke::new(1.0, color);
+        }
+        job.append(&txt, 0.0, fmt);
+    }
+    job
+}
+
+/// Рисует markdown-текст сообщения (инлайн-стили, списки, цитаты, заголовки,
+/// блоки кода). Вызывается каждый кадр, поэтому во время стриминга разметка
+/// оформляется вживую, как только закрывается маркер.
+fn draw_markdown(ui: &mut egui::Ui, text: &str, base_color: Color32, size: f32) {
+    let max_width = ui.available_width().max(80.0);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+
+        // Блок кода ```...``` (в том числе незакрытый во время печати).
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let lang = rest.trim().to_string();
+            let mut code_lines: Vec<&str> = Vec::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            let code = code_lines.join("\n");
+            egui::Frame::new()
+                .fill(CODE_BG)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(6)
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if !lang.is_empty() {
+                        ui.label(RichText::new(lang).size(10.0).color(FAINT).monospace());
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(code)
+                                .monospace()
+                                .size(12.0)
+                                .color(Color32::from_rgb(0xd0, 0xd0, 0xdc)),
+                        )
+                        .wrap(),
+                    );
+                });
+            continue;
+        }
+        if trimmed.is_empty() {
+            ui.add_space(4.0);
+            i += 1;
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            ui.add_space(2.0);
+            ui.separator();
+            i += 1;
+            continue;
+        }
+
+        // Заголовки #..######
+        let mut heading_level = 0usize;
+        let mut content = line;
+        for (prefix, lvl) in [
+            ("###### ", 6),
+            ("##### ", 5),
+            ("#### ", 4),
+            ("### ", 3),
+            ("## ", 2),
+            ("# ", 1),
+        ] {
+            if let Some(r) = trimmed.strip_prefix(prefix) {
+                heading_level = lvl;
+                content = r;
+                break;
+            }
+        }
+        if heading_level > 0 {
+            let hsize = match heading_level {
+                1 => size + 4.0,
+                2 => size + 2.5,
+                3 => size + 1.2,
+                _ => size + 0.4,
+            };
+            let job = markdown_job(
+                content,
+                Color32::WHITE,
+                hsize,
+                MdStyle { bold: true, ..Default::default() },
+                max_width,
+            );
+            ui.add(egui::Label::new(job));
+            i += 1;
+            continue;
+        }
+
+        // Цитаты > ...
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x13, 0x13, 0x1a))
+                .inner_margin(Margin { left: 10, right: 6, top: 2, bottom: 2 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let job = markdown_job(
+                        rest,
+                        DIM,
+                        size,
+                        MdStyle::default(),
+                        (max_width - 22.0).max(60.0),
+                    );
+                    ui.add(egui::Label::new(job));
+                });
+            i += 1;
+            continue;
+        }
+
+        // Маркированный список
+        let bullet_rest = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "));
+        if let Some(rest) = bullet_rest {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("•").color(ACCENT).size(size));
+                let job = markdown_job(
+                    rest,
+                    base_color,
+                    size,
+                    MdStyle::default(),
+                    (max_width - 24.0).max(60.0),
+                );
+                ui.add(egui::Label::new(job));
+            });
+            i += 1;
+            continue;
+        }
+
+        // Нумерованный список
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let rest = &trimmed[digits.len()..];
+            if let Some(r) = rest
+                .strip_prefix(". ")
+                .or_else(|| rest.strip_prefix(") "))
+            {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(format!("{}.", digits)).color(DIM).size(size));
+                    let job = markdown_job(
+                        r,
+                        base_color,
+                        size,
+                        MdStyle::default(),
+                        (max_width - 28.0).max(60.0),
+                    );
+                    ui.add(egui::Label::new(job));
+                });
+                i += 1;
+                continue;
+            }
+        }
+
+        // Обычная строка
+        let job = markdown_job(line.trim_end(), base_color, size, MdStyle::default(), max_width);
+        ui.add(egui::Label::new(job));
+        i += 1;
     }
 }
 

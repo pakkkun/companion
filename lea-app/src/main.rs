@@ -10,6 +10,7 @@
 mod agent;
 mod chats;
 mod config;
+mod emotion;
 mod memory;
 mod persona;
 mod provider;
@@ -29,6 +30,7 @@ use tokio::sync::{mpsc, Mutex};
 use agent::{Agent, AgentEvent};
 use chats::{ChatMeta, ChatStore, StoredChat};
 use config::{AppConfig, ServerProfile};
+use emotion::EmotionState;
 use memory::MemoryEntry;
 use provider::ChatMessage;
 use server::{ServerManager, ServerMetrics, ServerState, StopOutcome};
@@ -174,6 +176,8 @@ pub struct LeaApp {
     metrics_inflight: bool,
     last_metrics_poll: Option<Instant>,
     pub logs: LogView,
+    /// Эмоциональное состояние для отображения в шапке (read-only).
+    pub emotion: EmotionState,
 
     /// Иконка трея (живёт всё время жизни окна).
     _tray: Option<tray_icon::TrayIcon>,
@@ -334,6 +338,9 @@ fn headless_turn(question: &str) -> i32 {
                 AgentEvent::Compacted { before_messages, after_messages, .. } => {
                     println!("\n[compact] {} → {} сообщений", before_messages, after_messages);
                 }
+                AgentEvent::Emotion(e) => {
+                    eprintln!("[emotion] {} — {}", e.label, e.reason);
+                }
                 AgentEvent::Note(n) => {
                     eprintln!("[note] {}", n);
                 }
@@ -421,11 +428,13 @@ impl LeaApp {
             metrics_inflight: false,
             last_metrics_poll: None,
             logs: LogView::default(),
+            emotion: EmotionState::default(),
             _tray: tray,
             allow_close: false,
         };
 
         app.memory_entries = app.tools.memory_list();
+        app.emotion = app.agent.emotion_state();
 
         // Открываем последний чат или начинаем новый, если истории ещё нет.
         if let Some(last) = app.chats.first().map(|m| m.id.clone()) {
@@ -1108,6 +1117,15 @@ impl LeaApp {
                         ));
                         self.push_app_log(format!("сводка: {}", trim(&summary, 300)));
                         self.save_current_chat();
+                        ctx.request_repaint();
+                    }
+                    AgentEvent::Emotion(e) => {
+                        self.push_app_log(format!(
+                            "эмоции: {} — {}",
+                            e.label,
+                            trim(&e.reason, 160)
+                        ));
+                        self.emotion = e;
                         ctx.request_repaint();
                     }
                     AgentEvent::Note(n) => {

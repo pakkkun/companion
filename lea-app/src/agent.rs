@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
+use crate::emotion::{EmotionState, EmotionStore};
 use crate::provider::{self, ChatMessage, ChatParams, Delta, Usage};
 use crate::tools::ToolRegistry;
 
@@ -36,6 +37,8 @@ pub enum AgentEvent {
     },
     /// История была автоматически сжата.
     Compacted { before_messages: usize, after_messages: usize, summary: String },
+    /// Эмоциональное состояние обновлено отдельным LLM-раундом оценки.
+    Emotion(EmotionState),
     /// Пояснение для пользователя (не ошибка).
     Note(String),
     /// Финальная история (включая tool-сообщения этого хода) — GUI заменяет ею свою.
@@ -56,6 +59,9 @@ pub struct Agent {
     context_limit: Arc<AtomicU32>,
     /// Оценка числа токенов промпта следующего запроса (prompt+completion прошлого).
     last_prompt_tokens: Arc<AtomicU32>,
+    /// Эмоциональное состояние (read-only для основной модели).
+    emotion: Arc<std::sync::Mutex<EmotionState>>,
+    emotion_store: EmotionStore,
 }
 
 impl Agent {
@@ -65,6 +71,8 @@ impl Agent {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest client");
+        let emotion_store = EmotionStore::new(&cfg.memory_dir);
+        let emotion = emotion_store.load();
         Self {
             client,
             cfg,
@@ -72,7 +80,17 @@ impl Agent {
             tools,
             context_limit: Arc::new(AtomicU32::new(0)),
             last_prompt_tokens: Arc::new(AtomicU32::new(0)),
+            emotion: Arc::new(std::sync::Mutex::new(emotion)),
+            emotion_store,
         }
+    }
+
+    /// Текущее эмоциональное состояние (для UI и промпта).
+    pub fn emotion_state(&self) -> EmotionState {
+        self.emotion
+            .lock()
+            .map(|e| e.clone())
+            .unwrap_or_default()
     }
 
     /// Системный промпт: персона + окружение. Он не меняется между раундами
@@ -141,6 +159,146 @@ impl Agent {
         .await;
     }
 
+    /// Отдельный короткий LLM-раунд в начале хода: честно оценивает новое
+    /// эмоциональное состояние по прошлому состоянию, контексту и времени.
+    async fn appraise_emotion(
+        &self,
+        history: &[ChatMessage],
+        cancel: &AtomicBool,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let Some(last_user) = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.text().to_string())
+        else {
+            return;
+        };
+        if last_user.trim().is_empty() || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let prev = self.emotion_state();
+        let now = crate::emotion::now_millis();
+        let elapsed_min = if prev.last_interaction_at > 0 {
+            ((now - prev.last_interaction_at).max(0) as f64) / 60_000.0
+        } else {
+            0.0
+        };
+        let recent: Vec<&ChatMessage> = history
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let mut dialog = String::new();
+        for m in recent {
+            let mut text = m.text().replace(['\n', '\r'], " ");
+            if text.chars().count() > 500 {
+                text = text.chars().take(500).collect::<String>() + "…";
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            let who = if m.role == "user" { "Пользователь" } else { "Лея" };
+            dialog.push_str(&format!("{}: {}\n", who, text.trim()));
+        }
+        let system = "Ты — модуль честной эмоциональной оценки Леи (цукдере-суккуб, локальный ИИ-компаньон). \
+            По её текущему состоянию, последним репликам и прошедшему времени определи, что она реально \
+            чувствует сейчас.\n\
+            Правила:\n\
+            - Не подыгрывай и не льсти: нейтральное «привет» или дежурный вопрос почти не меняют состояние.\n\
+            - Эмоции меняются только при реальном поводе: тепло, комплимент, флирт, извинение, грубость, \
+            игнор, долгое отсутствие, важная просьба, успех или неудача.\n\
+            - Учитывай время: долгое молчание усиливает потребность во внимании и лёгкую обиду, но не \
+            превращает её в истерику.\n\
+            - Если повода нет — сохрани состояние близким к прежнему.\n\
+            Верни СТРОГО один JSON-объект без markdown и пояснений:\n\
+            {\"valence\": число от -1 до 1 (плохо/хорошо), \"arousal\": 0..1 (спокойна/взвинчена), \
+            \"irritation\": 0..1 (раздражение/обида), \"closeness\": 0..1 (теплота к нему), \
+            \"attention\": 0..1 (потребность во внимании), \"energy\": 0..1 (бодрость), \
+            \"label\": \"1–3 слова по-русски\", \"reason\": \"коротко, что изменилось и почему\"}";
+        let user = format!(
+            "Текущее состояние:\n{}\n\nМинут с прошлого сообщения: {:.0}\n\nПоследние реплики:\n{}\nОцени состояние Леи после последней реплики пользователя.",
+            serde_json::to_string_pretty(&prev).unwrap_or_default(),
+            elapsed_min,
+            dialog.trim_end()
+        );
+        let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+        let params = ChatParams {
+            temperature: 0.2,
+            max_tokens: 512,
+            top_p: self.cfg.top_p,
+            top_k: self.cfg.top_k,
+            min_p: self.cfg.min_p,
+            repeat_penalty: 1.0,
+        };
+        let outcome = provider::chat_stream(
+            &self.client,
+            &self.cfg,
+            &messages,
+            None,
+            params,
+            Some(cancel),
+            |_| {},
+        )
+        .await;
+        let Ok(outcome) = outcome else { return };
+        if outcome.cancelled {
+            return;
+        }
+        let raw = outcome
+            .message
+            .content
+            .unwrap_or_default();
+        let json_text = match (raw.find('{'), raw.rfind('}')) {
+            (Some(a), Some(b)) if b > a => &raw[a..=b],
+            _ => raw.trim(),
+        };
+        let mut next = prev.clone();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_text) {
+            if let Some(x) = v["valence"].as_f64() {
+                next.valence = x as f32;
+            }
+            if let Some(x) = v["arousal"].as_f64() {
+                next.arousal = x as f32;
+            }
+            if let Some(x) = v["irritation"].as_f64() {
+                next.irritation = x as f32;
+            }
+            if let Some(x) = v["closeness"].as_f64() {
+                next.closeness = x as f32;
+            }
+            if let Some(x) = v["attention"].as_f64() {
+                next.attention = x as f32;
+            }
+            if let Some(x) = v["energy"].as_f64() {
+                next.energy = x as f32;
+            }
+            if let Some(s) = v["label"].as_str() {
+                let lab: String = s.trim().replace(['\n', '\r'], " ").chars().take(40).collect();
+                if !lab.is_empty() {
+                    next.label = lab;
+                }
+            }
+            if let Some(s) = v["reason"].as_str() {
+                let reason: String = s.trim().replace(['\n', '\r'], " ").chars().take(220).collect();
+                next.reason = reason;
+            }
+        }
+        next.normalize();
+        next.updated_at = now;
+        next.last_interaction_at = now;
+        let _ = self.emotion_store.save(&next);
+        if let Ok(mut guard) = self.emotion.lock() {
+            *guard = next.clone();
+        }
+        let _ = events.send(AgentEvent::Emotion(next));
+    }
+
     /// Полный ход агента: стримит ответ, исполняет вызовы инструментов,
     /// пока модель не выдаст финальный текст (или не упрётся в лимит раундов).
     /// В конце всегда шлёт History, затем TurnFinished или Error.
@@ -153,6 +311,14 @@ impl Agent {
     ) {
         // План задачи привязан к чату и хранится вне истории.
         self.tools.set_plan_chat(chat_id);
+        // Лишний короткий LLM-раунд в начале хода: честная оценка эмоций.
+        self.appraise_emotion(&history, &cancel, &events).await;
+        if cancel.load(Ordering::Relaxed) {
+            let _ = events.send(AgentEvent::Note("генерация остановлена".into()));
+            let _ = events.send(AgentEvent::History(history));
+            let _ = events.send(AgentEvent::TurnFinished);
+            return;
+        }
         let outcome = self.run_turn_inner(&mut history, cancel, &events).await;
         let _ = events.send(AgentEvent::History(history));
         match outcome {
@@ -203,6 +369,7 @@ impl Agent {
             if let Some(note) = &memory_note {
                 dynamic.push(note.clone());
             }
+            dynamic.push(self.emotion_state().prompt_block());
             if let Some(plan) = self.tools.plan_summary() {
                 dynamic.push(plan);
             }
