@@ -220,6 +220,16 @@ impl LeaApp {
                     "{}\nПричина: {}\nвалентность {:+.2} · возбуждение {:.2} · раздражение {:.2} · теплота {:.2} · внимание {:.2} · энергия {:.2}",
                     em.label, em.reason, em.valence, em.arousal, em.irritation, em.closeness, em.attention, em.energy
                 ));
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("⚙").size(15.0).color(DIM)).frame(false),
+                    )
+                    .on_hover_text("Настройки")
+                    .clicked()
+                {
+                    self.open_settings();
+                }
             });
         });
     }
@@ -717,6 +727,96 @@ impl LeaApp {
                         let _ = tx.send(a);
                     }
                 }
+            }
+        }
+
+        if self.show_settings {
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new("Настройки")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.label(
+                        RichText::new(
+                            "Параметры модели и песочницы применятся после перезапуска приложения; профиль fast/long переключается в шапке.",
+                        )
+                        .size(11.5)
+                        .color(FAINT),
+                    );
+                    ui.add_space(6.0);
+                    egui::Grid::new("settings_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 6.0])
+                        .show(ui, |ui| {
+                            let mut row = |ui: &mut egui::Ui, label: &str, val: &mut String| {
+                                ui.label(RichText::new(label).size(12.5).color(DIM));
+                                ui.add(egui::TextEdit::singleline(val).desired_width(260.0));
+                                ui.end_row();
+                            };
+                            row(ui, "Температура (0..2)", &mut self.settings_temperature);
+                            row(ui, "top_p (0..1)", &mut self.settings_top_p);
+                            row(ui, "top_k", &mut self.settings_top_k);
+                            row(ui, "min_p (0..1)", &mut self.settings_min_p);
+                            row(ui, "repeat_penalty", &mut self.settings_repeat_penalty);
+                            row(ui, "max_tokens", &mut self.settings_max_tokens);
+                            row(ui, "max_tool_rounds", &mut self.settings_max_tool_rounds);
+                            row(ui, "compact_ratio (0.1..1)", &mut self.settings_compact_ratio);
+                            ui.label(RichText::new("Корни песочницы\n(по одному в строке)").size(12.5).color(DIM));
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.settings_allowed_roots)
+                                    .desired_width(260.0)
+                                    .desired_rows(3),
+                            );
+                            ui.end_row();
+                            ui.label(RichText::new("Профиль сервера").size(12.5).color(DIM));
+                            ui.label(
+                                RichText::new(match self.profile {
+                                    ServerProfile::Fast => "fast · 24K",
+                                    ServerProfile::Long => "long · 32K",
+                                })
+                                .size(12.5)
+                                .color(TEXT),
+                            );
+                            ui.end_row();
+                        });
+                    if let Some(err) = &self.settings_error {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(err.as_str()).size(12.0).color(RED)).wrap(),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Сохранить")
+                                        .strong()
+                                        .color(Color32::from_rgb(0x1a, 0x10, 0x18)),
+                                )
+                                .fill(ACCENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui.button("Отмена").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            if save {
+                self.apply_settings();
+            } else if cancel {
+                self.show_settings = false;
+                self.settings_error = None;
             }
         }
 

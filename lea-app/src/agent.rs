@@ -42,6 +42,8 @@ pub enum AgentEvent {
     Emotion(EmotionState),
     /// Модель предложила короткий заголовок чата.
     Title { chat_id: String, title: String },
+    /// Фоновая автозапись факта в память (обновить вкладку «Память»).
+    MemoryUpdated,
     /// Пояснение для пользователя (не ошибка).
     Note(String),
     /// Финальная история (включая tool-сообщения этого хода) — GUI заменяет ею свою.
@@ -231,7 +233,10 @@ impl Agent {
             {\"valence\": число от -1 до 1 (плохо/хорошо), \"arousal\": 0..1 (спокойна/взвинчена), \
             \"irritation\": 0..1 (раздражение/обида), \"closeness\": 0..1 (теплота к нему), \
             \"attention\": 0..1 (потребность во внимании), \"energy\": 0..1 (бодрость), \
-            \"label\": \"1–3 слова по-русски\", \"reason\": \"коротко, что изменилось и почему\"}";
+            \"label\": \"1–3 слова по-русски\", \"reason\": \"коротко, что изменилось и почему\", \
+            \"new_facts\": [\"0–2 новых устойчивых факта о пользователе или договорённости, \
+            если они реально прозвучали в последних репликах; иначе пустой массив\"]}. \
+            В new_facts не записывай мелочи, эмоции и то, что уже есть в текущем состоянии/памяти.";
         let user = format!(
             "Текущее состояние:\n{}\n\nМинут с прошлого сообщения: {:.0}\n\nПоследние реплики:\n{}\nОцени состояние Леи после последней реплики пользователя.",
             serde_json::to_string_pretty(&prev).unwrap_or_default(),
@@ -298,6 +303,19 @@ impl Agent {
             if let Some(s) = v["reason"].as_str() {
                 let reason: String = s.trim().replace(['\n', '\r'], " ").chars().take(220).collect();
                 next.reason = reason;
+            }
+            // Автоизвлечение устойчивых фактов о пользователе (0–2 за ход, с дедупликацией).
+            if let Some(facts) = v["new_facts"].as_array() {
+                let mut added = false;
+                for fact in facts.iter().filter_map(|f| f.as_str()).take(2) {
+                    let fact = fact.trim();
+                    if fact.chars().count() >= 5 && self.tools.memory_add_auto(fact, 0.6).is_ok() {
+                        added = true;
+                    }
+                }
+                if added {
+                    let _ = events.send(AgentEvent::MemoryUpdated);
+                }
             }
         }
         next.normalize();
@@ -991,6 +1009,25 @@ impl Agent {
         }
     }
 
+    /// Точный подсчёт токенов через /tokenize llama-server (None, если недоступно).
+    async fn count_tokens(&self, text: &str) -> Option<u32> {
+        let url = format!("http://127.0.0.1:{}/tokenize", self.cfg.port);
+        let resp = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "content": text, "add_special": false }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v: serde_json::Value = resp.json().await.ok()?;
+        let tokens = v.get("tokens")?.as_array()?;
+        Some(tokens.len() as u32)
+    }
+
     /// Предел контекста сервера: n_ctx из /props (кэшируется), иначе значение из конфига.
     async fn context_limit(&self) -> u32 {
         let cached = self.context_limit.load(Ordering::Relaxed);
@@ -1021,23 +1058,30 @@ impl Agent {
             .max(1024);
         let threshold = (budget as f32 * self.cfg.compact_ratio) as u32;
         let from_usage = self.last_prompt_tokens.load(Ordering::Relaxed);
-        // Если usage ещё не приходил (самый первый запрос), грубо оцениваем по символам.
+        // Если usage ещё не приходил (самый первый запрос), считаем точно через
+        // /tokenize llama-server, а при недоступности — грубо по символам.
         let estimate = if from_usage > 0 {
             from_usage
         } else {
-            let chars = self.system_prompt().chars().count()
-                + history
-                    .iter()
-                    .map(|m| {
-                        m.text().chars().count()
-                            + m.tool_calls
-                                .as_ref()
-                                .map(|calls| calls.iter().map(|c| c.function.arguments.chars().count() + 32).sum::<usize>())
-                                .unwrap_or(0)
-                    })
-                    .sum::<usize>();
-            // ~3 символа на токен — консервативно для русского текста.
-            (chars / 3) as u32
+            let mut probe = self.system_prompt();
+            let mut chars = probe.chars().count();
+            for m in history.iter() {
+                let mut piece = format!("\n{}: {}", m.role, m.text());
+                if let Some(calls) = &m.tool_calls {
+                    for c in calls {
+                        piece.push_str(&format!(
+                            "\n[вызов {}({})]",
+                            c.function.name, c.function.arguments
+                        ));
+                    }
+                }
+                chars += piece.chars().count();
+                probe.push_str(&piece);
+            }
+            match self.count_tokens(&probe).await {
+                Some(n) => n,
+                None => (chars / 3) as u32,
+            }
         };
         if estimate < threshold {
             return;

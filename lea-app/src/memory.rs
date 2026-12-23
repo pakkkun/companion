@@ -15,6 +15,16 @@ pub struct MemoryEntry {
     #[serde(default)]
     pub tags: Vec<String>,
     pub created_at: i64,
+    /// Важность 0..1 (влияет на ранжирование при поиске).
+    #[serde(default = "default_importance")]
+    pub importance: f32,
+    /// Срок жизни (unix ms); None/0 — бессрочно.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+fn default_importance() -> f32 {
+    0.5
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -57,8 +67,19 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Добавляет факт; точный дубль (без учёта регистра) не плодим.
+    /// Добавляет факт; точный дубль или почти-дубль не плодим.
     pub fn add(&self, text: &str, tags: Vec<String>) -> Result<MemoryEntry, String> {
+        self.add_with(text, tags, 0.5, None)
+    }
+
+    /// Добавляет факт с важностью и сроком жизни (None — бессрочно).
+    pub fn add_with(
+        &self,
+        text: &str,
+        tags: Vec<String>,
+        importance: f32,
+        expires_at: Option<i64>,
+    ) -> Result<MemoryEntry, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("текст для запоминания пуст".into());
@@ -86,15 +107,19 @@ impl MemoryStore {
                 .filter(|t| !t.is_empty())
                 .collect(),
             created_at: now,
+            importance: importance.clamp(0.0, 1.0),
+            expires_at,
         };
         entries.push(entry.clone());
         self.save(&entries)?;
         Ok(entry)
     }
 
-    /// Все записи памяти (свежие сверху).
+    /// Все записи памяти (свежие сверху), без истёкших.
     pub fn all(&self) -> Vec<MemoryEntry> {
+        let now = now_millis();
         let mut entries = self.load();
+        entries.retain(|e| is_active(e, now));
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         entries
     }
@@ -126,7 +151,12 @@ impl MemoryStore {
 
     /// Поиск по ключевым словам (с грубым стеммингом по первым 4 символам).
     pub fn search(&self, query: &str, limit: usize) -> Vec<MemoryEntry> {
-        let entries = self.load();
+        let now = now_millis();
+        let entries: Vec<MemoryEntry> = self
+            .load()
+            .into_iter()
+            .filter(|e| is_active(e, now))
+            .collect();
         let limit = limit.max(1);
         if query.trim().is_empty() {
             let mut all = entries;
@@ -155,6 +185,7 @@ impl MemoryStore {
                     }
                 }
                 if score > 0 {
+                    score += (e.importance.clamp(0.0, 1.0) * 4.0) as i32;
                     Some((score, e))
                 } else {
                     None
@@ -175,6 +206,13 @@ fn tokenize(text: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+fn is_active(e: &MemoryEntry, now: i64) -> bool {
+    match e.expires_at {
+        Some(t) if t > 0 => t > now,
+        _ => true,
+    }
 }
 
 fn jaccard(a: &[String], b: &[String]) -> f32 {

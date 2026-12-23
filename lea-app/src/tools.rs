@@ -214,6 +214,11 @@ impl ToolRegistry {
         self.memory.add(text, tags)
     }
 
+    /// Автозапись факта из фонового извлечения (без тегов, дедупликация внутри).
+    pub fn memory_add_auto(&self, text: &str, importance: f32) -> Result<MemoryEntry, String> {
+        self.memory.add_with(text, Vec::new(), importance, None)
+    }
+
     pub fn memory_delete(&self, id: &str) -> Result<(), String> {
         self.memory.delete(id)
     }
@@ -393,7 +398,9 @@ impl ToolRegistry {
                                 "type": "array",
                                 "items": { "type": "string" },
                                 "description": "Необязательные теги (например, профиль, проект, привычки)"
-                            }
+                            },
+                            "importance": { "type": "number", "description": "Важность 0..1 (по умолчанию 0.5); важное ищи чаще" },
+                            "ttl_days": { "type": "integer", "description": "Срок жизни в днях (необязательно; 0 или пусто — бессрочно)" }
                         },
                         "required": ["text"]
                     }
@@ -700,7 +707,20 @@ impl ToolRegistry {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        match self.memory.add(text, tags) {
+        let importance = args
+            .get("importance")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.5) as f32;
+        let ttl_days = args
+            .get("ttl_days")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let expires_at = if ttl_days > 0 {
+            Some(crate::emotion::now_millis() + (ttl_days as i64) * 86_400_000)
+        } else {
+            None
+        };
+        match self.memory.add_with(text, tags, importance, expires_at) {
             Ok(e) => ok(format!("запомнено [{}]: {}", e.id, e.text)),
             Err(e) => err(e),
         }

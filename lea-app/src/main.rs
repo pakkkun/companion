@@ -190,6 +190,19 @@ pub struct LeaApp {
     pub confirm_bridge: ConfirmBridge,
     pub pending_confirm: Option<ConfirmRequest>,
 
+    // Окно настроек.
+    pub show_settings: bool,
+    pub settings_error: Option<String>,
+    pub settings_temperature: String,
+    pub settings_top_p: String,
+    pub settings_top_k: String,
+    pub settings_min_p: String,
+    pub settings_repeat_penalty: String,
+    pub settings_max_tokens: String,
+    pub settings_max_tool_rounds: String,
+    pub settings_compact_ratio: String,
+    pub settings_allowed_roots: String,
+
     /// Иконка трея (живёт всё время жизни окна).
     _tray: Option<tray_icon::TrayIcon>,
     /// Разрешить реальное закрытие окна (после «Закрыть полностью»).
@@ -355,6 +368,7 @@ fn headless_turn(question: &str) -> i32 {
                 AgentEvent::Title { title, .. } => {
                     eprintln!("[title] {}", title);
                 }
+                AgentEvent::MemoryUpdated => {}
                 AgentEvent::Note(n) => {
                     eprintln!("[note] {}", n);
                 }
@@ -457,6 +471,17 @@ impl LeaApp {
             emotion: EmotionState::default(),
             confirm_bridge,
             pending_confirm: None,
+            show_settings: false,
+            settings_error: None,
+            settings_temperature: String::new(),
+            settings_top_p: String::new(),
+            settings_top_k: String::new(),
+            settings_min_p: String::new(),
+            settings_repeat_penalty: String::new(),
+            settings_max_tokens: String::new(),
+            settings_max_tool_rounds: String::new(),
+            settings_compact_ratio: String::new(),
+            settings_allowed_roots: String::new(),
             _tray: tray,
             allow_close: false,
         };
@@ -991,6 +1016,102 @@ impl LeaApp {
 
     // ---------------------------------------------------------- Память (UI)
 
+    /// Открыть окно настроек и заполнить поля текущими значениями.
+    pub fn open_settings(&mut self) {
+        self.show_settings = true;
+        self.settings_error = None;
+        self.settings_temperature = format!("{}", self.cfg.temperature);
+        self.settings_top_p = format!("{}", self.cfg.top_p);
+        self.settings_top_k = self.cfg.top_k.to_string();
+        self.settings_min_p = format!("{}", self.cfg.min_p);
+        self.settings_repeat_penalty = format!("{}", self.cfg.repeat_penalty);
+        self.settings_max_tokens = self.cfg.max_tokens.to_string();
+        self.settings_max_tool_rounds = self.cfg.max_tool_rounds.to_string();
+        self.settings_compact_ratio = format!("{}", self.cfg.compact_ratio);
+        self.settings_allowed_roots = self
+            .cfg
+            .allowed_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    /// Применить настройки из окна: обновить cfg и сохранить в config.toml.
+    pub fn apply_settings(&mut self) {
+        let parse_f32 = |s: &str, what: &str| -> Result<f32, String> {
+            s.trim()
+                .replace(',', ".")
+                .parse::<f32>()
+                .map_err(|_| format!("{}: нужно число", what))
+        };
+        let res = (|| -> Result<(), String> {
+            let temperature = parse_f32(&self.settings_temperature, "температура")?;
+            let top_p = parse_f32(&self.settings_top_p, "top_p")?;
+            let min_p = parse_f32(&self.settings_min_p, "min_p")?;
+            let repeat_penalty = parse_f32(&self.settings_repeat_penalty, "repeat_penalty")?;
+            let compact_ratio = parse_f32(&self.settings_compact_ratio, "compact_ratio")?;
+            let top_k: u32 = self
+                .settings_top_k
+                .trim()
+                .parse()
+                .map_err(|_| "top_k: нужно целое число".to_string())?;
+            let max_tokens: u32 = self
+                .settings_max_tokens
+                .trim()
+                .parse()
+                .map_err(|_| "max_tokens: нужно целое число".to_string())?;
+            let max_tool_rounds: u32 = self
+                .settings_max_tool_rounds
+                .trim()
+                .parse()
+                .map_err(|_| "max_tool_rounds: нужно целое число".to_string())?;
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err("температура должна быть в 0..2".into());
+            }
+            if !(0.0..=1.0).contains(&top_p) || !(0.0..=1.0).contains(&min_p) {
+                return Err("top_p и min_p должны быть в 0..1".into());
+            }
+            if !(0.1..=1.0).contains(&compact_ratio) {
+                return Err("compact_ratio должен быть в 0.1..1".into());
+            }
+            let roots: Vec<std::path::PathBuf> = self
+                .settings_allowed_roots
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect();
+            if roots.is_empty() {
+                return Err("нужен хотя бы один корень песочницы".into());
+            }
+            self.cfg.temperature = temperature;
+            self.cfg.top_p = top_p;
+            self.cfg.top_k = top_k;
+            self.cfg.min_p = min_p;
+            self.cfg.repeat_penalty = repeat_penalty;
+            self.cfg.max_tokens = max_tokens;
+            self.cfg.max_tool_rounds = max_tool_rounds;
+            self.cfg.compact_ratio = compact_ratio;
+            self.cfg.allowed_roots = roots;
+            self.cfg.profile = self.profile;
+            self.cfg
+                .save()
+                .map_err(|e| format!("не удалось сохранить config.toml: {:#}", e))?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.show_settings = false;
+                self.settings_error = None;
+                self.push_sys(
+                    "настройки сохранены в config.toml; параметры модели и песочницы применятся после перезапуска приложения",
+                );
+            }
+            Err(e) => self.settings_error = Some(e),
+        }
+    }
+
     /// Добавляет текстовый файл, перетащенный в окно, в поле ввода как блок.
     fn attach_dropped_file(&mut self, path: &std::path::Path) {
         let name = path
@@ -1262,6 +1383,10 @@ impl LeaApp {
                             self.save_current_chat();
                             ctx.request_repaint();
                         }
+                    }
+                    AgentEvent::MemoryUpdated => {
+                        self.refresh_memory();
+                        ctx.request_repaint();
                     }
                     AgentEvent::TurnFinished => {
                         self.busy = false;

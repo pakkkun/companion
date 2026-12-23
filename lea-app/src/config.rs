@@ -3,10 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Профиль запуска llama-server: fast (24K ctx) или long (32K ctx).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServerProfile {
     Fast,
@@ -14,7 +14,7 @@ pub enum ServerProfile {
     Long,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     /// Порт локального llama-server (OpenAI-совместимый API).
@@ -225,6 +225,16 @@ impl AppConfig {
     /// Путь к лог-файлу llama-server.
     pub fn server_log_path(&self) -> PathBuf {
         self.log_dir.join("llama-server.log")
+    }
+
+    /// Сохраняет текущие настройки в config.toml (рядом с исходниками приложения).
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| anyhow::anyhow!("не удалось сериализовать конфиг: {}", e))?;
+        std::fs::write(&path, text)
+            .map_err(|e| anyhow::anyhow!("не удалось записать {}: {}", path.display(), e))?;
+        Ok(())
     }
 }
 
