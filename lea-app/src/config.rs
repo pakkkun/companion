@@ -102,6 +102,9 @@ pub struct AppConfig {
     /// Сколько последних резервных копий хранить.
     #[serde(default = "default_backups_keep")]
     pub backups_keep: usize,
+    /// Максимум символов текста из прикреплённого drag&drop файла.
+    #[serde(default = "default_attachment_max_chars")]
+    pub attachment_max_chars: usize,
 }
 
 fn default_startup_timeout() -> u64 {
@@ -169,6 +172,9 @@ fn default_backups_dir() -> PathBuf {
 }
 fn default_backups_keep() -> usize {
     10
+}
+fn default_attachment_max_chars() -> usize {
+    100_000
 }
 
 impl AppConfig {

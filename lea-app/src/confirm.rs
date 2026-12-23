@@ -45,6 +45,12 @@ impl ConfirmBridge {
         }
     }
 
+    /// Включены ли подтверждения (GUI). В headless опасные инструменты отклоняются,
+    /// а write_file/edit_file выполняются без диалога (иначе отладка сломалась бы).
+    pub fn is_enabled(&self) -> bool {
+        self.inner.lock().map(|i| i.enabled).unwrap_or(false)
+    }
+
     /// Спросить пользователя; true — разрешено.
     pub async fn ask(&self, description: String) -> bool {
         let (tx, rx) = oneshot::channel();

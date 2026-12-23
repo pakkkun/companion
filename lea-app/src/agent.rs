@@ -365,6 +365,30 @@ impl Agent {
         }
     }
 
+    /// Сетевые инструменты: загрузка страницы и поиск DuckDuckGo.
+    async fn execute_web(&self, name: &str, args: &serde_json::Value) -> ToolOutput {
+        let result = match name {
+            "web_fetch" => {
+                let url = args["url"].as_str().unwrap_or("");
+                let max_chars = args["max_chars"]
+                    .as_u64()
+                    .unwrap_or(8000)
+                    .clamp(500, 30_000) as usize;
+                crate::web::fetch_page(&self.client, url, max_chars).await
+            }
+            "web_search" => {
+                let query = args["query"].as_str().unwrap_or("");
+                let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+                crate::web::search_ddg(&self.client, query, limit).await
+            }
+            _ => Err("неизвестный веб-инструмент".into()),
+        };
+        match result {
+            Ok(text) => ToolOutput { text, is_error: false, exit_code: None },
+            Err(e) => ToolOutput { text: e, is_error: true, exit_code: None },
+        }
+    }
+
     /// Описание опасного действия для окна подтверждения.
     fn describe_dangerous(&self, name: &str, args: &serde_json::Value) -> String {
         match name {
@@ -817,7 +841,28 @@ impl Agent {
                 } else {
                     let args: serde_json::Value =
                         serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
-                    if crate::tools::needs_confirmation(&name) {
+                    if matches!(name.as_str(), "write_file" | "edit_file") {
+                        // Показываем превью diff и спрашиваем подтверждение (в GUI).
+                        if self.confirm.is_enabled() {
+                            if let Some(preview) = self.tools.preview_change(&name, &args) {
+                                if self.confirm.ask(preview).await {
+                                    self.tools.execute(&name, &args)
+                                } else {
+                                    crate::tools::ToolOutput {
+                                        text: "действие отклонено пользователем".into(),
+                                        is_error: true,
+                                        exit_code: None,
+                                    }
+                                }
+                            } else {
+                                self.tools.execute(&name, &args)
+                            }
+                        } else {
+                            self.tools.execute(&name, &args)
+                        }
+                    } else if matches!(name.as_str(), "web_fetch" | "web_search") {
+                        self.execute_web(&name, &args).await
+                    } else if crate::tools::needs_confirmation(&name) {
                         let desc = self.describe_dangerous(&name, &args);
                         if self.confirm.ask(desc).await {
                             self.execute_dangerous(&name, &args).await

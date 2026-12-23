@@ -20,6 +20,7 @@ mod server;
 mod tools;
 mod tray;
 mod ui;
+mod web;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -990,6 +991,58 @@ impl LeaApp {
 
     // ---------------------------------------------------------- Память (UI)
 
+    /// Добавляет текстовый файл, перетащенный в окно, в поле ввода как блок.
+    fn attach_dropped_file(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "файл".into());
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.push_app_log(format!("вложение {}: {}", name, e));
+                return;
+            }
+        };
+        if meta.len() > 4 * 1024 * 1024 {
+            self.push_sys(format!(
+                "вложение {} пропущено: файл больше 4 МБ",
+                name
+            ));
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            self.push_sys(format!(
+                "вложение {} пропущено: это не текстовый файл",
+                name
+            ));
+            return;
+        };
+        let max = self.cfg.attachment_max_chars.max(1000);
+        let mut body = text;
+        if body.chars().count() > max {
+            body = body.chars().take(max).collect::<String>();
+            body.push_str("\n…[файл обрезан по лимиту]");
+        }
+        if !self.input.trim().is_empty() {
+            self.input.push_str("\n\n");
+        }
+        self.input.push_str(&format!("[файл: {}]\n```\n{}\n```", name, body.trim_end()));
+        self.push_app_log(format!("вложен файл {}", name));
+    }
+
+    pub fn file_undo_available(&self) -> bool {
+        self.tools.last_file_undo_info().is_some()
+    }
+
+    /// Кнопка «Отменить правку файла»: возвращает последнее изменение write/edit.
+    pub fn undo_file_change(&mut self) {
+        match self.tools.undo_last_file_change() {
+            Ok(msg) => self.push_sys(msg),
+            Err(e) => self.push_app_log(format!("откат правки: {}", e)),
+        }
+    }
+
     pub fn refresh_memory(&mut self) {
         self.memory_entries = self.tools.memory_list();
     }
@@ -1327,6 +1380,15 @@ impl eframe::App for LeaApp {
         if self.pending_confirm.is_none() {
             if let Some(req) = self.confirm_bridge.pop() {
                 self.pending_confirm = Some(req);
+                ctx.request_repaint();
+            }
+        }
+        // Drag&drop текстовых файлов в окно — вставляем как блок в поле ввода.
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if !path.as_os_str().is_empty() {
+                self.attach_dropped_file(&path);
                 ctx.request_repaint();
             }
         }

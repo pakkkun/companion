@@ -296,6 +296,24 @@ impl LeaApp {
             .chat
             .iter()
             .any(|c| !matches!(c, ChatItem::System(_)));
+        if self.file_undo_available()
+            && ui
+                .add(
+                    egui::Button::new(RichText::new("↩ Отменить правку файла").size(11.5).color(DIM))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(7)
+                        .min_size(egui::vec2(ui.available_width(), 26.0)),
+                )
+                .on_hover_text(
+                    self.tools
+                        .last_file_undo_info()
+                        .unwrap_or_else(|| "Отменить последнее изменение файла".into()),
+                )
+                .clicked()
+        {
+            self.undo_file_change();
+        }
         if ui
             .add_enabled(
                 can_export,
@@ -640,10 +658,18 @@ impl LeaApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.set_width(500.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(desc).monospace().size(12.5).color(TEXT))
-                            .wrap(),
-                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirm_scroll")
+                        .max_height(380.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(desc).monospace().size(12.5).color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui

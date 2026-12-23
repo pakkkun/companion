@@ -48,6 +48,9 @@ memory_inject_limit = 4
 backups_dir = "backups"
 backups_keep = 10
 
+# Максимум символов из текстового файла, прикреплённого drag&drop в поле ввода.
+attachment_max_chars = 100000
+
 # Контекст: большой вывод инструментов сохраняется в logs/lea-app/tool-results/
 # и в контекст уходит только начало+конец; резерв под ответ при автосжатии.
 tool_output_max_chars = 3000
