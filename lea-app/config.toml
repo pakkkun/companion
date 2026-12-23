@@ -13,7 +13,7 @@ persona_path = "C:\\Users\\zer0puck\\.config\\opencode\\agents\\lea.md"
 
 # Песочница файловых инструментов: вне этих корней read_file/list_dir запрещены.
 allowed_roots = [
-  "C:\\Users\\zer0puck\\Documents\\companion",
+  "C:\\Users\\zer0puck\\Documents\\Lea",
 ]
 
 # Логи приложения (относительно корня репозитория): сюда пишется вывод llama-server.
@@ -30,3 +30,6 @@ context_tokens_fallback = 32768
 
 # Как часто GUI опрашивает метрики сервера (nvidia-smi, /props, /slots), мс.
 metrics_interval_ms = 1500
+
+# Где лежат сохранённые чаты (относительно корня репозитория).
+chats_dir = "chats"

@@ -103,6 +103,9 @@ impl ServerManager {
         if self.is_alive().await {
             return Ok(());
         }
+        // Если прошлый запуск приложения оставил наш llama-server (аварийное завершение),
+        // гасим его перед новым стартом.
+        self.cleanup_stale_owned().await;
         // Если ранее запущенный нами процесс умер — чистим труп, чтобы не плодить зомби.
         self.reap_dead_child().await;
 
@@ -138,6 +141,11 @@ impl ServerManager {
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if self.is_alive().await {
+                // Запоминаем PID слушающего llama-server: если приложение упадёт
+                // или его убьют, следующий запуск сможет погасить именно наш сервер.
+                if let Some(pid) = find_listening_pid(self.cfg.port).await {
+                    self.write_owned_marker(pid);
+                }
                 return Ok(());
             }
             // Если наш процесс умер на старте — дальше ждать бессмысленно.
@@ -182,6 +190,7 @@ impl ServerManager {
 
     /// Синхронно гасит только наш дочерний процесс (вызывается при выходе из приложения).
     pub fn kill_owned_blocking(&mut self) {
+        self.clear_owned_marker();
         let Some(child) = self.child.as_mut() else {
             return;
         };
@@ -200,6 +209,55 @@ impl ServerManager {
         self.child = None;
     }
 
+    fn owned_marker_path(&self) -> PathBuf {
+        self.log_path.with_file_name("server.owned")
+    }
+
+    fn write_owned_marker(&self, pid: u32) {
+        if let Some(dir) = self.log_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(self.owned_marker_path(), pid.to_string());
+    }
+
+    fn read_owned_marker(&self) -> Option<u32> {
+        std::fs::read_to_string(self.owned_marker_path())
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    }
+
+    fn clear_owned_marker(&self) {
+        let _ = std::fs::remove_file(self.owned_marker_path());
+    }
+
+    /// Гасит llama-server, который остался от прошлого аварийного запуска приложения.
+    /// Трогаем только процесс с тем же PID, что мы записали, и только llama-server.
+    async fn cleanup_stale_owned(&mut self) {
+        let Some(stale_pid) = self.read_owned_marker() else {
+            return;
+        };
+        if self.is_alive().await {
+            if let Some(listen_pid) = find_listening_pid(self.cfg.port).await {
+                if listen_pid == stale_pid {
+                    if let Some(name) = process_name(listen_pid).await {
+                        if name.to_ascii_lowercase().contains("llama-server") {
+                            kill_pid(listen_pid).await;
+                            for _ in 0..25 {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                if !self.is_alive().await {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.clear_owned_marker();
+    }
+
     /// Останавливает сервер, только если его запустили мы сами (свой процесс).
     pub async fn stop_owned(&mut self) -> bool {
         match self.child.as_mut() {
@@ -207,6 +265,7 @@ impl ServerManager {
             Some(child) => {
                 if let Ok(Some(_)) = child.try_wait() {
                     self.child = None;
+                    self.clear_owned_marker();
                     return false;
                 }
                 // Убиваем всё дерево cmd → llama-server, а не только cmd.
@@ -215,6 +274,7 @@ impl ServerManager {
                 }
                 let _ = child.wait().await;
                 self.child = None;
+                self.clear_owned_marker();
                 true
             }
         }
@@ -226,6 +286,9 @@ impl ServerManager {
         if self.stop_owned().await {
             return StopOutcome::StoppedOwned;
         }
+        // Сервер мог быть запущен прошлым экземпляром приложения (PID в маркере):
+        // для такого случая тоже считаем его «нашим» и останавливаем.
+        self.cleanup_stale_owned().await;
         if !self.is_alive().await {
             return StopOutcome::NotRunning;
         }
@@ -488,6 +551,75 @@ async fn kill_pid(pid: u32) {
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[cfg(not(windows))]
 const CREATE_NO_WINDOW: u32 = 0;
+
+/// Вешает приложение в Job Object с KILL_ON_JOB_CLOSE: ОС сама завершит
+/// дочерний llama-server при любом выходе приложения, даже аварийном.
+pub fn install_kill_on_close_job() {
+    #[cfg(windows)]
+    {
+        if let Err(e) = job::install_kill_on_close() {
+            eprintln!("job object: {}", e);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    struct Job(HANDLE);
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    static JOB: OnceLock<Job> = OnceLock::new();
+
+    pub fn install_kill_on_close() -> Result<(), String> {
+        if JOB.get().is_some() {
+            return Ok(());
+        }
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err("CreateJobObjectW не удался".into());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(handle);
+                return Err("SetInformationJobObject не удался".into());
+            }
+            // Все дочерние процессы наследуют job, поэтому cmd → llama-server
+            // умрёт вместе с приложением без отдельного трекинга PID.
+            let ok = AssignProcessToJobObject(handle, GetCurrentProcess());
+            if ok == 0 {
+                CloseHandle(handle);
+                return Err("AssignProcessToJobObject не удался".into());
+            }
+            let _ = JOB.set(Job(handle));
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {

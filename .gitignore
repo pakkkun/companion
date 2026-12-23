@@ -1,11 +1,14 @@
-# Личные данные и память компаньона — НИКОГДА в git
+# Личные данные и локальное состояние — вне git
+chats/
 data/
-screenshots/
+logs/
+*.log
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
+screenshots/
 
 # Секреты
 .env
@@ -15,26 +18,13 @@ keys/
 *.pem
 *.key
 
-# Локальные модели и кэш (RVC, эмбеддинги, браузер)
-models/
-.cache/
-playwright/
-chromium/
+# Сборка Rust
+target/
+**/target/
 
-# Логи
-logs/
-*.log
-
-# Python
-.venv/
-venv/
-env/
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
+# Временные файлы
+Temp/
+*.tmp
 
 # IDE / OS
 .idea/
@@ -42,13 +32,3 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# Временные файлы рабочих инструментов
-Temp/
-
-# Рабочие скрипты вне проекта: снимки экрана и выжимки — это личное и тяжёлое
-hov5_bot/
-
-# Rust (lea-app)
-target/
-

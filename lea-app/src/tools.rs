@@ -1,17 +1,74 @@
-﻿// Реестр инструментов агента. Стартовый набор — безопасный и полезный:
-// get_time, read_file, list_dir. Все файловые операции ограничены
-// корнями песочницы из config.allowed_roots (защита машины).
-//
-// Каждый инструмент: JSON-схема для OpenAI tools + функция исполнения.
+﻿// Реестр инструментов агента: безопасный файловый набор (чтение, запись,
+// правка, поиск) + get_time. Все файловые операции ограничены корнями
+// песочницы из config.allowed_roots; относительные пути считаются от корня
+// репозитория. Разрушительных операций (удаление, команды оболочки) здесь нет.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
+
+const MAX_READ_CHARS: usize = 20_000;
+const MAX_READ_LINES: usize = 400;
+const MAX_FIND_RESULTS: usize = 200;
+const MAX_SEARCH_MATCHES: usize = 100;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WALK_FILES: usize = 4000;
+const WALK_MAX_DEPTH: usize = 10;
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".venv",
+    "target",
+    "node_modules",
+    "data",
+    "logs",
+    "Temp",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+];
+
+/// Краткие пояснения к инструментам для панели «Сервер» в приложении.
+pub fn catalog() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "get_time",
+            "Текущие дата, время, день недели и часовой пояс на машине пользователя.",
+        ),
+        (
+            "list_dir",
+            "Список файлов и папок в каталоге (относительно корня проекта или абсолютный путь внутри песочницы).",
+        ),
+        (
+            "read_file",
+            "Прочитать текстовый файл; можно указать start_line и max_lines, чтобы взять фрагмент.",
+        ),
+        (
+            "write_file",
+            "Создать или полностью перезаписать текстовый файл; отсутствующие папки в пути создаются автоматически.",
+        ),
+        (
+            "edit_file",
+            "Точечно заменить old_text на new_text в файле. Если old_text встречается несколько раз, нужен replace_all=true или более длинный уникальный фрагмент.",
+        ),
+        (
+            "find_files",
+            "Найти файлы по имени/маске (*.md, config.*, часть имени) рекурсивно от каталога; служебные папки пропускаются.",
+        ),
+        (
+            "search_text",
+            "Найти строки с текстом query в файлах каталога (по умолчанию без учёта регистра); возвращает путь, номер строки и саму строку.",
+        ),
+    ]
+}
 
 pub struct ToolRegistry {
     roots: Vec<PathBuf>,
     /// База для относительных путей: корень репозитория, а не cwd процесса.
     base: PathBuf,
+    roots_canon: Vec<PathBuf>,
+    base_canon: PathBuf,
 }
 
 /// Результат вызова инструмента: текст для модели (+ признак ошибки).
@@ -24,9 +81,17 @@ pub struct ToolOutput {
 
 impl ToolRegistry {
     pub fn new(roots: &[PathBuf]) -> Self {
+        let base = crate::config::repo_root();
+        let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
+        let roots_canon: Vec<PathBuf> = roots
+            .iter()
+            .map(|r| r.canonicalize().unwrap_or_else(|_| normalize(r)))
+            .collect();
         Self {
             roots: roots.to_vec(),
-            base: crate::config::repo_root(),
+            base,
+            roots_canon,
+            base_canon,
         }
     }
 
@@ -37,19 +102,19 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "get_time",
-                    "description": "Текущие дата и время на машине пользователя (локальный часовой пояс).",
+                    "description": "Текущие дата и время на машине пользователя (локальный часовой пояс). Используй, когда важен момент времени, день недели или «сейчас».",
                     "parameters": { "type": "object", "properties": {} }
                 }
             }),
             json!({
                 "type": "function",
                 "function": {
-                    "name": "read_file",
-                    "description": "Прочитать текстовый файл по абсолютному или относительному пути. Доступ только внутри разрешённых папок.",
+                    "name": "list_dir",
+                    "description": "Список файлов и папок в каталоге. Относительный путь считается от корня проекта (например \"docs\" или \"lea-app/src\"). Доступ только внутри разрешённых папок.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Путь к файлу" }
+                            "path": { "type": "string", "description": "Путь к каталогу; \".\" — корень проекта" }
                         },
                         "required": ["path"]
                     }
@@ -58,14 +123,80 @@ impl ToolRegistry {
             json!({
                 "type": "function",
                 "function": {
-                    "name": "list_dir",
-                    "description": "Список файлов и папок в каталоге. Доступ только внутри разрешённых папок.",
+                    "name": "read_file",
+                    "description": "Прочитать текстовый файл. Для больших файлов используй start_line (нумерация с 1) и max_lines, чтобы взять нужный фрагмент. Возвращает текст файла (до 20000 символов за раз).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Путь к каталогу" }
+                            "path": { "type": "string", "description": "Путь к файлу (относительно корня проекта или абсолютный внутри песочницы)" },
+                            "start_line": { "type": "integer", "description": "С какого номера строки начать (1 — начало файла)" },
+                            "max_lines": { "type": "integer", "description": "Сколько строк прочитать (по умолчанию 400)" }
                         },
                         "required": ["path"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Создать новый или полностью перезаписать существующий текстовый файл. Если файл уже есть и нужно изменить лишь часть — используй edit_file. Недостающие папки в пути создаются автоматически. Доступ только внутри разрешённых папок.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Путь к файлу" },
+                            "content": { "type": "string", "description": "Полное содержимое файла (UTF-8)" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": "Заменить точный фрагмент old_text на new_text в существующем файле. Перед правкой прочитай файл. Если old_text встречается несколько раз, вернётся ошибка — добавь контекста, чтобы фрагмент стал уникальным, или укажи replace_all=true.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Путь к файлу" },
+                            "old_text": { "type": "string", "description": "Точный текст, который нужно заменить" },
+                            "new_text": { "type": "string", "description": "Текст замены" },
+                            "replace_all": { "type": "boolean", "description": "Заменить все вхождения (по умолчанию false)" }
+                        },
+                        "required": ["path", "old_text", "new_text"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "find_files",
+                    "description": "Найти файлы по имени или маске (*, ?) рекурсивно от указанного каталога. Например pattern=\"*.py\", pattern=\"README*\" или pattern=\"agent\". Служебные папки (.git, .venv, target, node_modules, data, logs) пропускаются. Возвращает до 200 путей.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string", "description": "Маска имени файла (* и ?), часть имени или точное имя" },
+                            "path": { "type": "string", "description": "Каталог для поиска (по умолчанию корень проекта)" }
+                        },
+                        "required": ["pattern"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "search_text",
+                    "description": "Найти строки, содержащие query, в текстовых файлах каталога (рекурсивно). Возвращает до 100 совпадений в виде путь:номер_строки: текст. Полезно, чтобы найти код или фразы, не читая файлы целиком.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Искомая подстрока" },
+                            "path": { "type": "string", "description": "Каталог или файл для поиска (по умолчанию корень проекта)" },
+                            "case_sensitive": { "type": "boolean", "description": "Учитывать регистр (по умолчанию false)" },
+                            "max_results": { "type": "integer", "description": "Максимум совпадений (по умолчанию 100)" }
+                        },
+                        "required": ["query"]
                     }
                 }
             }),
@@ -76,49 +207,20 @@ impl ToolRegistry {
     pub fn execute(&self, name: &str, args: &Value) -> ToolOutput {
         match name {
             "get_time" => self.get_time(),
-            "read_file" => self.read_file(args),
             "list_dir" => self.list_dir(args),
-            other => ToolOutput {
-                text: format!("инструмент '{}' не найден", other),
-                is_error: true,
-                exit_code: None,
-            },
+            "read_file" => self.read_file(args),
+            "write_file" => self.write_file(args),
+            "edit_file" => self.edit_file(args),
+            "find_files" => self.find_files(args),
+            "search_text" => self.search_text(args),
+            other => err(format!("инструмент '{}' не найден", other)),
         }
     }
 
     fn get_time(&self) -> ToolOutput {
         let now = chrono::Local::now();
         // День недели включаем явно: модель иначе путает даты (известный каприз).
-        ToolOutput {
-            text: now.format("%Y-%m-%d %H:%M:%S %A %Z").to_string(),
-            is_error: false, exit_code: None,
-        }
-    }
-
-    fn read_file(&self, args: &Value) -> ToolOutput {
-        let Some(path) = args.get("path").and_then(Value::as_str) else {
-            return err("аргумент 'path' обязателен");
-        };
-        let resolved = match self.resolve(Path::new(path)) {
-            Ok(p) => p,
-            Err(e) => return err(&e),
-        };
-        match std::fs::read_to_string(&resolved) {
-            Ok(text) => {
-                // Обрезаем gigantic файлы, чтобы не раздуть контекст.
-                const MAX_CHARS: usize = 20_000;
-                if text.chars().count() > MAX_CHARS {
-                    let head: String = text.chars().take(MAX_CHARS).collect();
-                    ToolOutput {
-                        text: format!("{}…\n[обрезано: файл больше {} символов]", head, MAX_CHARS),
-                        is_error: false, exit_code: None,
-                    }
-                } else {
-                    ToolOutput { text, is_error: false, exit_code: None }
-                }
-            }
-            Err(e) => err(&format!("не удалось прочитать {}: {}", resolved.display(), e)),
-        }
+        ok(now.format("%Y-%m-%d %H:%M:%S %A %Z").to_string())
     }
 
     fn list_dir(&self, args: &Value) -> ToolOutput {
@@ -127,7 +229,7 @@ impl ToolRegistry {
         };
         let resolved = match self.resolve(Path::new(path)) {
             Ok(p) => p,
-            Err(e) => return err(&e),
+            Err(e) => return err(e),
         };
         match std::fs::read_dir(&resolved) {
             Ok(rd) => {
@@ -144,35 +246,282 @@ impl ToolRegistry {
                     .collect();
                 lines.sort();
                 if lines.is_empty() {
-                    ToolOutput { text: "(пусто)".into(), is_error: false, exit_code: None }
+                    ok("(пусто)")
                 } else {
-                    ToolOutput { text: lines.join("\n"), is_error: false, exit_code: None }
+                    ok(lines.join("\n"))
                 }
             }
-            Err(e) => err(&format!("не удалось открыть {}: {}", resolved.display(), e)),
+            Err(e) => err(format!("не удалось открыть {}: {}", resolved.display(), e)),
         }
     }
 
-    /// Разрешает путь и проверяет, что он внутри одного из корней песочницы.
+    fn read_file(&self, args: &Value) -> ToolOutput {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return err("аргумент 'path' обязателен");
+        };
+        let resolved = match self.resolve(Path::new(path)) {
+            Ok(p) => p,
+            Err(e) => return err(e),
+        };
+        let Ok(text) = std::fs::read_to_string(&resolved) else {
+            return err(format!(
+                "не удалось прочитать {} (файл не текстовый или недоступен)",
+                resolved.display()
+            ));
+        };
+        let start_line = args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let max_lines = args
+            .get("max_lines")
+            .and_then(Value::as_u64)
+            .unwrap_or(MAX_READ_LINES as u64)
+            .max(1) as usize;
+
+        let lines: Vec<&str> = text.lines().collect();
+        let total_lines = lines.len();
+        if start_line > total_lines && total_lines > 0 {
+            return err(format!(
+                "start_line {} больше числа строк в файле ({})",
+                start_line, total_lines
+            ));
+        }
+        let from = (start_line - 1).min(total_lines);
+        let to = (from + max_lines).min(total_lines);
+        let mut body = lines[from..to].join("\n");
+        let mut notes = Vec::new();
+        if body.chars().count() > MAX_READ_CHARS {
+            body = body.chars().take(MAX_READ_CHARS).collect();
+            notes.push(format!("обрезано до {} символов", MAX_READ_CHARS));
+        }
+        if from > 0 || to < total_lines {
+            notes.push(format!(
+                "показаны строки {}-{} из {}",
+                from + 1,
+                to.max(from + 1),
+                total_lines
+            ));
+        }
+        if notes.is_empty() {
+            ok(body)
+        } else {
+            ok(format!("{}\n\n[{}]", body, notes.join("; ")))
+        }
+    }
+
+    fn write_file(&self, args: &Value) -> ToolOutput {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return err("аргумент 'path' обязателен");
+        };
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return err("аргумент 'content' обязателен");
+        };
+        let resolved = match self.resolve_new(Path::new(path)) {
+            Ok(p) => p,
+            Err(e) => return err(e),
+        };
+        match std::fs::write(&resolved, content) {
+            Ok(()) => ok(format!(
+                "записано {} символов в {}",
+                content.chars().count(),
+                self.display_path(&resolved)
+            )),
+            Err(e) => err(format!("не удалось записать {}: {}", resolved.display(), e)),
+        }
+    }
+
+    fn edit_file(&self, args: &Value) -> ToolOutput {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return err("аргумент 'path' обязателен");
+        };
+        let Some(old_text) = args.get("old_text").and_then(Value::as_str) else {
+            return err("аргумент 'old_text' обязателен");
+        };
+        let Some(new_text) = args.get("new_text").and_then(Value::as_str) else {
+            return err("аргумент 'new_text' обязателен");
+        };
+        if old_text.is_empty() {
+            return err("old_text не может быть пустым");
+        }
+        let replace_all = args
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resolved = match self.resolve(Path::new(path)) {
+            Ok(p) => p,
+            Err(e) => return err(e),
+        };
+        let Ok(text) = std::fs::read_to_string(&resolved) else {
+            return err(format!("не удалось прочитать {}", resolved.display()));
+        };
+        let count = text.matches(old_text).count();
+        if count == 0 {
+            return err("old_text не найден в файле — прочитай файл и возьми точный фрагмент");
+        }
+        if count > 1 && !replace_all {
+            return err(format!(
+                "old_text встречается {} раз — добавь контекста для уникальности или укажи replace_all=true",
+                count
+            ));
+        }
+        let updated = if replace_all {
+            text.replace(old_text, new_text)
+        } else {
+            text.replacen(old_text, new_text, 1)
+        };
+        match std::fs::write(&resolved, updated) {
+            Ok(()) => ok(format!(
+                "заменено вхождений: {} в {}",
+                count,
+                self.display_path(&resolved)
+            )),
+            Err(e) => err(format!("не удалось записать {}: {}", resolved.display(), e)),
+        }
+    }
+
+    fn find_files(&self, args: &Value) -> ToolOutput {
+        let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+            return err("аргумент 'pattern' обязателен");
+        };
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return err("pattern не может быть пустым");
+        }
+        let start = match args.get("path").and_then(Value::as_str) {
+            Some(p) if !p.trim().is_empty() => match self.resolve(Path::new(p)) {
+                Ok(p) => p,
+                Err(e) => return err(e),
+            },
+            _ => self.base_canon.clone(),
+        };
+        let mut files = Vec::new();
+        collect_files(&start, 0, &mut files);
+        let has_wildcard = pattern.contains('*') || pattern.contains('?');
+        let mut found: Vec<String> = Vec::new();
+        for f in files {
+            let name = f
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let matched = if has_wildcard {
+                glob_match(pattern, &name)
+            } else {
+                name.to_lowercase().contains(&pattern.to_lowercase())
+            };
+            if matched {
+                found.push(self.display_path(&f));
+                if found.len() >= MAX_FIND_RESULTS {
+                    break;
+                }
+            }
+        }
+        found.sort();
+        if found.is_empty() {
+            ok(format!("ничего не найдено по маске «{}»", pattern))
+        } else {
+            let mut out = found.join("\n");
+            if found.len() >= MAX_FIND_RESULTS {
+                out.push_str(&format!("\n…[показаны первые {}]", MAX_FIND_RESULTS));
+            }
+            ok(out)
+        }
+    }
+
+    fn search_text(&self, args: &Value) -> ToolOutput {
+        let Some(query) = args.get("query").and_then(Value::as_str) else {
+            return err("аргумент 'query' обязателен");
+        };
+        if query.is_empty() {
+            return err("query не может быть пустым");
+        }
+        let case_sensitive = args
+            .get("case_sensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let limit = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(MAX_SEARCH_MATCHES as u64)
+            .clamp(1, MAX_SEARCH_MATCHES as u64) as usize;
+        let start = match args.get("path").and_then(Value::as_str) {
+            Some(p) if !p.trim().is_empty() => match self.resolve(Path::new(p)) {
+                Ok(p) => p,
+                Err(e) => return err(e),
+            },
+            _ => self.base_canon.clone(),
+        };
+
+        let mut files = Vec::new();
+        if start.is_file() {
+            files.push(start);
+        } else {
+            collect_files(&start, 0, &mut files);
+        }
+
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        let mut matches: Vec<String> = Vec::new();
+        'files: for f in files {
+            let Ok(meta) = std::fs::metadata(&f) else { continue };
+            if meta.len() > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&f) else { continue };
+            if bytes.iter().take(8192).any(|&b| b == 0) {
+                continue; // бинарный файл
+            }
+            let Ok(text) = String::from_utf8(bytes) else { continue };
+            for (i, line) in text.lines().enumerate() {
+                let hit = if case_sensitive {
+                    line.contains(&needle)
+                } else {
+                    line.to_lowercase().contains(&needle)
+                };
+                if hit {
+                    let trimmed: String = line.trim().chars().take(200).collect();
+                    matches.push(format!(
+                        "{}:{}: {}",
+                        self.display_path(&f),
+                        i + 1,
+                        trimmed
+                    ));
+                    if matches.len() >= limit {
+                        break 'files;
+                    }
+                }
+            }
+        }
+        if matches.is_empty() {
+            ok(format!("ничего не найдено по запросу «{}»", query))
+        } else {
+            let n = matches.len();
+            let mut out = matches.join("\n");
+            if n >= limit {
+                out.push_str(&format!("\n…[показаны первые {} совпадений]", limit));
+            }
+            ok(out)
+        }
+    }
+
+    /// Разрешает существующий путь и проверяет, что он внутри песочницы.
     fn resolve(&self, path: &Path) -> Result<PathBuf, String> {
         if self.roots.is_empty() {
             return Err("песочница не настроена (allowed_roots пуст)".into());
         }
         let absolute = if path.is_absolute() {
-            path.to_path_buf()
+            normalize(path)
         } else {
-            self.base.join(path)
+            normalize(&self.base.join(path))
         };
-        // canonicalize требует существования; для read_file/list_dir это нормально.
-        let canonical = absolute
-            .canonicalize()
-            .map_err(|e| format!("путь не разрешается (существует?): {}", e))?;
-        let inside = self.roots.iter().any(|root| {
-            root.canonicalize()
-                .map(|r| canonical.starts_with(r))
-                .unwrap_or(false)
-        });
-        if inside {
+        let canonical = absolute.canonicalize().map_err(|e| {
+            format!("путь не найден или недоступен ({}): {}", absolute.display(), e)
+        })?;
+        if self.is_inside_roots(&canonical) {
             Ok(canonical)
         } else {
             Err(format!(
@@ -181,8 +530,178 @@ impl ToolRegistry {
             ))
         }
     }
+
+    /// Разрешает путь для создания/перезаписи файла (файла может ещё не быть).
+    fn resolve_new(&self, path: &Path) -> Result<PathBuf, String> {
+        if self.roots.is_empty() {
+            return Err("песочница не настроена (allowed_roots пуст)".into());
+        }
+        let absolute = if path.is_absolute() {
+            normalize(path)
+        } else {
+            normalize(&self.base.join(path))
+        };
+        // Ближайший существующий предок: канонизируем его и проверяем песочницу,
+        // чтобы нельзя было выйти из разрешённых папок через несуществующие пути.
+        let mut ancestor = absolute.as_path();
+        while !ancestor.exists() {
+            match ancestor.parent() {
+                Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+                _ => break,
+            }
+        }
+        let canon_ancestor = ancestor
+            .canonicalize()
+            .map_err(|e| format!("не удалось разрешить путь {}: {}", ancestor.display(), e))?;
+        if !self.is_inside_roots(&canon_ancestor) {
+            return Err(format!(
+                "доступ запрещён: {} вне разрешённых папок",
+                absolute.display()
+            ));
+        }
+        let suffix = absolute.strip_prefix(ancestor).unwrap_or(Path::new(""));
+        let final_path = canon_ancestor.join(suffix);
+        if final_path.as_os_str().is_empty() || final_path.file_name().is_none() {
+            return Err("укажи путь к файлу, а не к папке".into());
+        }
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("не удалось создать каталог {}: {}", parent.display(), e)
+            })?;
+        }
+        Ok(final_path)
+    }
+
+    fn is_inside_roots(&self, path: &Path) -> bool {
+        self.roots_canon.iter().any(|root| path.starts_with(root))
+    }
+
+    fn display_path(&self, p: &Path) -> String {
+        let rel = p.strip_prefix(&self.base_canon).unwrap_or(p);
+        rel.to_string_lossy().replace('\\', "/")
+    }
 }
 
-fn err(msg: &str) -> ToolOutput {
-    ToolOutput { text: msg.to_string(), is_error: true, exit_code: None }
+fn ok(text: impl Into<String>) -> ToolOutput {
+    ToolOutput { text: text.into(), is_error: false, exit_code: None }
+}
+
+fn err(msg: impl Into<String>) -> ToolOutput {
+    ToolOutput { text: msg.into(), is_error: true, exit_code: None }
+}
+
+/// Лексическая нормализация пути (убирает "." и "..") без обращения к ФС.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Рекурсивный обход файлов с пропуском служебных каталогов и ограничением глубины.
+fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > WALK_MAX_DEPTH || out.len() >= MAX_WALK_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if out.len() >= MAX_WALK_FILES {
+            return;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let Ok(ft) = e.file_type() else { continue };
+        let p = e.path();
+        if ft.is_dir() {
+            if SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            collect_files(&p, depth + 1, out);
+        } else if ft.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+/// Простое сравнение с маской (* — любая последовательность, ? — один символ),
+/// без учёта регистра (Windows).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_basics() {
+        assert!(glob_match("*.md", "README.md"));
+        assert!(glob_match("*.md", "README.MD"));
+        assert!(glob_match("agent.*", "agent.rs"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("*.md", "agent.rs"));
+    }
+
+    #[test]
+    fn normalize_removes_parent_dirs() {
+        let p = normalize(Path::new(r"C:\Users\x\Documents\Lea\..\..\Windows\System32"));
+        assert_eq!(p, PathBuf::from(r"C:\Users\x\Windows\System32"));
+    }
+
+    #[test]
+    fn file_tools_work_in_sandbox() {
+        let dir = std::env::temp_dir().join(format!("lea-tools-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = ToolRegistry::new(&[dir.clone()]);
+        let file = dir.join("sub").join("note.md");
+        let p = file.to_string_lossy().to_string();
+
+        let out = reg.execute("write_file", &json!({"path": p, "content": "hello\nworld\n"}));
+        assert!(!out.is_error, "{}", out.text);
+        let out = reg.execute("read_file", &json!({"path": p, "start_line": 2}));
+        assert!(out.text.contains("world"), "{}", out.text);
+        let out = reg.execute("edit_file", &json!({"path": p, "old_text": "world", "new_text": "Лея"}));
+        assert!(!out.is_error, "{}", out.text);
+        let out = reg.execute("search_text", &json!({"query": "лея", "path": dir.to_string_lossy()}));
+        assert!(out.text.contains("note.md:2"), "{}", out.text);
+        let out = reg.execute("find_files", &json!({"pattern": "*.md", "path": dir.to_string_lossy()}));
+        assert!(out.text.contains("sub/note.md") || out.text.contains("sub\\note.md"), "{}", out.text);
+        // Выход из песочницы запрещён.
+        let out = reg.execute("write_file", &json!({"path": r"C:\Windows\Temp\x.txt", "content": "x"}));
+        assert!(out.is_error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

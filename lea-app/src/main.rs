@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // Лея — локальный AI-компаньон: GUI (eframe/egui) + агентский цикл поверх
 // локального llama-server (OpenAI-совместимый API) с автозапуском сервера.
 //
@@ -6,6 +8,7 @@
 // GUI не блокируется: агентские события идут через канал и опрашиваются в update().
 
 mod agent;
+mod chats;
 mod config;
 mod persona;
 mod provider;
@@ -15,6 +18,7 @@ mod tray;
 mod ui;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +26,7 @@ use eframe::egui;
 use tokio::sync::{mpsc, Mutex};
 
 use agent::{Agent, AgentEvent};
+use chats::{ChatMeta, ChatStore, StoredChat};
 use config::{AppConfig, ServerProfile};
 use provider::ChatMessage;
 use server::{ServerManager, ServerMetrics, ServerState, StopOutcome};
@@ -44,7 +49,7 @@ pub enum Tab {
 }
 
 /// Элемент ленты чата.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ChatItem {
     User(String),
     /// Сообщение в очереди: уйдёт, когда завершится текущий ход ассистента.
@@ -54,12 +59,12 @@ pub enum ChatItem {
 }
 
 /// Ход ассистента: блоки текста, «мысли» и вызовы инструментов в порядке появления.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AssistantTurn {
     pub blocks: Vec<Block>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Block {
     Text(String),
     Thought(ThoughtBlock),
@@ -67,7 +72,7 @@ pub enum Block {
 }
 
 /// Строка таймлайна «Мысль NN с» (рассуждения модели, сворачиваемые).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ThoughtBlock {
     /// Уникальный id блока: стабильные id для ScrollArea/состояний egui.
     pub uid: u64,
@@ -78,7 +83,7 @@ pub struct ThoughtBlock {
 }
 
 /// Строка таймлайна «инструмент»: аргументы, статус, длительность, вывод.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolBlock {
     pub uid: u64,
     pub name: String,
@@ -93,9 +98,14 @@ pub struct ToolBlock {
 
 /// Уникальный id для новых блоков таймлайна.
 pub fn next_block_uid() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Сдвигает счётчик uid выше загруженных из истории, чтобы id не повторялись.
+pub fn bump_block_uid(max_uid: u64) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let _ = NEXT.fetch_max(max_uid.saturating_add(1), Ordering::Relaxed);
 }
 
 /// Хвост лога llama-server + события самого приложения (вкладка «Логи»).
@@ -124,6 +134,13 @@ pub struct LeaApp {
     /// Сообщения, отправленные пока Лея ещё отвечает (как очередь в OpenCode).
     pub queue: VecDeque<String>,
 
+    // Чаты: хранилище JSON в chats/ и список для сайдбара.
+    store: ChatStore,
+    pub chats: Vec<ChatMeta>,
+    pub current_chat_id: String,
+    chat_title: String,
+    chat_created_at: i64,
+
     // Каналы событий.
     agent_tx: mpsc::UnboundedSender<AgentEvent>,
     agent_rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
@@ -146,6 +163,9 @@ pub struct LeaApp {
 }
 
 fn main() -> eframe::Result {
+    // Job Object: дочерний llama-server умирает вместе с приложением при любом выходе.
+    server::install_kill_on_close_job();
+
     // Скрытый headless-режим для отладки: lea-app --ask "вопрос"
     // гоняет один ход агента против локального сервера и печатает события.
     let args: Vec<String> = std::env::args().collect();
@@ -323,6 +343,8 @@ impl LeaApp {
         let agent = Agent::new(cfg.clone(), persona_text, tools);
         let server = Arc::new(Mutex::new(ServerManager::new(cfg.clone(), cfg.profile)));
         let initial_profile = cfg.profile;
+        let store = ChatStore::new(&cfg.chats_dir);
+        let chats = store.list();
 
         let mut app = Self {
             cfg,
@@ -335,6 +357,11 @@ impl LeaApp {
             current_turn: None,
             input: String::new(),
             queue: VecDeque::new(),
+            store,
+            chats,
+            current_chat_id: String::new(),
+            chat_title: "Новый чат".into(),
+            chat_created_at: ChatStore::now_millis(),
             agent_tx,
             agent_rx: Some(agent_rx),
             server_tx,
@@ -351,10 +378,124 @@ impl LeaApp {
             allow_close: false,
         };
 
+        // Открываем последний чат или начинаем новый, если истории ещё нет.
+        if let Some(last) = app.chats.first().map(|m| m.id.clone()) {
+            app.load_chat(&last);
+        } else {
+            app.reset_current_chat();
+        }
+
         // Автозапуск сервера при старте приложения.
         app.push_app_log("приложение запущено");
         app.start_server();
         app
+    }
+
+    /// Сбрасывает состояние текущего чата и заводит новый id.
+    fn reset_current_chat(&mut self) {
+        self.history.clear();
+        self.chat.clear();
+        self.queue.clear();
+        self.current_turn = None;
+        self.input.clear();
+        self.current_chat_id = ChatStore::new_id();
+        self.chat_title = "Новый чат".into();
+        self.chat_created_at = ChatStore::now_millis();
+    }
+
+    /// Кнопка «Новый чат»: сохраняет текущий и открывает пустой.
+    pub fn new_chat(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.save_current_chat();
+        self.reset_current_chat();
+    }
+
+    /// Переключение на чат из истории.
+    pub fn open_chat(&mut self, id: &str) {
+        if self.busy || id == self.current_chat_id {
+            return;
+        }
+        self.save_current_chat();
+        self.load_chat(id);
+    }
+
+    fn load_chat(&mut self, id: &str) {
+        let Some(stored) = self.store.load(id) else {
+            return;
+        };
+        let mut chat: Vec<ChatItem> = stored
+            .chat
+            .into_iter()
+            .filter(|c| !matches!(c, ChatItem::Queued(_)))
+            .collect();
+        let mut max_uid = 0u64;
+        for item in &mut chat {
+            if let ChatItem::Assistant(turn) = item {
+                for block in &mut turn.blocks {
+                    match block {
+                        Block::Thought(t) => {
+                            t.active = false;
+                            t.open = false;
+                            max_uid = max_uid.max(t.uid);
+                        }
+                        Block::Tool(t) => {
+                            t.running = false;
+                            t.open = false;
+                            max_uid = max_uid.max(t.uid);
+                        }
+                        Block::Text(_) => {}
+                    }
+                }
+            }
+        }
+        bump_block_uid(max_uid);
+        self.history = stored.history;
+        self.chat = chat;
+        self.current_turn = None;
+        self.queue.clear();
+        self.input.clear();
+        self.current_chat_id = stored.id;
+        self.chat_title = stored.title;
+        self.chat_created_at = stored.created_at;
+    }
+
+    /// Сохраняет текущий чат в chats/ (пустой чат без сообщений не пишем).
+    fn save_current_chat(&mut self) {
+        let has_dialog = self
+            .chat
+            .iter()
+            .any(|c| matches!(c, ChatItem::User(_) | ChatItem::Assistant(_)));
+        if !has_dialog {
+            return;
+        }
+        if self.chat_title == "Новый чат" || self.chat_title.is_empty() {
+            if let Some(ChatItem::User(t)) =
+                self.chat.iter().find(|c| matches!(c, ChatItem::User(_)))
+            {
+                self.chat_title = trim(t, 42);
+            }
+        }
+        let chat: Vec<ChatItem> = self
+            .chat
+            .iter()
+            .filter(|c| !matches!(c, ChatItem::Queued(_)))
+            .cloned()
+            .collect();
+        let stored = StoredChat {
+            id: self.current_chat_id.clone(),
+            title: self.chat_title.clone(),
+            created_at: self.chat_created_at,
+            updated_at: ChatStore::now_millis(),
+            history: self.history.clone(),
+            chat,
+        };
+        if let Err(e) = self.store.save(&stored) {
+            self.push_app_log(format!("не удалось сохранить чат: {}", e));
+            return;
+        }
+        self.chats = self.store.list();
     }
 
     pub fn push_sys(&mut self, text: impl Into<String>) {
@@ -539,6 +680,9 @@ impl LeaApp {
         self.current_turn = None;
         self.chat.push(ChatItem::User(text.clone()));
         self.history.push(ChatMessage::user(text));
+        // Сохраняем сразу: сообщение пользователя и заголовок чата видны в истории,
+        // даже если приложение закроют посреди ответа.
+        self.save_current_chat();
 
         // История уходит в фоновый поток; обратно вернётся событием History.
         let history = std::mem::take(&mut self.history);
@@ -714,6 +858,7 @@ impl LeaApp {
                             before_messages, after_messages
                         ));
                         self.push_app_log(format!("сводка: {}", trim(&summary, 300)));
+                        self.save_current_chat();
                         ctx.request_repaint();
                     }
                     AgentEvent::Note(n) => {
@@ -726,6 +871,7 @@ impl LeaApp {
                     AgentEvent::TurnFinished => {
                         self.busy = false;
                         self.current_turn = None;
+                        self.save_current_chat();
                         self.pump_queue();
                         ctx.request_repaint();
                     }
@@ -733,6 +879,7 @@ impl LeaApp {
                         self.push_sys(format!("ошибка: {}", e));
                         self.busy = false;
                         self.current_turn = None;
+                        self.save_current_chat();
                         self.pump_queue();
                         ctx.request_repaint();
                     }
@@ -834,7 +981,8 @@ impl eframe::App for LeaApp {
     }
 
     fn on_exit(&mut self) {
-        // Полный выход: гасим только тот llama-server, который запустили сами.
+        // Сохраняем текущий чат и гасим только тот llama-server, который запустили сами.
+        self.save_current_chat();
         if let Ok(mut mgr) = self.server.try_lock() {
             mgr.kill_owned_blocking();
         }

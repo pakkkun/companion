@@ -1,6 +1,7 @@
 // Тёмная тема и вся отрисовка: вкладки «Чат» (лента + таймлайн действий),
 // «Сервер» (карточки состояния, модели, VRAM) и «Логи» (хвост лога llama-server).
 
+use chrono::TimeZone;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
     TextStyle,
@@ -178,6 +179,16 @@ impl LeaApp {
     // ---------------------------------------------------------------- Чат
 
     fn draw_chat(&mut self, root: &mut egui::Ui) {
+        egui::Panel::left("chat_sidebar")
+            .resizable(false)
+            .exact_size(232.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(12, 12)),
+            )
+            .show(root, |ui| self.draw_chat_sidebar(ui));
+
         egui::Panel::bottom("composer")
             .frame(
                 egui::Frame::new()
@@ -198,6 +209,100 @@ impl LeaApp {
                     .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(root, |ui| self.draw_chat_list(ui));
+    }
+
+    fn draw_chat_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Чаты").size(12.5).color(DIM).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(self.chats.len().to_string()).size(11.5).color(FAINT));
+            });
+        });
+        ui.add_space(8.0);
+
+        let can_new = !self.busy;
+        let new_btn = egui::Button::new(
+            RichText::new("＋  Новый чат")
+                .size(13.0)
+                .strong()
+                .color(if can_new { Color32::from_rgb(0x1a, 0x10, 0x18) } else { FAINT }),
+        )
+        .fill(if can_new { ACCENT } else { CARD })
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+        .min_size(egui::vec2(ui.available_width(), 32.0));
+        let resp = ui.add_enabled(can_new, new_btn);
+        if resp.clicked() {
+            self.new_chat();
+        }
+        if self.busy {
+            resp.on_disabled_hover_text("Дождись, пока Лея закончит отвечать");
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let metas = self.chats.clone();
+        let current_id = self.current_chat_id.clone();
+        let busy = self.busy;
+        let mut to_open: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("chats_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if metas.is_empty() {
+                    ui.label(
+                        RichText::new("Сохранённых чатов пока нет")
+                            .size(12.0)
+                            .color(FAINT),
+                    );
+                }
+                for m in &metas {
+                    let active = m.id == current_id;
+                    let title: String = if m.title.chars().count() > 30 {
+                        format!("{}…", m.title.chars().take(30).collect::<String>())
+                    } else {
+                        m.title.clone()
+                    };
+                    let date = chrono::Local
+                        .timestamp_millis_opt(m.updated_at)
+                        .single()
+                        .map(|d| d.format("%d.%m %H:%M").to_string())
+                        .unwrap_or_default();
+                    let frame = egui::Frame::new()
+                        .fill(if active { ACCENT_SOFT } else { Color32::TRANSPARENT })
+                        .stroke(if active {
+                            Stroke::new(1.0, ACCENT)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(12.5)
+                                        .color(if active { TEXT } else { DIM }),
+                                );
+                                ui.label(RichText::new(date).size(10.5).color(FAINT));
+                            });
+                        });
+                    let row = frame.response.interact(egui::Sense::click());
+                    if row.hovered() && !busy && !active {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if row.clicked() && !active && !busy {
+                        to_open = Some(m.id.clone());
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some(id) = to_open {
+            self.open_chat(&id);
+        }
     }
 
     fn draw_chat_list(&mut self, ui: &mut egui::Ui) {
@@ -376,6 +481,8 @@ impl LeaApp {
                                     });
                                     ui.add_space(12.0);
                                     self.card_log_file(ui);
+                                    ui.add_space(12.0);
+                                    card_tools(ui);
                                 },
                             );
                         });
@@ -890,6 +997,36 @@ fn kv(ui: &mut egui::Ui, key: &str, value: &str) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add(egui::Label::new(RichText::new(value).size(12.5).color(TEXT)).wrap());
         });
+    });
+}
+
+/// Карточка со списком инструментов Леи и пояснениями (из tools::catalog).
+fn card_tools(ui: &mut egui::Ui) {
+    card(ui, "Инструменты Леи", |ui| {
+        ui.label(
+            RichText::new(
+                "Файловые инструменты работают только внутри разрешённых папок \
+                 (allowed_roots в config.toml). Относительные пути — от корня проекта.",
+            )
+            .size(11.5)
+            .color(FAINT),
+        );
+        ui.add_space(4.0);
+        for (name, about) in crate::tools::catalog() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(name)
+                        .monospace()
+                        .size(12.5)
+                        .strong()
+                        .color(ACCENT),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(about).size(12.0).color(DIM)).wrap(),
+                );
+            });
+        }
     });
 }
 

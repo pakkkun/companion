@@ -68,6 +68,9 @@ pub struct AppConfig {
     /// Запасной предел контекста, если /props сервера недоступен.
     #[serde(default = "default_context_tokens_fallback")]
     pub context_tokens_fallback: u32,
+    /// Каталог с JSON-файлами чатов (относительно корня репозитория).
+    #[serde(default = "default_chats_dir")]
+    pub chats_dir: PathBuf,
 }
 
 fn default_startup_timeout() -> u64 {
@@ -103,6 +106,9 @@ fn default_log_tail_lines() -> usize {
 fn default_context_tokens_fallback() -> u32 {
     32_768
 }
+fn default_chats_dir() -> PathBuf {
+    PathBuf::from("chats")
+}
 
 impl AppConfig {
     /// Загружает config.toml: сначала рядом с исполняемым файлом,
@@ -125,6 +131,9 @@ impl AppConfig {
                 if cfg.log_dir.is_relative() {
                     // Относительные пути — от корня репозитория, а не от cwd/каталога exe.
                     cfg.log_dir = repo_root().join(&cfg.log_dir);
+                }
+                if cfg.chats_dir.is_relative() {
+                    cfg.chats_dir = repo_root().join(&cfg.chats_dir);
                 }
                 return Ok(cfg);
             }
