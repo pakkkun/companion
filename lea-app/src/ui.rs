@@ -1,0 +1,1320 @@
+// Тёмная тема и вся отрисовка: вкладки «Чат» (лента + таймлайн действий),
+// «Сервер» (карточки состояния, модели, VRAM) и «Логи» (хвост лога llama-server).
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
+    TextStyle,
+};
+
+use crate::config::ServerProfile;
+use crate::server::ServerState;
+use crate::{Block, ChatItem, LeaApp, Tab, ThoughtBlock, ToolBlock};
+
+// Палитра в духе OpenCode Desktop: почти чёрный фон, тонкие рамки, розовый акцент Леи.
+const BG: Color32 = Color32::from_rgb(0x0f, 0x0f, 0x13);
+const PANEL: Color32 = Color32::from_rgb(0x15, 0x15, 0x1c);
+const CARD: Color32 = Color32::from_rgb(0x18, 0x18, 0x20);
+const CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x20, 0x2b);
+const BORDER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x36);
+const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xee);
+const DIM: Color32 = Color32::from_rgb(0x99, 0x99, 0xaa);
+const FAINT: Color32 = Color32::from_rgb(0x63, 0x63, 0x74);
+const ACCENT: Color32 = Color32::from_rgb(0xe8, 0x79, 0xb9);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(0x3a, 0x22, 0x33);
+const PURPLE: Color32 = Color32::from_rgb(0x8b, 0x7c, 0xf2);
+const BLUE: Color32 = Color32::from_rgb(0x5a, 0xb0, 0xe0);
+const GREEN: Color32 = Color32::from_rgb(0x4a, 0xd6, 0x8a);
+const GREEN_SOFT: Color32 = Color32::from_rgb(0x17, 0x33, 0x27);
+const AMBER: Color32 = Color32::from_rgb(0xf0, 0xb4, 0x3c);
+const AMBER_SOFT: Color32 = Color32::from_rgb(0x38, 0x2e, 0x18);
+const RED: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
+const RED_SOFT: Color32 = Color32::from_rgb(0x3a, 0x1d, 0x22);
+const USER_BUBBLE: Color32 = Color32::from_rgb(0x22, 0x22, 0x2d);
+const CODE_BG: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x12);
+const INPUT_BG: Color32 = Color32::from_rgb(0x17, 0x17, 0x1f);
+
+/// Тёмная тема и типографика egui.
+pub fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut v = egui::Visuals::dark();
+    v.dark_mode = true;
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = CODE_BG;
+    v.faint_bg_color = CARD;
+    v.override_text_color = None;
+
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.noninteractive.weak_bg_fill = PANEL;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+
+    v.widgets.inactive.bg_fill = CARD;
+    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    v.widgets.hovered.bg_fill = CARD_HOVER;
+    v.widgets.hovered.weak_bg_fill = CARD_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x3c, 0x3c, 0x4c));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.hovered.corner_radius = CornerRadius::same(8);
+
+    v.widgets.active.bg_fill = ACCENT_SOFT;
+    v.widgets.active.weak_bg_fill = ACCENT_SOFT;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.active.corner_radius = CornerRadius::same(8);
+
+    v.widgets.open.bg_fill = CARD_HOVER;
+    v.widgets.open.weak_bg_fill = CARD_HOVER;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.open.corner_radius = CornerRadius::same(8);
+
+    v.selection.bg_fill = ACCENT_SOFT;
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.window_stroke = Stroke::new(1.0, BORDER);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.text_edit_bg_color = Some(INPUT_BG);
+    v.warn_fg_color = AMBER;
+    v.error_fg_color = RED;
+
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
+
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(11.0, 5.0);
+        style.spacing.scroll.bar_width = 8.0;
+        style.spacing.scroll.floating = false;
+        style.visuals = v.clone();
+    });
+}
+
+impl LeaApp {
+    /// Корень отрисовки: верхняя панель + активная вкладка.
+    pub fn draw(&mut self, root: &mut egui::Ui) {
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
+            .show(root, |ui| self.draw_top_bar(ui));
+
+        match self.tab {
+            Tab::Chat => self.draw_chat(root),
+            Tab::Server => self.draw_server(root),
+            Tab::Logs => self.draw_logs(root),
+        }
+    }
+
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 5.0, ACCENT);
+            ui.label(RichText::new("Лея").size(17.0).strong().color(TEXT));
+            ui.add_space(12.0);
+
+            for (tab, label) in [(Tab::Chat, "Чат"), (Tab::Server, "Сервер"), (Tab::Logs, "Логи")] {
+                let selected = self.tab == tab;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(13.5)
+                        .color(if selected { TEXT } else { DIM })
+                        .strong(),
+                )
+                .fill(if selected { ACCENT_SOFT } else { Color32::TRANSPARENT })
+                .stroke(if selected {
+                    Stroke::new(1.0, ACCENT)
+                } else {
+                    Stroke::NONE
+                })
+                .corner_radius(8);
+                if ui.add(btn).clicked() {
+                    self.tab = tab;
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (color, label) = match &self.server_state {
+                    ServerState::Ready => (GREEN, "сервер работает"),
+                    ServerState::Starting => (AMBER, "запуск…"),
+                    ServerState::Stopped => (FAINT, "сервер остановлен"),
+                    ServerState::Failed(_) => (RED, "ошибка сервера"),
+                    ServerState::Unknown => (FAINT, "статус неизвестен"),
+                };
+                pill(ui, color, label);
+                ui.add_space(6.0);
+                for (p, label) in [(ServerProfile::Long, "long 32K"), (ServerProfile::Fast, "fast 24K")] {
+                    let selected = self.profile == p;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(12.0)
+                            .color(if selected { TEXT } else { DIM }),
+                    )
+                    .fill(if selected { CARD_HOVER } else { Color32::TRANSPARENT })
+                    .stroke(if selected {
+                        Stroke::new(1.0, BORDER)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(7);
+                    if ui.add(btn).clicked() {
+                        self.set_profile(p);
+                    }
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- Чат
+
+    fn draw_chat(&mut self, root: &mut egui::Ui) {
+        egui::Panel::bottom("composer")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 6,
+                        bottom: 12,
+                    }),
+            )
+            .show(root, |ui| self.draw_composer(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(16, 8)),
+            )
+            .show(root, |ui| self.draw_chat_list(ui));
+    }
+
+    fn draw_chat_list(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let col_w = avail.x.min(820.0);
+        let pad = ((avail.x - col_w) * 0.5).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(pad);
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, avail.y),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("chat_scroll")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let has_dialog = self
+                                .chat
+                                .iter()
+                                .any(|c| !matches!(c, ChatItem::System(_)));
+                            if !has_dialog {
+                                empty_state(ui);
+                            }
+                            for item in &mut self.chat {
+                                draw_chat_item(ui, item);
+                            }
+                            if self.busy {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(13.0));
+                                    ui.label(RichText::new("Лея думает…").size(13.0).color(DIM));
+                                });
+                            }
+                        });
+                },
+            );
+        });
+    }
+
+    fn draw_composer(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_width();
+        let col_w = avail.min(820.0);
+        let pad = ((avail - col_w) * 0.5).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(pad);
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    egui::Frame::new()
+                        .fill(INPUT_BG)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(14)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let edit_w = (ui.available_width() - 46.0).max(120.0);
+                                let hint = if self.busy {
+                                    "Напиши в очередь (Enter)…"
+                                } else {
+                                    "Напиши Лее…"
+                                };
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut self.input)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_rows(2)
+                                        .desired_width(edit_w)
+                                        .hint_text(RichText::new(hint).color(FAINT)),
+                                );
+
+                                // Отправка доступна и пока Лея отвечает: сообщение встанет в очередь.
+                                let can_send = !self.input.trim().is_empty();
+                                let send_fill = if can_send { ACCENT } else { CARD };
+                                let send_fg = if can_send { Color32::from_rgb(0x1a, 0x10, 0x18) } else { FAINT };
+                                let clicked = ui
+                                    .add(
+                                        egui::Button::new(RichText::new("↑").size(18.0).strong().color(send_fg))
+                                            .fill(send_fill)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(18)
+                                            .min_size(egui::vec2(36.0, 36.0)),
+                                    )
+                                    .on_hover_text("Отправить (Enter)")
+                                    .clicked();
+
+                                // Enter без Shift отправляет; TextEdit уже вставил перевод
+                                // строки — убираем его, чтобы не тащить в сообщение.
+                                let enter = resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                                if (clicked || enter) && can_send {
+                                    if enter {
+                                        if self.input.ends_with("\r\n") {
+                                            self.input.truncate(self.input.len() - 2);
+                                        } else if self.input.ends_with('\n') {
+                                            self.input.pop();
+                                        }
+                                    }
+                                    self.send_message();
+                                }
+                            });
+                        });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Enter — отправить · Shift+Enter — новая строка")
+                                .size(11.0)
+                                .color(FAINT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.busy {
+                                let label = if self.queue.is_empty() {
+                                    "идёт ответ…".to_string()
+                                } else {
+                                    format!("идёт ответ… · в очереди: {}", self.queue.len())
+                                };
+                                ui.label(RichText::new(label).size(11.0).color(ACCENT));
+                            }
+                        });
+                    });
+                },
+            );
+        });
+    }
+
+    // ------------------------------------------------------------- Сервер
+
+    fn draw_server(&mut self, root: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(18, 14)),
+            )
+            .show(root, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("server_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        let col_w = avail_w.min(920.0);
+                        let pad = ((avail_w - col_w) * 0.5).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(pad);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(col_w);
+                                    ui.label(RichText::new("Сервер").size(20.0).strong().color(TEXT));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "локальный llama-server · порт {}",
+                                            self.cfg.port
+                                        ))
+                                        .size(12.5)
+                                        .color(DIM),
+                                    );
+                                    ui.add_space(8.0);
+
+                                    ui.columns(2, |cols| {
+                                        self.card_status(&mut cols[0]);
+                                        self.card_model(&mut cols[1]);
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.columns(2, |cols| {
+                                        self.card_context(&mut cols[0]);
+                                        cols[0].add_space(12.0);
+                                        self.card_ram(&mut cols[0]);
+                                        self.card_vram(&mut cols[1]);
+                                    });
+                                    ui.add_space(12.0);
+                                    self.card_log_file(ui);
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+
+    fn card_status(&mut self, ui: &mut egui::Ui) {
+        let snapshot = self.server_state.clone();
+        card(ui, "Состояние", |ui| {
+            let (color, title, subtitle) = match &snapshot {
+                ServerState::Ready => (
+                    GREEN,
+                    "Работает".to_string(),
+                    "сервер отвечает на /health".to_string(),
+                ),
+                ServerState::Starting => (
+                    AMBER,
+                    "Запуск…".to_string(),
+                    "холодный старт занимает 45–60 с".to_string(),
+                ),
+                ServerState::Stopped => (
+                    FAINT,
+                    "Остановлен".to_string(),
+                    "сервер не запущен".to_string(),
+                ),
+                ServerState::Failed(e) => (RED, "Ошибка".to_string(), e.clone()),
+                ServerState::Unknown => (
+                    FAINT,
+                    "Неизвестно".to_string(),
+                    "состояние ещё не получено".to_string(),
+                ),
+            };
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 5.0, color);
+                ui.label(RichText::new(title.as_str()).size(16.0).strong().color(TEXT));
+            });
+            ui.add(egui::Label::new(RichText::new(subtitle.as_str()).size(12.5).color(DIM)).wrap());
+            ui.add_space(4.0);
+            kv(ui, "Эндпоинт", &format!("http://127.0.0.1:{}", self.cfg.port));
+            ui.add_space(6.0);
+
+            let op = self.server_op;
+            let alive = self.metrics.alive || matches!(self.server_state, ServerState::Ready | ServerState::Starting);
+            ui.horizontal_wrapped(|ui| {
+                if btn(
+                    ui,
+                    "Запустить",
+                    ACCENT,
+                    Color32::from_rgb(0x1a, 0x10, 0x18),
+                    Stroke::NONE,
+                    !op && !alive,
+                ) {
+                    self.start_server();
+                }
+                if btn(
+                    ui,
+                    "Перезапустить",
+                    CARD_HOVER,
+                    TEXT,
+                    Stroke::new(1.0, BORDER),
+                    !op,
+                ) {
+                    self.restart_server();
+                }
+                if btn(
+                    ui,
+                    "Остановить",
+                    RED_SOFT,
+                    RED,
+                    Stroke::new(1.0, RED),
+                    !op && alive,
+                ) {
+                    self.stop_server();
+                }
+            });
+            if op {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.label(RichText::new("выполняется…").size(12.5).color(DIM));
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Профиль запуска:").size(12.5).color(DIM));
+                for (p, label) in [
+                    (ServerProfile::Fast, "fast · 24K"),
+                    (ServerProfile::Long, "long · 32K"),
+                ] {
+                    let selected = self.profile == p;
+                    let b = egui::Button::new(
+                        RichText::new(label)
+                            .size(12.5)
+                            .color(if selected { TEXT } else { DIM }),
+                    )
+                    .fill(if selected { ACCENT_SOFT } else { Color32::TRANSPARENT })
+                    .stroke(if selected {
+                        Stroke::new(1.0, ACCENT)
+                    } else {
+                        Stroke::new(1.0, BORDER)
+                    })
+                    .corner_radius(7);
+                    if ui.add(b).clicked() {
+                        self.set_profile(p);
+                    }
+                }
+            });
+        });
+    }
+
+    fn card_model(&self, ui: &mut egui::Ui) {
+        card(ui, "Модель", |ui| {
+            match (&self.metrics.model_name, &self.metrics.model_path) {
+                (Some(name), path) => {
+                    ui.add(egui::Label::new(RichText::new(name.as_str()).size(13.5).color(TEXT)).wrap());
+                    let ftype = self
+                        .metrics
+                        .model_ftype
+                        .clone()
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.label(RichText::new(ftype).size(12.0).color(ACCENT).monospace());
+                    if let Some(p) = path {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(RichText::new(p.as_str()).size(11.5).color(FAINT).monospace()).wrap())
+                            .on_hover_text(p.as_str());
+                    }
+                }
+                _ => {
+                    ui.add(
+                        egui::Label::new(RichText::new("— сервер не отвечает").size(12.5).color(DIM))
+                            .wrap(),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            kv(ui, "Порт", &self.cfg.port.to_string());
+            kv(
+                ui,
+                "Профиль",
+                match self.profile {
+                    ServerProfile::Fast => "fast (24K контекст)",
+                    ServerProfile::Long => "long (32K контекст)",
+                },
+            );
+        });
+    }
+
+    fn card_context(&self, ui: &mut egui::Ui) {
+        card(ui, "Контекст и генерация", |ui| {
+            let limit = self
+                .metrics
+                .n_ctx
+                .unwrap_or(self.cfg.context_tokens_fallback)
+                .max(1);
+            let used = self.agent.context_used_tokens().min(limit);
+            let frac = used as f32 / limit as f32;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} из {} токенов", used, limit))
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("заполнено {:.0}%", frac * 100.0))
+                            .size(12.0)
+                            .color(DIM),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            let color = if frac >= 0.9 {
+                RED
+            } else if frac >= self.cfg.compact_ratio {
+                AMBER
+            } else {
+                PURPLE
+            };
+            progress_bar(ui, frac, color);
+            ui.add_space(2.0);
+            let slots = match (self.metrics.busy_slots, self.metrics.total_slots) {
+                (Some(b), Some(t)) => format!("{} из {} занято", b, t),
+                (None, Some(t)) => format!("{} слотов", t),
+                _ => "—".to_string(),
+            };
+            kv(ui, "Слоты", &slots);
+            kv(ui, "Макс. ответ", &format!("{} токенов", self.cfg.max_tokens));
+            let threshold = (limit as f32 * self.cfg.compact_ratio) as u32;
+            kv(
+                ui,
+                "Автосжатие",
+                &format!(
+                    "после ~{} токенов ({}%)",
+                    threshold,
+                    (self.cfg.compact_ratio * 100.0).round() as u32
+                ),
+            );
+            kv(ui, "Температура", &format!("{:.2}", self.cfg.temperature));
+        });
+    }
+
+    fn card_ram(&self, ui: &mut egui::Ui) {
+        card(ui, "Оперативная память (RAM)", |ui| {
+            match (
+                self.metrics.ram_used_mib,
+                self.metrics.ram_total_mib,
+                self.metrics.ram_free_mib,
+            ) {
+                (Some(used), Some(total), Some(free)) if total > 0 => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} из {}", gib(used), gib(total)))
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("свободно {}", gib(free)))
+                                    .size(12.5)
+                                    .color(DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
+                    let frac = (used as f32 / total as f32).clamp(0.0, 1.0);
+                    let color = if frac > 0.9 {
+                        RED
+                    } else if frac > 0.8 {
+                        AMBER
+                    } else {
+                        GREEN
+                    };
+                    progress_bar(ui, frac, color);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("занято {:.0}% (вся система)", frac * 100.0))
+                            .size(11.5)
+                            .color(FAINT),
+                    );
+                }
+                _ => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("не удалось получить данные о RAM").size(12.5).color(DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        });
+    }
+
+    fn card_vram(&self, ui: &mut egui::Ui) {
+        card(ui, "Видеопамять (VRAM)", |ui| {
+            match (
+                self.metrics.vram_used_mib,
+                self.metrics.vram_total_mib,
+                self.metrics.vram_free_mib,
+            ) {
+                (Some(used), Some(total), Some(free)) if total > 0 => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} из {}", gib(used), gib(total)))
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("свободно {}", gib(free)))
+                                    .size(12.5)
+                                    .color(DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let frac = (used as f32 / total as f32).clamp(0.0, 1.0);
+                    let color = if frac > 0.9 {
+                        RED
+                    } else if frac > 0.75 {
+                        AMBER
+                    } else {
+                        GREEN
+                    };
+                    progress_bar(ui, frac, color);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "занято {:.0}% на карте целиком (nvidia-smi)",
+                            frac * 100.0
+                        ))
+                        .size(11.5)
+                        .color(FAINT),
+                    );
+                }
+                _ => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("nvidia-smi недоступен — данных о VRAM нет")
+                                .size(12.5)
+                                .color(DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+
+            // Разбивка того, сколько VRAM занял именно llama-server (из его лога).
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Сколько занял llama-server")
+                    .size(12.0)
+                    .color(DIM)
+                    .strong(),
+            );
+            if let Some(b) = &self.metrics.breakdown {
+                let self_mib = (b.model_mib + b.context_mib + b.compute_mib).max(0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} · карта {} МиБ",
+                        b.device, b.total_mib
+                    ))
+                    .size(12.0)
+                    .color(DIM),
+                );
+                ui.add_space(4.0);
+                // Сегменты показывают долю каждого компонента сервера от всей VRAM карты.
+                stacked_bar(
+                    ui,
+                    b.total_mib.max(1) as f32,
+                    &[
+                        (b.model_mib, ACCENT),
+                        (b.context_mib, PURPLE),
+                        (b.compute_mib, BLUE),
+                    ],
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("vram_breakdown_grid")
+                    .num_columns(2)
+                    .spacing([28.0, 4.0])
+                    .show(ui, |ui| {
+                        b_row(ui, ACCENT, "Веса модели", b.model_mib);
+                        b_row(ui, PURPLE, "Контекст (KV-кэш)", b.context_mib);
+                        b_row(ui, BLUE, "Вычисления (compute)", b.compute_mib);
+                        b_row(ui, TEXT, "Итого сервер", self_mib);
+                    });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "Оценка llama.cpp на старте сервера: веса + KV-кэш + compute. \
+                         Остальное на карте занимают другие программы.",
+                    )
+                    .size(11.0)
+                    .color(FAINT),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Появится после запуска сервера приложением: llama-server печатает \
+                             memory breakdown в logs/lea-app/llama-server.log.",
+                        )
+                        .size(12.5)
+                        .color(DIM),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    }
+
+    fn card_log_file(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Лог сервера", |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.cfg.server_log_path().display().to_string())
+                        .size(12.0)
+                        .color(DIM)
+                        .monospace(),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Открыть вкладку «Логи»").size(12.5).color(TEXT))
+                        .fill(CARD_HOVER)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(8),
+                )
+                .clicked()
+            {
+                self.tab = Tab::Logs;
+            }
+        });
+    }
+
+    // --------------------------------------------------------------- Логи
+
+    fn draw_logs(&mut self, root: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(18, 14)),
+            )
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Логи").size(20.0).strong().color(TEXT));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(self.cfg.server_log_path().display().to_string())
+                            .size(11.5)
+                            .color(FAINT)
+                            .monospace(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("вывод llama-server + события приложения")
+                                .size(12.0)
+                                .color(DIM),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                let h = ui.available_height();
+                egui::Frame::new()
+                    .fill(CODE_BG)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_height(h - 4.0);
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("logs_scroll")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.logs.server_lines.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "лог llama-server пуст — сервер ещё не запускался приложением",
+                                        )
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(FAINT),
+                                    );
+                                }
+                                for line in &self.logs.server_lines {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line.as_str())
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(log_line_color(line)),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("── события приложения ──")
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(FAINT),
+                                );
+                                for line in &self.logs.app_lines {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line.as_str())
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(DIM),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    });
+            });
+    }
+}
+
+// ------------------------------------------------------------ Примитивы
+
+fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(12.0).color(DIM).strong());
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            add(ui)
+        })
+        .inner
+}
+
+fn kv(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).size(12.5).color(DIM));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(value).size(12.5).color(TEXT)).wrap());
+        });
+    });
+}
+
+/// Горизонтальная полоска заполнения (0..=1) шириной во всю доступную область.
+fn progress_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
+    let frac = frac.clamp(0.0, 1.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 10.0),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x23, 0x23, 0x2e));
+    if frac > 0.0 {
+        let fill = egui::Rect::from_min_size(
+            rect.min,
+            egui::vec2(rect.width() * frac, rect.height()),
+        );
+        ui.painter().rect_filled(fill, CornerRadius::same(5), color);
+    }
+}
+
+/// Сегментированная полоска: несколько компонент в долях от общего объёма.
+fn stacked_bar(ui: &mut egui::Ui, total: f32, segments: &[(i64, Color32)]) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 10.0),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x23, 0x23, 0x2e));
+    let mut x = rect.min.x;
+    for &(mib, color) in segments {
+        let w = rect.width() * (mib.max(0) as f32 / total.max(1.0));
+        if w > 0.0 && x < rect.max.x {
+            let clamped = w.min(rect.max.x - x);
+            let r = egui::Rect::from_min_size(
+                egui::pos2(x, rect.min.y),
+                egui::vec2(clamped, rect.height()),
+            );
+            ui.painter().rect_filled(r, CornerRadius::same(2), color);
+            x += clamped;
+        }
+    }
+}
+
+fn b_row(ui: &mut egui::Ui, color: Color32, label: &str, mib: i64) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, color);
+        ui.label(RichText::new(label).size(12.5).color(DIM));
+    });
+    ui.label(
+        RichText::new(format!("{} МиБ", mib))
+            .size(12.5)
+            .color(TEXT)
+            .monospace(),
+    );
+    ui.end_row();
+}
+
+fn pill(ui: &mut egui::Ui, color: Color32, text: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(0x1b, 0x1b, 0x24))
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(20)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.5, color);
+                ui.label(RichText::new(text).size(12.0).color(TEXT));
+            });
+        });
+}
+
+fn badge(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).color(fg).strong());
+        });
+}
+
+fn btn(
+    ui: &mut egui::Ui,
+    text: &str,
+    fill: Color32,
+    fg: Color32,
+    stroke: Stroke,
+    enabled: bool,
+) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(8)
+            .min_size(egui::vec2(0.0, 32.0)),
+    )
+    .clicked()
+}
+
+fn arrow_button(ui: &mut egui::Ui, arrow: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(arrow).color(DIM).size(12.0))
+            .frame(false)
+            .min_size(egui::vec2(14.0, 14.0)),
+    )
+    .clicked()
+}
+
+fn empty_state(ui: &mut egui::Ui) {
+    ui.add_space(140.0);
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 28.0, ACCENT_SOFT);
+        ui.painter().circle_stroke(rect.center(), 28.0, Stroke::new(1.5, ACCENT));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Л",
+            FontId::new(26.0, FontFamily::Proportional),
+            ACCENT,
+        );
+        ui.add_space(12.0);
+        ui.label(RichText::new("Лея на связи").size(18.0).strong().color(TEXT));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Напиши сообщение или попроси что-нибудь сделать с файлами в проекте.")
+                .size(13.0)
+                .color(DIM),
+        );
+    });
+}
+
+fn draw_chat_item(ui: &mut egui::Ui, item: &mut ChatItem) {
+    match item {
+        ChatItem::User(text) => {
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let max_w = (ui.available_width() * 0.74).max(140.0);
+                egui::Frame::new()
+                    .fill(USER_BUBBLE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(text.as_str()).color(TEXT).size(14.5))
+                                .wrap(),
+                        );
+                    });
+            });
+            ui.add_space(6.0);
+        }
+        ChatItem::Queued(text) => {
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let max_w = (ui.available_width() * 0.74).max(140.0);
+                // Один Label с двумя абзацами: иначе вложенный layout в bubble растягивается.
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = max_w;
+                job.append(
+                    text.as_str(),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(14.5),
+                        color: DIM,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    "\nв очереди",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(11.0),
+                        color: FAINT,
+                        ..Default::default()
+                    },
+                );
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(job));
+                    });
+            });
+            ui.add_space(6.0);
+        }
+        ChatItem::Assistant(turn) => {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 14.0, ACCENT_SOFT);
+                ui.painter()
+                    .circle_stroke(rect.center(), 14.0, Stroke::new(1.0, ACCENT));
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Л",
+                    FontId::new(14.0, FontFamily::Proportional),
+                    ACCENT,
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(RichText::new("Лея").size(12.5).color(ACCENT).strong());
+                    for block in &mut turn.blocks {
+                        draw_block(ui, block);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        ChatItem::System(text) => {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(text.as_str()).size(12.0).color(FAINT)).wrap(),
+                );
+            });
+            ui.add_space(4.0);
+        }
+    }
+}
+
+fn draw_block(ui: &mut egui::Ui, block: &mut Block) {
+    match block {
+        Block::Text(text) => {
+            ui.add(
+                egui::Label::new(RichText::new(text.as_str()).color(TEXT).size(14.5)).wrap(),
+            );
+        }
+        Block::Thought(t) => draw_thought(ui, t),
+        Block::Tool(t) => draw_tool(ui, t),
+    }
+}
+
+fn timeline_frame(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui);
+        });
+}
+
+fn draw_thought(ui: &mut egui::Ui, t: &mut ThoughtBlock) {
+    timeline_frame(ui, |ui| {
+        ui.horizontal(|ui| {
+            if arrow_button(ui, if t.open { "▾" } else { "▸" }) {
+                t.open = !t.open;
+            }
+            let label = ui.add(
+                egui::Label::new(
+                    RichText::new("Мысль")
+                        .color(if t.active { ACCENT } else { DIM })
+                        .size(13.0),
+                )
+                .sense(egui::Sense::click()),
+            );
+            if label.clicked() {
+                t.open = !t.open;
+            }
+            if t.active {
+                ui.label(RichText::new("· думает").size(12.0).color(FAINT));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if t.active {
+                    ui.add(egui::Spinner::new().size(12.0));
+                } else {
+                    ui.label(
+                        RichText::new(fmt_secs(t.secs))
+                            .size(12.0)
+                            .color(FAINT)
+                            .monospace(),
+                    );
+                }
+            });
+        });
+        if t.open {
+            detail_box(ui, ("thought_detail", t.uid), |ui| {
+                let text = if t.text.is_empty() { "…" } else { t.text.as_str() };
+                ui.add(egui::Label::new(RichText::new(text).color(DIM).size(12.5)).wrap());
+            });
+        }
+    });
+}
+
+fn draw_tool(ui: &mut egui::Ui, t: &mut ToolBlock) {
+    timeline_frame(ui, |ui| {
+        ui.horizontal(|ui| {
+            if arrow_button(ui, if t.open { "▾" } else { "▸" }) {
+                t.open = !t.open;
+            }
+            ui.label(RichText::new("⚙").color(DIM).size(13.0));
+            let name = ui.add(
+                egui::Label::new(RichText::new(t.name.as_str()).color(TEXT).monospace().size(12.5))
+                    .sense(egui::Sense::click()),
+            );
+            if name.clicked() {
+                t.open = !t.open;
+            }
+            if !t.args.is_empty() {
+                let preview = crate::trim(&t.args, 48);
+                ui.label(
+                    RichText::new(format!("({})", preview))
+                        .color(FAINT)
+                        .monospace()
+                        .size(12.0),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if t.running {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    badge(ui, AMBER_SOFT, AMBER, "выполняется");
+                } else {
+                    let (bg, fg, label) = if t.ok {
+                        (GREEN_SOFT, GREEN, "готово".to_string())
+                    } else if let Some(c) = t.exit_code {
+                        (RED_SOFT, RED, format!("Код выхода {}", c))
+                    } else {
+                        (RED_SOFT, RED, "ошибка".to_string())
+                    };
+                    badge(ui, bg, fg, &label);
+                    ui.label(
+                        RichText::new(fmt_secs(t.secs))
+                            .size(12.0)
+                            .color(FAINT)
+                            .monospace(),
+                    );
+                }
+            });
+        });
+        if t.open {
+            detail_box(ui, ("tool_detail", t.uid), |ui| {
+                if !t.args.is_empty() {
+                    ui.label(RichText::new("аргументы").size(11.0).color(FAINT));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(t.args.as_str())
+                                .monospace()
+                                .size(12.0)
+                                .color(DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+                if !t.output.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("результат").size(11.0).color(FAINT));
+                    let color = if t.ok {
+                        TEXT
+                    } else {
+                        Color32::from_rgb(0xff, 0x9a, 0x9a)
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(t.output.as_str())
+                                .monospace()
+                                .size(12.0)
+                                .color(color),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// Вложенный блок деталей со своим уникальным id и ограничением высоты.
+fn detail_box(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(CODE_BG)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt(id_salt)
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    add(ui);
+                });
+        });
+}
+
+fn fmt_secs(secs: f32) -> String {
+    if secs < 1.0 {
+        format!("{:.1} с", secs.max(0.0))
+    } else {
+        format!("{:.0} с", secs)
+    }
+}
+
+fn gib(mib: u64) -> String {
+    format!("{:.1} ГБ", mib as f64 / 1024.0)
+}
+
+fn log_line_color(line: &str) -> Color32 {
+    let lower = line.to_ascii_lowercase();
+    if line.starts_with("=== lea-app") {
+        ACCENT
+    } else if lower.contains("error") || lower.contains("err ") || lower.contains("failed") {
+        Color32::from_rgb(0xe0, 0x80, 0x80)
+    } else if lower.contains("warn") {
+        Color32::from_rgb(0xd8, 0xb0, 0x60)
+    } else {
+        Color32::from_rgb(0xb4, 0xb4, 0xc4)
+    }
+}

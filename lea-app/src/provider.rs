@@ -1,6 +1,8 @@
 // OpenAI-совместимый клиент: /v1/chat/completions со стримингом (SSE).
 // Стриминг tool_calls: фрагменты аргументов приходят частями по index —
 // склеиваем в цельные вызовы по мере потока.
+// Дополнительно отдаём «мысли» модели (delta.reasoning_content) и usage
+// (stream_options.include_usage) — нужны для таймлайна и автокомпакции.
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,46 @@ impl ChatMessage {
             tool_call_id: Some(call_id.into()),
         }
     }
+    /// Короткое представление содержимого для UI и сводок.
+    pub fn text(&self) -> &str {
+        self.content.as_deref().unwrap_or("")
+    }
+}
+
+/// Параметры сэмплирования одного запроса.
+#[derive(Debug, Clone, Copy)]
+pub struct ChatParams {
+    pub temperature: f32,
+    pub max_tokens: u32,
+}
+
+/// Кусочек стрима модели.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delta<'a> {
+    /// Внутренние рассуждения (reasoning_content).
+    Reasoning(&'a str),
+    /// Пользовательский текст ответа.
+    Content(&'a str),
+}
+
+/// Использование контекста, которое вернул сервер в финальном чанке.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+    #[serde(default)]
+    pub total_tokens: u32,
+}
+
+/// Итог одного стримового запроса.
+pub struct StreamOutcome {
+    pub message: ChatMessage,
+    /// Накопленные рассуждения (если модель их отдавала).
+    pub reasoning: String,
+    pub usage: Option<Usage>,
+    pub finish_reason: Option<String>,
 }
 
 /// Промежуточный аккумулятор одного tool_call (фрагменты по index).
@@ -58,23 +100,26 @@ struct ToolCallAcc {
     arguments: String,
 }
 
-/// Один стриминговый запрос к модели. Контент отдаётся колбэком по частям,
-/// в конце возвращается полное сообщение (с собранными tool_calls, если были).
+/// Один стриминговый запрос к модели. Куски текста/рассуждений отдаются
+/// через on_delta по мере потока; в конце возвращается собранное сообщение,
+/// reasoning, usage и finish_reason.
 pub async fn chat_stream(
     client: &reqwest::Client,
     cfg: &crate::config::AppConfig,
     messages: &[ChatMessage],
     tools: Option<Vec<Value>>,
-    mut on_content: impl FnMut(&str),
-) -> anyhow::Result<ChatMessage> {
+    params: ChatParams,
+    mut on_delta: impl FnMut(Delta<'_>),
+) -> anyhow::Result<StreamOutcome> {
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", cfg.port);
 
     let mut body = json!({
         "model": "local",
         "messages": messages,
-        "temperature": cfg.temperature,
-        "max_tokens": cfg.max_tokens,
+        "temperature": params.temperature,
+        "max_tokens": params.max_tokens,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
     if let Some(tools) = tools.filter(|t| !t.is_empty()) {
         body["tools"] = Value::Array(tools);
@@ -91,7 +136,10 @@ pub async fn chat_stream(
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut tool_acc: Vec<ToolCallAcc> = Vec::new();
+    let mut usage: Option<Usage> = None;
+    let mut finish_reason: Option<String> = None;
     let mut done = false;
 
     while let Some(chunk) = stream.next().await {
@@ -112,12 +160,36 @@ pub async fn chat_stream(
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
 
-            let Some(delta) = v["choices"][0].get("delta") else { continue };
+            // Финальный чанк с usage может идти с пустым choices.
+            if let Some(u) = v.get("usage").and_then(|u| u.as_object()) {
+                let parsed: Usage = serde_json::from_value(Value::Object(u.clone())).unwrap_or_default();
+                if parsed.prompt_tokens > 0 || parsed.total_tokens > 0 {
+                    usage = Some(parsed);
+                }
+            }
+
+            let Some(choice) = v["choices"].get(0) else { continue };
+            if let Some(fr) = choice["finish_reason"].as_str() {
+                finish_reason = Some(fr.to_string());
+            }
+            let Some(delta) = choice.get("delta") else { continue };
+
+            // «Мысли» модели: llama-server кладёт их в reasoning_content
+            // (в зависимости от reasoning_format — иногда в reasoning).
+            let reasoning_piece = delta["reasoning_content"]
+                .as_str()
+                .or_else(|| delta["reasoning"].as_str());
+            if let Some(r) = reasoning_piece {
+                if !r.is_empty() {
+                    reasoning.push_str(r);
+                    on_delta(Delta::Reasoning(r));
+                }
+            }
 
             if let Some(c) = delta["content"].as_str() {
                 if !c.is_empty() {
                     content.push_str(c);
-                    on_content(c);
+                    on_delta(Delta::Content(c));
                 }
             }
 
@@ -169,11 +241,16 @@ pub async fn chat_stream(
         )
     };
 
-    Ok(ChatMessage {
-        role: "assistant".into(),
-        content: if content.is_empty() { None } else { Some(content) },
-        tool_calls,
-        tool_call_id: None,
+    Ok(StreamOutcome {
+        message: ChatMessage {
+            role: "assistant".into(),
+            content: if content.is_empty() { None } else { Some(content) },
+            tool_calls,
+            tool_call_id: None,
+        },
+        reasoning,
+        usage,
+        finish_reason,
     })
 }
 

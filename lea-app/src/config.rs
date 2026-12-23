@@ -1,4 +1,4 @@
-// Конфигурация приложения: профиль сервера, пути, сэмплирование.
+// Конфигурация приложения: профиль сервера, пути, сэмплирование, сжатие контекста.
 // Все пути относительные разрешаются от корня репозитория; абсолютные — как есть.
 
 use std::path::{Path, PathBuf};
@@ -43,6 +43,31 @@ pub struct AppConfig {
     /// Корни песочницы для файловых инструментов.
     #[serde(default)]
     pub allowed_roots: Vec<PathBuf>,
+    /// Каталог логов приложения (llama-server.log и т.п.).
+    #[serde(default = "default_log_dir")]
+    pub log_dir: PathBuf,
+    /// Доля заполнения контекста, после которой история автоматически сжимается.
+    #[serde(default = "default_compact_ratio")]
+    pub compact_ratio: f32,
+    /// Сколько последних сообщений оставлять нетронутыми при сжатии.
+    #[serde(default = "default_compact_keep_recent")]
+    pub compact_keep_recent: usize,
+    /// Максимум токенов на сводку при сжатии контекста.
+    #[serde(default = "default_compact_max_tokens")]
+    pub compact_max_tokens: u32,
+    /// Период опроса метрик сервера в GUI, мс.
+    #[serde(default = "default_metrics_interval_ms")]
+    pub metrics_interval_ms: u64,
+    /// Сколько строк лога сервера показывать в UI.
+    #[serde(default = "default_log_tail_lines")]
+    pub log_tail_lines: usize,
+    /// Уровень подробности лога llama-server (передаётся через LLAMA_ARG_LOG_VERBOSITY).
+    /// На 4 сервер печатает memory breakdown (веса/KV/compute) в наш лог.
+    #[serde(default)]
+    pub log_verbosity: Option<u32>,
+    /// Запасной предел контекста, если /props сервера недоступен.
+    #[serde(default = "default_context_tokens_fallback")]
+    pub context_tokens_fallback: u32,
 }
 
 fn default_startup_timeout() -> u64 {
@@ -52,10 +77,31 @@ fn default_temperature() -> f32 {
     0.7
 }
 fn default_max_tokens() -> u32 {
-    2048
+    4096
 }
 fn default_max_tool_rounds() -> u32 {
     6
+}
+fn default_log_dir() -> PathBuf {
+    PathBuf::from("logs/lea-app")
+}
+fn default_compact_ratio() -> f32 {
+    0.72
+}
+fn default_compact_keep_recent() -> usize {
+    4
+}
+fn default_compact_max_tokens() -> u32 {
+    2048
+}
+fn default_metrics_interval_ms() -> u64 {
+    1500
+}
+fn default_log_tail_lines() -> usize {
+    2000
+}
+fn default_context_tokens_fallback() -> u32 {
+    32_768
 }
 
 impl AppConfig {
@@ -74,8 +120,12 @@ impl AppConfig {
         for path in candidates {
             if path.is_file() {
                 let text = std::fs::read_to_string(&path)?;
-                let cfg: Self = toml::from_str(&text)
+                let mut cfg: Self = toml::from_str(&text)
                     .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))?;
+                if cfg.log_dir.is_relative() {
+                    // Относительные пути — от корня репозитория, а не от cwd/каталога exe.
+                    cfg.log_dir = repo_root().join(&cfg.log_dir);
+                }
                 return Ok(cfg);
             }
         }
@@ -89,4 +139,17 @@ impl AppConfig {
             ServerProfile::Long => &self.bat_long,
         }
     }
+
+    /// Путь к лог-файлу llama-server.
+    pub fn server_log_path(&self) -> PathBuf {
+        self.log_dir.join("llama-server.log")
+    }
+}
+
+/// Корень репозитория: родитель каталога lea-app.
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }

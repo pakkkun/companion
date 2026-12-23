@@ -1,7 +1,8 @@
 // Лея — локальный AI-компаньон: GUI (eframe/egui) + агентский цикл поверх
 // локального llama-server (OpenAI-совместимый API) с автозапуском сервера.
 //
-// Архитектура: config → server (жизненный цикл) → agent (цикл с тулами) → UI.
+// Архитектура: config → server (жизненный цикл + метрики + лог) → agent
+// (цикл с тулами и автокомпакцией) → UI (чат, панель сервера, логи, трей).
 // GUI не блокируется: агентские события идут через канал и опрашиваются в update().
 
 mod agent;
@@ -10,8 +11,12 @@ mod persona;
 mod provider;
 mod server;
 mod tools;
+mod tray;
+mod ui;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tokio::sync::{mpsc, Mutex};
@@ -19,7 +24,7 @@ use tokio::sync::{mpsc, Mutex};
 use agent::{Agent, AgentEvent};
 use config::{AppConfig, ServerProfile};
 use provider::ChatMessage;
-use server::{ServerManager, ServerState};
+use server::{ServerManager, ServerMetrics, ServerState, StopOutcome};
 use tools::ToolRegistry;
 
 /// События менеджера сервера для UI.
@@ -27,6 +32,117 @@ use tools::ToolRegistry;
 enum ServerEvent {
     State(ServerState),
     Note(String),
+    Metrics(ServerMetrics),
+}
+
+/// Вкладки основного окна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Chat,
+    Server,
+    Logs,
+}
+
+/// Элемент ленты чата.
+#[derive(Debug, Clone)]
+pub enum ChatItem {
+    User(String),
+    /// Сообщение в очереди: уйдёт, когда завершится текущий ход ассистента.
+    Queued(String),
+    Assistant(AssistantTurn),
+    System(String),
+}
+
+/// Ход ассистента: блоки текста, «мысли» и вызовы инструментов в порядке появления.
+#[derive(Debug, Clone, Default)]
+pub struct AssistantTurn {
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Block {
+    Text(String),
+    Thought(ThoughtBlock),
+    Tool(ToolBlock),
+}
+
+/// Строка таймлайна «Мысль NN с» (рассуждения модели, сворачиваемые).
+#[derive(Debug, Clone)]
+pub struct ThoughtBlock {
+    /// Уникальный id блока: стабильные id для ScrollArea/состояний egui.
+    pub uid: u64,
+    pub text: String,
+    pub secs: f32,
+    pub active: bool,
+    pub open: bool,
+}
+
+/// Строка таймлайна «инструмент»: аргументы, статус, длительность, вывод.
+#[derive(Debug, Clone)]
+pub struct ToolBlock {
+    pub uid: u64,
+    pub name: String,
+    pub args: String,
+    pub running: bool,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub secs: f32,
+    pub open: bool,
+}
+
+/// Уникальный id для новых блоков таймлайна.
+pub fn next_block_uid() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Хвост лога llama-server + события самого приложения (вкладка «Логи»).
+#[derive(Default)]
+pub struct LogView {
+    pub server_lines: Vec<String>,
+    pub last_len: Option<u64>,
+    pub app_lines: Vec<String>,
+    pub last_poll: Option<Instant>,
+}
+
+pub struct LeaApp {
+    cfg: AppConfig,
+    agent: Agent,
+    /// Общий доступ к менеджеру сервера (GUI-поток + фоновые задачи).
+    server: Arc<Mutex<ServerManager>>,
+    profile: ServerProfile,
+    runtime: tokio::runtime::Handle,
+
+    // Чаты: история для модели и отображение в UI.
+    history: Vec<ChatMessage>,
+    pub chat: Vec<ChatItem>,
+    /// Индекс текущего (незакрытого) хода ассистента в `chat`.
+    current_turn: Option<usize>,
+    pub input: String,
+    /// Сообщения, отправленные пока Лея ещё отвечает (как очередь в OpenCode).
+    pub queue: VecDeque<String>,
+
+    // Каналы событий.
+    agent_tx: mpsc::UnboundedSender<AgentEvent>,
+    agent_rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
+    server_tx: mpsc::UnboundedSender<ServerEvent>,
+    server_rx: Option<mpsc::UnboundedReceiver<ServerEvent>>,
+
+    pub busy: bool,
+    pub tab: Tab,
+    pub server_state: ServerState,
+    pub server_op: bool,
+    pub metrics: ServerMetrics,
+    metrics_inflight: bool,
+    last_metrics_poll: Option<Instant>,
+    pub logs: LogView,
+
+    /// Иконка трея (живёт всё время жизни окна).
+    _tray: Option<tray_icon::TrayIcon>,
+    /// Разрешить реальное закрытие окна (после «Закрыть полностью»).
+    allow_close: bool,
 }
 
 fn main() -> eframe::Result {
@@ -54,16 +170,34 @@ fn main() -> eframe::Result {
         }
     };
 
+    let icon = egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 640.0])
-            .with_title("Лея"),
+            .with_inner_size([1100.0, 740.0])
+            .with_min_inner_size([760.0, 520.0])
+            .with_title("Лея")
+            .with_icon(Arc::new(icon)),
         ..Default::default()
     };
     eframe::run_native(
         "lea-app",
         options,
-        Box::new(move |_cc| Ok(Box::new(LeaApp::new(cfg.clone(), persona_text.clone())))),
+        Box::new(move |cc| {
+            tray::attach_ctx(cc.egui_ctx.clone());
+            ui::apply_theme(&cc.egui_ctx);
+            let tray = match tray::build_tray() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("трей: {:#}", e);
+                    None
+                }
+            };
+            Ok(Box::new(LeaApp::new(cfg.clone(), persona_text.clone(), tray)))
+        }),
     )
 }
 
@@ -112,17 +246,20 @@ fn headless_turn(question: &str) -> i32 {
             }
         }
     });
-    drop(mgr);
 
     let tools = Arc::new(ToolRegistry::new(&cfg.allowed_roots));
     let agent = Agent::new(cfg, persona_text, tools);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    // Печатаем события в отдельном потоке, пока блок_on крутит агента.
+    // Печатаем события в отдельном потоке, пока block_on крутит агента.
     let printer = std::thread::spawn(move || {
         let mut ok = false;
         while let Some(ev) = rx.blocking_recv() {
             match ev {
+                AgentEvent::ThinkingStarted | AgentEvent::ReasoningDelta(_) => {}
+                AgentEvent::ThinkingFinished { secs } => {
+                    println!("\n[think {:.1}s]", secs);
+                }
                 AgentEvent::Content(c) => {
                     print!("{}", c);
                     let _ = std::io::stdout().flush();
@@ -130,13 +267,21 @@ fn headless_turn(question: &str) -> i32 {
                 AgentEvent::ToolCallStarted { name, args } => {
                     println!("\n[tool → {}({})]", name, trim(&args, 120));
                 }
-                AgentEvent::ToolCallFinished { name, ok: tool_ok, output } => {
+                AgentEvent::ToolCallFinished { name, ok: tool_ok, exit_code, output, secs } => {
                     println!(
-                        "[tool {} {}] {}",
+                        "[tool {} {} {} {:.1}s] {}",
                         if tool_ok { "✓" } else { "✗" },
                         name,
+                        exit_code.map(|c| format!("код {}", c)).unwrap_or_default(),
+                        secs,
                         trim(&output, 200)
                     );
+                }
+                AgentEvent::Compacted { before_messages, after_messages, .. } => {
+                    println!("\n[compact] {} → {} сообщений", before_messages, after_messages);
+                }
+                AgentEvent::Note(n) => {
+                    eprintln!("[note] {}", n);
                 }
                 AgentEvent::History(_) => {}
                 AgentEvent::TurnFinished => {
@@ -161,45 +306,8 @@ fn headless_turn(question: &str) -> i32 {
     }
 }
 
-struct LeaApp {
-    cfg: AppConfig,
-    agent: Agent,
-    /// Общий доступ к менеджеру сервера (GUI-поток + фоновые задачи).
-    server: Arc<Mutex<ServerManager>>,
-    profile: ServerProfile,
-    runtime: tokio::runtime::Handle,
-
-    // Чаты: история для модели и отображение в UI.
-    history: Vec<ChatMessage>,
-    ui_messages: Vec<UiMessage>,
-    input: String,
-
-    // Каналы событий.
-    agent_tx: mpsc::UnboundedSender<AgentEvent>,
-    agent_rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
-    server_tx: mpsc::UnboundedSender<ServerEvent>,
-    server_rx: Option<mpsc::UnboundedReceiver<ServerEvent>>,
-
-    busy: bool,
-    server_state: ServerState,
-}
-
-#[derive(Debug, Clone)]
-struct UiMessage {
-    who: Who,
-    text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Who {
-    User,
-    Assistant,
-    Tool,
-    System,
-}
-
 impl LeaApp {
-    fn new(cfg: AppConfig, persona_text: String) -> Self {
+    fn new(cfg: AppConfig, persona_text: String, tray: Option<tray_icon::TrayIcon>) -> Self {
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
         let (server_tx, server_rx) = mpsc::unbounded_channel();
 
@@ -223,43 +331,125 @@ impl LeaApp {
             profile: initial_profile,
             runtime: handle,
             history: Vec::new(),
-            ui_messages: Vec::new(),
+            chat: Vec::new(),
+            current_turn: None,
             input: String::new(),
+            queue: VecDeque::new(),
             agent_tx,
             agent_rx: Some(agent_rx),
             server_tx,
             server_rx: Some(server_rx),
             busy: false,
+            tab: Tab::Chat,
             server_state: ServerState::Unknown,
+            server_op: false,
+            metrics: ServerMetrics::default(),
+            metrics_inflight: false,
+            last_metrics_poll: None,
+            logs: LogView::default(),
+            _tray: tray,
+            allow_close: false,
         };
 
         // Автозапуск сервера при старте приложения.
-        app.ensure_server();
+        app.push_app_log("приложение запущено");
+        app.start_server();
         app
     }
 
-    fn push_sys(&mut self, text: impl Into<String>) {
-        self.ui_messages.push(UiMessage { who: Who::System, text: text.into() });
+    pub fn push_sys(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.push_app_log(text.clone());
+        self.chat.push(ChatItem::System(text));
+        self.current_turn = None;
     }
 
-    /// Останавливает свой сервер (если запускали мы) и поднимает заново —
-    /// так переключение профиля реально применяется.
-    fn restart_server(&mut self) {
+    pub fn push_app_log(&mut self, text: impl Into<String>) {
+        let line = format!(
+            "[{}] {}",
+            chrono::Local::now().format("%H:%M:%S"),
+            text.into()
+        );
+        self.logs.app_lines.push(line);
+        if self.logs.app_lines.len() > 400 {
+            let extra = self.logs.app_lines.len() - 400;
+            self.logs.app_lines.drain(..extra);
+        }
+    }
+
+    /// Ход ассистента, в который дописываются блоки текущего ответа.
+    fn assistant_turn(&mut self) -> &mut AssistantTurn {
+        let valid = self
+            .current_turn
+            .filter(|&i| matches!(self.chat.get(i), Some(ChatItem::Assistant(_))));
+        let idx = match valid {
+            Some(i) => i,
+            None => {
+                self.chat.push(ChatItem::Assistant(AssistantTurn::default()));
+                let i = self.chat.len() - 1;
+                self.current_turn = Some(i);
+                i
+            }
+        };
+        match &mut self.chat[idx] {
+            ChatItem::Assistant(turn) => turn,
+            _ => unreachable!("current_turn всегда указывает на ход ассистента"),
+        }
+    }
+
+    /// Кнопка «Запустить»: поднять сервер (если уже жив — просто подтвердить).
+    pub fn start_server(&mut self) {
+        if self.server_op {
+            return;
+        }
+        self.server_op = true;
+        self.server_state = ServerState::Starting;
+        self.push_app_log("запуск сервера…");
         let manager = self.server.clone();
         let tx = self.server_tx.clone();
         let profile = self.profile;
         self.runtime.clone().spawn(async move {
-            let _ = tx.send(ServerEvent::State(ServerState::Starting));
             let mut mgr = manager.lock().await;
             mgr.set_profile(profile);
-            let was_alive = mgr.is_alive().await;
-            let stopped = mgr.stop_owned().await;
-            if !stopped && was_alive {
-                // Сервер работал не от нашего приложения — мы его не тронули,
-                // профиль мог не примениться. Честно сообщаем в UI.
-                let _ = tx.send(ServerEvent::Note(
-                    "сервер был запущен вне приложения — остановите его вручную, чтобы сменился профиль".to_string(),
-                ));
+            let result = mgr.ensure_running().await;
+            let _ = tx.send(ServerEvent::State(match result {
+                Ok(()) => ServerState::Ready,
+                Err(e) => ServerState::Failed(e),
+            }));
+        });
+    }
+
+    /// «Перезапустить»: остановить (свой или проверенный внешний llama-server) и поднять заново.
+    pub fn restart_server(&mut self) {
+        if self.server_op {
+            return;
+        }
+        self.server_op = true;
+        self.server_state = ServerState::Starting;
+        self.push_app_log("перезапуск сервера…");
+        let manager = self.server.clone();
+        let tx = self.server_tx.clone();
+        let profile = self.profile;
+        self.runtime.clone().spawn(async move {
+            let mut mgr = manager.lock().await;
+            mgr.set_profile(profile);
+            match mgr.stop().await {
+                StopOutcome::StoppedOwned => {
+                    let _ = tx.send(ServerEvent::Note("сервер остановлен, запускаю заново…".into()));
+                }
+                StopOutcome::StoppedExternal { pid, .. } => {
+                    let _ = tx.send(ServerEvent::Note(format!(
+                        "остановлен внешний llama-server (PID {}), запускаю заново…",
+                        pid
+                    )));
+                }
+                StopOutcome::NotRunning => {}
+                StopOutcome::Refused(e) => {
+                    let _ = tx.send(ServerEvent::Note(format!("перезапуск отменён: {}", e)));
+                    let state = if mgr.is_alive().await { ServerState::Ready } else { ServerState::Failed(e) };
+                    let _ = tx.send(ServerEvent::State(state));
+                    return;
+                }
             }
             let result = mgr.ensure_running().await;
             let _ = tx.send(ServerEvent::State(match result {
@@ -269,34 +459,85 @@ impl LeaApp {
         });
     }
 
-    /// Запускает/проверяет сервер в фоне; состояние придёт событием.
-    fn ensure_server(&mut self) {
+    /// «Остановить»: свой процесс или проверенный llama-server на нашем порту.
+    pub fn stop_server(&mut self) {
+        if self.server_op {
+            return;
+        }
+        self.server_op = true;
+        self.push_app_log("остановка сервера…");
         let manager = self.server.clone();
         let tx = self.server_tx.clone();
-        let profile = self.profile;
         self.runtime.clone().spawn(async move {
-            let _ = tx.send(ServerEvent::State(ServerState::Starting));
             let mut mgr = manager.lock().await;
-            mgr.set_profile(profile);
-            let result = mgr.ensure_running().await;
-            let _ = tx.send(ServerEvent::State(match result {
-                Ok(()) => ServerState::Ready,
-                Err(e) => ServerState::Failed(e),
-            }));
+            let outcome = mgr.stop().await;
+            let alive = mgr.is_alive().await;
+            let state = if alive { ServerState::Ready } else { ServerState::Stopped };
+            match outcome {
+                StopOutcome::StoppedOwned => {
+                    let _ = tx.send(ServerEvent::Note("сервер остановлен".into()));
+                }
+                StopOutcome::StoppedExternal { pid, name } => {
+                    let _ = tx.send(ServerEvent::Note(format!(
+                        "остановлен внешний {} (PID {})",
+                        name, pid
+                    )));
+                }
+                StopOutcome::NotRunning => {
+                    let _ = tx.send(ServerEvent::Note("сервер уже остановлен".into()));
+                }
+                StopOutcome::Refused(e) => {
+                    let _ = tx.send(ServerEvent::Note(e));
+                }
+            }
+            let _ = tx.send(ServerEvent::State(state));
         });
+    }
+
+    /// Смена профиля fast/long. Если сервер жив, применяется только после перезапуска.
+    pub fn set_profile(&mut self, profile: ServerProfile) {
+        if self.profile == profile {
+            return;
+        }
+        self.profile = profile;
+        let name = match profile {
+            ServerProfile::Fast => "fast (24K)",
+            ServerProfile::Long => "long (32K)",
+        };
+        if self.server_state == ServerState::Ready {
+            self.push_sys(format!(
+                "выбран профиль {} — нажми «Перезапустить», чтобы применить",
+                name
+            ));
+        } else {
+            self.push_app_log(format!("выбран профиль {}", name));
+        }
     }
 
     fn send_message(&mut self) {
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.busy {
+        if text.is_empty() {
+            return;
+        }
+        if self.busy {
+            // Очередь: пока Лея отвечает, сообщения копятся и уходят по одному после хода.
+            self.input.clear();
+            self.queue.push_back(text.clone());
+            self.chat.push(ChatItem::Queued(text));
             return;
         }
         if self.server_state != ServerState::Ready {
-            self.push_sys("сервер ещё не готов — подожди запуска или нажми «Перезапустить сервер»");
+            self.push_sys("сервер ещё не готов — подожди запуска или нажми «Запустить» на вкладке «Сервер»");
             return;
         }
         self.input.clear();
-        self.ui_messages.push(UiMessage { who: Who::User, text: text.clone() });
+        self.start_turn(text);
+    }
+
+    /// Запускает ход агента по готовому тексту пользователя (из ввода или очереди).
+    fn start_turn(&mut self, text: String) {
+        self.current_turn = None;
+        self.chat.push(ChatItem::User(text.clone()));
         self.history.push(ChatMessage::user(text));
 
         // История уходит в фоновый поток; обратно вернётся событием History.
@@ -309,17 +550,46 @@ impl LeaApp {
         });
     }
 
+    /// Берёт следующее сообщение из очереди после завершения текущего хода.
+    fn pump_queue(&mut self) {
+        while let Some(text) = self.queue.pop_front() {
+            if let Some(pos) = self
+                .chat
+                .iter()
+                .position(|c| matches!(c, ChatItem::Queued(_)))
+            {
+                self.chat.remove(pos);
+            }
+            if self.server_state != ServerState::Ready {
+                self.push_sys(format!(
+                    "сообщение из очереди не отправлено (сервер не готов): {}",
+                    trim(&text, 80)
+                ));
+                continue;
+            }
+            self.start_turn(text);
+            return;
+        }
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         // События сервера (rx забираем на время, чтобы не держать заимствование self).
         if let Some(mut rx) = self.server_rx.take() {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     ServerEvent::State(s) => {
+                        self.server_op = false;
                         match &s {
                             ServerState::Ready => {
-                                self.push_sys(format!("сервер готов (порт {})", self.cfg.port))
+                                self.push_app_log(format!(
+                                    "сервер готов (порт {})",
+                                    self.cfg.port
+                                ));
+                                // Сразу запрашиваем свежие метрики.
+                                self.last_metrics_poll = None;
                             }
                             ServerState::Failed(e) => self.push_sys(format!("сервер: {}", e)),
+                            ServerState::Stopped => self.push_app_log("сервер остановлен"),
                             ServerState::Starting | ServerState::Unknown => {}
                         }
                         self.server_state = s;
@@ -327,6 +597,20 @@ impl LeaApp {
                     }
                     ServerEvent::Note(n) => {
                         self.push_sys(n);
+                        ctx.request_repaint();
+                    }
+                    ServerEvent::Metrics(m) => {
+                        self.metrics_inflight = false;
+                        let alive = m.alive;
+                        self.metrics = m;
+                        if !self.server_op {
+                            if alive && self.server_state == ServerState::Stopped {
+                                self.server_state = ServerState::Ready;
+                            } else if !alive && self.server_state == ServerState::Ready {
+                                self.server_state = ServerState::Stopped;
+                                self.push_sys("сервер перестал отвечать");
+                            }
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -337,32 +621,103 @@ impl LeaApp {
         if let Some(mut rx) = self.agent_rx.take() {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
+                    AgentEvent::ThinkingStarted => {
+                        let turn = self.assistant_turn();
+                        match turn.blocks.last_mut() {
+                            Some(Block::Thought(t)) if t.active => {}
+                            _ => turn.blocks.push(Block::Thought(ThoughtBlock {
+                                uid: next_block_uid(),
+                                text: String::new(),
+                                secs: 0.0,
+                                active: true,
+                                open: false,
+                            })),
+                        }
+                        ctx.request_repaint();
+                    }
+                    AgentEvent::ReasoningDelta(chunk) => {
+                        let turn = self.assistant_turn();
+                        match turn.blocks.last_mut() {
+                            Some(Block::Thought(t)) if t.active => t.text.push_str(&chunk),
+                            _ => turn.blocks.push(Block::Thought(ThoughtBlock {
+                                uid: next_block_uid(),
+                                text: chunk,
+                                secs: 0.0,
+                                active: true,
+                                open: false,
+                            })),
+                        }
+                        ctx.request_repaint();
+                    }
+                    AgentEvent::ThinkingFinished { secs } => {
+                        let turn = self.assistant_turn();
+                        if let Some(Block::Thought(t)) = turn.blocks.last_mut() {
+                            t.secs = secs;
+                            t.active = false;
+                        }
+                        ctx.request_repaint();
+                    }
                     AgentEvent::Content(chunk) => {
-                        match self.ui_messages.last_mut() {
-                            Some(m) if m.who == Who::Assistant => m.text.push_str(&chunk),
-                            _ => {
-                                self.ui_messages.push(UiMessage { who: Who::Assistant, text: chunk })
-                            }
+                        let turn = self.assistant_turn();
+                        match turn.blocks.last_mut() {
+                            Some(Block::Text(text)) => text.push_str(&chunk),
+                            _ => turn.blocks.push(Block::Text(chunk)),
                         }
                         ctx.request_repaint();
                     }
                     AgentEvent::ToolCallStarted { name, args } => {
-                        self.ui_messages.push(UiMessage {
-                            who: Who::Tool,
-                            text: format!("⚙ {}({})", name, trim(&args, 120)),
-                        });
+                        let turn = self.assistant_turn();
+                        turn.blocks.push(Block::Tool(ToolBlock {
+                            uid: next_block_uid(),
+                            name,
+                            args,
+                            running: true,
+                            ok: false,
+                            exit_code: None,
+                            output: String::new(),
+                            secs: 0.0,
+                            open: false,
+                        }));
                         ctx.request_repaint();
                     }
-                    AgentEvent::ToolCallFinished { name, ok, output } => {
-                        self.ui_messages.push(UiMessage {
-                            who: Who::Tool,
-                            text: format!(
-                                "{} {} → {}",
-                                if ok { "✓" } else { "✗" },
-                                name,
-                                trim(&output, 200)
-                            ),
+                    AgentEvent::ToolCallFinished { name, ok, exit_code, output, secs } => {
+                        let turn = self.assistant_turn();
+                        let found = turn.blocks.iter_mut().rev().find_map(|b| match b {
+                            Block::Tool(t) if t.running && t.name == name => Some(t),
+                            _ => None,
                         });
+                        match found {
+                            Some(t) => {
+                                t.running = false;
+                                t.ok = ok;
+                                t.exit_code = exit_code;
+                                t.output = output;
+                                t.secs = secs;
+                            }
+                            None => turn.blocks.push(Block::Tool(ToolBlock {
+                                uid: next_block_uid(),
+                                name,
+                                args: String::new(),
+                                running: false,
+                                ok,
+                                exit_code,
+                                output,
+                                secs,
+                                open: false,
+                            })),
+                        }
+                        ctx.request_repaint();
+                    }
+                    AgentEvent::Compacted { before_messages, after_messages, summary } => {
+                        self.push_sys(format!(
+                            "контекст сжат: {} → {} сообщений (сводка сохранена в истории)",
+                            before_messages, after_messages
+                        ));
+                        self.push_app_log(format!("сводка: {}", trim(&summary, 300)));
+                        ctx.request_repaint();
+                    }
+                    AgentEvent::Note(n) => {
+                        self.push_sys(n);
                         ctx.request_repaint();
                     }
                     AgentEvent::History(h) => {
@@ -370,109 +725,128 @@ impl LeaApp {
                     }
                     AgentEvent::TurnFinished => {
                         self.busy = false;
+                        self.current_turn = None;
+                        self.pump_queue();
                         ctx.request_repaint();
                     }
                     AgentEvent::Error(e) => {
                         self.push_sys(format!("ошибка: {}", e));
                         self.busy = false;
+                        self.current_turn = None;
+                        self.pump_queue();
                         ctx.request_repaint();
                     }
                 }
             }
             self.agent_rx = Some(rx);
         }
-        if self.busy || self.server_state == ServerState::Starting {
-            ctx.request_repaint();
+    }
+
+    /// Обновляет хвост лога llama-server (не чаще ~3 раз в секунду и только при росте файла).
+    fn poll_log_file(&mut self) {
+        let now = Instant::now();
+        if let Some(t) = self.logs.last_poll {
+            if now.duration_since(t) < Duration::from_millis(350) {
+                return;
+            }
         }
+        self.logs.last_poll = Some(now);
+
+        let path = self.cfg.server_log_path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.logs.server_lines.clear();
+            self.logs.last_len = None;
+            return;
+        };
+        let len = meta.len();
+        if self.logs.last_len == Some(len) {
+            return;
+        }
+        self.logs.last_len = Some(len);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let all: Vec<&str> = text.lines().collect();
+                let skip = all.len().saturating_sub(self.cfg.log_tail_lines);
+                self.logs.server_lines = all[skip..].iter().map(|s| s.to_string()).collect();
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn spawn_metrics(&mut self) {
+        if self.metrics_inflight {
+            return;
+        }
+        let interval = Duration::from_millis(self.cfg.metrics_interval_ms);
+        if let Some(t) = self.last_metrics_poll {
+            if t.elapsed() < interval {
+                return;
+            }
+        }
+        self.metrics_inflight = true;
+        self.last_metrics_poll = Some(Instant::now());
+        let cfg = self.cfg.clone();
+        let tx = self.server_tx.clone();
+        let log_path = self.cfg.server_log_path();
+        self.runtime.clone().spawn(async move {
+            let m = server::fetch_metrics(&cfg, &log_path).await;
+            let _ = tx.send(ServerEvent::Metrics(m));
+        });
     }
 }
 
 impl eframe::App for LeaApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Команды из трея: показать окно / полностью закрыть.
+        if tray::take_show_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if tray::take_quit_request() {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        self.poll_log_file();
+        self.spawn_metrics();
+
+        if self.busy || self.server_op {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_events(ui.ctx());
+        let ctx = ui.ctx().clone();
 
-        // Верхняя панель: статус сервера + профиль + управление.
-        egui::Panel::top("server_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Лея");
-                ui.separator();
-                ui.label("профиль:");
-                ui.selectable_value(&mut self.profile, ServerProfile::Fast, "fast 24K");
-                ui.selectable_value(&mut self.profile, ServerProfile::Long, "long 32K");
-                ui.separator();
-                match &self.server_state {
-                    ServerState::Ready => {
-                        ui.colored_label(egui::Color32::DARK_GREEN, "● сервер готов");
-                    }
-                    ServerState::Starting => {
-                        ui.colored_label(egui::Color32::GOLD, "● запуск (~45–60 с)…");
-                    }
-                    ServerState::Failed(e) => {
-                        ui.colored_label(egui::Color32::RED, "● сервер упал");
-                        ui.label(trim(e, 60));
-                    }
-                    ServerState::Unknown => {
-                        ui.label("● статус неизвестен");
-                    }
-                }
-                if ui.button("Перезапустить сервер").clicked() {
-                    self.restart_server();
-                }
-            });
-        });
+        // Крестик окна сворачивает приложение в трей; выходим только через меню трея.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.push_app_log("окно свёрнуто в трей");
+        }
 
-        // Нижняя панель: ввод.
-        egui::Panel::bottom("input_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.input)
-                        .desired_rows(2)
-                        .hint_text("Напиши Лее… (Enter — отправить, Shift+Enter — новая строка)"),
-                );
-                // Enter без Shift при фокусе на вводе отправляет; TextEdit уже вставил
-                // перевод строки — убираем его, чтобы не тащить в сообщение.
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                if (resp.has_focus() && enter) || ui.button("Отправить").clicked() {
-                    if enter {
-                        if self.input.ends_with("\r\n") {
-                            self.input.truncate(self.input.len() - 2);
-                        } else if self.input.ends_with('\n') {
-                            self.input.pop();
-                        }
-                    }
-                    self.send_message();
-                }
-                if self.busy {
-                    ui.spinner();
-                    ui.label("Лея думает…");
-                }
-            });
-        });
+        self.poll_events(&ctx);
+        self.draw(ui);
+    }
 
-        // Центр: чат.
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for m in &self.ui_messages {
-                        let (color, prefix) = match m.who {
-                            Who::User => (egui::Color32::LIGHT_BLUE, "ты: "),
-                            Who::Assistant => (egui::Color32::from_rgb(255, 160, 200), "Лея: "),
-                            Who::Tool => (egui::Color32::GOLD, ""),
-                            Who::System => (egui::Color32::GRAY, ""),
-                        };
-                        ui.colored_label(color, format!("{}{}", prefix, m.text));
-                        ui.add_space(4.0);
-                    }
-                });
-        });
+    fn on_exit(&mut self) {
+        // Полный выход: гасим только тот llama-server, который запустили сами.
+        if let Ok(mut mgr) = self.server.try_lock() {
+            mgr.kill_owned_blocking();
+        }
     }
 }
 
-fn trim(s: &str, max: usize) -> String {
-    let one_line = s.replace('\n', " ");
+/// Обрезает строку до max символов в одну строку (для превью аргументов/вывода).
+pub fn trim(s: &str, max: usize) -> String {
+    let one_line = s.replace(['\n', '\r'], " ");
+    let one_line = one_line.trim();
     if one_line.chars().count() <= max {
-        one_line
+        one_line.to_string()
     } else {
         let head: String = one_line.chars().take(max).collect();
         format!("{}…", head)

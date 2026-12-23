@@ -1,4 +1,4 @@
-// Реестр инструментов агента. Стартовый набор — безопасный и полезный:
+﻿// Реестр инструментов агента. Стартовый набор — безопасный и полезный:
 // get_time, read_file, list_dir. Все файловые операции ограничены
 // корнями песочницы из config.allowed_roots (защита машины).
 //
@@ -10,17 +10,24 @@ use serde_json::{json, Value};
 
 pub struct ToolRegistry {
     roots: Vec<PathBuf>,
+    /// База для относительных путей: корень репозитория, а не cwd процесса.
+    base: PathBuf,
 }
 
 /// Результат вызова инструмента: текст для модели (+ признак ошибки).
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    /// Код выхода, если инструмент его вернул (для бейджа в таймлайне).
+    pub exit_code: Option<i32>,
 }
 
 impl ToolRegistry {
     pub fn new(roots: &[PathBuf]) -> Self {
-        Self { roots: roots.to_vec() }
+        Self {
+            roots: roots.to_vec(),
+            base: crate::config::repo_root(),
+        }
     }
 
     /// Схемы инструментов в формате OpenAI `tools`.
@@ -74,6 +81,7 @@ impl ToolRegistry {
             other => ToolOutput {
                 text: format!("инструмент '{}' не найден", other),
                 is_error: true,
+                exit_code: None,
             },
         }
     }
@@ -83,7 +91,7 @@ impl ToolRegistry {
         // День недели включаем явно: модель иначе путает даты (известный каприз).
         ToolOutput {
             text: now.format("%Y-%m-%d %H:%M:%S %A %Z").to_string(),
-            is_error: false,
+            is_error: false, exit_code: None,
         }
     }
 
@@ -103,10 +111,10 @@ impl ToolRegistry {
                     let head: String = text.chars().take(MAX_CHARS).collect();
                     ToolOutput {
                         text: format!("{}…\n[обрезано: файл больше {} символов]", head, MAX_CHARS),
-                        is_error: false,
+                        is_error: false, exit_code: None,
                     }
                 } else {
-                    ToolOutput { text, is_error: false }
+                    ToolOutput { text, is_error: false, exit_code: None }
                 }
             }
             Err(e) => err(&format!("не удалось прочитать {}: {}", resolved.display(), e)),
@@ -136,9 +144,9 @@ impl ToolRegistry {
                     .collect();
                 lines.sort();
                 if lines.is_empty() {
-                    ToolOutput { text: "(пусто)".into(), is_error: false }
+                    ToolOutput { text: "(пусто)".into(), is_error: false, exit_code: None }
                 } else {
-                    ToolOutput { text: lines.join("\n"), is_error: false }
+                    ToolOutput { text: lines.join("\n"), is_error: false, exit_code: None }
                 }
             }
             Err(e) => err(&format!("не удалось открыть {}: {}", resolved.display(), e)),
@@ -153,9 +161,7 @@ impl ToolRegistry {
         let absolute = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            std::env::current_dir()
-                .map_err(|e| format!("неизвестен cwd: {}", e))?
-                .join(path)
+            self.base.join(path)
         };
         // canonicalize требует существования; для read_file/list_dir это нормально.
         let canonical = absolute
@@ -178,5 +184,5 @@ impl ToolRegistry {
 }
 
 fn err(msg: &str) -> ToolOutput {
-    ToolOutput { text: msg.to_string(), is_error: true }
+    ToolOutput { text: msg.to_string(), is_error: true, exit_code: None }
 }

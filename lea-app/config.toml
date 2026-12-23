@@ -4,7 +4,7 @@ port = 8080
 profile = "long"          # fast (24K ctx) | long (32K ctx)
 startup_timeout_secs = 240
 temperature = 0.7
-max_tokens = 2048
+max_tokens = 4096
 max_tool_rounds = 6
 
 bat_fast = "C:\\Users\\zer0puck\\models\\qwen4-35b-abliterated-gsq-rco\\start-fast.bat"
@@ -15,3 +15,18 @@ persona_path = "C:\\Users\\zer0puck\\.config\\opencode\\agents\\lea.md"
 allowed_roots = [
   "C:\\Users\\zer0puck\\Documents\\companion",
 ]
+
+# Логи приложения (относительно корня репозитория): сюда пишется вывод llama-server.
+log_dir = "logs/lea-app"
+log_tail_lines = 2000
+# 4 — подробный лог: llama-server печатает memory breakdown (веса / KV / compute).
+log_verbosity = 4
+
+# Автосжатие контекста: история сжимается в сводку при заполнении > 72% n_ctx.
+compact_ratio = 0.72
+compact_keep_recent = 4
+compact_max_tokens = 2048
+context_tokens_fallback = 32768
+
+# Как часто GUI опрашивает метрики сервера (nvidia-smi, /props, /slots), мс.
+metrics_interval_ms = 1500
