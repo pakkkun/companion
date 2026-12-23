@@ -1,0 +1,167 @@
+// Долговременная память: небольшие факты о пользователе и договорённостях.
+// Хранится в memory/memory.json (вне git). Поиск — по ключевым словам,
+// без внешних зависимостей и векторной БД.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MemoryFile {
+    #[serde(default)]
+    entries: Vec<MemoryEntry>,
+}
+
+#[derive(Clone)]
+pub struct MemoryStore {
+    dir: PathBuf,
+}
+
+impl MemoryStore {
+    pub fn new(dir: &Path) -> Self {
+        Self { dir: dir.to_path_buf() }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join("memory.json")
+    }
+
+    fn load(&self) -> Vec<MemoryEntry> {
+        let Ok(text) = fs::read_to_string(self.path()) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<MemoryFile>(&text)
+            .map(|f| f.entries)
+            .unwrap_or_default()
+    }
+
+    fn save(&self, entries: &[MemoryEntry]) -> Result<(), String> {
+        fs::create_dir_all(&self.dir).map_err(|e| format!("не удалось создать {}: {}", self.dir.display(), e))?;
+        let path = self.path();
+        let tmp = path.with_extension("json.tmp");
+        let data = serde_json::to_vec_pretty(&MemoryFile { entries: entries.to_vec() })
+            .map_err(|e| e.to_string())?;
+        fs::write(&tmp, data).map_err(|e| format!("не удалось записать память: {}", e))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("не удалось сохранить память: {}", e))?;
+        Ok(())
+    }
+
+    /// Добавляет факт; точный дубль (без учёта регистра) не плодим.
+    pub fn add(&self, text: &str, tags: Vec<String>) -> Result<MemoryEntry, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("текст для запоминания пуст".into());
+        }
+        let mut entries = self.load();
+        let low = text.to_lowercase();
+        if let Some(existing) = entries.iter().find(|e| e.text.trim().to_lowercase() == low) {
+            return Ok(existing.clone());
+        }
+        let now = now_millis();
+        let entry = MemoryEntry {
+            id: format!("mem-{}", now),
+            text: text.to_string(),
+            tags: tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+            created_at: now,
+        };
+        entries.push(entry.clone());
+        self.save(&entries)?;
+        Ok(entry)
+    }
+
+    /// Поиск по ключевым словам (с грубым стеммингом по первым 4 символам).
+    pub fn search(&self, query: &str, limit: usize) -> Vec<MemoryEntry> {
+        let entries = self.load();
+        let limit = limit.max(1);
+        if query.trim().is_empty() {
+            let mut all = entries;
+            all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            all.truncate(limit);
+            return all;
+        }
+        let q_tokens = tokenize(query);
+        let q_low = query.trim().to_lowercase();
+        let mut scored: Vec<(i32, MemoryEntry)> = entries
+            .into_iter()
+            .filter_map(|e| {
+                let hay = format!("{} {}", e.text, e.tags.join(" ")).to_lowercase();
+                let mut score = 0;
+                if hay.contains(&q_low) {
+                    score += 5;
+                }
+                for token in &q_tokens {
+                    if hay.contains(token.as_str()) {
+                        score += 3;
+                    } else {
+                        let prefix: String = token.chars().take(4).collect();
+                        if prefix.chars().count() >= 4 && hay.contains(&prefix) {
+                            score += 2;
+                        }
+                    }
+                }
+                if score > 0 {
+                    Some((score, e))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.created_at.cmp(&a.1.created_at)));
+        scored.into_iter().take(limit).map(|(_, e)| e).collect()
+    }
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| w.to_lowercase())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_searches_memory() {
+        let dir = std::env::temp_dir().join(format!("lea-memory-test-{}", std::process::id()));
+        let store = MemoryStore::new(&dir);
+        store.add("Пользователя зовут Тест, любимый цвет — синий", vec!["профиль".into()]).unwrap();
+        store.add("Любимый кот — Пушок", vec![]).unwrap();
+        let hits = store.search("как зовут пользователя?", 3);
+        assert!(!hits.is_empty());
+        assert!(hits[0].text.contains("Тест"));
+        let hits = store.search("Пушок", 3);
+        assert_eq!(hits.len(), 1);
+        // Дубль не создаётся.
+        store.add("Любимый кот — Пушок", vec![]).unwrap();
+        assert_eq!(store.search("", 10).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -4,8 +4,12 @@
 // репозитория. Разрушительных операций (удаление, команды оболочки) здесь нет.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::memory::{MemoryEntry, MemoryStore};
 
 const MAX_READ_CHARS: usize = 20_000;
 const MAX_READ_LINES: usize = 400;
@@ -60,7 +64,30 @@ pub fn catalog() -> Vec<(&'static str, &'static str)> {
             "search_text",
             "Найти строки с текстом query в файлах каталога (по умолчанию без учёта регистра); возвращает путь, номер строки и саму строку.",
         ),
+        (
+            "memory_save",
+            "Сохранить важный факт о пользователе, его предпочтениях, договорённостях или проекте в долговременную память (переживает перезапуск приложения).",
+        ),
+        (
+            "memory_search",
+            "Найти факты в долговременной памяти по ключевым словам; используй, если ответ может опираться на прошлые договорённости или сведения о пользователе.",
+        ),
+        (
+            "update_plan",
+            "Обновить план текущей задачи (шаги и статусы). План хранится отдельно от истории, показывается тебе в каждом запросе и не теряется при сжатии контекста.",
+        ),
     ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub step: String,
+    pub status: String,
+}
+
+struct PlanState {
+    chat_id: String,
+    steps: Vec<PlanStep>,
 }
 
 pub struct ToolRegistry {
@@ -69,6 +96,9 @@ pub struct ToolRegistry {
     base: PathBuf,
     roots_canon: Vec<PathBuf>,
     base_canon: PathBuf,
+    memory: MemoryStore,
+    plans_dir: PathBuf,
+    plan: Mutex<PlanState>,
 }
 
 /// Результат вызова инструмента: текст для модели (+ признак ошибки).
@@ -80,7 +110,7 @@ pub struct ToolOutput {
 }
 
 impl ToolRegistry {
-    pub fn new(roots: &[PathBuf]) -> Self {
+    pub fn new(roots: &[PathBuf], memory_dir: &Path, plans_dir: &Path) -> Self {
         let base = crate::config::repo_root();
         let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
         let roots_canon: Vec<PathBuf> = roots
@@ -92,7 +122,51 @@ impl ToolRegistry {
             base,
             roots_canon,
             base_canon,
+            memory: MemoryStore::new(memory_dir),
+            plans_dir: plans_dir.to_path_buf(),
+            plan: Mutex::new(PlanState {
+                chat_id: String::new(),
+                steps: Vec::new(),
+            }),
         }
+    }
+
+    /// Поиск по долговременной памяти (для инструмента и авто-подмешивания в контекст).
+    pub fn memory_search(&self, query: &str, limit: usize) -> Vec<MemoryEntry> {
+        self.memory.search(query, limit)
+    }
+
+    /// Привязывает план к текущему чату и загружает сохранённые шаги.
+    pub fn set_plan_chat(&self, chat_id: &str) {
+        let safe = safe_id(chat_id);
+        let steps = std::fs::read_to_string(self.plan_path(&safe))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<PlanStep>>(&s).ok())
+            .unwrap_or_default();
+        if let Ok(mut p) = self.plan.lock() {
+            p.chat_id = safe;
+            p.steps = steps;
+        }
+    }
+
+    /// Текст текущего плана для инъекции в контекст (или None, если плана нет).
+    pub fn plan_summary(&self) -> Option<String> {
+        let p = self.plan.lock().ok()?;
+        if p.steps.is_empty() {
+            return None;
+        }
+        let mut out = String::from(
+            "Текущий план задачи (обновляй через update_plan; он сохраняется при сжатии истории):\n",
+        );
+        for (i, s) in p.steps.iter().enumerate() {
+            out.push_str(&format!("{}. [{}] {}\n", i + 1, s.status, s.step));
+        }
+        Some(out.trim_end().to_string())
+    }
+
+    fn plan_path(&self, safe_chat_id: &str) -> PathBuf {
+        let id = if safe_chat_id.is_empty() { "default" } else { safe_chat_id };
+        self.plans_dir.join(format!("{}.json", id))
     }
 
     /// Схемы инструментов в формате OpenAI `tools`.
@@ -200,6 +274,65 @@ impl ToolRegistry {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "memory_save",
+                    "description": "Сохранить важный факт о пользователе, его предпочтениях, договорённостях или проекте в долговременную память. Пиши коротко и по делу; не сохраняй мелочи и то, что уже есть в памяти.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string", "description": "Факт одним предложением" },
+                            "tags": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Необязательные теги (например, профиль, проект, привычки)"
+                            }
+                        },
+                        "required": ["text"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "memory_search",
+                    "description": "Найти факты в долговременной памяти по ключевым словам. Используй перед ответом, если вопрос может опираться на прошлые договорённости, предпочтения или сведения о пользователе; пустой query возвращает последние записи.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Ключевые слова для поиска" },
+                            "limit": { "type": "integer", "description": "Максимум записей (по умолчанию 5)" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "update_plan",
+                    "description": "Задать или обновить план текущей задачи (шаги со статусами pending / in_progress / done). План сохраняется отдельно от истории и не теряется при сжатии контекста.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "description": "Полный список шагов плана",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "step": { "type": "string", "description": "Что сделать" },
+                                        "status": { "type": "string", "enum": ["pending", "in_progress", "done"], "description": "Статус шага" }
+                                    },
+                                    "required": ["step", "status"]
+                                }
+                            }
+                        },
+                        "required": ["steps"]
+                    }
+                }
+            }),
         ]
     }
 
@@ -259,8 +392,108 @@ impl ToolRegistry {
             "edit_file" => self.edit_file(args),
             "find_files" => self.find_files(args),
             "search_text" => self.search_text(args),
+            "memory_save" => self.memory_save(args),
+            "memory_search" => self.memory_search_tool(args),
+            "update_plan" => self.update_plan(args),
             other => err(format!("инструмент '{}' не найден", other)),
         }
+    }
+
+    fn memory_save(&self, args: &Value) -> ToolOutput {
+        let Some(text) = args.get("text").and_then(Value::as_str) else {
+            return err("аргумент 'text' обязателен");
+        };
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        match self.memory.add(text, tags) {
+            Ok(e) => ok(format!("запомнено [{}]: {}", e.id, e.text)),
+            Err(e) => err(e),
+        }
+    }
+
+    fn memory_search_tool(&self, args: &Value) -> ToolOutput {
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 20) as usize;
+        let hits = self.memory.search(query, limit);
+        if hits.is_empty() {
+            ok("в долговременной памяти ничего не найдено")
+        } else {
+            let mut out = String::new();
+            for e in hits {
+                let tags = if e.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (теги: {})", e.tags.join(", "))
+                };
+                out.push_str(&format!("- [{}] {}{}\n", e.id, e.text, tags));
+            }
+            ok(out.trim_end().to_string())
+        }
+    }
+
+    fn update_plan(&self, args: &Value) -> ToolOutput {
+        let Some(arr) = args.get("steps").and_then(Value::as_array) else {
+            return err("аргумент 'steps' обязателен (массив шагов)");
+        };
+        let mut steps = Vec::new();
+        for item in arr.iter().take(50) {
+            let (step, status) = if let Some(s) = item.as_str() {
+                (s.trim().to_string(), "pending".to_string())
+            } else {
+                let step = item
+                    .get("step")
+                    .or_else(|| item.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let status = match item.get("status").and_then(Value::as_str) {
+                    Some("in_progress") => "in_progress",
+                    Some("done") => "done",
+                    _ => "pending",
+                }
+                .to_string();
+                (step, status)
+            };
+            if !step.is_empty() {
+                steps.push(PlanStep { step, status });
+            }
+        }
+        if steps.is_empty() {
+            return err("в плане нет ни одного шага");
+        }
+        let safe_id = self
+            .plan
+            .lock()
+            .map(|p| p.chat_id.clone())
+            .unwrap_or_default();
+        let path = self.plan_path(&safe_id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let data = match serde_json::to_vec_pretty(&steps) {
+            Ok(d) => d,
+            Err(e) => return err(format!("не удалось сериализовать план: {}", e)),
+        };
+        let tmp = path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, &path)) {
+            return err(format!("не удалось сохранить план: {}", e));
+        }
+        if let Ok(mut p) = self.plan.lock() {
+            p.steps = steps.clone();
+        }
+        let mut out = format!("план обновлён ({} шагов):\n", steps.len());
+        for (i, s) in steps.iter().enumerate() {
+            out.push_str(&format!("{}. [{}] {}\n", i + 1, s.status, s.step));
+        }
+        ok(out.trim_end().to_string())
     }
 
     fn get_time(&self) -> ToolOutput {
@@ -636,6 +869,12 @@ fn err(msg: impl Into<String>) -> ToolOutput {
     ToolOutput { text: msg.into(), is_error: true, exit_code: None }
 }
 
+fn safe_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
+}
+
 /// Лексическая нормализация пути (убирает "." и "..") без обращения к ФС.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -731,7 +970,7 @@ mod tests {
     fn file_tools_work_in_sandbox() {
         let dir = std::env::temp_dir().join(format!("lea-tools-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let reg = ToolRegistry::new(&[dir.clone()]);
+        let reg = ToolRegistry::new(&[dir.clone()], &dir.join("memory"), &dir.join("plans"));
         let file = dir.join("sub").join("note.md");
         let p = file.to_string_lossy().to_string();
 
@@ -748,6 +987,16 @@ mod tests {
         // Выход из песочницы запрещён.
         let out = reg.execute("write_file", &json!({"path": r"C:\Windows\Temp\x.txt", "content": "x"}));
         assert!(out.is_error);
+        // Память и план.
+        let out = reg.execute("memory_save", &json!({"text": "Любимый цвет — синий", "tags": ["профиль"]}));
+        assert!(!out.is_error, "{}", out.text);
+        let out = reg.execute("memory_search", &json!({"query": "цвет"}));
+        assert!(out.text.contains("синий"), "{}", out.text);
+        reg.set_plan_chat("chat1");
+        let out = reg.execute("update_plan", &json!({"steps": [{"step": "Сделать А", "status": "in_progress"}, {"step": "Сделать Б", "status": "pending"}]}));
+        assert!(!out.is_error, "{}", out.text);
+        let plan = reg.plan_summary().unwrap();
+        assert!(plan.contains("in_progress") && plan.contains("Сделать Б"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

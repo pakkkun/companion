@@ -1,5 +1,6 @@
 # Личные данные и локальное состояние — вне git
 chats/
+memory/
 data/
 logs/
 *.log

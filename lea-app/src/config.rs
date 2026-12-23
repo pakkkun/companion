@@ -71,6 +71,19 @@ pub struct AppConfig {
     /// Каталог с JSON-файлами чатов (относительно корня репозитория).
     #[serde(default = "default_chats_dir")]
     pub chats_dir: PathBuf,
+    /// Каталог долговременной памяти (относительно корня репозитория).
+    #[serde(default = "default_memory_dir")]
+    pub memory_dir: PathBuf,
+    /// Максимум символов результата инструмента, который уходит в контекст.
+    /// Более длинный вывод сохраняется в logs/lea-app/tool-results/ и обрезается.
+    #[serde(default = "default_tool_output_max_chars")]
+    pub tool_output_max_chars: usize,
+    /// Резерв токенов под ответ и служебные сообщения при расчёте порога сжатия.
+    #[serde(default = "default_context_reserve_tokens")]
+    pub context_reserve_tokens: u32,
+    /// Сколько записей долговременной памяти автоматически подмешивать в контекст.
+    #[serde(default = "default_memory_inject_limit")]
+    pub memory_inject_limit: usize,
 }
 
 fn default_startup_timeout() -> u64 {
@@ -109,6 +122,18 @@ fn default_context_tokens_fallback() -> u32 {
 fn default_chats_dir() -> PathBuf {
     PathBuf::from("chats")
 }
+fn default_memory_dir() -> PathBuf {
+    PathBuf::from("memory")
+}
+fn default_tool_output_max_chars() -> usize {
+    3000
+}
+fn default_context_reserve_tokens() -> u32 {
+    512
+}
+fn default_memory_inject_limit() -> usize {
+    4
+}
 
 impl AppConfig {
     /// Загружает config.toml: сначала рядом с исполняемым файлом,
@@ -134,6 +159,9 @@ impl AppConfig {
                 }
                 if cfg.chats_dir.is_relative() {
                     cfg.chats_dir = repo_root().join(&cfg.chats_dir);
+                }
+                if cfg.memory_dir.is_relative() {
+                    cfg.memory_dir = repo_root().join(&cfg.memory_dir);
                 }
                 return Ok(cfg);
             }

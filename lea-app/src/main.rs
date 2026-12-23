@@ -10,6 +10,7 @@
 mod agent;
 mod chats;
 mod config;
+mod memory;
 mod persona;
 mod provider;
 mod server;
@@ -267,7 +268,11 @@ fn headless_turn(question: &str) -> i32 {
         }
     });
 
-    let tools = Arc::new(ToolRegistry::new(&cfg.allowed_roots));
+    let tools = Arc::new(ToolRegistry::new(
+        &cfg.allowed_roots,
+        &cfg.memory_dir,
+        &cfg.chats_dir.join("plans"),
+    ));
     let agent = Agent::new(cfg, persona_text, tools);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -276,7 +281,17 @@ fn headless_turn(question: &str) -> i32 {
         let mut ok = false;
         while let Some(ev) = rx.blocking_recv() {
             match ev {
-                AgentEvent::ThinkingStarted | AgentEvent::ReasoningDelta(_) => {}
+                AgentEvent::ThinkingStarted => {
+                    if std::env::var("LEA_SHOW_THINKING").is_ok() {
+                        println!("\n--- мысли ---");
+                    }
+                }
+                AgentEvent::ReasoningDelta(r) => {
+                    if std::env::var("LEA_SHOW_THINKING").is_ok() {
+                        print!("{}", r);
+                        let _ = std::io::stdout().flush();
+                    }
+                }
                 AgentEvent::ThinkingFinished { secs } => {
                     println!("\n[think {:.1}s]", secs);
                 }
@@ -317,7 +332,7 @@ fn headless_turn(question: &str) -> i32 {
     });
 
     let history = vec![ChatMessage::user(question)];
-    rt.block_on(agent.run_turn(history, tx));
+    rt.block_on(agent.run_turn(history, "headless", tx));
 
     if printer.join().unwrap_or(false) {
         0
@@ -339,7 +354,11 @@ impl LeaApp {
         // Держим runtime живым всё время жизни приложения.
         std::mem::forget(runtime);
 
-        let tools = Arc::new(ToolRegistry::new(&cfg.allowed_roots));
+        let tools = Arc::new(ToolRegistry::new(
+            &cfg.allowed_roots,
+            &cfg.memory_dir,
+            &cfg.chats_dir.join("plans"),
+        ));
         let agent = Agent::new(cfg.clone(), persona_text, tools);
         let server = Arc::new(Mutex::new(ServerManager::new(cfg.clone(), cfg.profile)));
         let initial_profile = cfg.profile;
@@ -689,8 +708,9 @@ impl LeaApp {
         self.busy = true;
         let agent = self.agent.clone();
         let tx = self.agent_tx.clone();
+        let chat_id = self.current_chat_id.clone();
         self.runtime.clone().spawn(async move {
-            agent.run_turn(history, tx).await;
+            agent.run_turn(history, &chat_id, tx).await;
         });
     }
 

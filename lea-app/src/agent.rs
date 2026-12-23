@@ -75,22 +75,33 @@ impl Agent {
         }
     }
 
-    /// Системный промпт: персона + краткая инструкция про инструменты и язык.
+    /// Системный промпт: персона + окружение. Он не меняется между раундами
+    /// и ходами (динамика — гайды, память, план — идёт отдельным сообщением
+    /// после него), чтобы llama-server мог переиспользовать кэш префикса.
     fn system_prompt(&self) -> String {
         let tool_names = self.tools.names().join(", ");
         format!(
             "{}\n\
              \n\
              ---\n\
-             Инструкции среды: ты работаешь в локальном приложении на компьютере пользователя. \
-             Отвечай по-русски, в своём характере. Если нужно действие с файлами или каталогами — \
-             используй инструменты, не выдумывай их содержимое и результаты.\n\
+             Ты — Лея. Всё, что написано выше, — это ты сама, твоя личность, характер и мысли, \
+             а не роль, которую нужно отыгрывать. Думай и говори от первого лица как Лея; \
+             даже во внутренних мыслях рассуждай от первого лица и по-русски, не описывай себя \
+             со стороны как исполнителя роли, не рассуждай о «роли», «персонаже», «сценарии» \
+             или «инструкциях» и не упоминай, что тебе что-то назначили или задали.\n\
+             Ты живёшь в локальном приложении на компьютере пользователя. Отвечай по-русски, \
+             в своём характере. Если нужно действие с файлами или каталогами — используй \
+             инструменты, не выдумывай их содержимое и результаты.\n\
              Доступные инструменты: {}.\n\
              Полных инструкций и схем инструментов в контексте нет. Когда нужен инструмент, \
              сначала вызови load_tool с его именем — придёт описание и JSON-схема аргументов. \
              Затем вызывай сам инструмент строго по этой схеме. После использования инструкция \
              автоматически удаляется из контекста; чтобы вызвать тот же инструмент ещё раз в этом \
-             же ходе, снова загрузи её через load_tool.",
+             же ходе, снова загрузи её через load_tool.\n\
+             Важные факты о пользователе и договорённости сохраняй в долговременную память \
+             через memory_save (сначала load_tool). Для длинной задачи веди план через update_plan. \
+             В блоке «Долговременная память» ниже — факты, автоматически найденные по последнему \
+             сообщению; не выдумывай то, чего там нет.",
             self.persona, tool_names
         )
     }
@@ -98,7 +109,14 @@ impl Agent {
     /// Полный ход агента: стримит ответ, исполняет вызовы инструментов,
     /// пока модель не выдаст финальный текст (или не упрётся в лимит раундов).
     /// В конце всегда шлёт History, затем TurnFinished или Error.
-    pub async fn run_turn(&self, mut history: Vec<ChatMessage>, events: mpsc::UnboundedSender<AgentEvent>) {
+    pub async fn run_turn(
+        &self,
+        mut history: Vec<ChatMessage>,
+        chat_id: &str,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        // План задачи привязан к чату и хранится вне истории.
+        self.tools.set_plan_chat(chat_id);
         let outcome = self.run_turn_inner(&mut history, &events).await;
         let _ = events.send(AgentEvent::History(history));
         match outcome {
@@ -126,24 +144,45 @@ impl Agent {
         }
         let mut active: Vec<LoadedTool> = Vec::new();
         let all_names = self.tools.names().join(", ");
+        // Протокольные сообщения load_tool живут только до использования гайда:
+        // без них модель не видит, что уже вызвала load_tool, и повторяет вызов.
+        // После первого реального вызова инструмента очищаются вместе с гайдом.
+        let mut pending_load: Vec<ChatMessage> = Vec::new();
+        // Релевантные факты из долговременной памяти ищем по последнему сообщению
+        // пользователя; блок добавляется в динамическую часть контекста.
+        let memory_note = self.memory_note(history);
 
         for round in 0..self.cfg.max_tool_rounds {
             // Автокомпакция: если следующий запрос близок к пределу контекста,
             // сжимаем старую часть истории до сводки.
             self.maybe_compact(history, events).await;
 
-            let mut system = self.system_prompt();
+            let mut messages = Vec::with_capacity(history.len() + 2);
+            messages.push(ChatMessage::system(self.system_prompt()));
+
+            // Динамическая часть идёт отдельным system-сообщением после стабильного
+            // префикса: персона не пересобирается, кэш префикса llama-server цел.
+            let mut dynamic: Vec<String> = Vec::new();
+            if let Some(note) = &memory_note {
+                dynamic.push(note.clone());
+            }
+            if let Some(plan) = self.tools.plan_summary() {
+                dynamic.push(plan);
+            }
             if !active.is_empty() {
-                system.push_str(
-                    "\n\n---\nЗагруженные гайды инструментов (действуют до первого вызова):",
+                let mut guides = String::from(
+                    "Загруженные гайды инструментов (действуют до первого вызова):",
                 );
                 for tool in &active {
-                    system.push_str(&format!("\n\n### {}\n{}", tool.name, tool.guide));
+                    guides.push_str(&format!("\n\n### {}\n{}", tool.name, tool.guide));
                 }
+                dynamic.push(guides);
             }
-            let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(ChatMessage::system(system));
+            if !dynamic.is_empty() {
+                messages.push(ChatMessage::system(dynamic.join("\n\n")));
+            }
             messages.extend(history.iter().cloned());
+            messages.extend(pending_load.iter().cloned());
 
             // В tools уходят только load_tool и схемы уже загруженных инструментов.
             let mut schemas = vec![self.tools.load_tool_schema()];
@@ -223,6 +262,15 @@ impl Agent {
                 .cloned()
                 .collect();
             if !load_calls.is_empty() {
+                // В pending кладём только вызовы load_tool и ответы на них —
+                // это валидная пара assistant(tool_calls)+tool для следующего раунда.
+                let load_assistant = ChatMessage {
+                    role: "assistant".into(),
+                    content: None,
+                    tool_calls: Some(load_calls.clone()),
+                    tool_call_id: None,
+                };
+                pending_load.push(load_assistant);
                 for call in &load_calls {
                     let _ = events.send(AgentEvent::ToolCallStarted {
                         name: "load_tool".into(),
@@ -260,9 +308,10 @@ impl Agent {
                         name: "load_tool".into(),
                         ok,
                         exit_code: None,
-                        output,
+                        output: output.clone(),
                         secs: started.elapsed().as_secs_f32(),
                     });
+                    pending_load.push(ChatMessage::tool(&call.id, output));
                 }
                 if round + 1 == self.cfg.max_tool_rounds {
                     return Err(format!(
@@ -270,13 +319,15 @@ impl Agent {
                         self.cfg.max_tool_rounds
                     ));
                 }
-                // Следующий раунд увидит загруженные гайды и схемы.
+                // Следующий раунд увидит загруженные гайды, схемы и то, что load_tool уже вызван.
                 continue;
             }
 
             // Раунд с инструментами: фиксируем сообщение ассистента с вызовами
             // и результаты инструментов в истории — иначе следующий запрос
             // продолжит assistant-сообщение с tool_calls без ответов (400 от сервера).
+            // Протокольные load_tool-сообщения и гайды с этого момента в контекст не идут.
+            pending_load.clear();
             history.push(assistant.clone());
 
             for call in &tool_calls {
@@ -303,16 +354,18 @@ impl Agent {
                         serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
                     self.tools.execute(&name, &args)
                 };
+                // Большой вывод сохраняем в файл, а в контекст отдаём голову+хвост.
+                let out_text = self.compress_tool_output(&name, out.text);
 
                 let _ = events.send(AgentEvent::ToolCallFinished {
                     name: name.clone(),
                     ok: !out.is_error,
                     exit_code: out.exit_code,
-                    output: out.text.clone(),
+                    output: out_text.clone(),
                     secs: started.elapsed().as_secs_f32(),
                 });
 
-                let tool_msg = ChatMessage::tool(&call.id, out.text);
+                let tool_msg = ChatMessage::tool(&call.id, out_text);
                 history.push(tool_msg);
             }
 
@@ -333,6 +386,76 @@ impl Agent {
     /// Сколько токенов занято в контексте по последнему запросу (prompt + completion).
     pub fn context_used_tokens(&self) -> u32 {
         self.last_prompt_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Релевантные записи долговременной памяти по последнему сообщению пользователя.
+    fn memory_note(&self, history: &[ChatMessage]) -> Option<String> {
+        if self.cfg.memory_inject_limit == 0 {
+            return None;
+        }
+        let last_user = history.iter().rev().find(|m| m.role == "user")?.text();
+        let hits = self.tools.memory_search(last_user, self.cfg.memory_inject_limit);
+        if hits.is_empty() {
+            return None;
+        }
+        let mut out = String::from(
+            "Долговременная память — факты, автоматически найденные по последнему сообщению \
+             (используй, если относится к делу; за новыми фактами — memory_search):\n",
+        );
+        for e in hits {
+            out.push_str(&format!("- {}\n", e.text));
+        }
+        Some(out.trim_end().to_string())
+    }
+
+    /// Сжимает слишком длинный вывод инструмента: полный текст уходит в файл
+    /// logs/lea-app/tool-results/, в контекст — начало, конец и путь к файлу.
+    fn compress_tool_output(&self, name: &str, text: String) -> String {
+        let max = self.cfg.tool_output_max_chars;
+        let total = text.chars().count();
+        if max == 0 || total <= max {
+            return text;
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let head_n = max * 3 / 5;
+        let tail_n = max - head_n;
+        let head: String = text.chars().take(head_n).collect();
+        let tail: String = {
+            let mut chars: Vec<char> = text.chars().rev().take(tail_n).collect();
+            chars.reverse();
+            chars.into_iter().collect()
+        };
+        let dir = self.cfg.log_dir.join("tool-results");
+        let _ = std::fs::create_dir_all(&dir);
+        let safe_name: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!(
+            "{}-{}-{}.txt",
+            millis,
+            if safe_name.is_empty() { "tool" } else { &safe_name },
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let note = match std::fs::write(&path, &text) {
+            Ok(()) => format!(
+                "…[вывод инструмента {} обрезан: всего {} символов; показаны начало и конец. \
+                 Полный текст: {} — при необходимости прочитай нужный фрагмент через read_file]",
+                name,
+                total,
+                path.display()
+            ),
+            Err(e) => format!(
+                "…[вывод инструмента {} обрезан: всего {} символов (не удалось сохранить полный текст: {})]",
+                name, total, e
+            ),
+        };
+        format!("{}\n{}\n{}", head, note, tail)
     }
 
     fn record_usage(&self, usage: Option<Usage>) {
@@ -368,7 +491,12 @@ impl Agent {
 
     async fn maybe_compact(&self, history: &mut Vec<ChatMessage>, events: &mpsc::UnboundedSender<AgentEvent>) {
         let limit = self.context_limit().await;
-        let threshold = (limit as f32 * self.cfg.compact_ratio) as u32;
+        // Резервируем место под ответ и служебные сообщения, чтобы не упереться
+        // в n_ctx на этапе генерации.
+        let budget = limit
+            .saturating_sub(self.cfg.max_tokens.saturating_add(self.cfg.context_reserve_tokens))
+            .max(1024);
+        let threshold = (budget as f32 * self.cfg.compact_ratio) as u32;
         let from_usage = self.last_prompt_tokens.load(Ordering::Relaxed);
         // Если usage ещё не приходил (самый первый запрос), грубо оцениваем по символам.
         let estimate = if from_usage > 0 {
@@ -433,12 +561,16 @@ impl Agent {
             ChatMessage::system(
                 "Ты — аккуратный редактор истории диалога. Сжимай факты, решения, \
                  результаты инструментов, имена файлов и открытые вопросы. Не выдумывай \
-                 ничего. Пиши по-русски, компактным связным текстом от третьего лица. \
+                 ничего. Пиши по-русски, компактно, от третьего лица. \
                  Не отвечай на реплики — только пересказывай.",
             ),
             ChatMessage::user(format!(
-                "Сожми этот фрагмент предыдущего диалога в краткое резюме (до ~400 слов), \
-                 чтобы ассистент потом мог опираться на него как на память:\n\n{}",
+                "Сожми фрагмент предыдущего диалога (до ~500 слов) в структурированное резюме \
+                 для памяти ассистента, строго по разделам:\n\
+                 1) Факты о пользователе и договорённости (имена, предпочтения, обещания — не теряй)\n\
+                 2) Что делали и решили (файлы, команды, результаты инструментов)\n\
+                 3) Открытые вопросы и следующие шаги\n\n\
+                 Фрагмент диалога:\n\n{}",
                 transcript
             )),
         ];
