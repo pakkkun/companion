@@ -784,12 +784,20 @@ impl LeaApp {
                                 } else {
                                     "Напиши Лее…"
                                 };
+                                let mut layouter = |ui: &egui::Ui,
+                                                   buf: &dyn egui::TextBuffer,
+                                                   wrap_width: f32|
+                                 -> Arc<egui::Galley> {
+                                    let job = markdown_composer_job(buf.as_str(), TEXT, 14.5, wrap_width);
+                                    ui.fonts_mut(|f| f.layout_job(job))
+                                };
                                 let resp = ui.add(
                                     egui::TextEdit::multiline(&mut self.input)
                                         .frame(egui::Frame::NONE)
                                         .desired_rows(2)
                                         .desired_width(edit_w)
-                                        .hint_text(RichText::new(hint).color(FAINT)),
+                                        .hint_text(RichText::new(hint).color(FAINT))
+                                        .layouter(&mut layouter),
                                 );
 
                                 // Кнопка «Стоп» во время генерации.
@@ -1734,6 +1742,8 @@ struct MdStyle {
     underline: bool,
     strike: bool,
     code: bool,
+    /// Служебный маркер разметки (в поле ввода показывается приглушённо).
+    marker: bool,
 }
 
 fn md_font(size: f32, style: MdStyle) -> FontId {
@@ -1812,6 +1822,137 @@ fn parse_inline_into(s: &str, style: MdStyle, out: &mut Vec<(String, MdStyle)>) 
     if !buf.is_empty() {
         out.push((buf, style));
     }
+}
+
+/// То же, что parse_inline_into, но сохраняет маркеры в тексте (нужно для
+/// поля ввода: количество символов обязано совпадать с буфером TextEdit,
+/// иначе поедет курсор). Маркеры получают стиль marker и рисуются приглушённо.
+fn parse_inline_keep_markers(s: &str, style: MdStyle, out: &mut Vec<(String, MdStyle)>) {
+    const MARKERS: [(&str, u8); 7] = [
+        ("***", 0),
+        ("**", 1),
+        ("__", 2),
+        ("~~", 3),
+        ("*", 4),
+        ("_", 5),
+        ("`", 6),
+    ];
+    let marker_style = MdStyle { marker: true, ..Default::default() };
+    let mut pos = 0usize;
+    let mut buf = String::new();
+    while pos < s.len() {
+        let rest = &s[pos..];
+        if rest.starts_with('\\') && rest.len() > 1 {
+            let mut it = rest.chars();
+            let bs = it.next().unwrap();
+            if let Some(ch) = it.next() {
+                buf.push(bs);
+                buf.push(ch);
+                pos += bs.len_utf8() + ch.len_utf8();
+                continue;
+            }
+        }
+        let mut matched = None;
+        for (m, kind) in MARKERS {
+            if rest.starts_with(m) {
+                let after = &rest[m.len()..];
+                if let Some(end_rel) = after.find(m) {
+                    matched = Some((m, kind, &after[..end_rel], m.len() + end_rel + m.len()));
+                    break;
+                }
+            }
+        }
+        if let Some((m, kind, inner, total)) = matched {
+            if !buf.is_empty() {
+                out.push((std::mem::take(&mut buf), style));
+            }
+            out.push((m.to_string(), marker_style));
+            let mut inner_style = style;
+            match kind {
+                0 => {
+                    inner_style.bold = true;
+                    inner_style.italic = true;
+                }
+                1 => inner_style.bold = true,
+                2 => inner_style.underline = true,
+                3 => inner_style.strike = true,
+                4 | 5 => inner_style.italic = true,
+                6 => inner_style.code = true,
+                _ => {}
+            }
+            if kind == 6 {
+                out.push((inner.to_string(), inner_style));
+            } else {
+                parse_inline_keep_markers(inner, inner_style, out);
+            }
+            out.push((m.to_string(), marker_style));
+            pos += total;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        buf.push(ch);
+        pos += ch.len_utf8();
+    }
+    if !buf.is_empty() {
+        out.push((buf, style));
+    }
+}
+
+/// LayoutJob для поля ввода: живое оформление markdown прямо во время печати,
+/// с сохранением всех символов (маркеры остаются приглушёнными).
+fn markdown_composer_job(
+    text: &str,
+    base_color: Color32,
+    size: f32,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.max(60.0);
+    let mut spans: Vec<(String, MdStyle)> = Vec::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            spans.push(("\n".to_string(), MdStyle::default()));
+        }
+        parse_inline_keep_markers(line, MdStyle::default(), &mut spans);
+    }
+    for (txt, st) in spans {
+        if st.marker {
+            job.append(
+                &txt,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(size),
+                    color: FAINT,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+        let color = if st.code {
+            Color32::from_rgb(0xf2, 0xc4, 0x8a)
+        } else if st.bold {
+            Color32::WHITE
+        } else {
+            base_color
+        };
+        let mut fmt = egui::TextFormat {
+            font_id: md_font(size, st),
+            color,
+            italics: st.italic,
+            ..Default::default()
+        };
+        if st.code {
+            fmt.background = CODE_BG;
+        }
+        if st.underline {
+            fmt.underline = Stroke::new(1.0, color);
+        }
+        if st.strike {
+            fmt.strikethrough = Stroke::new(1.0, color);
+        }
+        job.append(&txt, 0.0, fmt);
+    }
+    job
 }
 
 fn markdown_job(
