@@ -925,6 +925,60 @@ impl LeaApp {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(col_w);
+                    let mut pin_action: Option<ChatAction> = None;
+                    // Панель закреплённых сообщений.
+                    if !self.pinned.is_empty() {
+                        let pinned_items: Vec<(usize, String)> = self
+                            .pinned
+                            .iter()
+                            .filter_map(|&i| self.chat.get(i).map(|it| (i, pin_preview(it))))
+                            .collect();
+                        if !pinned_items.is_empty() {
+                            egui::Frame::new()
+                                .fill(PANEL)
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Закреплённые").size(11.0).color(AMBER).strong(),
+                                    );
+                                    for (idx, preview) in pinned_items {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(preview).size(12.0).color(DIM),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("✕")
+                                                                    .size(11.0)
+                                                                    .color(FAINT),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text("Открепить")
+                                                        .clicked()
+                                                    {
+                                                        pin_action =
+                                                            Some(ChatAction::TogglePin(idx));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                    let pinned_now = self.pinned.clone();
                     egui::ScrollArea::vertical()
                         .id_salt("chat_scroll")
                         .auto_shrink([false, false])
@@ -937,8 +991,14 @@ impl LeaApp {
                             if !has_dialog {
                                 empty_state(ui);
                             }
-                            for item in &mut self.chat {
-                                draw_chat_item(ui, item);
+                            for (idx, item) in self.chat.iter_mut().enumerate() {
+                                draw_chat_item(
+                                    ui,
+                                    item,
+                                    idx,
+                                    pinned_now.contains(&idx),
+                                    &mut pin_action,
+                                );
                             }
                             if self.busy {
                                 ui.add_space(8.0);
@@ -948,6 +1008,12 @@ impl LeaApp {
                                 });
                             }
                         });
+                    if let Some(action) = pin_action {
+                        match action {
+                            ChatAction::TogglePin(i) => self.toggle_pin(i),
+                            ChatAction::BranchFrom(i) => self.branch_from(i),
+                        }
+                    }
                 },
             );
         });
@@ -1840,7 +1906,31 @@ fn empty_state(ui: &mut egui::Ui) {
     });
 }
 
-fn draw_chat_item(ui: &mut egui::Ui, item: &mut ChatItem) {
+enum ChatAction {
+    TogglePin(usize),
+    BranchFrom(usize),
+}
+
+fn pin_preview(item: &ChatItem) -> String {
+    let text = crate::chat_item_search_text(item);
+    let one_line = text.replace(['\n', '\r'], " ");
+    let t = one_line.trim();
+    if t.is_empty() {
+        "(пусто)".into()
+    } else if t.chars().count() > 120 {
+        format!("{}…", t.chars().take(120).collect::<String>())
+    } else {
+        t.to_string()
+    }
+}
+
+fn draw_chat_item(
+    ui: &mut egui::Ui,
+    item: &mut ChatItem,
+    idx: usize,
+    pinned: bool,
+    action: &mut Option<ChatAction>,
+) {
     match item {
         ChatItem::User(text) => {
             ui.add_space(6.0);
@@ -1855,6 +1945,32 @@ fn draw_chat_item(ui: &mut egui::Ui, item: &mut ChatItem) {
                         ui.set_max_width(max_w);
                         draw_markdown(ui, text, TEXT, 14.5);
                     });
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if pinned { "★" } else { "☆" })
+                                .size(12.0)
+                                .color(if pinned { AMBER } else { FAINT }),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(18.0, 18.0)),
+                    )
+                    .on_hover_text("Закрепить / открепить сообщение")
+                    .clicked()
+                {
+                    *action = Some(ChatAction::TogglePin(idx));
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("↳").size(12.0).color(FAINT))
+                            .frame(false)
+                            .min_size(egui::vec2(18.0, 18.0)),
+                    )
+                    .on_hover_text("Ответвить чат от этого сообщения")
+                    .clicked()
+                {
+                    *action = Some(ChatAction::BranchFrom(idx));
+                }
             });
             ui.add_space(6.0);
         }
@@ -1911,8 +2027,28 @@ fn draw_chat_item(ui: &mut egui::Ui, item: &mut ChatItem) {
                     ACCENT,
                 );
                 ui.vertical(|ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.label(RichText::new("Лея").size(12.5).color(ACCENT).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Лея").size(12.5).color(ACCENT).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if pinned { "★" } else { "☆" })
+                                            .size(12.0)
+                                            .color(if pinned { AMBER } else { FAINT }),
+                                    )
+                                    .frame(false)
+                                    .min_size(egui::vec2(18.0, 18.0)),
+                                )
+                                .on_hover_text("Закрепить / открепить ответ")
+                                .clicked()
+                            {
+                                *action = Some(ChatAction::TogglePin(idx));
+                            }
+                        });
+                    });
                     for block in &mut turn.blocks {
                         draw_block(ui, block);
                     }

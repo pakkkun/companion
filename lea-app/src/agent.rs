@@ -42,6 +42,8 @@ pub enum AgentEvent {
     Emotion(EmotionState),
     /// Модель предложила короткий заголовок чата.
     Title { chat_id: String, title: String },
+    /// Убрать последний текстовый блок текущего хода (ретрай «каши»).
+    RemoveLastText,
     /// Фоновая автозапись факта в память (обновить вкладку «Память»).
     MemoryUpdated,
     /// Пояснение для пользователя (не ошибка).
@@ -621,6 +623,9 @@ impl Agent {
         // Релевантные факты из долговременной памяти ищем по последнему сообщению
         // пользователя; блок добавляется в динамическую часть контекста.
         let memory_note = self.memory_note(history);
+        // Один автоматический ретрай, если финальный ответ получился с «кашей».
+        let mut glitch_retries = 0u32;
+        let mut retry_nudge: Option<String> = None;
 
         for round in 0..self.cfg.max_tool_rounds {
             // Автокомпакция: если следующий запрос близок к пределу контекста,
@@ -648,6 +653,9 @@ impl Agent {
                     guides.push_str(&format!("\n\n### {}\n{}", tool.name, tool.guide));
                 }
                 dynamic.push(guides);
+            }
+            if let Some(nudge) = &retry_nudge {
+                dynamic.push(nudge.clone());
             }
             if !dynamic.is_empty() {
                 messages.push(ChatMessage::system(dynamic.join("\n\n")));
@@ -744,6 +752,23 @@ impl Agent {
 
             let assistant = outcome.message;
             let Some(tool_calls) = assistant.tool_calls.clone() else {
+                let content = assistant.content.as_deref().unwrap_or("");
+                if glitch_retries == 0 && looks_glitchy(content) {
+                    glitch_retries += 1;
+                    let _ = events.send(AgentEvent::RemoveLastText);
+                    let _ = events.send(AgentEvent::Note(
+                        "в ответе проскочила «каша» — переписываю аккуратно".into(),
+                    ));
+                    retry_nudge = Some(
+                        "Предыдущая попытка ответа содержала искажённые слова или случайные символы и была отброшена. Перепиши ответ заново аккуратно, без случайных символов и смешения алфавитов."
+                            .into(),
+                    );
+                    if round + 1 == self.cfg.max_tool_rounds {
+                        history.push(assistant);
+                        return Ok(());
+                    }
+                    continue;
+                }
                 // Финальный текст: кладём в историю и выходим.
                 history.push(assistant);
                 return Ok(());
@@ -1190,6 +1215,33 @@ impl Agent {
 
 struct CompactResult {
     summary: String,
+}
+
+/// Явные признаки «каши» в финальном ответе: слова со смешением кириллицы и
+/// латиницы (кроме слов с дефисом) или характерные битые последовательности.
+fn looks_glitchy(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    for token in text.split_whitespace() {
+        if token.contains('-') || token.contains('`') || token.contains('/') {
+            continue;
+        }
+        let mut has_cyr = false;
+        let mut has_lat = false;
+        for c in token.chars().filter(|c| c.is_alphabetic()) {
+            let l = c.to_lowercase().next().unwrap_or(c);
+            if matches!(l, 'а'..='я' | 'ё') {
+                has_cyr = true;
+            } else if l.is_ascii_alphabetic() {
+                has_lat = true;
+            }
+        }
+        if has_cyr && has_lat {
+            return true;
+        }
+    }
+    text.contains('\u{FFFD}') || text.contains("â€") || text.contains("Ð¸")
 }
 
 /// Текстовая расшифровка истории для промпта сжатия.

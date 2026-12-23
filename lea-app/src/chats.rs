@@ -22,6 +22,9 @@ pub struct StoredChat {
     pub history: Vec<ChatMessage>,
     #[serde(default)]
     pub chat: Vec<ChatItem>,
+    /// Индексы закреплённых элементов ленты.
+    #[serde(default)]
+    pub pinned: Vec<usize>,
 }
 
 /// Краткая карточка чата для списка в сайдбаре.
@@ -140,6 +143,7 @@ mod tests {
             updated_at: 2000,
             history: vec![ChatMessage::user("привет")],
             chat: vec![ChatItem::User("привет".into())],
+            pinned: Vec::new(),
         };
         store.save(&chat).unwrap();
         let list = store.list();

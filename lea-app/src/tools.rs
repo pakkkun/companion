@@ -1557,6 +1557,7 @@ mod tests {
                 updated_at: 2,
                 history: Vec::new(),
                 chat: vec![crate::ChatItem::User("обсуждали get_time и часы".into())],
+                pinned: Vec::new(),
             })
             .unwrap();
         let out = reg.execute("chat_search", &json!({"query": "get_time"}));

@@ -137,6 +137,7 @@ pub struct LeaApp {
     // Чаты: история для модели и отображение в UI.
     history: Vec<ChatMessage>,
     pub chat: Vec<ChatItem>,
+    pub pinned: Vec<usize>,
     /// Индекс текущего (незакрытого) хода ассистента в `chat`.
     current_turn: Option<usize>,
     pub input: String,
@@ -369,6 +370,7 @@ fn headless_turn(question: &str) -> i32 {
                     eprintln!("[title] {}", title);
                 }
                 AgentEvent::MemoryUpdated => {}
+                AgentEvent::RemoveLastText => {}
                 AgentEvent::Note(n) => {
                     eprintln!("[note] {}", n);
                 }
@@ -438,6 +440,7 @@ impl LeaApp {
             runtime: handle,
             history: Vec::new(),
             chat: Vec::new(),
+            pinned: Vec::new(),
             current_turn: None,
             input: String::new(),
             queue: VecDeque::new(),
@@ -506,6 +509,7 @@ impl LeaApp {
     fn reset_current_chat(&mut self) {
         self.history.clear();
         self.chat.clear();
+        self.pinned.clear();
         self.queue.clear();
         self.current_turn = None;
         self.input.clear();
@@ -566,6 +570,11 @@ impl LeaApp {
         bump_block_uid(max_uid);
         self.history = stored.history;
         self.chat = chat;
+        self.pinned = stored
+            .pinned
+            .into_iter()
+            .filter(|&p| p < self.chat.len())
+            .collect();
         self.current_turn = None;
         self.queue.clear();
         self.input.clear();
@@ -605,6 +614,7 @@ impl LeaApp {
             updated_at: ChatStore::now_millis(),
             history: self.history.clone(),
             chat,
+            pinned: self.pinned.clone(),
         };
         if let Err(e) = self.store.save(&stored) {
             self.push_app_log(format!("не удалось сохранить чат: {}", e));
@@ -857,6 +867,7 @@ impl LeaApp {
             _ => return,
         };
         self.chat.truncate(idx);
+        self.pinned.retain(|&p| p < idx);
         if let Some(hi) = self.history.iter().rposition(|m| m.role == "user") {
             self.history.truncate(hi);
         } else {
@@ -865,6 +876,64 @@ impl LeaApp {
         self.queue.clear();
         self.current_turn = None;
         self.input = text;
+    }
+
+    /// Закрепить/открепить элемент ленты (индекс в `chat`).
+    pub fn toggle_pin(&mut self, idx: usize) {
+        if idx >= self.chat.len() {
+            return;
+        }
+        if let Some(pos) = self.pinned.iter().position(|&p| p == idx) {
+            self.pinned.remove(pos);
+        } else {
+            self.pinned.push(idx);
+            self.pinned.sort_unstable();
+        }
+        self.save_current_chat();
+    }
+
+    /// Ответвить чат от сообщения пользователя: новый чат с копией ленты и
+    /// истории до этого сообщения включительно; текущий чат остаётся как был.
+    pub fn branch_from(&mut self, idx: usize) {
+        if self.busy || idx >= self.chat.len() || !matches!(self.chat[idx], ChatItem::User(_)) {
+            return;
+        }
+        let rank = self.chat[..=idx]
+            .iter()
+            .filter(|c| matches!(c, ChatItem::User(_)))
+            .count();
+        let mut seen = 0usize;
+        let mut hist_len = 0usize;
+        for (mi, m) in self.history.iter().enumerate() {
+            if m.role == "user" {
+                seen += 1;
+                if seen == rank {
+                    hist_len = mi + 1;
+                    break;
+                }
+            }
+        }
+        let new_chat: Vec<ChatItem> = self.chat[..=idx].to_vec();
+        let new_history = if hist_len > 0 {
+            self.history[..hist_len].to_vec()
+        } else {
+            self.history.clone()
+        };
+        let new_pinned: Vec<usize> = self.pinned.iter().copied().filter(|&p| p <= idx).collect();
+        self.save_current_chat();
+        let new_title = format!("Ветка: {}", trim(&self.chat_title, 28));
+        self.current_chat_id = ChatStore::new_id();
+        self.chat_title = new_title;
+        self.title_generated = true;
+        self.title_requested = true;
+        self.chat_created_at = ChatStore::now_millis();
+        self.chat = new_chat;
+        self.history = new_history;
+        self.pinned = new_pinned;
+        self.queue.clear();
+        self.input.clear();
+        self.current_turn = None;
+        self.save_current_chat();
     }
 
     /// Перегенерировать последний ход: убирает последний ответ и заново
@@ -889,6 +958,7 @@ impl LeaApp {
             _ => return,
         };
         self.chat.truncate(idx);
+        self.pinned.retain(|&p| p < idx);
         if let Some(hi) = self.history.iter().rposition(|m| m.role == "user") {
             self.history.truncate(hi);
         } else {
@@ -1388,11 +1458,26 @@ impl LeaApp {
                         self.refresh_memory();
                         ctx.request_repaint();
                     }
+                    AgentEvent::RemoveLastText => {
+                        let turn = self.assistant_turn();
+                        if let Some(Block::Text(_)) = turn.blocks.last() {
+                            turn.blocks.pop();
+                        }
+                        ctx.request_repaint();
+                    }
                     AgentEvent::TurnFinished => {
                         self.busy = false;
                         self.current_turn = None;
                         self.save_current_chat();
                         self.pump_queue();
+                        // Уведомление вниманием ОС, если окно не в фокусе/свёрнуто в трей.
+                        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+                        if !focused {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                                egui::UserAttentionType::Informational,
+                            ));
+                            self.push_app_log("ответ готов (окно было не в фокусе)");
+                        }
                         // Автозаголовок моделью после первого ответа в чате.
                         if !self.busy
                             && !self.title_generated
@@ -1553,7 +1638,7 @@ impl eframe::App for LeaApp {
 }
 
 /// Текст элемента чата для поиска в сайдбаре (без мыслей, с выводами инструментов).
-fn chat_item_search_text(item: &ChatItem) -> String {
+pub fn chat_item_search_text(item: &ChatItem) -> String {
     match item {
         ChatItem::User(s) | ChatItem::Queued(s) | ChatItem::System(s) => s.clone(),
         ChatItem::Assistant(turn) => {
