@@ -7,6 +7,7 @@ use eframe::egui::{
     TextStyle,
 };
 
+use crate::chats::ChatMeta;
 use crate::config::ServerProfile;
 use crate::server::ServerState;
 use crate::{Block, ChatItem, LeaApp, Tab, ThoughtBlock, ToolBlock};
@@ -112,6 +113,7 @@ impl LeaApp {
 
         match self.tab {
             Tab::Chat => self.draw_chat(root),
+            Tab::Memory => self.draw_memory(root),
             Tab::Server => self.draw_server(root),
             Tab::Logs => self.draw_logs(root),
         }
@@ -124,7 +126,12 @@ impl LeaApp {
             ui.label(RichText::new("Лея").size(17.0).strong().color(TEXT));
             ui.add_space(12.0);
 
-            for (tab, label) in [(Tab::Chat, "Чат"), (Tab::Server, "Сервер"), (Tab::Logs, "Логи")] {
+            for (tab, label) in [
+                (Tab::Chat, "Чат"),
+                (Tab::Memory, "Память"),
+                (Tab::Server, "Сервер"),
+                (Tab::Logs, "Логи"),
+            ] {
                 let selected = self.tab == tab;
                 let btn = egui::Button::new(
                     RichText::new(label)
@@ -218,6 +225,12 @@ impl LeaApp {
                 ui.label(RichText::new(self.chats.len().to_string()).size(11.5).color(FAINT));
             });
         });
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.chat_query)
+                .desired_width(ui.available_width())
+                .hint_text(RichText::new("Поиск по чатам…").color(FAINT).size(12.0)),
+        );
         ui.add_space(8.0);
 
         let can_new = !self.busy;
@@ -238,29 +251,62 @@ impl LeaApp {
         if self.busy {
             resp.on_disabled_hover_text("Дождись, пока Лея закончит отвечать");
         }
-        ui.add_space(10.0);
+        let can_export = self
+            .chat
+            .iter()
+            .any(|c| !matches!(c, ChatItem::System(_)));
+        if ui
+            .add_enabled(
+                can_export,
+                egui::Button::new(
+                    RichText::new("Экспорт в .md")
+                        .size(11.5)
+                        .color(if can_export { DIM } else { FAINT }),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(7)
+                .min_size(egui::vec2(ui.available_width(), 26.0)),
+            )
+            .clicked()
+        {
+            self.export_current_chat();
+        }
+        ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
 
-        let metas = self.chats.clone();
+        let metas: Vec<ChatMeta> = self
+            .chats
+            .iter()
+            .filter(|m| self.chat_matches(m))
+            .cloned()
+            .collect();
         let current_id = self.current_chat_id.clone();
         let busy = self.busy;
+        let query_active = !self.chat_query.trim().is_empty();
         let mut to_open: Option<String> = None;
+        let mut to_rename: Option<(String, String)> = None;
+        let mut to_delete: Option<String> = None;
         egui::ScrollArea::vertical()
             .id_salt("chats_list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if metas.is_empty() {
                     ui.label(
-                        RichText::new("Сохранённых чатов пока нет")
-                            .size(12.0)
-                            .color(FAINT),
+                        RichText::new(if query_active {
+                            "Ничего не найдено"
+                        } else {
+                            "Сохранённых чатов пока нет"
+                        })
+                        .size(12.0)
+                        .color(FAINT),
                     );
                 }
                 for m in &metas {
                     let active = m.id == current_id;
-                    let title: String = if m.title.chars().count() > 30 {
-                        format!("{}…", m.title.chars().take(30).collect::<String>())
+                    let title: String = if m.title.chars().count() > 22 {
+                        format!("{}…", m.title.chars().take(22).collect::<String>())
                     } else {
                         m.title.clone()
                     };
@@ -269,7 +315,7 @@ impl LeaApp {
                         .single()
                         .map(|d| d.format("%d.%m %H:%M").to_string())
                         .unwrap_or_default();
-                    let frame = egui::Frame::new()
+                    egui::Frame::new()
                         .fill(if active { ACCENT_SOFT } else { Color32::TRANSPARENT })
                         .stroke(if active {
                             Stroke::new(1.0, ACCENT)
@@ -280,28 +326,353 @@ impl LeaApp {
                         .inner_margin(Margin::symmetric(9, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(12.5)
-                                        .color(if active { TEXT } else { DIM }),
-                                );
-                                ui.label(RichText::new(date).size(10.5).color(FAINT));
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let title_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .size(12.5)
+                                                .color(if active { TEXT } else { DIM }),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if title_resp.hovered() && !busy && !active {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if title_resp.clicked() && !active && !busy {
+                                        to_open = Some(m.id.clone());
+                                    }
+                                    ui.label(RichText::new(date).size(10.5).color(FAINT));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("✕").size(11.0).color(FAINT),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(18.0, 18.0)),
+                                        )
+                                        .on_hover_text("Удалить чат")
+                                        .clicked()
+                                    {
+                                        to_delete = Some(m.id.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("✎").size(11.0).color(FAINT),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(18.0, 18.0)),
+                                        )
+                                        .on_hover_text("Переименовать")
+                                        .clicked()
+                                    {
+                                        to_rename = Some((m.id.clone(), m.title.clone()));
+                                    }
+                                });
                             });
                         });
-                    let row = frame.response.interact(egui::Sense::click());
-                    if row.hovered() && !busy && !active {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if row.clicked() && !active && !busy {
-                        to_open = Some(m.id.clone());
-                    }
                     ui.add_space(4.0);
                 }
             });
+        if let Some((id, title)) = to_rename {
+            self.renaming_chat = Some((id, title));
+        }
+        if let Some(id) = to_delete {
+            self.confirm_delete_chat = Some(id);
+        }
         if let Some(id) = to_open {
             self.open_chat(&id);
+        }
+    }
+
+    // ---------------------------------------------------------- Память
+
+    fn draw_memory(&mut self, root: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(18, 14)),
+            )
+            .show(root, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("memory_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        let col_w = avail_w.min(920.0);
+                        let pad = ((avail_w - col_w) * 0.5).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(pad);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(col_w);
+                                    ui.label(RichText::new("Память").size(20.0).strong().color(TEXT));
+                                    ui.label(
+                                        RichText::new(
+                                            "Долговременные факты о пользователе и договорённостях. \
+                                             Лея сохраняет их через memory_save, ищет через memory_search, \
+                                             а подходящие по последнему сообщению подмешиваются в контекст сами.",
+                                        )
+                                        .size(12.5)
+                                        .color(DIM),
+                                    );
+                                    ui.add_space(10.0);
+                                    card(ui, "Добавить факт", |ui| {
+                                        ui.horizontal(|ui| {
+                                            let w = (ui.available_width() - 120.0).max(120.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.memory_draft)
+                                                    .desired_width(w)
+                                                    .hint_text(
+                                                        RichText::new(
+                                                            "Например: любимый цвет — синий",
+                                                        )
+                                                        .color(FAINT),
+                                                    ),
+                                            );
+                                            let can = !self.memory_draft.trim().is_empty();
+                                            let btn = egui::Button::new(
+                                                RichText::new("Запомнить")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if can {
+                                                        Color32::from_rgb(0x1a, 0x10, 0x18)
+                                                    } else {
+                                                        FAINT
+                                                    }),
+                                            )
+                                            .fill(if can { ACCENT } else { CARD })
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(8);
+                                            if ui.add_enabled(can, btn).clicked() {
+                                                let text = self.memory_draft.clone();
+                                                self.add_memory_entry(&text);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(12.0);
+
+                                    let entries = self.memory_entries.clone();
+                                    if entries.is_empty() {
+                                        ui.label(
+                                            RichText::new("Память пока пуста").size(12.5).color(FAINT),
+                                        );
+                                    }
+                                    let mut editing = self.memory_editing.take();
+                                    let mut start_edit: Option<(String, String)> = None;
+                                    let mut delete_id: Option<String> = None;
+                                    let mut save: Option<(String, String)> = None;
+                                    let mut cancel_edit = false;
+                                    for e in &entries {
+                                        egui::Frame::new()
+                                            .fill(CARD)
+                                            .stroke(Stroke::new(1.0, BORDER))
+                                            .corner_radius(10)
+                                            .inner_margin(Margin::symmetric(14, 10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let is_edit = editing
+                                                    .as_ref()
+                                                    .map(|(id, _)| *id == e.id)
+                                                    .unwrap_or(false);
+                                                if is_edit {
+                                                    let (_, text) = editing.as_mut().unwrap();
+                                                    ui.add(
+                                                        egui::TextEdit::multiline(text)
+                                                            .desired_rows(2)
+                                                            .desired_width(f32::INFINITY),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        if ui.button("Сохранить").clicked() {
+                                                            save = Some((e.id.clone(), text.clone()));
+                                                        }
+                                                        if ui.button("Отмена").clicked() {
+                                                            cancel_edit = true;
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(e.text.as_str())
+                                                                        .size(13.0)
+                                                                        .color(TEXT),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                            let tags = if e.tags.is_empty() {
+                                                                String::new()
+                                                            } else {
+                                                                format!(" · {}", e.tags.join(", "))
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(format!("{}{}", e.id, tags))
+                                                                    .size(10.5)
+                                                                    .color(FAINT),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("✕")
+                                                                                .size(12.0)
+                                                                                .color(FAINT),
+                                                                        )
+                                                                        .frame(false),
+                                                                    )
+                                                                    .on_hover_text("Удалить запись")
+                                                                    .clicked()
+                                                                {
+                                                                    delete_id = Some(e.id.clone());
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("✎")
+                                                                                .size(12.0)
+                                                                                .color(FAINT),
+                                                                        )
+                                                                        .frame(false),
+                                                                    )
+                                                                    .on_hover_text("Редактировать")
+                                                                    .clicked()
+                                                                {
+                                                                    start_edit = Some((
+                                                                        e.id.clone(),
+                                                                        e.text.clone(),
+                                                                    ));
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        ui.add_space(8.0);
+                                    }
+                                    self.memory_editing = editing;
+                                    if cancel_edit {
+                                        self.memory_editing = None;
+                                    }
+                                    if let Some((id, text)) = start_edit {
+                                        self.memory_editing = Some((id, text));
+                                    }
+                                    if let Some((id, text)) = save {
+                                        self.update_memory_entry(&id, &text);
+                                    }
+                                    if let Some(id) = delete_id {
+                                        self.delete_memory_entry(&id);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+
+    /// Модальные окна: переименование чата и подтверждение удаления.
+    pub fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some((_, title)) = &mut self.renaming_chat {
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new("Переименовать чат")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(title).desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить").clicked()
+                            || (resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            save = true;
+                        }
+                        if ui.button("Отмена").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            if save {
+                if let Some((id, title)) = self.renaming_chat.take() {
+                    self.rename_chat(&id, &title);
+                }
+            } else if cancel {
+                self.renaming_chat = None;
+            }
+        }
+
+        if let Some(id) = self.confirm_delete_chat.clone() {
+            let title = self
+                .chats
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.title.clone())
+                .unwrap_or_else(|| "этот чат".into());
+            let mut yes = false;
+            let mut no = false;
+            egui::Window::new("Удалить чат?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Удалить «{}»? Это действие нельзя отменить.",
+                                title
+                            ))
+                            .size(13.0)
+                            .color(TEXT),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Удалить").strong().color(RED),
+                                )
+                                .fill(RED_SOFT)
+                                .stroke(Stroke::new(1.0, RED))
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            yes = true;
+                        }
+                        if ui.button("Отмена").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            no = true;
+                        }
+                    });
+                });
+            if yes {
+                self.confirm_delete_chat = None;
+                self.delete_chat(&id);
+            } else if no {
+                self.confirm_delete_chat = None;
+            }
         }
     }
 
@@ -364,7 +735,9 @@ impl LeaApp {
                         .inner_margin(Margin::symmetric(12, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let edit_w = (ui.available_width() - 46.0).max(120.0);
+                                let edit_w = (ui.available_width()
+                                    - if self.busy { 92.0 } else { 46.0 })
+                                    .max(120.0);
                                 let hint = if self.busy {
                                     "Напиши в очередь (Enter)…"
                                 } else {
@@ -377,6 +750,27 @@ impl LeaApp {
                                         .desired_width(edit_w)
                                         .hint_text(RichText::new(hint).color(FAINT)),
                                 );
+
+                                // Кнопка «Стоп» во время генерации.
+                                if self.busy {
+                                    let stop = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("■")
+                                                    .size(15.0)
+                                                    .strong()
+                                                    .color(RED),
+                                            )
+                                            .fill(RED_SOFT)
+                                            .stroke(Stroke::new(1.0, RED))
+                                            .corner_radius(18)
+                                            .min_size(egui::vec2(36.0, 36.0)),
+                                        )
+                                        .on_hover_text("Остановить генерацию");
+                                    if stop.clicked() {
+                                        self.stop_generation();
+                                    }
+                                }
 
                                 // Отправка доступна и пока Лея отвечает: сообщение встанет в очередь.
                                 let can_send = !self.input.trim().is_empty();
@@ -411,6 +805,26 @@ impl LeaApp {
                         });
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if !self.busy
+                            && self
+                                .chat
+                                .iter()
+                                .any(|c| matches!(c, ChatItem::User(_)))
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("↻ Перегенерировать")
+                                            .size(11.0)
+                                            .color(DIM),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Убрать последний ответ и ответить заново")
+                                .clicked()
+                        {
+                            self.regenerate_last();
+                        }
                         ui.label(
                             RichText::new("Enter — отправить · Shift+Enter — новая строка")
                                 .size(11.0)

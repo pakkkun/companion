@@ -28,6 +28,18 @@ pub struct AppConfig {
     /// Температура сэмплирования.
     #[serde(default = "default_temperature")]
     pub temperature: f32,
+    /// Нуклеус-сэмплирование (top_p): ниже — меньше случайных токенов.
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    /// Сколько самых вероятных токенов рассматривать (top_k).
+    #[serde(default = "default_top_k")]
+    pub top_k: u32,
+    /// Порог минимальной вероятности (min_p).
+    #[serde(default = "default_min_p")]
+    pub min_p: f32,
+    /// Штраф за повторы (repeat_penalty): чуть выше 1.0 уменьшает зацикливания.
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f32,
     /// Максимум токенов в ответе модели.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
@@ -91,6 +103,18 @@ fn default_startup_timeout() -> u64 {
 }
 fn default_temperature() -> f32 {
     0.7
+}
+fn default_top_p() -> f32 {
+    0.9
+}
+fn default_top_k() -> u32 {
+    20
+}
+fn default_min_p() -> f32 {
+    0.05
+}
+fn default_repeat_penalty() -> f32 {
+    1.05
 }
 fn default_max_tokens() -> u32 {
     4096

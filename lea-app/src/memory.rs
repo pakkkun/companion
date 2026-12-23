@@ -84,6 +84,38 @@ impl MemoryStore {
         Ok(entry)
     }
 
+    /// Все записи памяти (свежие сверху).
+    pub fn all(&self) -> Vec<MemoryEntry> {
+        let mut entries = self.load();
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        entries
+    }
+
+    /// Удалить запись по id.
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        let mut entries = self.load();
+        let before = entries.len();
+        entries.retain(|e| e.id != id);
+        if entries.len() == before {
+            return Err("запись не найдена".into());
+        }
+        self.save(&entries)
+    }
+
+    /// Обновить текст записи по id.
+    pub fn update(&self, id: &str, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("текст не может быть пустым".into());
+        }
+        let mut entries = self.load();
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return Err("запись не найдена".into());
+        };
+        entry.text = text.to_string();
+        self.save(&entries)
+    }
+
     /// Поиск по ключевым словам (с грубым стеммингом по первым 4 символам).
     pub fn search(&self, query: &str, limit: usize) -> Vec<MemoryEntry> {
         let entries = self.load();

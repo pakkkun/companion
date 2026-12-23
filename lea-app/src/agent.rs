@@ -3,7 +3,7 @@
 // Автокомпакция: когда контекст приближается к пределу сервера, старая часть истории
 // сжимается моделью в короткую сводку, а последние сообщения остаются как есть.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,7 +79,8 @@ impl Agent {
     /// и ходами (динамика — гайды, память, план — идёт отдельным сообщением
     /// после него), чтобы llama-server мог переиспользовать кэш префикса.
     fn system_prompt(&self) -> String {
-        let tool_names = self.tools.names().join(", ");
+        let eager = self.tools.eager_names().join(", ");
+        let dynamic = self.tools.dynamic_names().join(", ");
         format!(
             "{}\n\
              \n\
@@ -92,18 +93,52 @@ impl Agent {
              Ты живёшь в локальном приложении на компьютере пользователя. Отвечай по-русски, \
              в своём характере. Если нужно действие с файлами или каталогами — используй \
              инструменты, не выдумывай их содержимое и результаты.\n\
-             Доступные инструменты: {}.\n\
-             Полных инструкций и схем инструментов в контексте нет. Когда нужен инструмент, \
-             сначала вызови load_tool с его именем — придёт описание и JSON-схема аргументов. \
-             Затем вызывай сам инструмент строго по этой схеме. После использования инструкция \
-             автоматически удаляется из контекста; чтобы вызвать тот же инструмент ещё раз в этом \
-             же ходе, снова загрузи её через load_tool.\n\
+             Инструменты, которые уже доступны сразу (вызывай без загрузки, схемы в tools): {}.\n\
+             Инструменты по требованию: {}. Перед первым использованием одного из них вызови \
+             load_tool с его именем — придёт компактное описание и JSON-схема аргументов; затем \
+             вызывай сам инструмент строго по схеме. После использования гайд удаляется из \
+             контекста; чтобы вызвать тот же инструмент ещё раз в этом же ходе, снова загрузи его \
+             через load_tool.\n\
              Важные факты о пользователе и договорённости сохраняй в долговременную память \
-             через memory_save (сначала load_tool). Для длинной задачи веди план через update_plan. \
+             через memory_save. Для длинной задачи веди план через update_plan (сначала load_tool). \
              В блоке «Долговременная память» ниже — факты, автоматически найденные по последнему \
-             сообщению; не выдумывай то, чего там нет.",
-            self.persona, tool_names
+             сообщению; не выдумывай то, чего там нет.\n\
+             Пиши чисто: не вставляй случайные символы, иероглифы и обрывки других алфавитов, \
+             не путай слова и не выдумывай несуществующие слова; сомневаешься в слове — \
+             переформулируй мысль. Если ответ всё же получился с явной кашей, честно скажи \
+             об этом и переформулируй.",
+            self.persona, eager, dynamic
         )
+    }
+
+    /// Прогрев после старта сервера: отправляет системный промпт с пустым
+    /// запросом (max_tokens=1), чтобы llama-server закэшировал KV персоны и
+    /// первый настоящий ответ не ждал ~30 секунд обработки промпта.
+    pub async fn warmup(&self) {
+        let messages = vec![
+            ChatMessage::system(self.system_prompt()),
+            ChatMessage::user("прогрев"),
+        ];
+        let mut tools = self.tools.eager_schemas();
+        tools.push(self.tools.load_tool_schema());
+        let params = ChatParams {
+            temperature: 0.0,
+            max_tokens: 1,
+            top_p: self.cfg.top_p,
+            top_k: self.cfg.top_k,
+            min_p: self.cfg.min_p,
+            repeat_penalty: self.cfg.repeat_penalty,
+        };
+        let _ = provider::chat_stream(
+            &self.client,
+            &self.cfg,
+            &messages,
+            Some(tools),
+            params,
+            None,
+            |_| {},
+        )
+        .await;
     }
 
     /// Полный ход агента: стримит ответ, исполняет вызовы инструментов,
@@ -113,11 +148,12 @@ impl Agent {
         &self,
         mut history: Vec<ChatMessage>,
         chat_id: &str,
+        cancel: Arc<AtomicBool>,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) {
         // План задачи привязан к чату и хранится вне истории.
         self.tools.set_plan_chat(chat_id);
-        let outcome = self.run_turn_inner(&mut history, &events).await;
+        let outcome = self.run_turn_inner(&mut history, cancel, &events).await;
         let _ = events.send(AgentEvent::History(history));
         match outcome {
             Ok(()) => {
@@ -132,6 +168,7 @@ impl Agent {
     async fn run_turn_inner(
         &self,
         history: &mut Vec<ChatMessage>,
+        cancel: Arc<AtomicBool>,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), String> {
         // Динамический контекст: в запрос попадают только имена инструментов,
@@ -184,8 +221,10 @@ impl Agent {
             messages.extend(history.iter().cloned());
             messages.extend(pending_load.iter().cloned());
 
-            // В tools уходят только load_tool и схемы уже загруженных инструментов.
-            let mut schemas = vec![self.tools.load_tool_schema()];
+            // В tools уходят схемы простых инструментов, load_tool и схемы
+            // уже загруженных инструментов по требованию.
+            let mut schemas = self.tools.eager_schemas();
+            schemas.push(self.tools.load_tool_schema());
             for tool in &active {
                 schemas.push(tool.schema.clone());
             }
@@ -198,6 +237,10 @@ impl Agent {
             let params = ChatParams {
                 temperature: self.cfg.temperature,
                 max_tokens: self.cfg.max_tokens,
+                top_p: self.cfg.top_p,
+                top_k: self.cfg.top_k,
+                min_p: self.cfg.min_p,
+                repeat_penalty: self.cfg.repeat_penalty,
             };
             let outcome = provider::chat_stream(
                 &self.client,
@@ -205,6 +248,7 @@ impl Agent {
                 &messages,
                 Some(schemas),
                 params,
+                Some(cancel.as_ref()),
                 |delta| {
                     match delta {
                         Delta::Reasoning(_) => {
@@ -236,6 +280,23 @@ impl Agent {
                 let _ = events.send(AgentEvent::ThinkingFinished {
                     secs: think_start.elapsed().as_secs_f32(),
                 });
+            }
+
+            if outcome.cancelled {
+                // Пользователь нажал «Стоп»: сохраняем то, что успело прийти,
+                // как обычное незавершённое сообщение и выходим без ошибки.
+                self.record_usage(outcome.usage);
+                let assistant = outcome.message;
+                if assistant
+                    .content
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    history.push(assistant);
+                }
+                let _ = events.send(AgentEvent::Note("генерация остановлена".into()));
+                return Ok(());
             }
 
             self.record_usage(outcome.usage);
@@ -285,24 +346,34 @@ impl Agent {
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    let (ok, output) = match self.tools.guide(&name) {
-                        Some((schema, guide)) => {
-                            if !active.iter().any(|t| t.name == name) {
-                                active.push(LoadedTool {
-                                    name: name.clone(),
-                                    schema,
-                                    guide: guide.clone(),
-                                });
-                            }
-                            (true, format!("гайд загружен: {} ({} символов)", name, guide.chars().count()))
-                        }
-                        None => (
-                            false,
+                    let (ok, output) = if crate::tools::is_eager_tool(&name) {
+                        (
+                            true,
                             format!(
-                                "инструмент '{}' не найден. Доступные инструменты: {}",
-                                name, all_names
+                                "инструмент '{}' уже доступен — вызывай его сразу без load_tool",
+                                name
                             ),
-                        ),
+                        )
+                    } else {
+                        match self.tools.guide(&name) {
+                            Some((schema, guide)) => {
+                                if !active.iter().any(|t| t.name == name) {
+                                    active.push(LoadedTool {
+                                        name: name.clone(),
+                                        schema,
+                                        guide: guide.clone(),
+                                    });
+                                }
+                                (true, format!("гайд загружен: {} ({} символов)", name, guide.chars().count()))
+                            }
+                            None => (
+                                false,
+                                format!(
+                                    "инструмент '{}' не найден. Доступные инструменты: {}",
+                                    name, all_names
+                                ),
+                            ),
+                        }
                     };
                     let _ = events.send(AgentEvent::ToolCallFinished {
                         name: "load_tool".into(),
@@ -338,7 +409,9 @@ impl Agent {
                 });
 
                 let started = Instant::now();
-                let out = if !active.iter().any(|t| t.name == name) {
+                let allowed = crate::tools::is_eager_tool(&name)
+                    || active.iter().any(|t| t.name == name);
+                let out = if !allowed {
                     // Защита от вызова незагруженного инструмента: модель должна
                     // сначала получить гайд через load_tool.
                     crate::tools::ToolOutput {
@@ -577,6 +650,10 @@ impl Agent {
         let params = ChatParams {
             temperature: 0.2,
             max_tokens: self.cfg.compact_max_tokens,
+            top_p: self.cfg.top_p,
+            top_k: self.cfg.top_k,
+            min_p: self.cfg.min_p,
+            repeat_penalty: self.cfg.repeat_penalty,
         };
         let outcome = provider::chat_stream(
             &self.client,
@@ -584,6 +661,7 @@ impl Agent {
             &messages,
             None,
             params,
+            None,
             |delta| {
                 if let Delta::Content(c) = delta {
                     summary_text.push_str(c);

@@ -53,6 +53,28 @@ impl ChatStore {
         now_millis_inner()
     }
 
+    pub fn delete(&self, id: &str) -> std::io::Result<()> {
+        let path = self.path_for(id);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        self.clear_plan(id);
+        Ok(())
+    }
+
+    /// Убираем план удалённого чата, чтобы не копился мусор.
+    fn clear_plan(&self, id: &str) {
+        let safe: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        // Планы лежат в chats/plans/ (рядом с файлами чатов).
+        if let Some(parent) = self.dir.parent() {
+            let plan = parent.join("plans").join(format!("{}.json", safe));
+            let _ = fs::remove_file(plan);
+        }
+    }
+
     fn path_for(&self, id: &str) -> PathBuf {
         // id генерируем сами (цифры и дефис), но на всякий случай чистим путь.
         let safe: String = id

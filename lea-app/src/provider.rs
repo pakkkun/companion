@@ -61,6 +61,10 @@ impl ChatMessage {
 pub struct ChatParams {
     pub temperature: f32,
     pub max_tokens: u32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
 }
 
 /// Кусочек стрима модели.
@@ -90,6 +94,23 @@ pub struct StreamOutcome {
     pub reasoning: String,
     pub usage: Option<Usage>,
     pub finish_reason: Option<String>,
+    /// Генерацию остановил пользователь (кнопка «Стоп»).
+    pub cancelled: bool,
+}
+
+/// Чистит текст модели от типичных глюков квантованного Qwen: управляющих
+/// символов, нулевой ширины, replacement-символов и случайных CJK-иероглифов.
+fn clean_model_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            !matches!(cp,
+                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F..=0x9F
+                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF | 0xFFFD
+                | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+            )
+        })
+        .collect()
 }
 
 /// Промежуточный аккумулятор одного tool_call (фрагменты по index).
@@ -109,6 +130,7 @@ pub async fn chat_stream(
     messages: &[ChatMessage],
     tools: Option<Vec<Value>>,
     params: ChatParams,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_delta: impl FnMut(Delta<'_>),
 ) -> anyhow::Result<StreamOutcome> {
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", cfg.port);
@@ -118,6 +140,10 @@ pub async fn chat_stream(
         "messages": messages,
         "temperature": params.temperature,
         "max_tokens": params.max_tokens,
+        "top_p": params.top_p,
+        "top_k": params.top_k,
+        "min_p": params.min_p,
+        "repeat_penalty": params.repeat_penalty,
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -141,8 +167,16 @@ pub async fn chat_stream(
     let mut usage: Option<Usage> = None;
     let mut finish_reason: Option<String> = None;
     let mut done = false;
+    let mut cancelled = false;
 
     while let Some(chunk) = stream.next().await {
+        if cancel
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            cancelled = true;
+            break;
+        }
         let chunk = chunk?;
         buf.push_str(&String::from_utf8_lossy(&chunk));
 
@@ -180,16 +214,18 @@ pub async fn chat_stream(
                 .as_str()
                 .or_else(|| delta["reasoning"].as_str());
             if let Some(r) = reasoning_piece {
-                if !r.is_empty() {
-                    reasoning.push_str(r);
-                    on_delta(Delta::Reasoning(r));
+                let cleaned = clean_model_text(r);
+                if !cleaned.is_empty() {
+                    reasoning.push_str(&cleaned);
+                    on_delta(Delta::Reasoning(&cleaned));
                 }
             }
 
             if let Some(c) = delta["content"].as_str() {
-                if !c.is_empty() {
-                    content.push_str(c);
-                    on_delta(Delta::Content(c));
+                let cleaned = clean_model_text(c);
+                if !cleaned.is_empty() {
+                    content.push_str(&cleaned);
+                    on_delta(Delta::Content(&cleaned));
                 }
             }
 
@@ -225,7 +261,7 @@ pub async fn chat_stream(
         }
     }
 
-    let tool_calls = if tool_acc.is_empty() {
+    let tool_calls = if tool_acc.is_empty() || cancelled {
         None
     } else {
         Some(
@@ -251,6 +287,7 @@ pub async fn chat_stream(
         reasoning,
         usage,
         finish_reason,
+        cancelled,
     })
 }
 

@@ -4,6 +4,11 @@ port = 8080
 profile = "long"          # fast (24K ctx) | long (32K ctx)
 startup_timeout_secs = 240
 temperature = 0.7
+# Сэмплирование: чуть строже, чтобы модель реже вставляла случайные токены.
+top_p = 0.9
+top_k = 20
+min_p = 0.05
+repeat_penalty = 1.05
 max_tokens = 4096
 # Один вызов инструмента = load_tool + сам вызов, поэтому раундов больше.
 max_tool_rounds = 12

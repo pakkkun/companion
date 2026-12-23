@@ -6,9 +6,11 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::chats::ChatStore;
 use crate::memory::{MemoryEntry, MemoryStore};
 
 const MAX_READ_CHARS: usize = 20_000;
@@ -32,6 +34,28 @@ const SKIP_DIRS: &[&str] = &[
     "dist",
     "build",
 ];
+
+/// Инструменты, чьи компактные схемы всегда лежат в запросе: они простые и
+/// вызываются сразу, без лишнего раунда load_tool (иначе get_time стоил бы
+/// двух обращений к модели вместо одного).
+const EAGER_TOOLS: &[&str] = &[
+    "get_time",
+    "list_dir",
+    "read_file",
+    "find_files",
+    "search_text",
+    "chat_search",
+    "memory_search",
+    "memory_save",
+];
+
+/// Инструменты, которые подгружаются через load_tool: меняют файлы/план
+/// и используются реже; их гайд не тратит контекст, пока не понадобился.
+const DYNAMIC_TOOLS: &[&str] = &["write_file", "edit_file", "update_plan"];
+
+pub fn is_eager_tool(name: &str) -> bool {
+    EAGER_TOOLS.contains(&name)
+}
 
 /// Краткие пояснения к инструментам для панели «Сервер» в приложении.
 pub fn catalog() -> Vec<(&'static str, &'static str)> {
@@ -63,6 +87,10 @@ pub fn catalog() -> Vec<(&'static str, &'static str)> {
         (
             "search_text",
             "Найти строки с текстом query в файлах каталога (по умолчанию без учёта регистра); возвращает путь, номер строки и саму строку.",
+        ),
+        (
+            "chat_search",
+            "Найти, что обсуждали в прошлых чатах: ищет по заголовкам и репликам всех сохранённых чатов и возвращает подходящие фрагменты с названием чата.",
         ),
         (
             "memory_save",
@@ -97,6 +125,7 @@ pub struct ToolRegistry {
     roots_canon: Vec<PathBuf>,
     base_canon: PathBuf,
     memory: MemoryStore,
+    chats_dir: PathBuf,
     plans_dir: PathBuf,
     plan: Mutex<PlanState>,
 }
@@ -110,7 +139,7 @@ pub struct ToolOutput {
 }
 
 impl ToolRegistry {
-    pub fn new(roots: &[PathBuf], memory_dir: &Path, plans_dir: &Path) -> Self {
+    pub fn new(roots: &[PathBuf], memory_dir: &Path, chats_dir: &Path, plans_dir: &Path) -> Self {
         let base = crate::config::repo_root();
         let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
         let roots_canon: Vec<PathBuf> = roots
@@ -123,12 +152,29 @@ impl ToolRegistry {
             roots_canon,
             base_canon,
             memory: MemoryStore::new(memory_dir),
+            chats_dir: chats_dir.to_path_buf(),
             plans_dir: plans_dir.to_path_buf(),
             plan: Mutex::new(PlanState {
                 chat_id: String::new(),
                 steps: Vec::new(),
             }),
         }
+    }
+
+    pub fn memory_list(&self) -> Vec<MemoryEntry> {
+        self.memory.all()
+    }
+
+    pub fn memory_add(&self, text: &str, tags: Vec<String>) -> Result<MemoryEntry, String> {
+        self.memory.add(text, tags)
+    }
+
+    pub fn memory_delete(&self, id: &str) -> Result<(), String> {
+        self.memory.delete(id)
+    }
+
+    pub fn memory_update(&self, id: &str, text: &str) -> Result<(), String> {
+        self.memory.update(id, text)
     }
 
     /// Поиск по долговременной памяти (для инструмента и авто-подмешивания в контекст).
@@ -277,6 +323,21 @@ impl ToolRegistry {
             json!({
                 "type": "function",
                 "function": {
+                    "name": "chat_search",
+                    "description": "Найти, что обсуждали в прошлых чатах. Ищет по заголовкам и тексту реплик всех сохранённых чатов и возвращает до 5 чатов с подходящими фрагментами. Используй, когда пользователь спрашивает о прошлых разговорах или нужно вспомнить контекст.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Ключевые слова для поиска по истории чатов" },
+                            "limit": { "type": "integer", "description": "Максимум чатов в ответе (по умолчанию 5)" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
                     "name": "memory_save",
                     "description": "Сохранить важный факт о пользователе, его предпочтениях, договорённостях или проекте в долговременную память. Пиши коротко и по делу; не сохраняй мелочи и то, что уже есть в памяти.",
                     "parameters": {
@@ -336,20 +397,43 @@ impl ToolRegistry {
         ]
     }
 
-    /// Имена всех инструментов (их видит модель в системном промпте).
+    /// Имена всех инструментов.
     pub fn names(&self) -> Vec<&'static str> {
         catalog().into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// Имена инструментов, доступных сразу (схемы всегда в запросе).
+    pub fn eager_names(&self) -> Vec<&'static str> {
+        EAGER_TOOLS.to_vec()
+    }
+
+    /// Имена инструментов, загружаемых через load_tool.
+    pub fn dynamic_names(&self) -> Vec<&'static str> {
+        DYNAMIC_TOOLS.to_vec()
+    }
+
+    /// Схемы инструментов, которые всегда отправляются модели.
+    pub fn eager_schemas(&self) -> Vec<Value> {
+        self.schemas()
+            .into_iter()
+            .filter(|s| {
+                s["function"]["name"]
+                    .as_str()
+                    .map(is_eager_tool)
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     /// Схема мета-инструмента load_tool: модель вызывает его, чтобы получить
     /// описание и JSON-схему нужного инструмента перед первым использованием.
     pub fn load_tool_schema(&self) -> Value {
-        let names: Vec<&str> = self.names();
+        let names: Vec<&str> = self.dynamic_names();
         json!({
             "type": "function",
             "function": {
                 "name": "load_tool",
-                "description": "Загрузить инструкцию и схему инструмента по имени. В контексте есть только имена инструментов; перед первым использованием любого из них вызови load_tool с нужным именем. В ответ придёт описание и схема аргументов; после использования инструмента эта инструкция удаляется из контекста.",
+                "description": "Загрузить инструкцию и схему инструмента по имени. Для write_file, edit_file и update_plan вызови load_tool перед первым использованием; остальные инструменты уже доступны напрямую. После использования инструмента гайд удаляется из контекста.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -366,19 +450,20 @@ impl ToolRegistry {
     }
 
     /// Гайд по инструменту: (JSON-схема для tools, текст инструкции для контекста).
+    /// Текст максимально компактный: короткое описание + JSON-схема без описаний полей.
     pub fn guide(&self, name: &str) -> Option<(Value, String)> {
         let schema = self
             .schemas()
             .into_iter()
             .find(|s| s["function"]["name"].as_str() == Some(name))?;
-        let desc = schema["function"]["description"].as_str().unwrap_or("");
-        let params = serde_json::to_string_pretty(&schema["function"]["parameters"])
-            .unwrap_or_else(|_| "{}".into());
-        let guide = format!(
-            "Инструмент: {name}\nЧто делает: {desc}\nПараметры (JSON Schema):\n{params}\n\
-             Напоминание: относительные пути считаются от корня проекта, доступ только внутри \
-             разрешённых папок; аргументы передавай JSON-объектом."
-        );
+        let short = catalog()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, d)| d)
+            .unwrap_or("");
+        let compact = strip_descriptions(&schema["function"]["parameters"]);
+        let params = serde_json::to_string(&compact).unwrap_or_else(|_| "{}".into());
+        let guide = format!("{name}: {short}\nАргументы (JSON): {params}");
         Some((schema, guide))
     }
 
@@ -392,10 +477,72 @@ impl ToolRegistry {
             "edit_file" => self.edit_file(args),
             "find_files" => self.find_files(args),
             "search_text" => self.search_text(args),
+            "chat_search" => self.chat_search(args),
             "memory_save" => self.memory_save(args),
             "memory_search" => self.memory_search_tool(args),
             "update_plan" => self.update_plan(args),
             other => err(format!("инструмент '{}' не найден", other)),
+        }
+    }
+
+    fn chat_search(&self, args: &Value) -> ToolOutput {
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+        if query.is_empty() {
+            return err("аргумент 'query' обязателен");
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 10) as usize;
+        let store = ChatStore::new(&self.chats_dir);
+        let q = query.to_lowercase();
+        let mut results: Vec<String> = Vec::new();
+        for meta in store.list() {
+            if results.len() >= limit {
+                break;
+            }
+            let Some(chat) = store.load(&meta.id) else {
+                continue;
+            };
+            let mut snippets: Vec<String> = Vec::new();
+            for item in &chat.chat {
+                let text = chat_item_text(item);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let low = text.to_lowercase();
+                if let Some(pos) = low.find(&q) {
+                    let chars: Vec<char> = text.chars().collect();
+                    // Позиция в байтах → позиция в символах (грубо, для сниппета).
+                    let byte_prefix = &text[..pos];
+                    let start_char = byte_prefix.chars().count().saturating_sub(60);
+                    let end_char = (byte_prefix.chars().count() + q.chars().count() + 90).min(chars.len());
+                    let mut snippet: String = chars[start_char..end_char].iter().collect();
+                    snippet = snippet.replace(['\n', '\r'], " ");
+                    snippets.push(snippet.trim().to_string());
+                    if snippets.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if !snippets.is_empty() || chat.title.to_lowercase().contains(&q) {
+                let date = chrono::Local
+                    .timestamp_millis_opt(chat.updated_at)
+                    .single()
+                    .map(|d| d.format("%d.%m %H:%M").to_string())
+                    .unwrap_or_default();
+                let mut entry = format!("Чат «{}» ({}):", chat.title, date);
+                for s in snippets {
+                    entry.push_str(&format!("\n  …{}…", s));
+                }
+                results.push(entry);
+            }
+        }
+        if results.is_empty() {
+            ok(format!("в истории чатов ничего не найдено по запросу «{}»", query))
+        } else {
+            ok(results.join("\n\n"))
         }
     }
 
@@ -875,6 +1022,48 @@ fn safe_id(id: &str) -> String {
         .collect()
 }
 
+/// Убирает из JSON Schema все поля "description", чтобы гайд был коротким.
+fn strip_descriptions(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                if k == "description" {
+                    continue;
+                }
+                out.insert(k.clone(), strip_descriptions(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_descriptions).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Текстовое содержимое элемента чата для поиска (без «мыслей», с выводами инструментов).
+fn chat_item_text(item: &crate::ChatItem) -> String {
+    use crate::{Block, ChatItem};
+    match item {
+        ChatItem::User(s) | ChatItem::Queued(s) | ChatItem::System(s) => s.clone(),
+        ChatItem::Assistant(turn) => {
+            let mut out = String::new();
+            for block in &turn.blocks {
+                match block {
+                    Block::Text(t) => {
+                        out.push_str(t);
+                        out.push('\n');
+                    }
+                    Block::Tool(t) => {
+                        out.push_str(&format!("[{}] {}\n", t.name, t.output));
+                    }
+                    Block::Thought(_) => {}
+                }
+            }
+            out
+        }
+    }
+}
+
 /// Лексическая нормализация пути (убирает "." и "..") без обращения к ФС.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -970,7 +1159,12 @@ mod tests {
     fn file_tools_work_in_sandbox() {
         let dir = std::env::temp_dir().join(format!("lea-tools-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let reg = ToolRegistry::new(&[dir.clone()], &dir.join("memory"), &dir.join("plans"));
+        let reg = ToolRegistry::new(
+            &[dir.clone()],
+            &dir.join("memory"),
+            &dir.join("chats"),
+            &dir.join("plans"),
+        );
         let file = dir.join("sub").join("note.md");
         let p = file.to_string_lossy().to_string();
 
@@ -997,6 +1191,20 @@ mod tests {
         assert!(!out.is_error, "{}", out.text);
         let plan = reg.plan_summary().unwrap();
         assert!(plan.contains("in_progress") && plan.contains("Сделать Б"));
+        // Поиск по сохранённым чатам.
+        let store = ChatStore::new(&dir.join("chats"));
+        store
+            .save(&crate::chats::StoredChat {
+                id: "c1".into(),
+                title: "Про время".into(),
+                created_at: 1,
+                updated_at: 2,
+                history: Vec::new(),
+                chat: vec![crate::ChatItem::User("обсуждали get_time и часы".into())],
+            })
+            .unwrap();
+        let out = reg.execute("chat_search", &json!({"query": "get_time"}));
+        assert!(out.text.contains("Про время") && out.text.contains("get_time"), "{}", out.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

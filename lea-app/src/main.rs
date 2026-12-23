@@ -19,7 +19,7 @@ mod tray;
 mod ui;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, Mutex};
 use agent::{Agent, AgentEvent};
 use chats::{ChatMeta, ChatStore, StoredChat};
 use config::{AppConfig, ServerProfile};
+use memory::MemoryEntry;
 use provider::ChatMessage;
 use server::{ServerManager, ServerMetrics, ServerState, StopOutcome};
 use tools::ToolRegistry;
@@ -45,6 +46,7 @@ enum ServerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Chat,
+    Memory,
     Server,
     Logs,
 }
@@ -134,6 +136,10 @@ pub struct LeaApp {
     pub input: String,
     /// Сообщения, отправленные пока Лея ещё отвечает (как очередь в OpenCode).
     pub queue: VecDeque<String>,
+    /// Флаг остановки текущей генерации (кнопка «Стоп»).
+    pub cancel_flag: Arc<AtomicBool>,
+    /// Инструменты нужны и UI: список инструментов, память, поиск по чатам.
+    tools: Arc<ToolRegistry>,
 
     // Чаты: хранилище JSON в chats/ и список для сайдбара.
     store: ChatStore,
@@ -141,6 +147,18 @@ pub struct LeaApp {
     pub current_chat_id: String,
     chat_title: String,
     chat_created_at: i64,
+    /// Поиск по списку чатов в сайдбаре.
+    pub chat_query: String,
+    /// Открытый диалог переименования: (id чата, новый заголовок).
+    pub renaming_chat: Option<(String, String)>,
+    /// Подтверждение удаления чата (id).
+    pub confirm_delete_chat: Option<String>,
+
+    // Вкладка «Память».
+    pub memory_entries: Vec<MemoryEntry>,
+    pub memory_draft: String,
+    /// Редактирование записи памяти: (id, текст).
+    pub memory_editing: Option<(String, String)>,
 
     // Каналы событий.
     agent_tx: mpsc::UnboundedSender<AgentEvent>,
@@ -271,6 +289,7 @@ fn headless_turn(question: &str) -> i32 {
     let tools = Arc::new(ToolRegistry::new(
         &cfg.allowed_roots,
         &cfg.memory_dir,
+        &cfg.chats_dir,
         &cfg.chats_dir.join("plans"),
     ));
     let agent = Agent::new(cfg, persona_text, tools);
@@ -332,7 +351,7 @@ fn headless_turn(question: &str) -> i32 {
     });
 
     let history = vec![ChatMessage::user(question)];
-    rt.block_on(agent.run_turn(history, "headless", tx));
+    rt.block_on(agent.run_turn(history, "headless", Arc::new(AtomicBool::new(false)), tx));
 
     if printer.join().unwrap_or(false) {
         0
@@ -357,9 +376,10 @@ impl LeaApp {
         let tools = Arc::new(ToolRegistry::new(
             &cfg.allowed_roots,
             &cfg.memory_dir,
+            &cfg.chats_dir,
             &cfg.chats_dir.join("plans"),
         ));
-        let agent = Agent::new(cfg.clone(), persona_text, tools);
+        let agent = Agent::new(cfg.clone(), persona_text, tools.clone());
         let server = Arc::new(Mutex::new(ServerManager::new(cfg.clone(), cfg.profile)));
         let initial_profile = cfg.profile;
         let store = ChatStore::new(&cfg.chats_dir);
@@ -376,11 +396,19 @@ impl LeaApp {
             current_turn: None,
             input: String::new(),
             queue: VecDeque::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            tools,
             store,
             chats,
             current_chat_id: String::new(),
             chat_title: "Новый чат".into(),
             chat_created_at: ChatStore::now_millis(),
+            chat_query: String::new(),
+            renaming_chat: None,
+            confirm_delete_chat: None,
+            memory_entries: Vec::new(),
+            memory_draft: String::new(),
+            memory_editing: None,
             agent_tx,
             agent_rx: Some(agent_rx),
             server_tx,
@@ -396,6 +424,8 @@ impl LeaApp {
             _tray: tray,
             allow_close: false,
         };
+
+        app.memory_entries = app.tools.memory_list();
 
         // Открываем последний чат или начинаем новый, если истории ещё нет.
         if let Some(last) = app.chats.first().map(|m| m.id.clone()) {
@@ -568,14 +598,22 @@ impl LeaApp {
         let manager = self.server.clone();
         let tx = self.server_tx.clone();
         let profile = self.profile;
+        let agent = self.agent.clone();
+        self.push_app_log("прогрев модели…");
         self.runtime.clone().spawn(async move {
             let mut mgr = manager.lock().await;
             mgr.set_profile(profile);
             let result = mgr.ensure_running().await;
-            let _ = tx.send(ServerEvent::State(match result {
-                Ok(()) => ServerState::Ready,
+            drop(mgr);
+            let state = match result {
+                Ok(()) => {
+                    // Прогрев кэширует системный промпт в слоте llama-server.
+                    agent.warmup().await;
+                    ServerState::Ready
+                }
                 Err(e) => ServerState::Failed(e),
-            }));
+            };
+            let _ = tx.send(ServerEvent::State(state));
         });
     }
 
@@ -590,6 +628,7 @@ impl LeaApp {
         let manager = self.server.clone();
         let tx = self.server_tx.clone();
         let profile = self.profile;
+        let agent = self.agent.clone();
         self.runtime.clone().spawn(async move {
             let mut mgr = manager.lock().await;
             mgr.set_profile(profile);
@@ -612,10 +651,15 @@ impl LeaApp {
                 }
             }
             let result = mgr.ensure_running().await;
-            let _ = tx.send(ServerEvent::State(match result {
-                Ok(()) => ServerState::Ready,
+            drop(mgr);
+            let state = match result {
+                Ok(()) => {
+                    agent.warmup().await;
+                    ServerState::Ready
+                }
                 Err(e) => ServerState::Failed(e),
-            }));
+            };
+            let _ = tx.send(ServerEvent::State(state));
         });
     }
 
@@ -706,12 +750,197 @@ impl LeaApp {
         // История уходит в фоновый поток; обратно вернётся событием History.
         let history = std::mem::take(&mut self.history);
         self.busy = true;
+        self.cancel_flag.store(false, Ordering::SeqCst);
         let agent = self.agent.clone();
         let tx = self.agent_tx.clone();
         let chat_id = self.current_chat_id.clone();
+        let cancel = self.cancel_flag.clone();
         self.runtime.clone().spawn(async move {
-            agent.run_turn(history, &chat_id, tx).await;
+            agent.run_turn(history, &chat_id, cancel, tx).await;
         });
+    }
+
+    /// Кнопка «Стоп»: просит агента прервать текущую генерацию.
+    pub fn stop_generation(&mut self) {
+        if self.busy {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Перегенерировать последний ход: убирает последний ответ и заново
+    /// отправляет последнее сообщение пользователя.
+    pub fn regenerate_last(&mut self) {
+        if self.busy {
+            return;
+        }
+        if self.server_state != ServerState::Ready {
+            self.push_sys("сервер не готов — не могу перегенерировать ответ");
+            return;
+        }
+        let Some(idx) = self
+            .chat
+            .iter()
+            .rposition(|c| matches!(c, ChatItem::User(_)))
+        else {
+            return;
+        };
+        let text = match &self.chat[idx] {
+            ChatItem::User(t) => t.clone(),
+            _ => return,
+        };
+        self.chat.truncate(idx);
+        if let Some(hi) = self.history.iter().rposition(|m| m.role == "user") {
+            self.history.truncate(hi);
+        } else {
+            self.history.clear();
+        }
+        self.queue.clear();
+        self.start_turn(text);
+    }
+
+    /// Экспорт текущего чата в markdown (chats/exports/<id>.md).
+    pub fn export_current_chat(&mut self) {
+        let mut out = String::new();
+        out.push_str(&format!("# {}\n\n", self.chat_title));
+        for item in &self.chat {
+            match item {
+                ChatItem::User(t) | ChatItem::Queued(t) => {
+                    out.push_str(&format!("**Пользователь:** {}\n\n", t));
+                }
+                ChatItem::System(t) => {
+                    out.push_str(&format!("> {}\n\n", t));
+                }
+                ChatItem::Assistant(turn) => {
+                    for block in &turn.blocks {
+                        match block {
+                            Block::Text(t) => out.push_str(&format!("**Лея:** {}\n\n", t)),
+                            Block::Thought(t) => {
+                                out.push_str(&format!("<!-- мысль, {:.1} с: {} -->\n\n", t.secs, trim(&t.text, 300)));
+                            }
+                            Block::Tool(t) => {
+                                out.push_str(&format!(
+                                    "- инструмент `{}` ({}) — {}\n",
+                                    t.name,
+                                    if t.ok { "готово" } else { "ошибка" },
+                                    trim(&t.args, 160)
+                                ));
+                            }
+                        }
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+        let dir = self.cfg.chats_dir.join("exports");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.push_app_log(format!("экспорт не удался: {}", e));
+            return;
+        }
+        let safe: String = self
+            .current_chat_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let path = dir.join(format!("{}.md", safe));
+        match std::fs::write(&path, out) {
+            Ok(()) => {
+                let msg = format!("чат экспортирован: {}", path.display());
+                self.push_app_log(msg.clone());
+                self.push_sys(msg);
+            }
+            Err(e) => self.push_app_log(format!("экспорт не удался: {}", e)),
+        }
+    }
+
+    /// Переименование чата из истории или текущего.
+    pub fn rename_chat(&mut self, id: &str, new_title: &str) {
+        let title = new_title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if id == self.current_chat_id {
+            self.chat_title = title.to_string();
+            self.save_current_chat();
+            return;
+        }
+        if let Some(mut stored) = self.store.load(id) {
+            stored.title = title.to_string();
+            stored.updated_at = ChatStore::now_millis();
+            if let Err(e) = self.store.save(&stored) {
+                self.push_app_log(format!("не удалось переименовать чат: {}", e));
+                return;
+            }
+            self.chats = self.store.list();
+        }
+    }
+
+    /// Удаление чата (с подтверждением в UI).
+    pub fn delete_chat(&mut self, id: &str) {
+        if self.busy {
+            return;
+        }
+        if let Err(e) = self.store.delete(id) {
+            self.push_app_log(format!("не удалось удалить чат: {}", e));
+            return;
+        }
+        self.chats = self.store.list();
+        if id == self.current_chat_id {
+            if let Some(first) = self.chats.first().map(|m| m.id.clone()) {
+                self.current_chat_id.clear();
+                self.load_chat(&first);
+            } else {
+                self.reset_current_chat();
+            }
+        }
+    }
+
+    /// Проверка, подходит ли чат под строку поиска в сайдбаре.
+    pub fn chat_matches(&self, meta: &ChatMeta) -> bool {
+        let q = self.chat_query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if meta.title.to_lowercase().contains(&q) {
+            return true;
+        }
+        match self.store.load(&meta.id) {
+            Some(chat) => chat
+                .chat
+                .iter()
+                .any(|item| chat_item_search_text(item).to_lowercase().contains(&q)),
+            None => false,
+        }
+    }
+
+    // ---------------------------------------------------------- Память (UI)
+
+    pub fn refresh_memory(&mut self) {
+        self.memory_entries = self.tools.memory_list();
+    }
+
+    pub fn add_memory_entry(&mut self, text: &str) {
+        match self.tools.memory_add(text, Vec::new()) {
+            Ok(_) => {
+                self.memory_draft.clear();
+                self.refresh_memory();
+            }
+            Err(e) => self.push_app_log(format!("память: {}", e)),
+        }
+    }
+
+    pub fn delete_memory_entry(&mut self, id: &str) {
+        if let Err(e) = self.tools.memory_delete(id) {
+            self.push_app_log(format!("память: {}", e));
+        }
+        self.refresh_memory();
+    }
+
+    pub fn update_memory_entry(&mut self, id: &str, text: &str) {
+        if let Err(e) = self.tools.memory_update(id, text) {
+            self.push_app_log(format!("память: {}", e));
+        }
+        self.memory_editing = None;
+        self.refresh_memory();
     }
 
     /// Берёт следующее сообщение из очереди после завершения текущего хода.
@@ -998,6 +1227,7 @@ impl eframe::App for LeaApp {
 
         self.poll_events(&ctx);
         self.draw(ui);
+        self.draw_dialogs(&ctx);
     }
 
     fn on_exit(&mut self) {
@@ -1005,6 +1235,27 @@ impl eframe::App for LeaApp {
         self.save_current_chat();
         if let Ok(mut mgr) = self.server.try_lock() {
             mgr.kill_owned_blocking();
+        }
+    }
+}
+
+/// Текст элемента чата для поиска в сайдбаре (без мыслей, с выводами инструментов).
+fn chat_item_search_text(item: &ChatItem) -> String {
+    match item {
+        ChatItem::User(s) | ChatItem::Queued(s) | ChatItem::System(s) => s.clone(),
+        ChatItem::Assistant(turn) => {
+            let mut out = String::new();
+            for block in &turn.blocks {
+                match block {
+                    Block::Text(t) => {
+                        out.push_str(t);
+                        out.push('\n');
+                    }
+                    Block::Tool(t) => out.push_str(&format!("{} {}\n", t.args, t.output)),
+                    Block::Thought(_) => {}
+                }
+            }
+            out
         }
     }
 }
