@@ -203,6 +203,52 @@ impl ToolRegistry {
         ]
     }
 
+    /// Имена всех инструментов (их видит модель в системном промпте).
+    pub fn names(&self) -> Vec<&'static str> {
+        catalog().into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// Схема мета-инструмента load_tool: модель вызывает его, чтобы получить
+    /// описание и JSON-схему нужного инструмента перед первым использованием.
+    pub fn load_tool_schema(&self) -> Value {
+        let names: Vec<&str> = self.names();
+        json!({
+            "type": "function",
+            "function": {
+                "name": "load_tool",
+                "description": "Загрузить инструкцию и схему инструмента по имени. В контексте есть только имена инструментов; перед первым использованием любого из них вызови load_tool с нужным именем. В ответ придёт описание и схема аргументов; после использования инструмента эта инструкция удаляется из контекста.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "enum": names,
+                            "description": "Имя инструмента"
+                        }
+                    },
+                    "required": ["name"]
+                }
+            }
+        })
+    }
+
+    /// Гайд по инструменту: (JSON-схема для tools, текст инструкции для контекста).
+    pub fn guide(&self, name: &str) -> Option<(Value, String)> {
+        let schema = self
+            .schemas()
+            .into_iter()
+            .find(|s| s["function"]["name"].as_str() == Some(name))?;
+        let desc = schema["function"]["description"].as_str().unwrap_or("");
+        let params = serde_json::to_string_pretty(&schema["function"]["parameters"])
+            .unwrap_or_else(|_| "{}".into());
+        let guide = format!(
+            "Инструмент: {name}\nЧто делает: {desc}\nПараметры (JSON Schema):\n{params}\n\
+             Напоминание: относительные пути считаются от корня проекта, доступ только внутри \
+             разрешённых папок; аргументы передавай JSON-объектом."
+        );
+        Some((schema, guide))
+    }
+
     /// Выполнить инструмент по имени и аргументам (JSON).
     pub fn execute(&self, name: &str, args: &Value) -> ToolOutput {
         match name {

@@ -77,15 +77,21 @@ impl Agent {
 
     /// Системный промпт: персона + краткая инструкция про инструменты и язык.
     fn system_prompt(&self) -> String {
+        let tool_names = self.tools.names().join(", ");
         format!(
             "{}\n\
              \n\
              ---\n\
              Инструкции среды: ты работаешь в локальном приложении на компьютере пользователя. \
              Отвечай по-русски, в своём характере. Если нужно действие с файлами или каталогами — \
-             вызывай соответствующие инструменты, не выдумывай их содержимое. \
-             Результаты инструментов приходят отдельным сообщением — опирайся на них.",
-            self.persona
+             используй инструменты, не выдумывай их содержимое и результаты.\n\
+             Доступные инструменты: {}.\n\
+             Полных инструкций и схем инструментов в контексте нет. Когда нужен инструмент, \
+             сначала вызови load_tool с его именем — придёт описание и JSON-схема аргументов. \
+             Затем вызывай сам инструмент строго по этой схеме. После использования инструкция \
+             автоматически удаляется из контекста; чтобы вызвать тот же инструмент ещё раз в этом \
+             же ходе, снова загрузи её через load_tool.",
+            self.persona, tool_names
         )
     }
 
@@ -110,16 +116,40 @@ impl Agent {
         history: &mut Vec<ChatMessage>,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), String> {
-        let schemas = self.tools.schemas();
+        // Динамический контекст: в запрос попадают только имена инструментов,
+        // а полные гайды и схемы загружаются через load_tool по требованию.
+        // Гайд живёт до первого использования инструмента или до конца хода.
+        struct LoadedTool {
+            name: String,
+            schema: serde_json::Value,
+            guide: String,
+        }
+        let mut active: Vec<LoadedTool> = Vec::new();
+        let all_names = self.tools.names().join(", ");
 
         for round in 0..self.cfg.max_tool_rounds {
             // Автокомпакция: если следующий запрос близок к пределу контекста,
             // сжимаем старую часть истории до сводки.
             self.maybe_compact(history, events).await;
 
+            let mut system = self.system_prompt();
+            if !active.is_empty() {
+                system.push_str(
+                    "\n\n---\nЗагруженные гайды инструментов (действуют до первого вызова):",
+                );
+                for tool in &active {
+                    system.push_str(&format!("\n\n### {}\n{}", tool.name, tool.guide));
+                }
+            }
             let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(ChatMessage::system(self.system_prompt()));
+            messages.push(ChatMessage::system(system));
             messages.extend(history.iter().cloned());
+
+            // В tools уходят только load_tool и схемы уже загруженных инструментов.
+            let mut schemas = vec![self.tools.load_tool_schema()];
+            for tool in &active {
+                schemas.push(tool.schema.clone());
+            }
 
             // Тайминг «мыслей»: от первого reasoning-чанка до первого текста/конца вызова.
             let mut thinking_started = false;
@@ -134,7 +164,7 @@ impl Agent {
                 &self.client,
                 &self.cfg,
                 &messages,
-                Some(schemas.clone()),
+                Some(schemas),
                 params,
                 |delta| {
                     match delta {
@@ -185,25 +215,97 @@ impl Agent {
                 return Ok(());
             };
 
+            // Вызовы load_tool обрабатываем локально: подгружаем гайд и схемы,
+            // в историю этот обмен не пишем — иначе гайд осел бы в контексте навсегда.
+            let load_calls: Vec<_> = tool_calls
+                .iter()
+                .filter(|c| c.function.name == "load_tool")
+                .cloned()
+                .collect();
+            if !load_calls.is_empty() {
+                for call in &load_calls {
+                    let _ = events.send(AgentEvent::ToolCallStarted {
+                        name: "load_tool".into(),
+                        args: call.function.arguments.clone(),
+                    });
+                    let started = Instant::now();
+                    let args: serde_json::Value =
+                        serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
+                    let name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let (ok, output) = match self.tools.guide(&name) {
+                        Some((schema, guide)) => {
+                            if !active.iter().any(|t| t.name == name) {
+                                active.push(LoadedTool {
+                                    name: name.clone(),
+                                    schema,
+                                    guide: guide.clone(),
+                                });
+                            }
+                            (true, format!("гайд загружен: {} ({} символов)", name, guide.chars().count()))
+                        }
+                        None => (
+                            false,
+                            format!(
+                                "инструмент '{}' не найден. Доступные инструменты: {}",
+                                name, all_names
+                            ),
+                        ),
+                    };
+                    let _ = events.send(AgentEvent::ToolCallFinished {
+                        name: "load_tool".into(),
+                        ok,
+                        exit_code: None,
+                        output,
+                        secs: started.elapsed().as_secs_f32(),
+                    });
+                }
+                if round + 1 == self.cfg.max_tool_rounds {
+                    return Err(format!(
+                        "лимит раундов инструментов ({}), ответ может быть неполным",
+                        self.cfg.max_tool_rounds
+                    ));
+                }
+                // Следующий раунд увидит загруженные гайды и схемы.
+                continue;
+            }
+
             // Раунд с инструментами: фиксируем сообщение ассистента с вызовами
             // и результаты инструментов в истории — иначе следующий запрос
             // продолжит assistant-сообщение с tool_calls без ответов (400 от сервера).
             history.push(assistant.clone());
-            messages.push(assistant);
 
             for call in &tool_calls {
+                let name = call.function.name.clone();
                 let _ = events.send(AgentEvent::ToolCallStarted {
-                    name: call.function.name.clone(),
+                    name: name.clone(),
                     args: call.function.arguments.clone(),
                 });
 
                 let started = Instant::now();
-                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({}));
-                let out = self.tools.execute(&call.function.name, &args);
+                let out = if !active.iter().any(|t| t.name == name) {
+                    // Защита от вызова незагруженного инструмента: модель должна
+                    // сначала получить гайд через load_tool.
+                    crate::tools::ToolOutput {
+                        text: format!(
+                            "инструмент '{}' не загружен. Сначала вызови load_tool({{\"name\": \"{}\"}}), чтобы получить инструкцию и схему.",
+                            name, name
+                        ),
+                        is_error: true,
+                        exit_code: None,
+                    }
+                } else {
+                    let args: serde_json::Value =
+                        serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
+                    self.tools.execute(&name, &args)
+                };
 
                 let _ = events.send(AgentEvent::ToolCallFinished {
-                    name: call.function.name.clone(),
+                    name: name.clone(),
                     ok: !out.is_error,
                     exit_code: out.exit_code,
                     output: out.text.clone(),
@@ -211,9 +313,12 @@ impl Agent {
                 });
 
                 let tool_msg = ChatMessage::tool(&call.id, out.text);
-                messages.push(tool_msg.clone());
                 history.push(tool_msg);
             }
+
+            // Гайд использованного инструмента больше не держим в контексте:
+            // при повторной нужде модель загрузит его через load_tool заново.
+            active.retain(|t| !tool_calls.iter().any(|c| c.function.name == t.name));
 
             if round + 1 == self.cfg.max_tool_rounds {
                 return Err(format!(

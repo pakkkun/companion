@@ -83,7 +83,7 @@ fn default_max_tokens() -> u32 {
     4096
 }
 fn default_max_tool_rounds() -> u32 {
-    6
+    12
 }
 fn default_log_dir() -> PathBuf {
     PathBuf::from("logs/lea-app")

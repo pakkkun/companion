@@ -5,7 +5,8 @@ profile = "long"          # fast (24K ctx) | long (32K ctx)
 startup_timeout_secs = 240
 temperature = 0.7
 max_tokens = 4096
-max_tool_rounds = 6
+# Один вызов инструмента = load_tool + сам вызов, поэтому раундов больше.
+max_tool_rounds = 12
 
 bat_fast = "C:\\Users\\zer0puck\\models\\qwen4-35b-abliterated-gsq-rco\\start-fast.bat"
 bat_long = "C:\\Users\\zer0puck\\models\\qwen4-35b-abliterated-gsq-rco\\start-long.bat"
